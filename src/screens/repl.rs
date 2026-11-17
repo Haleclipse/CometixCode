@@ -21178,6 +21178,297 @@ mod tests {
         assert_eq!(pending, vec!["draft!".to_string()]);
     }
 
+    /// A REPL with the default keybindings over `store`, and keys to drive it.
+    fn repl_with_keybindings(
+        store: &crate::state::store::AppStore,
+    ) -> (
+        AnyElement<'static>,
+        async_channel::Sender<TerminalEvent>,
+        async_channel::Receiver<TerminalEvent>,
+    ) {
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        let (keys, events) = async_channel::unbounded();
+        (app, keys, events)
+    }
+
+    /// CC `PromptInput.tsx:1283-1287`, `:2292-2326`, `:486-495`: down from the
+    /// input selects the footer's team selector, right picks the teammate,
+    /// Enter opens its transcript — where the footer shows the teammate's
+    /// permission mode — and left and Enter return to the leader.
+    #[tokio::test]
+    async fn the_footer_team_selector_opens_a_teammate_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        let mut alpha =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-alpha",
+                "alpha",
+                "team",
+            );
+        alpha.permission_mode = crate::types::permissions::PermissionMode::Plan;
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(alpha)),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (mut app, keys, events) = repl_with_keybindings(&store);
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("@alpha")
+        {}
+        // The pill picked is drawn inverted (the fixture's teammate has no
+        // color); each key waits for the pill it picks, since the input keeps
+        // its focus until the frame after the footer is selected.
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        while !inverted_text(&frames.next().await.expect("the REPL ended")).contains("@main") {}
+        keys.try_send(key(KeyCode::Right)).unwrap();
+        while !inverted_text(&frames.next().await.expect("the REPL ended")).contains("@alpha") {}
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        loop {
+            let text = canvas_lines(&frames.next().await.expect("the REPL ended")).join("\n");
+            if text.contains("Message @alpha") {
+                assert!(text.contains("plan mode"), "the teammate's mode: {text}");
+                break;
+            }
+        }
+        assert_eq!(
+            store.get().viewing_agent_task_id.as_deref(),
+            Some("task-alpha")
+        );
+        keys.try_send(key(KeyCode::Left)).unwrap();
+        while !inverted_text(&frames.next().await.expect("the REPL ended")).contains("@main") {}
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        while canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("Message @alpha")
+        {}
+        assert_eq!(store.get().viewing_agent_task_id, None);
+        // CC `:688-691`: leaving the footer with the teammate picked and
+        // coming back starts at the leader again.
+        keys.try_send(key(KeyCode::Right)).unwrap();
+        while !inverted_text(&frames.next().await.expect("the REPL ended")).contains("@alpha") {}
+        keys.try_send(key(KeyCode::Up)).unwrap();
+        while inverted_text(&frames.next().await.expect("the REPL ended")).contains('@') {}
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        loop {
+            let picked = inverted_text(&frames.next().await.expect("the REPL ended"));
+            if picked.contains('@') {
+                assert!(picked.contains("@main"), "the leader is picked: {picked}");
+                break;
+            }
+        }
+    }
+
+    /// The text drawn inverted.
+    fn inverted_text(canvas: &Canvas) -> String {
+        (0..canvas.height())
+            .flat_map(|y| (0..canvas.width()).map(move |x| (x, y)))
+            .filter_map(|(x, y)| canvas.cell(x, y))
+            .filter(|cell| cell.text_style().is_some_and(|style| style.invert))
+            .filter_map(|cell| cell.text())
+            .collect()
+    }
+
+    /// CC `PromptInput.tsx:2283-2287`: with no teammates, down on the tasks
+    /// pill opens the background tasks dialog — two tasks, as with one the
+    /// dialog skips its list (`BackgroundTasksDialog.tsx:201-203`).
+    #[tokio::test]
+    async fn down_on_the_tasks_pill_opens_the_dialog_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        for id in ["agent-1", "agent-2"] {
+            let mut agent =
+                crate::tasks::local_agent_task::local_agent_task_state_for_test(id, "running");
+            agent.agent_type = "main-session".to_string();
+            Arc::make_mut(&mut initial.tasks).insert(
+                id.to_string(),
+                Arc::new(crate::tasks::types::TaskState::LocalAgent(agent)),
+            );
+        }
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (mut app, keys, events) = repl_with_keybindings(&store);
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("2 local agents")
+        {}
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("Enter to view tasks")
+        {}
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("Background tasks")
+        {}
+        assert_eq!(store.get().footer_selection, None);
+    }
+
+    /// CC `PromptInput.tsx:2903-2904`: the input shows no caret while a footer
+    /// pill is selected, and shows it again once the selection is cleared.
+    #[tokio::test]
+    async fn a_selected_pill_takes_the_caret_away_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (mut app, keys, events) = repl_with_keybindings(&store);
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        for event in typed_chars("draft") {
+            keys.try_send(event).unwrap();
+        }
+        while !input_row(&frames.next().await.expect("the REPL ended")).contains("draft") {}
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            let inverted = inverted_text(&frame);
+            if inverted.contains("@main") {
+                assert_eq!(inverted, "@main", "no caret while the pill is selected");
+                assert!(input_row(&frame).contains("draft"));
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        loop {
+            let inverted = inverted_text(&frames.next().await.expect("the REPL ended"));
+            if !inverted.contains('@') {
+                assert_eq!(inverted, " ", "the caret is back at the end of the input");
+                break;
+            }
+        }
+    }
+
+    /// CC `PromptInput.tsx:1286-1290`: entering the tasks pill from the input
+    /// marks its hint seen in the global config.
+    #[tokio::test]
+    async fn entering_the_tasks_pill_marks_its_hint_seen_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        assert_ne!(
+            crate::utils::config::load_global_config().has_seen_tasks_hint,
+            Some(true)
+        );
+        let mut initial = crate::state::app_state_store::AppState::default();
+        let mut agent =
+            crate::tasks::local_agent_task::local_agent_task_state_for_test("agent-1", "running");
+        agent.agent_type = "main-session".to_string();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "agent-1".to_string(),
+            Arc::new(crate::tasks::types::TaskState::LocalAgent(agent)),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (mut app, keys, events) = repl_with_keybindings(&store);
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("1 local agent")
+        {}
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("Enter to view tasks")
+        {}
+        assert_eq!(
+            crate::utils::config::load_global_config().has_seen_tasks_hint,
+            Some(true)
+        );
+    }
+
+    /// CC `BaseTextInput.tsx:78` with `PromptInput.tsx:2902`: vim input is the
+    /// text input's, which has no focus while a footer pill is selected — so
+    /// Escape there clears the selection and vim stays in INSERT.
+    #[tokio::test]
+    async fn escape_on_a_pill_clears_it_with_vim_on_like_official() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::utils::config::set_test_global_config(None);
+            }
+        }
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _restore = Restore;
+        crate::utils::config::set_test_global_config(Some(crate::utils::config::GlobalConfig {
+            editor_mode: Some("vim".to_string()),
+            ..crate::utils::config::GlobalConfig::default()
+        }));
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (mut app, keys, events) = repl_with_keybindings(&store);
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        while !canvas_lines(&frames.next().await.expect("the REPL ended"))
+            .join("\n")
+            .contains("-- INSERT --")
+        {}
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        while !inverted_text(&frames.next().await.expect("the REPL ended")).contains("@main") {}
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if !inverted_text(&frame).contains('@') {
+                let text = canvas_lines(&frame).join("\n");
+                assert!(text.contains("-- INSERT --"), "vim stays in INSERT: {text}");
+                break;
+            }
+        }
+        assert_eq!(store.get().footer_selection, None);
+    }
+
     /// CC `PromptInputFooterLeftSide.tsx:474-498`: with a teammate running and
     /// a permission mode on, the teammate pills take a footer row of their
     /// own and the mode the row below, both under the input row — the

@@ -71,7 +71,9 @@ use crate::hooks::use_history_search::{UseHistorySearchOptions, use_history_sear
 use crate::hooks::use_text_input::{HistoryDirection, UseTextInputOptions, use_text_input};
 use crate::hooks::use_typeahead::{SuggestionKind, use_typeahead};
 use crate::keybindings::types::ContextName;
-use crate::keybindings::use_keybinding::{use_keybinding, use_register_keybinding_context};
+use crate::keybindings::use_keybinding::{
+    use_keybinding, use_keybindings, use_register_keybinding_context,
+};
 use crate::state::app_state::use_app_state;
 use crate::state::app_state_store::FooterItem;
 use crate::tools::agent_tool::agent_color_manager::parse_agent_color_name;
@@ -774,6 +776,9 @@ pub fn PromptInput<'a>(
     );
     let footer_has_task_items =
         crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks).is_some_and(|tasks| !tasks.is_empty());
+    // CC `:529` — the agent picked in the footer's team selector: 0 is the
+    // leader, then the running teammates in name order.
+    let teammate_footer_index = hooks.use_state(|| 0usize);
     let initial_model = initial_app_state
         .as_ref()
         .and_then(|state| state.main_loop_model.clone());
@@ -1044,8 +1049,8 @@ pub fn PromptInput<'a>(
     let local_command_ui_active = props.is_local_command_ui_active;
     let search_dialog_active =
         show_quick_open.get() || show_global_search.get() || show_history_picker.get();
-    // CC BackgroundTaskStatus.tsx:46 and BackgroundTasksDialog.tsx:176 share
-    // AppState.tasks; the shell and local-agent items read this snapshot.
+    // CC `:415`: the footer's running count and team selector, and the teams
+    // dialog's rows, read the tasks.
     let tasks = use_app_state(&mut hooks, |state| state.tasks.clone());
     // Maps to: CC `useAppState(s => s.mcp.resources)` and
     // `useAppState(s => s.agentDefinitions.activeAgents)` consumed by
@@ -1055,8 +1060,6 @@ pub fn PromptInput<'a>(
     let typeahead_agents = use_app_state(&mut hooks, |state| {
         state.agent_definitions.active_agents.clone()
     });
-    let background_task_items =
-        crate::components::tasks::background_tasks_dialog::background_task_items(&tasks);
     let team_context = use_app_state(&mut hooks, |state| state.team_context.clone());
     // CC `PromptInput.tsx:600` `useMemo(..., [teamContext])` (identity dep);
     // the dialog rows here also read `tasks`.
@@ -1087,8 +1090,18 @@ pub fn PromptInput<'a>(
     (props.on_modal_overlay_change)(prompt_dialog_active);
 
     let vim_columns = prompt_text_input_columns(hooks.use_terminal_size().0);
+    // CC's vim input is `BaseTextInput`'s `useInput`, active while the text
+    // input has focus (`:2902`): not while a footer pill is selected. A
+    // selection that went stale is cleared in this render body below. The
+    // focus's history-search term is not here: the search state is
+    // declared after this handler.
+    let footer_pill_selected_at_render = raw_footer_selection.is_some();
     hooks.use_propagated_terminal_events(move |event| {
-        if !vim_enabled || local_command_ui_active || prompt_dialog_active {
+        if !vim_enabled
+            || local_command_ui_active
+            || prompt_dialog_active
+            || footer_pill_selected_at_render
+        {
             return;
         }
         let TerminalEvent::Key(KeyEvent {
@@ -1391,17 +1404,33 @@ pub fn PromptInput<'a>(
             true
         },
     );
-    // Maps to: CC hooks/useBackgroundTaskNavigation.ts:81-83 — the
-    // dialog-open gate is `isBackgroundTask(t) && t.type !==
-    // 'in_process_teammate'` with NO ant panel-agent exclusion, and the
-    // dialog items (BackgroundTasksDialog.tsx:225-228) carry none either;
-    // only the pill's set (BackgroundTaskStatus.tsx:49-57, read by the pill
-    // itself) excludes panel agents. So the Tasks footer entry (the route to
-    // the dialog) gates on the UNexcluded item set while the pill keeps the
-    // excluded set. In external (non-ant) builds the two sets are identical.
-    let has_background_tasks = !background_task_items.is_empty();
+    // Maps to: CC PromptInput.tsx:625-635 `tasksFooterVisible`: any running
+    // task, of any kind, unless the teammate tree holds them all
+    // (`shouldHideTasksFooter`). The ant coordinator panel's count is not
+    // ported.
+    let running_task_count = tasks
+        .values()
+        .filter(|task| task.status() == "running")
+        .count();
+    let tasks_footer_visible = running_task_count > 0 && !footer_tasks_state.hide_tasks_footer;
+    // CC `:466`, `:477-485`: the running teammates in name order, and whether
+    // the tasks pill is a team selector — teammates running, or one in view.
+    let in_process_teammates =
+        crate::tasks::in_process_teammate_task::get_running_teammates_sorted(&tasks)
+            .into_iter()
+            .map(|teammate| teammate.task_id.clone())
+            .collect::<Vec<_>>();
+    let viewed_teammate_permission_mode = app_store.as_ref().and_then(|store| {
+        crate::state::selectors::get_viewed_teammate_task(&store.get())
+            .map(|teammate| teammate.permission_mode)
+    });
+    let is_teammate_mode =
+        !in_process_teammates.is_empty() || viewed_teammate_permission_mode.is_some();
+    // CC `:486-495` `effectiveToolPermissionContext`: the footer shows the
+    // viewed teammate's mode.
+    let footer_permission_mode = viewed_teammate_permission_mode.unwrap_or(props.permission_mode);
     let footer_items = [
-        has_background_tasks.then_some(FooterItem::Tasks),
+        tasks_footer_visible.then_some(FooterItem::Tasks),
         teams_dialog_data.is_some().then_some(FooterItem::Teams),
         bridge_footer_visible.then_some(FooterItem::Bridge),
     ]
@@ -1456,115 +1485,186 @@ pub fn PromptInput<'a>(
                     }
                 });
             }
+            // CC `:688-691`: selecting the tasks pill starts the team
+            // selector at the leader (the coordinator index is ant-only).
+            if item == Some(FooterItem::Tasks) {
+                let mut teammate_footer_index = teammate_footer_index;
+                teammate_footer_index.set(0);
+            }
         }
     };
-    for (action_name, delta) in [
-        ("footer:up", -1isize),
-        ("footer:previous", -1isize),
-        ("footer:down", 1isize),
-        ("footer:next", 1isize),
-    ] {
+    // Maps to: CC `:696-710 navigateFooter(delta, exitAtStart)`: the pill
+    // `delta` along from the one selected at this render; from the first,
+    // upward leaves the footer when `exit_at_start`.
+    let navigate_footer = {
         let items = footer_items.clone();
-        let store = app_store.clone();
         let select = select_footer_item.clone();
-        use_keybinding(
-            &mut hooks,
-            keybinding_runtime.clone(),
-            action_name,
-            ContextName::Footer,
+        move |delta: isize, exit_at_start: bool| -> bool {
+            let index = footer_item_selected
+                .and_then(|selected| items.iter().position(|item| *item == selected))
+                .map_or(-1, |index| index as isize);
+            if let Some(item) = usize::try_from(index + delta)
+                .ok()
+                .and_then(|next| items.get(next))
             {
-                let store = store.clone();
-                move || {
-                    store
-                        .as_ref()
-                        .and_then(|s| s.get().footer_selection)
-                        .is_some()
-                        && !prompt_dialog_active
-                }
-            },
-            move || {
-                let Some(current) = store.as_ref().and_then(|s| s.get().footer_selection) else {
-                    return false;
-                };
-                let index = items.iter().position(|item| *item == current).unwrap_or(0);
-                let next = if delta < 0 {
-                    index.saturating_sub(delta.unsigned_abs())
-                } else {
-                    index
-                        .saturating_add(delta as usize)
-                        .min(items.len().saturating_sub(1))
-                };
-                if let Some(item) = items.get(next).copied() {
-                    select(Some(item));
-                }
-                true
-            },
-        );
-    }
-    {
-        let store = app_store.clone();
-        let select = select_footer_item.clone();
-        let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
-        use_keybinding(
-            &mut hooks,
-            keybinding_runtime.clone(),
-            "footer:openSelected",
-            ContextName::Footer,
-            {
-                let store = store.clone();
-                move || {
-                    store
-                        .as_ref()
-                        .and_then(|s| s.get().footer_selection)
-                        .is_some()
-                        && !prompt_dialog_active
-                }
-            },
-            move || {
-                // CC `:2307-2310`: while an agent is being selected the pill
-                // does not open; CC's handler returns without `false`, so the
-                // key is still consumed and the selection does not see it.
-                if store
-                    .as_ref()
-                    .is_some_and(|s| s.get().view_selection_mode.is_selecting())
-                {
-                    return true;
-                }
-                match store.as_ref().and_then(|s| s.get().footer_selection) {
-                    Some(FooterItem::Tasks) => set_show_bashes_dialog(true),
-                    Some(FooterItem::Teams) => show_teams_dialog.set(true),
-                    Some(FooterItem::Bridge) => show_bridge_dialog.set(true),
-                    Some(_) | None => return false,
-                }
+                select(Some(*item));
+                return true;
+            }
+            if delta < 0 && exit_at_start {
                 select(None);
-                true
-            },
-        );
-    }
-    {
-        let store = app_store.clone();
-        let select = select_footer_item.clone();
-        use_keybinding(
-            &mut hooks,
-            keybinding_runtime.clone(),
-            "footer:clearSelection",
-            ContextName::Footer,
-            {
-                let store = store.clone();
+                return true;
+            }
+            false
+        }
+    };
+    // CC `:2255-2397`: the footer's keys, in one listener as CC's
+    // `useKeybindings` is, so keys reaching it in one frame are taken in
+    // order. The handlers read this render's selection, team index and
+    // selection mode, as CC's closures do; the coordinator task list in
+    // their first branches is ant-only. In teammate mode the tasks pill is a
+    // team selector: left and right cycle the leader and the running
+    // teammates; down without one opens the dialog.
+    //
+    // `isActive: !!footerItemSelected && !isModalOverlayActive`, where a
+    // local command's UI counts as a modal overlay (`:365-366`).
+    let footer_keys_active =
+        footer_item_selected.is_some() && !prompt_dialog_active && !local_command_ui_active;
+    let team_size = 1 + in_process_teammates.len();
+    let teammate_footer_index_at_render = teammate_footer_index.get();
+    let footer_handlers: crate::keybindings::use_keybinding::KeybindingHandlers = vec![
+        (
+            "footer:up".to_string(),
+            Box::new({
+                let navigate_footer = navigate_footer.clone();
                 move || {
-                    store
-                        .as_ref()
-                        .and_then(|s| s.get().footer_selection)
-                        .is_some()
-                        && !prompt_dialog_active
+                    navigate_footer(-1, true);
+                    true
                 }
-            },
-            move || {
-                select(None);
-                true
-            },
-        );
-    }
+            }),
+        ),
+        (
+            "footer:down".to_string(),
+            Box::new({
+                let navigate_footer = navigate_footer.clone();
+                let select = select_footer_item.clone();
+                let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
+                move || {
+                    if tasks_selected && !is_teammate_mode {
+                        set_show_bashes_dialog(true);
+                        select(None);
+                        return true;
+                    }
+                    navigate_footer(1, false);
+                    true
+                }
+            }),
+        ),
+        (
+            "footer:next".to_string(),
+            Box::new({
+                let navigate_footer = navigate_footer.clone();
+                let mut teammate_footer_index = teammate_footer_index;
+                move || {
+                    if tasks_selected && is_teammate_mode {
+                        teammate_footer_index.set((teammate_footer_index.get() + 1) % team_size);
+                        return true;
+                    }
+                    navigate_footer(1, false);
+                    true
+                }
+            }),
+        ),
+        (
+            "footer:previous".to_string(),
+            Box::new({
+                let navigate_footer = navigate_footer.clone();
+                let mut teammate_footer_index = teammate_footer_index;
+                move || {
+                    if tasks_selected && is_teammate_mode {
+                        teammate_footer_index
+                            .set((teammate_footer_index.get() + team_size - 1) % team_size);
+                        return true;
+                    }
+                    navigate_footer(-1, false);
+                    true
+                }
+            }),
+        ),
+        (
+            "footer:openSelected".to_string(),
+            Box::new({
+                let store = app_store.clone();
+                let select = select_footer_item.clone();
+                let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
+                let in_process_teammates = in_process_teammates.clone();
+                move || {
+                    // CC `:2307-2310`: while an agent is being selected the
+                    // pill does not open; the key is still consumed, so the
+                    // selection does not see it.
+                    if view_selection_mode.is_selecting() {
+                        return true;
+                    }
+                    match footer_item_selected {
+                        // CC `:2318-2326`: the team selector switches the
+                        // view to the agent picked; the selection stays.
+                        Some(FooterItem::Tasks) if is_teammate_mode => {
+                            if let Some(store) = store.as_ref() {
+                                match teammate_footer_index_at_render {
+                                    0 => crate::state::teammate_view_helpers::exit_teammate_view(
+                                        store,
+                                    ),
+                                    index => {
+                                        if let Some(task_id) = in_process_teammates.get(index - 1) {
+                                            crate::state::teammate_view_helpers::enter_teammate_view(
+                                                task_id, store,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // CC `:2327-2338`: without the ant coordinator
+                        // panel's rows, the dialog opens.
+                        Some(FooterItem::Tasks) => {
+                            set_show_bashes_dialog(true);
+                            select(None);
+                        }
+                        Some(FooterItem::Teams) => {
+                            show_teams_dialog.set(true);
+                            select(None);
+                        }
+                        Some(FooterItem::Bridge) => {
+                            show_bridge_dialog.set(true);
+                            select(None);
+                        }
+                        // CC `:2312-2317`, `:2340-2354`: the companion pill
+                        // needs BUDDY, tmux is ant-only and bagel does
+                        // nothing; the key is consumed all the same.
+                        Some(FooterItem::Companion | FooterItem::Tmux | FooterItem::Bagel)
+                        | None => {}
+                    }
+                    true
+                }
+            }),
+        ),
+        (
+            "footer:clearSelection".to_string(),
+            Box::new({
+                let select = select_footer_item.clone();
+                move || {
+                    select(None);
+                    true
+                }
+            }),
+        ),
+    ];
+    use_keybindings(
+        &mut hooks,
+        keybinding_runtime.clone(),
+        footer_handlers,
+        ContextName::Footer,
+        move || footer_keys_active,
+    );
     {
         let store = app_store.clone();
         let select = select_footer_item.clone();
@@ -1935,9 +2035,12 @@ pub fn PromptInput<'a>(
         "chat:submit",
         ContextName::Chat,
         // Registered while an agent is being selected too: the text input
-        // then leaves Enter alone instead of submitting it itself.
+        // then leaves Enter alone instead of submitting it itself. Not while
+        // a footer pill is selected: this Enter is the text input's, whose
+        // focus that takes away (`:2902`).
         move || {
             prompt_actions_active
+                && footer_item_selected.is_none()
                 && (!has_suggestions
                     || typeahead_kind == SuggestionKind::Command
                     || view_selection_mode.is_selecting())
@@ -2240,6 +2343,12 @@ pub fn PromptInput<'a>(
         && !local_command_ui_active
         && !prompt_dialog_active
         && footer_item_selected.is_none();
+    // CC `:2903-2904` `showCursor`: no caret while a footer pill is selected
+    // or history is searched. Its `cursorAtImageChip` term (`:851-853`) is
+    // not taken: CC then draws the whole chip from its highlight, cursor
+    // cell included, while `BaseTextInput` here lays no highlight on the
+    // cursor cell — the chip's first cell is inverted by the caret instead.
+    let text_input_show_cursor = footer_item_selected.is_none() && !history_search_active;
     // CC PromptInput.tsx:1663,2510-2511 owns a separate double-press timer
     // from useTextInput's clear-input timer. Decide eligibility from this
     // render's input, not the final text after an entire input batch edits it.
@@ -2568,13 +2677,18 @@ pub fn PromptInput<'a>(
     }
 
     if let Some(text) = history_search.take_pending_submit() {
-        // CC `:1336-1342`: nothing is submitted while an agent is being
-        // selected. History search keeps the Enter, so the selection is as
-        // it was at the key.
-        let selecting = app_store
-            .as_ref()
-            .is_some_and(|store| store.get().view_selection_mode.is_selecting());
-        let agent_task = if text.js_trim().is_empty() || selecting {
+        // CC `:1323-1342`: nothing is submitted while a footer pill that is
+        // still shown is selected — Ctrl+R is a Global binding, so a search
+        // can start from one — or while an agent is being selected. History
+        // search keeps the Enter, so the store is as it was at the key.
+        let blocked = app_store.as_ref().is_some_and(|store| {
+            let state = store.get();
+            state
+                .footer_selection
+                .is_some_and(|item| footer_items.contains(&item))
+                || state.view_selection_mode.is_selecting()
+        });
+        let agent_task = if text.js_trim().is_empty() || blocked {
             None
         } else {
             active_agent_task(app_store.as_ref())
@@ -2593,7 +2707,7 @@ pub fn PromptInput<'a>(
                 input: text.js_trim_end().to_string(),
                 task,
             });
-        } else if !selecting && !text.js_trim().is_empty() {
+        } else if !blocked && !text.js_trim().is_empty() {
             let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
             let submitted_pasted_contents = pasted_contents.read().clone();
             prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
@@ -2714,6 +2828,18 @@ pub fn PromptInput<'a>(
                         }
                     };
                     select_footer_item(selected);
+                    // CC `:1286-1290`: entering the tasks pill marks its hint
+                    // seen.
+                    if selected == Some(FooterItem::Tasks)
+                        && crate::utils::config::load_global_config().has_seen_tasks_hint
+                            != Some(true)
+                    {
+                        let _ = crate::utils::config::save_global_config(|config| {
+                            if config.has_seen_tasks_hint != Some(true) {
+                                config.has_seen_tasks_hint = Some(true);
+                            }
+                        });
+                    }
                 }
                 let selected = input.read().clone();
                 let history_mode = input_modes::get_mode_from_input(&selected);
@@ -3408,7 +3534,7 @@ pub fn PromptInput<'a>(
             history_search_active,
             suppress_hint,
             props.is_loading,
-            props.permission_mode,
+            footer_permission_mode,
             notification_row_count,
             status_indicator_count,
             prompt_input_footer::footer_has_items(
@@ -3422,7 +3548,7 @@ pub fn PromptInput<'a>(
                 exit_hint.is_some(),
                 false,
                 input_mode.get(),
-                props.permission_mode,
+                footer_permission_mode,
                 team_member_count,
                 !suppress_hint && !show_vim_insert_footer,
                 props.is_loading,
@@ -3516,7 +3642,7 @@ pub fn PromptInput<'a>(
                             focus: text_input_focused,
                             multiline: true,
                             columns: text_input_columns,
-                            show_cursor: true,
+                            show_cursor: text_input_show_cursor,
                             placeholder: placeholder.clone(),
                             highlights: input_highlights.clone(),
                             argument_hint: typeahead_argument_hint.clone(),
@@ -3530,7 +3656,7 @@ pub fn PromptInput<'a>(
                             input_state: base_input_state,
                             value: input.to_string(),
                             focus: text_input_focused,
-                            show_cursor: true,
+                            show_cursor: text_input_show_cursor,
                             terminal_focus: terminal_focus,
                             cursor_offset: cursor_offset.get(),
                             placeholder: placeholder,
@@ -3670,17 +3796,15 @@ pub fn PromptInput<'a>(
                             history_query: history_query,
                             history_failed_match: history_failed_match,
                             is_loading: props.is_loading,
-                            permission_mode: props.permission_mode,
+                            // CC `:3060` `effectiveToolPermissionContext`.
+                            permission_mode: footer_permission_mode,
                             status_indicator_count: status_indicator_count,
                             teammate_count: team_member_count,
                             // Maps to: CC PromptInput.tsx:3064-3068.
                             tasks_selected: tasks_selected,
                             teams_selected: teams_selected,
                             bridge_selected: bridge_selected,
-                            // SEAM: CC's `teammateFooterIndex` state
-                            // (`:529`) and the footer keys that move it are
-                            // not ported; 0 is its initial value.
-                            teammate_footer_index: 0usize,
+                            teammate_footer_index: teammate_footer_index.get(),
                             vim_mode: show_vim_insert_footer.then(|| "INSERT".to_string()),
                             mode: input_mode.get(),
                             is_pasting: false,
