@@ -3022,6 +3022,28 @@ fn set_local_command_ui(
     Some(next)
 }
 
+/// Maps to CC `REPL.tsx:4780-4793`, the `.catch` of the background resume
+/// that input typed at a stopped local agent starts.
+fn notify_resume_agent_failed(
+    store: crate::state::store::AppStore,
+    task_id: &str,
+    error: &anyhow::Error,
+) {
+    crate::utils::debug::log_for_debugging(&format!("resumeAgentBackground failed: {error}"));
+    let text = format!("Failed to resume agent: {error}");
+    crate::context::notifications::NotificationsWriter::new(store).add_notification(
+        crate::context::notifications::Notification::text(
+            format!("resume-agent-failed-{task_id}"),
+            text.clone(),
+            crate::context::notifications::NotificationPriority::Low,
+        )
+        .with_segments(vec![
+            crate::context::notifications::NotificationSegment::text(text)
+                .with_color(crate::context::notifications::NotificationColor::Error),
+        ]),
+    );
+}
+
 /// The REPL's `setToolJSX` as tools receive it in their `ToolUseContext`
 /// (CC `REPL.tsx:1489-1527`, handed out by `getToolUseContext`). Tools call
 /// it from their own threads; a call that leaves the UI as it is does not
@@ -5811,6 +5833,116 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // through the context (`compact.ts:1097-1099`).
                 let _ = completion.send(result);
             }
+        }
+    });
+    // Maps to CC `REPL.tsx:4755-4800` `onAgentSubmit`: input typed while an
+    // agent is in view goes to that agent. A named local agent gets the
+    // message in its transcript, then queued while it runs, or resumed in the
+    // background from its transcript; an in-process teammate gets it
+    // injected. PromptInput has already cleared the input.
+    let handle_agent_submit = hooks.use_async_handler({
+        let store = app_store.clone();
+        let commands = commands.clone();
+        let initial_tools = initial_tools.clone();
+        let overrides = system_prompt_overrides.clone();
+        let can_use_tool_for_turn = can_use_tool.clone();
+        let thinking = thinking_config.clone();
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+        move |submission: crate::components::prompt_input::AgentSubmission| {
+            let store = store.clone();
+            let crate::components::prompt_input::AgentSubmission { input, task } = submission;
+            match task.as_ref() {
+                crate::tasks::types::TaskState::LocalAgent(task) => {
+                    crate::tasks::local_agent_task::append_message_to_local_agent(
+                        &task.task_id,
+                        Message::User(crate::utils::messages::create_user_message(
+                            input.clone(),
+                        )),
+                        &store,
+                    );
+                    // CC decides on the task it was handed (`:4767`). The
+                    // agent runs on another thread here and can finish between
+                    // that read and the queueing, which then refuses the
+                    // message; it resumes the agent instead, as SendMessage
+                    // does, rather than leave it in the transcript unheard.
+                    let queued = task.status == "running"
+                        && crate::tasks::local_agent_task::queue_pending_message(
+                            &task.task_id,
+                            input.clone(),
+                            &store,
+                        ) == crate::tasks::local_agent_task::QueuePendingMessageResult::Queued;
+                    if !queued {
+                        // CC `getToolUseContext(messagesRef.current, [], new
+                        // AbortController(), mainLoopModel)`.
+                        let state = store.get();
+                        let agent = main_thread_agent_definition.read().clone();
+                        let context = build_repl_process_user_input_context(
+                            (*state.tool_permission_context).clone(),
+                            &store,
+                            history_model_messages(&history_state.read()),
+                            read_file_state.read().clone(),
+                            loaded_nested_memory_paths.clone(),
+                            content_replacement_state.read().clone(),
+                            &initial_tools,
+                            commands.clone(),
+                            debug,
+                            &overrides,
+                            agent.as_deref(),
+                            &can_use_tool_for_turn,
+                            &thinking,
+                            repl_response_length_sink(response_length_ref),
+                            repl_stream_mode_sink(stream_mode),
+                            repl_on_compact_progress(
+                                spinner_message,
+                                spinner_color,
+                                spinner_shimmer_color,
+                            ),
+                            repl_set_local_ui(active_local_command_ui),
+                        );
+                        // CC `void resumeAgentBackground(...).catch(...)`
+                        // (`:4770-4793`), started here rather than when the
+                        // handler's future is first polled.
+                        let task_id = task.task_id.clone();
+                        match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+                            Some(handle) => {
+                                handle.spawn(
+                                    crate::utils::process_runtime::AsyncContextSnapshot::capture()
+                                        .scope(async move {
+                                            let resumed = crate::tools::agent_tool::resume_agent::resume_agent_background(
+                                                crate::tools::agent_tool::resume_agent::ResumeAgentBackgroundParams {
+                                                    agent_id: &task_id,
+                                                    prompt: &input,
+                                                    tool_use_context: &context,
+                                                    invoking_request_id: None,
+                                                },
+                                            )
+                                            .await;
+                                            if let Err(error) = resumed {
+                                                notify_resume_agent_failed(store, &task_id, &error);
+                                            }
+                                        }),
+                                );
+                            }
+                            None => notify_resume_agent_failed(
+                                store,
+                                &task_id,
+                                &anyhow::anyhow!(
+                                    "Agent background execution requires an active async runtime; no background agent was started."
+                                ),
+                            ),
+                        }
+                    }
+                }
+                crate::tasks::types::TaskState::InProcessTeammate(task) => {
+                    crate::tasks::in_process_teammate_task::inject_user_message_to_teammate(
+                        &task.task_id,
+                        input.clone(),
+                        &store,
+                    );
+                }
+                _ => {}
+            }
+            async {}
         }
     });
     let mut prompt_modal_overlay_active = hooks.use_state(|| false);
@@ -10686,6 +10818,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             }
                         },
                         on_submit: on_submit,
+                        // Maps to: CC `REPL.tsx:6855` `onAgentSubmit={onAgentSubmit}`.
+                        on_agent_submit: move |submission| handle_agent_submit(submission),
                         on_exit: on_exit,
                         // Maps to: CC REPL.tsx:4895 handleShowMessageSelector
                         // — setIsMessageSelectorVisible(prev => !prev).
@@ -20835,6 +20969,155 @@ mod tests {
             .lock()
             .unwrap()
             .expect("the REPL hands over its turn clock")
+    }
+
+    /// A REPL viewing the agent task `task`, with keys to type into it.
+    fn repl_viewing_agent(
+        task: crate::tasks::types::TaskState,
+    ) -> (
+        crate::state::store::AppStore,
+        async_channel::Sender<TerminalEvent>,
+        AnyElement<'static>,
+        async_channel::Receiver<TerminalEvent>,
+    ) {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.viewing_agent_task_id = Some(task.id().to_string());
+        Arc::make_mut(&mut initial.tasks).insert(task.id().to_string(), Arc::new(task));
+        let store = crate::state::store::AppStore::new(initial, None);
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        let (keys, events) = async_channel::unbounded();
+        (store, keys, app, events)
+    }
+
+    /// The input row: the last prompt line on screen, under the transcript.
+    fn input_row(frame: &Canvas) -> String {
+        canvas_lines(frame)
+            .into_iter()
+            .rev()
+            .find(|line| line.trim_start().starts_with(PROMPT_MODE_CHAR))
+            .unwrap_or_default()
+    }
+
+    /// Types `text` and submits it once it is in the input row, then waits
+    /// for the row to clear: whoever took the input has had it by then.
+    /// Returns the frame the row cleared in.
+    async fn type_and_submit(
+        frames: &mut std::pin::Pin<Box<impl futures::Stream<Item = Canvas>>>,
+        keys: &async_channel::Sender<TerminalEvent>,
+        text: &str,
+    ) -> Canvas {
+        for event in typed_chars(text) {
+            keys.try_send(event).unwrap();
+        }
+        while !input_row(&frames.next().await.expect("the REPL ended")).contains(text) {}
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if !input_row(&frame).contains(text) {
+                return frame;
+            }
+        }
+    }
+
+    /// CC `REPL.tsx:4795-4797`: input typed while an in-process teammate is in
+    /// view is injected into that teammate.
+    #[tokio::test]
+    async fn input_typed_at_a_viewed_teammate_reaches_it_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let (store, keys, mut app, events) =
+            repl_viewing_agent(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            ));
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        type_and_submit(&mut frames, &keys, "check the build").await;
+        let pending = match store
+            .get()
+            .tasks
+            .get("task-alpha")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::InProcessTeammate(teammate)) => {
+                teammate.pending_user_messages.clone()
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(pending, vec!["check the build".to_string()]);
+    }
+
+    /// CC `REPL.tsx:4761-4794`: input typed while a named local agent is in
+    /// view joins its transcript; it is queued while the agent runs, and
+    /// otherwise resumes the agent in the background — here with no
+    /// transcript to resume from, so the failure is notified.
+    #[tokio::test]
+    async fn input_typed_at_a_viewed_local_agent_queues_or_resumes_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let agent_task = |status: &str| {
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                    "agent-task",
+                    status,
+                ),
+            )
+        };
+        let (store, keys, mut app, events) = repl_viewing_agent(agent_task("running"));
+        let local_agent = || match store
+            .get()
+            .tasks
+            .get("agent-task")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::LocalAgent(task)) => Some(task.clone()),
+            _ => None,
+        };
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frames.next().await.expect("the REPL ended");
+        type_and_submit(&mut frames, &keys, "look again").await;
+        let running = local_agent().expect("the agent task");
+        assert_eq!(running.pending_messages, vec!["look again".to_string()]);
+        assert_eq!(running.messages.len(), 1, "the input joins its transcript");
+
+        store.replace_with(|state| {
+            if let Some(task) = Arc::make_mut(&mut state.tasks).get_mut("agent-task") {
+                if let crate::tasks::types::TaskState::LocalAgent(task) = Arc::make_mut(task) {
+                    task.status = "completed".to_string();
+                }
+            }
+        });
+        let mut frame = type_and_submit(&mut frames, &keys, "and resume").await;
+        let resumed = local_agent().expect("the agent task");
+        assert_eq!(resumed.messages.len(), 2);
+        assert_eq!(resumed.pending_messages, vec!["look again".to_string()]);
+        // The resume starts at the submit and may have failed by that frame.
+        while !canvas_lines(&frame)
+            .join("\n")
+            .contains("Failed to resume agent: No transcript found for agent ID: agent-task")
+        {
+            frame = frames.next().await.expect("the REPL ended");
+        }
     }
 
     /// CC `REPL.tsx:6279-6287`: with the task view expanded and no spinner

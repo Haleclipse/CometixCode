@@ -850,11 +850,10 @@ pub fn SpinnerWithVerb(
             props.pause_start_time_ref,
         ) {
             // CC `SpinnerAnimationRow.tsx:101-106` (and `Spinner.tsx:255-259`):
-            // a pause in progress freezes the clock at its start.
+            // a pause in progress freezes the clock at its start. The same
+            // `now` sample also derives the turn start below, as CC's does.
             (Some(loading_start_time), Some(total_paused_ms), Some(pause_start_time)) => {
-                let end = pause_start_time
-                    .get()
-                    .unwrap_or_else(crate::utils::task::framework::now_ms);
+                let end = pause_start_time.get().unwrap_or(now_ms);
                 end.saturating_sub(loading_start_time.get())
                     .saturating_sub(total_paused_ms.get())
             }
@@ -874,7 +873,6 @@ pub fn SpinnerWithVerb(
     // clock can jump back (a new turn restarts it, a pause holds it), so the
     // timer anchors to the earliest start seen; otherwise the anchor just
     // follows the clock.
-    let now_ms = crate::utils::task::framework::now_ms();
     let derived_start = now_ms.saturating_sub(elapsed_ms);
     let mut turn_start_ref = hooks.use_ref(|| derived_start);
     if !has_running_teammates || derived_start < turn_start_ref.get() {

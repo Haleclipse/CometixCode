@@ -83,6 +83,7 @@ use crate::tools::agent_tool::agent_color_manager::parse_agent_color_name;
 use crate::types::permissions::PermissionMode;
 use crate::utils::prompt_editor::{EditorResult, ExternalEditorRuntime};
 use crate::utils::prompt_history;
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::{Theme, ThemeColorKey};
 use iocraft::prelude::*;
 use prompt_input_footer_suggestions::SuggestionList;
@@ -459,6 +460,55 @@ fn restore_stash_or_clear(
     }
 }
 
+/// Input handed to the agent in view: CC logs it (`PromptInput.tsx:1455`) and
+/// the REPL's `onAgentSubmit` clears the input, its cursor and the undo
+/// buffer (`REPL.tsx:4798-4800`). The leader's history and stash stay as they
+/// are — those belong to the leader's `onSubmit` (`REPL.tsx:4473-4486`).
+fn hand_input_to_agent(
+    mut input: State<String>,
+    mut cursor_offset: State<usize>,
+    mut undo_stack: Ref<Vec<PromptEditSnapshot>>,
+    mut last_edit_snapshot: Ref<PromptEditSnapshot>,
+    pasted_contents: State<std::collections::BTreeMap<usize, input_paste::PastedContent>>,
+) {
+    crate::services::analytics::log_event(
+        "tengu_transcript_input_to_teammate",
+        serde_json::json!({}),
+    );
+    input.set(String::new());
+    cursor_offset.set(0);
+    // `clearBuffer()` leaves nothing to undo. The cleared input counts as
+    // seen, or the next render would record the handed-over text as an edit
+    // and put it back on the stack.
+    undo_stack.write().clear();
+    last_edit_snapshot.set(PromptEditSnapshot {
+        text: String::new(),
+        cursor_offset: 0,
+        pasted_contents: pasted_contents.read().clone(),
+    });
+}
+
+/// Maps to CC `PromptInput.tsx:1444-1447`: a suggestion that was on screen is
+/// settled before the input is routed. `logOutcomeAtSubmission` logs its
+/// outcome, then `resetSuggestion()` aborts the speculation and clears it
+/// (`usePromptSuggestion.ts:66-79`, `:158`). The outcome event is not
+/// ported, as on the leader's path.
+fn reset_shown_prompt_suggestion(
+    app_store: Option<&crate::state::store::AppStore>,
+    suggestion: &crate::state::app_state_store::PromptSuggestionState,
+) {
+    if suggestion.text.as_deref().is_none_or(str::is_empty) || suggestion.shown_at == 0 {
+        return;
+    }
+    let Some(store) = app_store else {
+        return;
+    };
+    crate::services::prompt_suggestion::speculation::abort_speculation_for_store(store);
+    store.replace_with(|state| {
+        state.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState::default();
+    });
+}
+
 fn external_editor_api_key_status(status: VerificationStatus) -> ApiKeyVerificationStatus {
     match status {
         VerificationStatus::Valid => ApiKeyVerificationStatus::Valid,
@@ -498,6 +548,31 @@ pub struct PromptSubmission {
     pub pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
     /// Maps to: CC `onSubmit(..., { fromKeybinding: true })`.
     pub from_keybinding: bool,
+}
+
+/// Maps to: CC `onAgentSubmit(input, task, helpers)` (`PromptInput.tsx:290-294`):
+/// the input and the agent in view — an in-process teammate or a named
+/// local agent, both members of the task union. The helpers' reset is
+/// PromptInput's own here, done as the input is handed over.
+#[derive(Clone, Debug)]
+pub struct AgentSubmission {
+    pub input: String,
+    pub task: std::sync::Arc<crate::tasks::types::TaskState>,
+}
+
+/// Maps to: CC `PromptInput.tsx:1452-1453` `getActiveAgentForInput(store.getState())`:
+/// the task whose transcript is in view, when input goes to an agent rather
+/// than the leader.
+fn active_agent_task(
+    app_store: Option<&crate::state::store::AppStore>,
+) -> Option<std::sync::Arc<crate::tasks::types::TaskState>> {
+    let state = app_store?.get();
+    let task_id = match crate::state::selectors::get_active_agent_for_input(&state) {
+        crate::state::selectors::ActiveAgentForInput::Leader => return None,
+        crate::state::selectors::ActiveAgentForInput::Viewed { task } => task.task_id.clone(),
+        crate::state::selectors::ActiveAgentForInput::NamedAgent { task } => task.task_id.clone(),
+    };
+    state.tasks.get(&task_id).cloned()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -556,6 +631,9 @@ pub struct PromptInputProps<'a> {
     /// Test/runtime override; normal production reads the configured editor mode.
     pub vim_enabled_override: Option<bool>,
     pub on_submit: HandlerMut<'a, PromptSubmission>,
+    /// Maps to: CC `onAgentSubmit` (`PromptInput.tsx:290-297`): input typed
+    /// while an agent is in view goes to that agent, not the leader.
+    pub on_agent_submit: HandlerMut<'a, AgentSubmission>,
     pub on_exit: HandlerMut<'a, ()>,
     /// Maps to: CC `onShowMessageSelector` — empty-input double-Escape opens
     /// the rewind MessageSelector (PromptInput.tsx:1663).
@@ -2277,7 +2355,24 @@ pub fn PromptInput<'a>(
             input.set(text.clone());
             autocomplete_dismissed_input.set(Some(text));
             typeahead_selected.set(0);
-        } else {
+        } else if let Some(task) = (!text.js_trim().is_empty())
+            .then(|| active_agent_task(app_store.as_ref()))
+            .flatten()
+        {
+            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
+            hand_input_to_agent(
+                input,
+                cursor_offset,
+                undo_stack,
+                last_edit_snapshot,
+                pasted_contents,
+            );
+            typeahead_selected.set(0);
+            (props.on_agent_submit)(AgentSubmission {
+                input: text.js_trim_end().to_string(),
+                task,
+            });
+        } else if !text.js_trim().is_empty() {
             let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
             let submitted_pasted_contents = pasted_contents.read().clone();
             prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
@@ -2309,16 +2404,41 @@ pub fn PromptInput<'a>(
                 input_paste::PastedContent::Image { data: Some(_), .. }
             )
         });
+        // CC `:1355-1360`: a suggestion is the leader's; it is not taken while
+        // an agent is in view.
+        let viewing_agent = app_store
+            .as_ref()
+            .is_some_and(|store| store.get().viewing_agent_task_id.is_some());
         let accepted_suggestion = raw_text.trim().is_empty()
             && !has_images
             && prompt_suggestion_state.shown_at > 0
-            && prompt_suggestion_state.text.is_some();
+            && prompt_suggestion_state.text.is_some()
+            && !viewing_agent;
         let text = if accepted_suggestion {
             prompt_suggestion_state.text.clone().unwrap_or_default()
         } else {
             raw_text
         };
-        if !text.trim().is_empty() {
+        let agent_task = if text.js_trim().is_empty() {
+            None
+        } else {
+            active_agent_task(app_store.as_ref())
+        };
+        if let Some(task) = agent_task {
+            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
+            hand_input_to_agent(
+                input,
+                cursor_offset,
+                undo_stack,
+                last_edit_snapshot,
+                pasted_contents,
+            );
+            typeahead_selected.set(0);
+            (props.on_agent_submit)(AgentSubmission {
+                input: text.js_trim_end().to_string(),
+                task,
+            });
+        } else if !text.js_trim().is_empty() {
             let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
             prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
             arrow_history.reset();
@@ -2361,7 +2481,26 @@ pub fn PromptInput<'a>(
     }
 
     if let Some(text) = history_search.take_pending_submit() {
-        if !text.trim().is_empty() {
+        let agent_task = if text.js_trim().is_empty() {
+            None
+        } else {
+            active_agent_task(app_store.as_ref())
+        };
+        if let Some(task) = agent_task {
+            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
+            hand_input_to_agent(
+                input,
+                cursor_offset,
+                undo_stack,
+                last_edit_snapshot,
+                pasted_contents,
+            );
+            typeahead_selected.set(0);
+            (props.on_agent_submit)(AgentSubmission {
+                input: text.js_trim_end().to_string(),
+                task,
+            });
+        } else if !text.js_trim().is_empty() {
             let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
             let submitted_pasted_contents = pasted_contents.read().clone();
             prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
@@ -2384,7 +2523,26 @@ pub fn PromptInput<'a>(
     }
 
     if let Some(text) = text_input.take_pending_submit() {
-        if !text.trim().is_empty() {
+        let agent_task = if text.js_trim().is_empty() {
+            None
+        } else {
+            active_agent_task(app_store.as_ref())
+        };
+        if let Some(task) = agent_task {
+            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
+            hand_input_to_agent(
+                input,
+                cursor_offset,
+                undo_stack,
+                last_edit_snapshot,
+                pasted_contents,
+            );
+            typeahead_selected.set(0);
+            (props.on_agent_submit)(AgentSubmission {
+                input: text.js_trim_end().to_string(),
+                task,
+            });
+        } else if !text.js_trim().is_empty() {
             let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
             let submitted_pasted_contents = pasted_contents.read().clone();
             prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
@@ -3507,6 +3665,119 @@ mod tests {
         let mut event = KeyEvent::new(KeyEventKind::Press, code);
         event.modifiers = modifiers;
         TerminalEvent::Key(event)
+    }
+
+    /// The input row: the last `❯` line on screen.
+    fn input_row(canvas: &Canvas) -> String {
+        canvas_lines(canvas)
+            .into_iter()
+            .rev()
+            .find(|line| line.trim_start().starts_with('❯'))
+            .unwrap_or_default()
+    }
+
+    /// CC `PromptInput.tsx:1444-1462`: with a teammate in view, the typed
+    /// input goes to it through `onAgentSubmit` — trimmed at the end, the
+    /// teammate's task with it — and not to the leader's submit. The input
+    /// clears with nothing left to undo (`REPL.tsx:4798-4800`), the leader's
+    /// stash stays stashed, and a suggestion that was on screen is settled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn input_typed_while_viewing_a_teammate_goes_to_the_teammate_like_official() {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
+            text: Some("run the tests".to_string()),
+            shown_at: 1,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        initial.viewing_agent_task_id = Some("task-alpha".to_string());
+        let store = crate::state::store::AppStore::new(initial, None);
+        let leader = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let agent = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store.clone()),
+                        children: crate::state::app_state::ProviderChildren::new({
+                            let leader = leader.clone();
+                            let agent = agent.clone();
+                            move || {
+                                let leader = leader.clone();
+                                let agent = agent.clone();
+                                element! {
+                                    PromptInput(
+                                        on_submit: move |submission: PromptSubmission| {
+                                            leader.lock().unwrap().push(submission.text);
+                                        },
+                                        on_agent_submit: move |submission: AgentSubmission| {
+                                            agent.lock().unwrap().push((
+                                                submission.input,
+                                                submission.task.id().to_string(),
+                                            ));
+                                        },
+                                        on_exit: move |_| {},
+                                    )
+                                }
+                                .into_any()
+                            }
+                        }),
+                    )
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(90, 24),
+            ));
+        frames.next().await.expect("the prompt ended");
+        let ctrl = |ch: char| key_with_modifiers(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        // A draft stashed first, then the input for the teammate.
+        for (typed, then) in [("draft", ctrl('s')), ("hello there ", key(KeyCode::Enter))] {
+            for ch in typed.chars() {
+                keys.try_send(key(KeyCode::Char(ch))).unwrap();
+            }
+            let typed = typed.trim_end();
+            while !input_row(&frames.next().await.expect("the prompt ended")).contains(typed) {}
+            keys.try_send(then).unwrap();
+            while input_row(&frames.next().await.expect("the prompt ended")).contains(typed) {}
+        }
+        assert_eq!(
+            agent.lock().unwrap().as_slice(),
+            [("hello there".to_string(), "task-alpha".to_string())]
+        );
+        assert!(leader.lock().unwrap().is_empty(), "the leader gets nothing");
+        assert_eq!(
+            store.get().prompt_suggestion,
+            crate::state::app_state_store::PromptSuggestionState::default(),
+            "the suggestion on screen is settled"
+        );
+
+        // Undo finds nothing to bring back; the stash then fills the input.
+        keys.try_send(ctrl('_')).unwrap();
+        keys.try_send(ctrl('s')).unwrap();
+        loop {
+            let row = input_row(&frames.next().await.expect("the prompt ended"));
+            assert!(
+                !row.contains("hello there"),
+                "undo brought the input back: {row}"
+            );
+            if row.contains("draft") {
+                break;
+            }
+        }
     }
 
     fn canvas_lines(canvas: &Canvas) -> Vec<String> {
