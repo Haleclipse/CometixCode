@@ -33,6 +33,8 @@ pub enum FeatureFlag {
     RemoteTrigger,
     /// Maps to CC GrowthBook `tengu_glacier_2xr`.
     DeferredToolsDelta,
+    /// Maps to CC Statsig/GrowthBook gate `tengu_toolref_defer_j8m`.
+    ToolReferenceSiblingRelocation,
     /// Maps to CC Statsig/GrowthBook gate `tengu_streaming_tool_execution2`.
     StreamingToolExecution,
     /// Maps to CC Statsig/GrowthBook gate `tengu_scratch`.
@@ -239,6 +241,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         cc_growthbook_name: "tengu_glacier_2xr",
         enabled: false,
         note: "Deferred-tool delta announcements use the pre-gate available-deferred-tools wording by default.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::ToolReferenceSiblingRelocation,
+        cc_growthbook_name: "tengu_toolref_defer_j8m",
+        enabled: false,
+        note: "Off: normalizeMessagesForAPI adds the \"Tool loaded.\" sibling after tool_reference results; the relocation pass the gate enables (relocateToolReferenceSiblings) is not ported.",
     },
     FeatureSwitch {
         flag: FeatureFlag::StreamingToolExecution,
@@ -603,6 +611,7 @@ mod tests {
             "tengu_slate_heron",
             "tengu_surreal_dali",
             "tengu_glacier_2xr",
+            "tengu_toolref_defer_j8m",
             "tengu_streaming_tool_execution2",
             "tengu_scratch",
             "tengu_moth_copse",

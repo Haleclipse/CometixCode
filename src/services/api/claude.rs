@@ -2033,13 +2033,52 @@ fn build_sdk_message_create_plan(
     } else {
         std::collections::BTreeSet::new()
     };
-    let normalized_api_messages = crate::utils::messages::ensure_tool_result_pairing(
-        crate::utils::messages::normalize_messages_for_api_with_model(
-            messages.to_vec(),
-            tools,
-            Some(&options.model),
-        ),
+    // Maps to CC `claude.ts:1150-1172` `filteredTools`: without tool search,
+    // every tool but ToolSearch; with it, ToolSearch, the tools never
+    // deferred, and the deferred ones already discovered.
+    let filtered_tools = request_tools
+        .iter()
+        .filter(|tool| {
+            if !tool_search_enabled {
+                return !crate::types::tools::tool_matches_name(
+                    tool,
+                    crate::tools::tool_search_tool::prompt::TOOL_SEARCH_TOOL_NAME,
+                );
+            }
+            if crate::types::tools::tool_matches_name(
+                tool,
+                crate::tools::tool_search_tool::prompt::TOOL_SEARCH_TOOL_NAME,
+            ) {
+                return true;
+            }
+            !deferred_tool_names.contains(&tool.name) || discovered_tool_names.contains(&tool.name)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    // CC `:1266`: the messages are normalized against `filteredTools`, so a
+    // `tool_reference` naming a tool left out of this request leaves.
+    let normalized = crate::utils::messages::normalize_messages_for_api_with_model(
+        messages.to_vec(),
+        &filtered_tools,
+        Some(&options.model),
     );
+    // CC `:1269-1297`: a request without tool search carries no
+    // `tool_reference` block. (CC also drops the tool_use `caller` field
+    // here; the port never keeps that field.)
+    let normalized = if tool_search_enabled {
+        normalized
+    } else {
+        normalized
+            .into_iter()
+            .map(|message| match message {
+                Message::User(user) => Message::User(
+                    crate::utils::messages::strip_tool_reference_blocks_from_user_message(user),
+                ),
+                other => other,
+            })
+            .collect()
+    };
+    let normalized_api_messages = crate::utils::messages::ensure_tool_result_pairing(normalized);
     super::api_trace::emit(
         &trace,
         "normalize",
@@ -2144,24 +2183,6 @@ fn build_sdk_message_create_plan(
         anyhow::bail!("cannot query model without at least one user or assistant message");
     }
 
-    let filtered_tools = request_tools
-        .iter()
-        .filter(|tool| {
-            if !tool_search_enabled {
-                return !crate::types::tools::tool_matches_name(
-                    tool,
-                    crate::tools::tool_search_tool::prompt::TOOL_SEARCH_TOOL_NAME,
-                );
-            }
-            if crate::types::tools::tool_matches_name(
-                tool,
-                crate::tools::tool_search_tool::prompt::TOOL_SEARCH_TOOL_NAME,
-            ) {
-                return true;
-            }
-            !deferred_tool_names.contains(&tool.name) || discovered_tool_names.contains(&tool.name)
-        })
-        .collect::<Vec<_>>();
     let skip_global_cache_for_system_prompt = should_use_global_cache_scope()
         && filtered_tools.iter().any(|tool| {
             tool.is_mcp && !(tool_search_enabled && deferred_tool_names.contains(&tool.name))
@@ -7235,8 +7256,11 @@ mod tests {
         );
     }
 
+    /// CC `utils/messages.ts:2201-2238`: `caller` is a field of the tool_use
+    /// block, not of its input; a `caller` key a tool's input carries is sent
+    /// as it is.
     #[test]
-    fn sdk_params_strip_tool_search_caller_field_like_official() {
+    fn sdk_params_keep_a_caller_key_in_tool_input_like_official() {
         let messages = vec![Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
@@ -7270,13 +7294,8 @@ mod tests {
         let value = serde_json::to_value(params).expect("params serialize");
 
         assert_eq!(
-            value["messages"][0]["content"][0]["input"]["command"],
-            serde_json::json!("echo hi")
-        );
-        assert!(
-            value["messages"][0]["content"][0]["input"]
-                .get("caller")
-                .is_none()
+            value["messages"][0]["content"][0]["input"],
+            serde_json::json!({"command": "echo hi", "caller": "ToolSearch"})
         );
     }
 
@@ -7478,8 +7497,15 @@ mod tests {
         );
     }
 
+    /// CC `claude.ts:1266` with `messages.ts:1535-1612`: the messages are
+    /// normalized against the request's tools, so a `tool_reference` to a
+    /// tool not in the request leaves its result, and a result left with
+    /// nothing gets the placeholder (no turn boundary follows).
     #[test]
-    fn sdk_params_preserve_tool_search_tool_reference_result_blocks_like_official() {
+    fn sdk_params_strip_tool_references_to_tools_not_in_the_request_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        let _mode = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");
         let messages = vec![
             Message::Assistant(AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
@@ -7522,10 +7548,11 @@ mod tests {
                 summarize_metadata: None,
             }),
         ];
-        let options = Options::new(
+        let mut options = Options::new(
             "claude-sonnet-4-20250514".to_string(),
             "repl_main_thread".to_string(),
         );
+        options.enable_prompt_caching = Some(false);
 
         let params = build_sdk_message_create_params(
             &messages,
@@ -7538,8 +7565,179 @@ mod tests {
         let value = serde_json::to_value(params).expect("params serialize");
 
         assert_eq!(
-            value["messages"][1]["content"][0]["content"],
-            serde_json::json!([{ "type": "tool_reference", "tool_name": "Read" }])
+            value["messages"][1]["content"],
+            serde_json::json!([{
+                "type": "tool_result",
+                "tool_use_id": "toolu_tool_search",
+                "content": [{
+                    "type": "text",
+                    "text": "[Tool references removed - tools no longer available]",
+                }],
+                "is_error": false,
+            }]),
+            "messages={}",
+            value["messages"]
+        );
+    }
+
+    /// CC `claude.ts:1266` with `messages.ts:2213-2224`: tool_use inputs are
+    /// normalized against the request's own tools. A deferred tool not yet
+    /// discovered is not in a request with tool search on, so its recorded
+    /// input goes as it is (ExitPlanMode keeps `plan`); a request without
+    /// tool search sends the tool and normalizes the field away.
+    #[test]
+    fn sdk_params_normalize_tool_input_only_for_tools_in_the_request_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        let _mode = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");
+        let mut planned = crate::utils::messages::create_assistant_message(String::new());
+        planned.content = vec![crate::types::message::AssistantContent::ToolUse(
+            crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId("toolu_exit".to_string()),
+                name: "ExitPlanMode".to_string(),
+                input: serde_json::json!({"plan": "body", "keep": true}),
+            },
+        )];
+        let mut done = crate::utils::messages::create_user_message(String::new());
+        done.content = vec![crate::types::message::UserContent::ToolResult(
+            crate::types::message::ToolResult {
+                tool_use_id: crate::types::ids::ToolUseId("toolu_exit".to_string()),
+                content: "ok".to_string(),
+                is_error: false,
+                content_blocks: Vec::new(),
+                tool_use_result: None,
+            },
+        )];
+        let messages = vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "plan it".to_string(),
+            )),
+            Message::Assistant(planned),
+            Message::User(done),
+        ];
+        let tools = vec![
+            crate::tools::tool_search_tool::tool_search_tool_schema(),
+            crate::tools::exit_plan_mode_tool::exit_plan_mode_tool_schema(),
+        ];
+        let input = |model: &str| {
+            let params = build_sdk_message_create_params(
+                &messages,
+                &Vec::new(),
+                &ThinkingConfig::Disabled,
+                &tools,
+                &Options::new(model.to_string(), "repl_main_thread".to_string()),
+            )
+            .expect("SDK params build");
+            let value = serde_json::to_value(params).expect("params serialize");
+            value["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .find(|message| message["role"] == "assistant")
+                .expect("the assistant")["content"][0]["input"]
+                .clone()
+        };
+
+        assert_eq!(
+            input("claude-sonnet-4-20250514"),
+            serde_json::json!({"plan": "body", "keep": true})
+        );
+        assert_eq!(
+            input("claude-3-5-haiku-latest"),
+            serde_json::json!({"keep": true})
+        );
+    }
+
+    /// CC `messages.ts:2099-2184` with `claude.ts:1269-1297`: with tool search
+    /// on, a reference to a discovered tool stays and a "Tool loaded." text
+    /// follows the results. A model without tool search loses the reference
+    /// to the placeholder at request time, after the boundary went in.
+    #[test]
+    fn sdk_params_keep_or_strip_tool_references_by_tool_search_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        let _mode = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");
+        let mut search = crate::utils::messages::create_assistant_message(String::new());
+        search.content = vec![crate::types::message::AssistantContent::ToolUse(
+            crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId("toolu_search".to_string()),
+                name: "ToolSearch".to_string(),
+                input: serde_json::json!({"query": "select:WebFetch", "max_results": 5}),
+            },
+        )];
+        let mut found = crate::utils::messages::create_user_message(String::new());
+        found.content = vec![crate::types::message::UserContent::ToolResult(
+            crate::types::message::ToolResult {
+                tool_use_id: crate::types::ids::ToolUseId("toolu_search".to_string()),
+                content: "{}".to_string(),
+                is_error: false,
+                content_blocks: vec![
+                    crate::types::message::ToolResultContentBlock::ToolReference {
+                        tool_name: "WebFetch".to_string(),
+                    },
+                ],
+                tool_use_result: None,
+            },
+        )];
+        let messages = vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "fetch something".to_string(),
+            )),
+            Message::Assistant(search),
+            Message::User(found),
+        ];
+        let tools = vec![
+            crate::tools::tool_search_tool::tool_search_tool_schema(),
+            crate::tools::web_fetch_tool::web_fetch_tool_schema(),
+        ];
+        let results = |model: &str| {
+            let mut options = Options::new(model.to_string(), "repl_main_thread".to_string());
+            options.enable_prompt_caching = Some(false);
+            let params = build_sdk_message_create_params(
+                &messages,
+                &Vec::new(),
+                &ThinkingConfig::Disabled,
+                &tools,
+                &options,
+            )
+            .expect("SDK params build");
+            let value = serde_json::to_value(params).expect("params serialize");
+            value["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .find(|message| message.to_string().contains("\"tool_result\""))
+                .expect("the tool results")["content"]
+                .clone()
+        };
+        let boundary = serde_json::json!({"type": "text", "text": "Tool loaded."});
+
+        assert_eq!(
+            results("claude-sonnet-4-20250514"),
+            serde_json::json!([
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_search",
+                    "content": [{"type": "tool_reference", "tool_name": "WebFetch"}],
+                    "is_error": false,
+                },
+                boundary,
+            ])
+        );
+        assert_eq!(
+            results("claude-3-5-haiku-latest"),
+            serde_json::json!([
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_search",
+                    "content": [{
+                        "type": "text",
+                        "text": "[Tool references removed - tool search not enabled]",
+                    }],
+                    "is_error": false,
+                },
+                boundary,
+            ])
         );
     }
 

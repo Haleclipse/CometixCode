@@ -1427,34 +1427,6 @@ pub(crate) fn filter_orphaned_thinking_only_messages<M: TranscriptMessageCarrier
         .collect()
 }
 
-/// Maps to: CC `utils/messages.ts` `stripCallerFieldFromAssistantMessage(...)`.
-///
-/// Tool-search-specific `caller` metadata must not be sent to models/providers
-/// where dynamic tool search is unavailable. Cometix does not yet enable tool
-/// search in the main loop, so strip it unconditionally on API-bound history.
-pub fn strip_caller_field_from_assistant_messages(
-    messages: Vec<crate::types::message::Message>,
-) -> Vec<crate::types::message::Message> {
-    use crate::types::message::{AssistantContent, Message};
-
-    messages
-        .into_iter()
-        .map(|message| {
-            let Message::Assistant(mut assistant) = message else {
-                return message;
-            };
-            for content in &mut assistant.content {
-                if let AssistantContent::ToolUse(block) = content {
-                    if let Some(object) = block.input.as_object_mut() {
-                        object.remove("caller");
-                    }
-                }
-            }
-            Message::Assistant(assistant)
-        })
-        .collect()
-}
-
 /// Maps to: CC `utils/messages.ts` `ensureToolResultPairing(...)`.
 ///
 /// Defensive repair for API-bound typed history: local `tool_use` blocks must be
@@ -2467,6 +2439,109 @@ fn ensure_non_empty_assistant_content(mut messages: Vec<Message>) -> Vec<Message
     messages
 }
 
+/// Maps to: CC `utils/messages.ts:179` `TOOL_REFERENCE_TURN_BOUNDARY`.
+const TOOL_REFERENCE_TURN_BOUNDARY: &str = "Tool loaded.";
+
+/// Maps to: CC `utils/messages.ts:1778-1787` `contentHasToolReference`.
+fn content_has_tool_reference(content: &[UserContent]) -> bool {
+    content.iter().any(|block| {
+        matches!(block, UserContent::ToolResult(result) if result.content_blocks.iter().any(|inner| {
+            matches!(inner, crate::types::message::ToolResultContentBlock::ToolReference { .. })
+        }))
+    })
+}
+
+/// Maps to: CC `utils/messages.ts:1672-1729`
+/// `stripToolReferenceBlocksFromUserMessage`: `tool_reference` blocks are
+/// only valid with the tool search beta, so without it they leave every
+/// tool_result's content, and a result left with nothing gets a placeholder.
+/// A tool_result whose content is a plain string (no blocks) is left alone.
+pub fn strip_tool_reference_blocks_from_user_message(mut message: UserMessage) -> UserMessage {
+    use crate::types::message::ToolResultContentBlock;
+    if !content_has_tool_reference(&message.content) {
+        return message;
+    }
+    for block in &mut message.content {
+        let UserContent::ToolResult(result) = block else {
+            continue;
+        };
+        if result.content_blocks.is_empty() {
+            continue;
+        }
+        result
+            .content_blocks
+            .retain(|inner| !matches!(inner, ToolResultContentBlock::ToolReference { .. }));
+        if result.content_blocks.is_empty() {
+            result.content_blocks = vec![ToolResultContentBlock::text(
+                "[Tool references removed - tool search not enabled]",
+            )];
+        }
+    }
+    message
+}
+
+/// Maps to: CC `utils/messages.ts:1535-1612`
+/// `stripUnavailableToolReferencesFromUserMessage`: with tool search on, the
+/// `tool_reference` blocks naming a tool no longer in the request (an MCP
+/// server that disconnected) leave, and a result left with nothing gets a
+/// placeholder.
+fn strip_unavailable_tool_references_from_user_message(
+    mut message: UserMessage,
+    available_tool_names: &std::collections::HashSet<String>,
+) -> UserMessage {
+    use crate::types::message::ToolResultContentBlock;
+    let is_unavailable = |tool_name: &str| {
+        !tool_name.is_empty()
+            && !available_tool_names.contains(
+                &crate::utils::permissions::permission_rule_parser::normalize_legacy_tool_name(
+                    tool_name,
+                ),
+            )
+    };
+    let has_unavailable_reference = message.content.iter().any(|block| {
+        matches!(block, UserContent::ToolResult(result) if result.content_blocks.iter().any(|inner| {
+            matches!(inner, ToolResultContentBlock::ToolReference { tool_name } if is_unavailable(tool_name))
+        }))
+    });
+    if !has_unavailable_reference {
+        return message;
+    }
+    for block in &mut message.content {
+        let UserContent::ToolResult(result) = block else {
+            continue;
+        };
+        if result.content_blocks.is_empty() {
+            continue;
+        }
+        result.content_blocks.retain(|inner| {
+            let ToolResultContentBlock::ToolReference { tool_name } = inner else {
+                return true;
+            };
+            if tool_name.is_empty() {
+                return true;
+            }
+            let tool_name =
+                crate::utils::permissions::permission_rule_parser::normalize_legacy_tool_name(
+                    tool_name,
+                );
+            let is_available = available_tool_names.contains(&tool_name);
+            if !is_available {
+                crate::utils::debug::log_for_debugging_with_level(
+                    &format!("Filtering out tool_reference for unavailable tool: {tool_name}"),
+                    crate::utils::debug::DebugLogLevel::Warn,
+                );
+            }
+            is_available
+        });
+        if result.content_blocks.is_empty() {
+            result.content_blocks = vec![ToolResultContentBlock::text(
+                "[Tool references removed - tools no longer available]",
+            )];
+        }
+    }
+    message
+}
+
 /// Maps to: CC `utils/messages.ts:1989-2370#normalizeMessagesForAPI`.
 ///
 /// Official normalization merges adjacent user messages, and assistant rows
@@ -2507,6 +2582,16 @@ pub fn normalize_messages_for_api_with_model(
         crate::services::analytics::growthbook::check_statsig_feature_gate_cached_may_be_stale(
             "tengu_chair_sermon",
         );
+    // CC :2157-2159 reads this gate per message; its value is fixed for the
+    // call, so it is read once.
+    let tool_reference_sibling_relocation = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::ToolReferenceSiblingRelocation,
+    );
+    // CC :1994.
+    let available_tool_names = tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<std::collections::HashSet<_>>();
     let reordered = reorder_attachments_for_api(messages);
 
     // CC messages.ts:2003-2054: for each synthetic API error whose text names
@@ -2579,10 +2664,18 @@ pub fn normalize_messages_for_api_with_model(
             continue;
         }
         let message = match message {
-            // CC messages.ts:2113-2137: the meta message that preceded a
-            // media rejection loses the rejected block types, and drops out
-            // entirely when nothing is left.
-            Message::User(mut user) => {
+            Message::User(user) => {
+                // CC messages.ts:2099-2111: `tool_reference` blocks need the
+                // tool search beta; with it on, only those naming a tool no
+                // longer in the request leave.
+                let mut user = if crate::utils::tool_search::is_tool_search_enabled_optimistic() {
+                    strip_unavailable_tool_references_from_user_message(user, &available_tool_names)
+                } else {
+                    strip_tool_reference_blocks_from_user_message(user)
+                };
+                // CC messages.ts:2113-2137: the meta message that preceded a
+                // media rejection loses the rejected block types, and drops out
+                // entirely when nothing is left.
                 if let Some(block_types) = strip_targets.get(&user.uuid) {
                     if user.is_meta() {
                         user.content
@@ -2591,6 +2684,26 @@ pub fn normalize_messages_for_api_with_model(
                             continue;
                         }
                     }
+                }
+                // CC messages.ts:2139-2184: the server expands a
+                // `tool_reference` into `<functions>…</functions>`, so a
+                // sibling text block after the results marks the turn
+                // boundary; added only here, on the API copy, once. Off
+                // under `tengu_toolref_defer_j8m`, whose relocation pass is
+                // not ported.
+                if !tool_reference_sibling_relocation
+                    && !user.content.iter().any(|block| {
+                        matches!(block, UserContent::Text(text) | UserContent::MetaText(text)
+                        if text.starts_with(TOOL_REFERENCE_TURN_BOUNDARY))
+                    })
+                    && content_has_tool_reference(&user.content)
+                {
+                    let boundary = TOOL_REFERENCE_TURN_BOUNDARY.to_string();
+                    user.content.push(if user.is_meta() {
+                        UserContent::MetaText(boundary)
+                    } else {
+                        UserContent::Text(boundary)
+                    });
                 }
                 Message::User(user)
             }
@@ -2684,7 +2797,10 @@ pub fn normalize_messages_for_api_with_model(
     } else {
         result
     };
-    strip_caller_field_from_assistant_messages(sanitize_error_tool_result_content(result))
+    // The tool_use block's own `caller` field, which CC keeps only with tool
+    // search on (`:2204-2238`), is not kept by the port; the tool's input is
+    // never touched.
+    sanitize_error_tool_result_content(result)
 }
 
 /// Maps to: CC `utils/messages.ts:3097-3099#wrapInSystemReminder`.
@@ -5064,8 +5180,11 @@ mod tests {
         ));
     }
 
+    /// CC `utils/messages.ts:2201-2238`: `caller` is a field of the tool_use
+    /// block, not of its input; a `caller` key a tool's input carries is sent
+    /// as it is.
     #[test]
-    fn normalize_messages_for_api_strips_tool_search_caller_field_like_official() {
+    fn normalize_messages_for_api_keeps_a_caller_key_in_tool_input_like_official() {
         let messages = vec![crate::types::message::Message::Assistant(
             crate::types::message::AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
@@ -5094,8 +5213,10 @@ mod tests {
                 if matches!(
                     &assistant.content[0],
                     crate::types::message::AssistantContent::ToolUse(block)
-                        if block.input.get("command").is_some()
-                            && block.input.get("caller").is_none()
+                        if block.input == serde_json::json!({
+                            "command": "echo hi",
+                            "caller": "ToolSearch"
+                        })
                 )
         ));
     }
@@ -7379,5 +7500,83 @@ mod whitespace_filter_tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tool_reference_tests {
+    use super::*;
+    use crate::types::ids::ToolUseId;
+    use crate::types::message::{Message, ToolResult, ToolResultContentBlock};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    fn results(content_blocks: Vec<ToolResultContentBlock>) -> UserContent {
+        UserContent::ToolResult(ToolResult {
+            tool_use_id: ToolUseId("toolu_search".to_string()),
+            content: "{}".to_string(),
+            is_error: false,
+            content_blocks,
+            tool_use_result: None,
+        })
+    }
+
+    fn reference(tool_name: &str) -> ToolResultContentBlock {
+        ToolResultContentBlock::ToolReference {
+            tool_name: tool_name.to_string(),
+        }
+    }
+
+    fn normalized(content: Vec<UserContent>) -> Vec<UserContent> {
+        let mut user = create_user_message(String::new());
+        user.content = content;
+        let tools = [
+            crate::tools::agent_tool::agent_tool_schema(),
+            crate::tools::web_fetch_tool::web_fetch_tool_schema(),
+        ];
+        match normalize_messages_for_api_with_model(vec![Message::User(user)], &tools, None).pop() {
+            Some(Message::User(user)) => user.content,
+            other => panic!("expected the user message, got {other:?}"),
+        }
+    }
+
+    /// CC `utils/messages.ts:2099-2184`: with tool search on, a reference to a
+    /// tool in the request stays — under its legacy name too (`Task` is
+    /// Agent) — one to a tool that left goes, and the turn boundary is added
+    /// once; a result left with nothing gets the placeholder and no boundary.
+    /// With tool search off every reference goes.
+    #[test]
+    fn normalize_strips_tool_references_by_tool_search_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _betas = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        let boundary = UserContent::Text("Tool loaded.".to_string());
+        {
+            let _on = EnvVarGuard::unset("ENABLE_TOOL_SEARCH");
+            assert_eq!(
+                normalized(vec![results(vec![
+                    reference("Task"),
+                    reference("Gone"),
+                    reference("WebFetch"),
+                ])]),
+                vec![
+                    results(vec![reference("Task"), reference("WebFetch")]),
+                    boundary.clone(),
+                ]
+            );
+            assert_eq!(
+                normalized(vec![results(vec![reference("Gone")])]),
+                vec![results(vec![ToolResultContentBlock::text(
+                    "[Tool references removed - tools no longer available]"
+                )])]
+            );
+            let loaded = vec![results(vec![reference("WebFetch")]), boundary.clone()];
+            assert_eq!(normalized(loaded.clone()), loaded);
+        }
+        let _off = EnvVarGuard::set("ENABLE_TOOL_SEARCH", "false");
+        assert_eq!(
+            normalized(vec![results(vec![reference("WebFetch")])]),
+            vec![results(vec![ToolResultContentBlock::text(
+                "[Tool references removed - tool search not enabled]"
+            )])]
+        );
     }
 }
