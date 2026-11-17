@@ -1029,10 +1029,13 @@ fn handle_shutdown_approvals(
         let Some(parsed) = is_shutdown_approved(&message.text) else {
             continue;
         };
-        let Some(teammate_name) = parsed.get("from").and_then(Value::as_str) else {
-            continue;
-        };
-        if let Some(team_context) = team_context.as_mut() {
+        // CC `useInboxPoller.ts:717` — `teammateToRemove &&`: an empty name
+        // removes no one, and the message still goes on to the UI (`:790`).
+        let teammate_name = parsed
+            .get("from")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty());
+        if let (Some(teammate_name), Some(team_context)) = (teammate_name, team_context.as_mut()) {
             if let Some((teammate_id, teammate)) = team_context
                 .teammates
                 .iter()
@@ -1060,10 +1063,26 @@ fn handle_shutdown_approvals(
                     });
                 }
                 team_context.teammates.remove(&teammate_id);
-                let _ = crate::utils::swarm::team_helpers::remove_member_by_agent_id(
-                    &team_context.team_name,
-                    &teammate_id,
-                );
+                // CC `useInboxPoller.ts:724-741`: off the team file by id or
+                // name, then the teammate's unfinished tasks unassigned and
+                // the leader's notice naming them.
+                let team_name = team_context.team_name.clone();
+                let notification_message = if team_name.is_empty() {
+                    format!("{teammate_name} has shut down.")
+                } else {
+                    crate::utils::swarm::team_helpers::remove_teammate_from_team_file(
+                        &team_name,
+                        Some(&teammate_id),
+                        Some(teammate_name),
+                    );
+                    crate::utils::tasks::unassign_teammate_tasks(
+                        &team_name,
+                        &teammate_id,
+                        teammate_name,
+                        crate::utils::tasks::TeammateExitReason::Shutdown,
+                    )
+                    .notification_message
+                };
                 // Maps to: CC useInboxPoller.ts:749-765 — inside the same
                 // setAppState that drops the teammate from teamContext, mark
                 // the teammate's in-process task completed so
@@ -1081,7 +1100,7 @@ fn handle_shutdown_approvals(
                     from: "system".to_string(),
                     text: serde_json::json!({
                         "type": "teammate_terminated",
-                        "message": format!("{teammate_name} has shut down."),
+                        "message": notification_message,
                     })
                     .to_string(),
                     timestamp: chrono::Utc::now()
@@ -1425,14 +1444,81 @@ mod tests {
 
     #[test]
     fn leader_shutdown_approval_queues_pane_kill_and_removes_teammate() {
+        // In the order the other holders take them: the team lock before the
+        // task lock, the task lock before the mailbox and teammate locks.
+        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
         let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
             .lock()
             .unwrap();
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-inbox-shutdown-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        // Team file and mailboxes on disk under the scratch root; the
+        // mailbox write also checks the session write gate.
+        let _io_guard = crate::utils::test_env::EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _write_guard = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
         clear_dynamic_team_context();
+        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
+        // CC `:727-730` removes by id or by name: both reviewers go, the
+        // writer stays.
+        let mut team = crate::utils::swarm::team_helpers::create_team_record(
+            "alpha".to_string(),
+            None,
+            Some(TEAM_LEAD_NAME.to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        for (name, agent_id) in [
+            ("reviewer", "reviewer@alpha"),
+            ("reviewer", "reviewer-2@alpha"),
+            ("writer", "writer@alpha"),
+        ] {
+            team.members
+                .push(crate::utils::swarm::team_helpers::TeamMemberRecord {
+                    agent_id: agent_id.to_string(),
+                    name: name.to_string(),
+                    agent_type: None,
+                    model: None,
+                    prompt: None,
+                    color: None,
+                    plan_mode_required: None,
+                    joined_at_ms: 1,
+                    tmux_pane_id: "%1".to_string(),
+                    cwd: "/tmp".to_string(),
+                    worktree_path: None,
+                    session_id: None,
+                    subscriptions: Vec::new(),
+                    backend_type: Some("tmux".to_string()),
+                    is_active: None,
+                    mode: None,
+                });
+        }
+        crate::utils::swarm::team_helpers::write_team_record_result(team).unwrap();
+        // The reviewer's unfinished task (CC `useInboxPoller.ts:734-741`).
+        crate::utils::tasks::create_task(
+            "alpha",
+            crate::utils::tasks::NewTaskData {
+                subject: "Review the diff".to_string(),
+                description: String::new(),
+                active_form: None,
+                status: "in_progress".to_string(),
+                owner: Some("reviewer".to_string()),
+                blocks: Vec::new(),
+                blocked_by: Vec::new(),
+                metadata: None,
+            },
+        )
+        .unwrap();
 
         let (mut state, mut team_context) = base_team_state();
         let mut permission_context = ToolPermissionContext::default();
@@ -1480,6 +1566,32 @@ mod tests {
             state.poller.pending_pane_kills[0].backend_type.as_deref(),
             Some("tmux")
         );
+        let members = crate::utils::swarm::team_helpers::read_team_file("alpha")
+            .unwrap()
+            .members
+            .into_iter()
+            .map(|member| member.agent_id)
+            .collect::<Vec<_>>();
+        assert!(members.contains(&"writer@alpha".to_string()), "{members:?}");
+        assert!(
+            !members.iter().any(|id| id.starts_with("reviewer")),
+            "{members:?}"
+        );
+        // CC `:734-787`: the task goes back unowned, and the leader's notice
+        // names it.
+        let task = crate::utils::tasks::get_task("alpha", "1").unwrap();
+        assert_eq!((task.status.as_str(), task.owner), ("pending", None));
+        let notice: Value =
+            serde_json::from_str(&state.inbox.messages.last().unwrap().text).unwrap();
+        assert_eq!(
+            notice,
+            serde_json::json!({
+                "type": "teammate_terminated",
+                "message": "reviewer has shut down. 1 task(s) were unassigned: #1 \"Review the diff\". Use TaskList to check availability and TaskUpdate with owner to reassign them to idle teammates.",
+            })
+        );
+        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

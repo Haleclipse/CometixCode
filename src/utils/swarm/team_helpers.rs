@@ -402,6 +402,49 @@ pub(crate) fn remove_member_from_team(team_name: &str, tmux_pane_id: &str) -> bo
     true
 }
 
+/// Maps to: CC `teamHelpers.ts:188-228` `removeTeammateFromTeamFile(teamName,
+/// { agentId?, name? })`: drops every member matching either, the leader's
+/// cleanup when a teammate shuts down.
+pub(crate) fn remove_teammate_from_team_file(
+    team_name: &str,
+    agent_id: Option<&str>,
+    name: Option<&str>,
+) -> bool {
+    // CC `:192` — `identifier.agentId || identifier.name`.
+    let Some(identifier) = agent_id
+        .filter(|id| !id.is_empty())
+        .or(name.filter(|name| !name.is_empty()))
+    else {
+        crate::utils::debug::log_for_debugging(
+            "[TeammateTool] removeTeammateFromTeamFile called with no identifier",
+        );
+        return false;
+    };
+    let Some(mut record) = read_team_file(team_name) else {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Cannot remove teammate {identifier}: failed to read team file for \"{team_name}\""
+        ));
+        return false;
+    };
+    let original_len = record.members.len();
+    // CC `:209-213`: an empty agentId or name matches nothing (JS truthiness).
+    record.members.retain(|member| {
+        !(agent_id.is_some_and(|id| !id.is_empty() && member.agent_id == id)
+            || name.is_some_and(|name| !name.is_empty() && member.name == name))
+    });
+    if record.members.len() == original_len {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Teammate {identifier} not found in team file for \"{team_name}\""
+        ));
+        return false;
+    }
+    write_team_record(record);
+    crate::utils::debug::log_for_debugging(&format!(
+        "[TeammateTool] Removed teammate from team file: {identifier}"
+    ));
+    true
+}
+
 /// Maps to: CC `teamHelpers.ts:326-348` `removeMemberByAgentId` —
 /// `readTeamFile` (`:330`) → modify → `writeTeamFile` (`:343`).
 pub(crate) fn remove_member_by_agent_id(team_name: &str, agent_id: &str) -> bool {
@@ -997,6 +1040,77 @@ mod tests {
             is_active: None,
             mode: None,
         }
+    }
+
+    /// CC `teamHelpers.ts:188-228`: every member whose id or name matches
+    /// goes; an empty identifier matches nothing, and nothing removed writes
+    /// nothing.
+    #[test]
+    fn remove_teammate_from_team_file_drops_id_or_name_matches_like_official() {
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = unique_config_dir("remove-teammate");
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        super::clear_team_tool_state_for_test();
+
+        let mut record = super::create_team_record(
+            "Smoke".to_string(),
+            None,
+            Some("team-lead".to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        record.members.extend([
+            member("alpha", "alpha@smoke"),
+            member("alpha", "alpha-2@smoke"),
+            member("beta", "beta@smoke"),
+            member("gamma", ""),
+        ]);
+        super::write_team_record_result(record).unwrap();
+        let names = || {
+            super::read_team_file("Smoke")
+                .unwrap()
+                .members
+                .into_iter()
+                .map(|member| member.agent_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(!super::remove_teammate_from_team_file("Smoke", None, None));
+        assert!(!super::remove_teammate_from_team_file(
+            "Smoke",
+            Some(""),
+            Some("")
+        ));
+        assert!(!super::remove_teammate_from_team_file(
+            "Smoke",
+            Some("delta@smoke"),
+            Some("delta")
+        ));
+        assert!(super::remove_teammate_from_team_file(
+            "Smoke",
+            Some("alpha@smoke"),
+            Some("alpha")
+        ));
+        assert!(!names().iter().any(|id| id.starts_with("alpha")));
+        assert!(names().contains(&"beta@smoke".to_string()));
+        // An empty agentId is falsy: it matches no member, not the one whose
+        // id is empty; the name still matches.
+        assert!(super::remove_teammate_from_team_file(
+            "Smoke",
+            Some(""),
+            Some("beta")
+        ));
+        assert_eq!(names(), vec!["team-lead@Smoke".to_string(), String::new()]);
+        assert!(!super::remove_teammate_from_team_file(
+            "Missing",
+            Some("x"),
+            None
+        ));
+
+        super::clear_team_tool_state_for_test();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

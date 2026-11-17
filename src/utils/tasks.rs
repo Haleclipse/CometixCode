@@ -509,6 +509,82 @@ pub(crate) fn update_task(
     Some(task)
 }
 
+/// Maps to: CC `utils/tasks.ts:800-807` `UnassignTasksResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnassignTasksResult {
+    /// CC `unassignedTasks: Array<{ id, subject }>`.
+    pub(crate) unassigned_tasks: Vec<(String, String)>,
+    pub(crate) notification_message: String,
+}
+
+/// CC `unassignTeammateTasks`' `reason: 'terminated' | 'shutdown'`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeammateExitReason {
+    Terminated,
+    Shutdown,
+}
+
+/// Maps to: CC `utils/tasks.ts:818-858` `unassignTeammateTasks`: the
+/// teammate's unfinished tasks go back to pending with no owner, and the
+/// leader is told who left and what came free.
+pub(crate) fn unassign_teammate_tasks(
+    team_name: &str,
+    teammate_id: &str,
+    teammate_name: &str,
+    reason: TeammateExitReason,
+) -> UnassignTasksResult {
+    let unresolved_assigned_tasks = list_tasks(team_name)
+        .into_iter()
+        .filter(|task| {
+            task.status != "completed"
+                && (task.owner.as_deref() == Some(teammate_id)
+                    || task.owner.as_deref() == Some(teammate_name))
+        })
+        .collect::<Vec<_>>();
+    // CC `:832-834`.
+    for task in &unresolved_assigned_tasks {
+        update_task(
+            team_name,
+            &task.id,
+            TaskUpdatePatch {
+                owner: Some(None),
+                status: Some("pending".to_string()),
+                ..Default::default()
+            },
+        );
+    }
+    if !unresolved_assigned_tasks.is_empty() {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[Tasks] Unassigned {} task(s) from {teammate_name}",
+            unresolved_assigned_tasks.len()
+        ));
+    }
+    // CC `:842-851`.
+    let action_verb = match reason {
+        TeammateExitReason::Terminated => "was terminated",
+        TeammateExitReason::Shutdown => "has shut down",
+    };
+    let mut notification_message = format!("{teammate_name} {action_verb}.");
+    if !unresolved_assigned_tasks.is_empty() {
+        let task_list = unresolved_assigned_tasks
+            .iter()
+            .map(|task| format!("#{} \"{}\"", task.id, task.subject))
+            .collect::<Vec<_>>()
+            .join(", ");
+        notification_message.push_str(&format!(
+            " {} task(s) were unassigned: {task_list}. Use TaskList to check availability and TaskUpdate with owner to reassign them to idle teammates.",
+            unresolved_assigned_tasks.len()
+        ));
+    }
+    UnassignTasksResult {
+        unassigned_tasks: unresolved_assigned_tasks
+            .into_iter()
+            .map(|task| (task.id, task.subject))
+            .collect(),
+        notification_message,
+    }
+}
+
 /// Test/compat helper: clear the current session task list on disk.
 /// Replaces the old in-memory `TASK_TOOL_STORE.clear()`.
 #[cfg(test)]
@@ -894,5 +970,77 @@ mod tests {
         assert!(super::is_todo_v2_enabled());
         crate::utils::process_env::remove("CLAUDE_CODE_ENABLE_TASKS");
         crate::utils::process_env::remove("COMETIX_NON_INTERACTIVE_SESSION");
+    }
+
+    /// CC `utils/tasks.ts:818-858`: the teammate's unfinished tasks — owned by
+    /// its id or its name — go back to pending with no owner; a finished one
+    /// and another teammate's stay; the notice names each freed task.
+    #[test]
+    fn unassign_teammate_tasks_frees_unfinished_tasks_like_official() {
+        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-task-unassign-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let team = "smoke";
+        let _ = reset_task_list(team);
+        for (subject, status, owner) in [
+            ("By id", "in_progress", Some("alpha@smoke")),
+            ("By name", "pending", Some("alpha")),
+            ("Finished", "completed", Some("alpha")),
+            ("Someone else's", "in_progress", Some("beta")),
+            ("Nobody's", "pending", None),
+        ] {
+            create_task(
+                team,
+                NewTaskData {
+                    subject: subject.to_string(),
+                    description: String::new(),
+                    active_form: None,
+                    status: status.to_string(),
+                    owner: owner.map(str::to_string),
+                    blocks: Vec::new(),
+                    blocked_by: Vec::new(),
+                    metadata: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let result =
+            unassign_teammate_tasks(team, "alpha@smoke", "alpha", TeammateExitReason::Terminated);
+        assert_eq!(
+            result,
+            UnassignTasksResult {
+                unassigned_tasks: vec![
+                    ("1".to_string(), "By id".to_string()),
+                    ("2".to_string(), "By name".to_string()),
+                ],
+                notification_message: "alpha was terminated. 2 task(s) were unassigned: #1 \"By id\", #2 \"By name\". Use TaskList to check availability and TaskUpdate with owner to reassign them to idle teammates.".to_string(),
+            }
+        );
+        let state = |id: &str| {
+            let task = get_task(team, id).unwrap();
+            (task.status, task.owner)
+        };
+        assert_eq!(state("1"), ("pending".to_string(), None));
+        assert_eq!(state("2"), ("pending".to_string(), None));
+        assert_eq!(
+            state("3"),
+            ("completed".to_string(), Some("alpha".to_string()))
+        );
+        assert_eq!(
+            state("4"),
+            ("in_progress".to_string(), Some("beta".to_string()))
+        );
+
+        // Nothing left to free: the notice is the exit alone.
+        let again =
+            unassign_teammate_tasks(team, "alpha@smoke", "alpha", TeammateExitReason::Shutdown);
+        assert!(again.unassigned_tasks.is_empty());
+        assert_eq!(again.notification_message, "alpha has shut down.");
+        let _ = std::fs::remove_dir_all(root);
     }
 }
