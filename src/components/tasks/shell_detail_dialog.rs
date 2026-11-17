@@ -180,10 +180,14 @@ pub fn ShellDetailDialog<'a>(
             }
         }
     });
-    let mut pending = hooks.use_state(|| None::<Action>);
-    let action = { *pending.read() };
-    if let Some(action) = action {
-        pending.set(None);
+    // The keys of one read, in order: CC runs every one's handler.
+    let mut pending = hooks.use_state(Vec::<Action>::new);
+    let actions = if pending.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *pending.write())
+    };
+    for action in actions {
         match action {
             // CC `ShellDetailDialog.tsx:91/:105`.
             Action::Done => (props.on_done)(crate::types::command::LocalCommandUiDone {
@@ -203,35 +207,41 @@ pub fn ShellDetailDialog<'a>(
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|runtime| runtime.clone());
-    for (name, context, action, active) in [
-        ("confirm:yes", ContextName::Confirmation, Action::Done, true),
-        ("task:close", ContextName::Task, Action::Done, true),
-        (
-            "task:back",
-            ContextName::Task,
-            Action::Back,
-            !props.on_back.is_default(),
-        ),
-        (
-            "task:stop",
-            ContextName::Task,
-            Action::Stop,
-            shell.status == TaskStatus::Running && !props.on_kill_shell.is_default(),
-        ),
-    ] {
-        let mut pending = pending;
-        use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            name,
-            context,
-            move || active,
-            move || {
-                pending.set(Some(action));
-                true
-            },
-        );
-    }
+    // CC `:94-99`.
+    use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:yes",
+        ContextName::Confirmation,
+        || true,
+        move || {
+            pending.write().push(Action::Done);
+            true
+        },
+    );
+    // CC `:102-113` `handleKeyDown`, the dialog's raw `onKeyDown`. CC's
+    // `e.key` (`ink/events/keyboard-event.ts:33-52`) is ' ' only for a space
+    // with no modifier, 'left' under any modifier, and a letter's own name
+    // under Ctrl (and under Alt as CSI-u terminals report it; the legacy
+    // ESC-prefixed Alt, which CC leaves as the raw sequence, reads the same
+    // here); its `preventDefault` stops nothing else from hearing the key.
+    let has_back = !props.on_back.is_default();
+    let can_kill = shell.status == TaskStatus::Running && !props.on_kill_shell.is_default();
+    hooks.use_propagated_terminal_events(move |event| {
+        let TerminalEvent::Key(key) = event.event() else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let action = match key.code {
+            KeyCode::Char(' ') if key.modifiers.is_empty() => Action::Done,
+            KeyCode::Left if has_back => Action::Back,
+            KeyCode::Char('x') if can_kill => Action::Stop,
+            _ => return,
+        };
+        pending.write().push(action);
+    });
     let theme = hooks.use_context::<Theme>();
     let output_ready = output.read().is_some();
     let output_value = output.read().clone().unwrap_or_default();
@@ -280,7 +290,7 @@ pub fn ShellDetailDialog<'a>(
         }
     );
     let mut done = pending;
-    element! { Dialog(title: if shell.is_monitor { "Monitor details".to_string() } else { "Shell details".to_string() }, color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.set(Some(Action::Done))) {
+    element! { Dialog(title: if shell.is_monitor { "Monitor details".to_string() } else { "Shell details".to_string() }, color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(Action::Done)) {
         View(flex_direction: FlexDirection::Column) {
             MixedText(contents: vec![MixedTextContent::new("Status: ").weight(Weight::Bold), MixedTextContent::new(status).color(status_color)])
             MixedText(contents: vec![MixedTextContent::new("Runtime: ").weight(Weight::Bold), MixedTextContent::new(shell.runtime)])

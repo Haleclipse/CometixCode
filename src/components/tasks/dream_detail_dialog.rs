@@ -42,67 +42,77 @@ pub fn DreamDetailDialog<'a>(
     props: &mut DreamDetailDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    // CC `:29-34`. Runs before the absent-task return so the hook order never
+    // Every hook runs before the absent-task return, so the hook order never
     // depends on the prop.
+    let running = props
+        .task
+        .as_ref()
+        .is_some_and(|task| task.status == TaskStatus::Running);
+    // CC `:29-34`.
     let elapsed_time = crate::hooks::use_elapsed_time::use_elapsed_time(
         &mut hooks,
         props.task.as_ref().map_or(0, |task| task.start_time_ms),
-        props
-            .task
-            .as_ref()
-            .is_some_and(|task| task.status == TaskStatus::Running),
+        running,
         1000,
         0,
         None,
     );
-    let Some(task) = props.task.clone() else {
-        return element! { Fragment }.into_any();
+    // The keys of one read, in order: CC runs every one's handler.
+    let mut pending = hooks.use_state(Vec::<Action>::new);
+    let actions = if pending.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *pending.write())
     };
-    let mut pending = hooks.use_state(|| None::<Action>);
-    let action = { *pending.read() };
-    if let Some(action) = action {
-        pending.set(None);
+    for action in actions {
         match action {
             Action::Done => (props.on_done)(()),
             Action::Back if !props.on_back.is_default() => (props.on_back)(()),
-            Action::Stop if task.status == TaskStatus::Running && !props.on_kill.is_default() => {
-                (props.on_kill)(())
-            }
+            Action::Stop if running && !props.on_kill.is_default() => (props.on_kill)(()),
             _ => {}
         }
     }
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|runtime| runtime.clone());
-    for (name, context, action, active) in [
-        ("confirm:yes", ContextName::Confirmation, Action::Done, true),
-        ("task:close", ContextName::Task, Action::Done, true),
-        (
-            "task:back",
-            ContextName::Task,
-            Action::Back,
-            !props.on_back.is_default(),
-        ),
-        (
-            "task:stop",
-            ContextName::Task,
-            Action::Stop,
-            task.status == TaskStatus::Running && !props.on_kill.is_default(),
-        ),
-    ] {
-        let mut pending = pending;
-        use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            name,
-            context,
-            move || active,
-            move || {
-                pending.set(Some(action));
-                true
-            },
-        );
-    }
+    // CC `:36-37`.
+    use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:yes",
+        ContextName::Confirmation,
+        || true,
+        move || {
+            pending.write().push(Action::Done);
+            true
+        },
+    );
+    // CC `:39-50` `handleKeyDown`, the dialog's raw `onKeyDown`. CC's
+    // `e.key` (`ink/events/keyboard-event.ts:33-52`) is ' ' only for a space
+    // with no modifier, 'left' under any modifier, and a letter's own name
+    // under Ctrl (and under Alt as CSI-u terminals report it; the legacy
+    // ESC-prefixed Alt, which CC leaves as the raw sequence, reads the same
+    // here); its `preventDefault` stops nothing else from hearing the key.
+    let has_back = !props.on_back.is_default();
+    let can_kill = running && !props.on_kill.is_default();
+    hooks.use_propagated_terminal_events(move |event| {
+        let TerminalEvent::Key(key) = event.event() else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let action = match key.code {
+            KeyCode::Char(' ') if key.modifiers.is_empty() => Action::Done,
+            KeyCode::Left if has_back => Action::Back,
+            KeyCode::Char('x') if can_kill => Action::Stop,
+            _ => return,
+        };
+        pending.write().push(action);
+    });
+    let Some(task) = props.task.clone() else {
+        return element! { Fragment }.into_any();
+    };
     let visible = task
         .turns
         .iter()
@@ -161,7 +171,7 @@ pub fn DreamDetailDialog<'a>(
         }
     );
     let mut done = pending;
-    element! { Dialog(title: "Memory consolidation".to_string(), subtitle: Some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.set(Some(Action::Done))) {
+    element! { Dialog(title: "Memory consolidation".to_string(), subtitle: Some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(Action::Done)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             MixedText(contents: vec![MixedTextContent::new("Status: ").weight(Weight::Bold), MixedTextContent::new(match task.status { TaskStatus::Running => "running", TaskStatus::Pending => "pending", TaskStatus::Completed => "completed", TaskStatus::Failed => "failed", TaskStatus::Killed => "killed" }).color(status_color)])
             #((hidden > 0).then(|| element! { Text(content: format!("({hidden} earlier {})", if hidden == 1 { "turn" } else { "turns" }), dim: true) }))

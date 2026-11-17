@@ -10,9 +10,6 @@ use super::task_status_utils::TaskStatus;
 use crate::components::agents::new_agent_creation::wizard_steps::choice::WizardChoice;
 use crate::components::custom_select::SelectOptionData;
 use crate::components::design_system::dialog::Dialog;
-use crate::keybindings::keybinding_context::KeybindingRuntime;
-use crate::keybindings::types::ContextName;
-use crate::keybindings::use_keybinding::use_keybinding;
 use crate::utils::theme::Theme;
 use crate::utils::truncate::truncate_to_width;
 use iocraft::prelude::*;
@@ -169,7 +166,8 @@ pub fn RemoteSessionDetailDialog<'a>(
         display: Some(crate::types::command::CommandResultDisplay::System),
         ..Default::default()
     };
-    let mut pending = hooks.use_state(|| None::<InputAction>);
+    // The keys of one read, in order: CC runs every one's handler.
+    let mut pending = hooks.use_state(Vec::<InputAction>::new);
     let mut pending_menu = hooks.use_state(|| None::<MenuAction>);
     let mut confirming_stop = hooks.use_state(|| false);
     let mut pending_stop = hooks.use_state(|| None::<StopConfirmAction>);
@@ -213,11 +211,16 @@ pub fn RemoteSessionDetailDialog<'a>(
             MenuAction::Dismiss => (props.on_done)(dismissed()),
         }
     }
-    let action = { *pending.read() };
-    if let Some(action) = action {
-        pending.set(None);
+    let actions = if pending.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *pending.write())
+    };
+    for action in actions {
         match action {
             InputAction::Done => (props.on_done)(dismissed()),
+            // The plain view's ← needs an `onBack`; the ultraplan and review
+            // views' cancel is CC's `goBackOrClose` (`:149-151`, `:346-347`).
             InputAction::Back if !props.on_back.is_default() => (props.on_back)(()),
             InputAction::Back => (props.on_done)(dismissed()),
             InputAction::Teleport => (props.on_action)(RemoteSessionDetailAction::Teleport(
@@ -225,31 +228,34 @@ pub fn RemoteSessionDetailDialog<'a>(
             )),
         }
     }
-    let runtime = hooks
-        .try_use_context::<KeybindingRuntime>()
-        .map(|runtime| runtime.clone());
-    for (name, context, action) in [
-        ("confirm:yes", ContextName::Confirmation, InputAction::Done),
-        ("task:close", ContextName::Task, InputAction::Done),
-        ("task:back", ContextName::Task, InputAction::Back),
-        ("task:teleport", ContextName::Task, InputAction::Teleport),
-    ] {
-        // CC: only the plain view has these keys (`:510-526`); the ultraplan
-        // (`:98-317`) and review (`:322-455`) views close through their menu.
-        let active = session.kind == RemoteDetailKind::Generic;
-        let mut pending = pending;
-        use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            name,
-            context,
-            move || active,
-            move || {
-                pending.set(Some(action));
-                true
-            },
-        );
-    }
+    // CC `:513-526` `handleKeyDown`, the plain view's raw `onKeyDown`; the
+    // ultraplan (`:98-317`) and review (`:322-455`) views close through their
+    // menu. CC's `e.key` (`ink/events/keyboard-event.ts:33-52`) is ' ' only
+    // for a space with no modifier, 'left' and 'return' under any modifier,
+    // and a letter's own name under Ctrl (and under Alt as CSI-u terminals
+    // report it; the legacy ESC-prefixed Alt, which CC leaves as the raw
+    // sequence, reads the same here); its `preventDefault` stops nothing else
+    // from hearing the key. CC skips `t` while a teleport is in flight
+    // (`isTeleporting`); the teleport itself is the caller's here, so every
+    // `t` reaches it.
+    let plain_view = session.kind == RemoteDetailKind::Generic;
+    let has_back = !props.on_back.is_default();
+    hooks.use_propagated_terminal_events(move |event| {
+        let TerminalEvent::Key(key) = event.event() else {
+            return;
+        };
+        if !plain_view || key.kind == KeyEventKind::Release {
+            return;
+        }
+        let action = match key.code {
+            KeyCode::Char(' ') if key.modifiers.is_empty() => InputAction::Done,
+            KeyCode::Left if has_back => InputAction::Back,
+            KeyCode::Char('t') => InputAction::Teleport,
+            KeyCode::Enter => InputAction::Done,
+            _ => return,
+        };
+        pending.write().push(action);
+    });
     let theme = hooks.use_context::<Theme>();
     if confirming_stop.get() {
         let (title, message, label) = match session.kind {
@@ -271,10 +277,14 @@ pub fn RemoteSessionDetailDialog<'a>(
         };
         let mut select = pending_stop;
         let mut cancel = pending_stop;
+        // The choice list takes Escape before the `Dialog` does; CC's `Select`
+        // has no cancel of its own and leaves it to `Dialog.onCancel`, so the
+        // list gets the same one.
+        let mut choice_cancel = pending_stop;
         return element! { Dialog(title: title.to_string(), color: Some(theme.background), on_cancel: move |_| cancel.set(Some(StopConfirmAction::Back))) {
             View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
                 Text(content: message.to_string(), dim: true)
-                WizardChoice(options: vec![option(label, "stop"), option("Back", "back")], on_select: move |value: String| select.set(Some(if value == "stop" { StopConfirmAction::Confirm } else { StopConfirmAction::Back })))
+                WizardChoice(options: vec![option(label, "stop"), option("Back", "back")], on_select: move |value: String| select.set(Some(if value == "stop" { StopConfirmAction::Confirm } else { StopConfirmAction::Back })), on_cancel: move |_| choice_cancel.set(Some(StopConfirmAction::Back)))
             }
         }}.into_any();
     }
@@ -306,7 +316,7 @@ pub fn RemoteSessionDetailDialog<'a>(
                 }
             );
             let mut done = pending;
-            element! { Dialog(title: "Remote session details".to_string(), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.set(Some(InputAction::Done))) {
+            element! { Dialog(title: "Remote session details".to_string(), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| done.write().push(InputAction::Done)) {
                 View(flex_direction: FlexDirection::Column) {
                     MixedText(contents: vec![MixedTextContent::new("Status: ").weight(Weight::Bold), MixedTextContent::new(status_label).color(status_color)])
                     MixedText(contents: vec![MixedTextContent::new("Runtime: ").weight(Weight::Bold), MixedTextContent::new(session.elapsed.clone())])
@@ -349,7 +359,7 @@ fn option(label: &str, value: &str) -> SelectOptionData {
 fn render_review_detail(
     session: &RemoteSessionDetailData,
     can_kill: bool,
-    pending: State<Option<InputAction>>,
+    pending: State<Vec<InputAction>>,
     mut pending_menu: State<Option<MenuAction>>,
     theme: Theme,
 ) -> AnyElement<'static> {
@@ -388,6 +398,10 @@ fn render_review_detail(
         .chain(completed.then(|| MixedTextContent::new(" ✓").color(theme.success)))
         .collect::<Vec<_>>();
     let mut menu = pending;
+    // The choice list takes Escape before the `Dialog` does; CC's `Select`
+    // has no cancel of its own and leaves it to `Dialog.onCancel`, so the list
+    // gets the same one.
+    let mut choice_cancel = pending;
     let can_kill = can_kill && running;
     let options = if completed {
         vec![
@@ -402,12 +416,12 @@ fn render_review_detail(
         options.push(option("Back", "back"));
         options
     };
-    element! { Dialog(title: format!("{} ultrareview · {} · {}", if completed { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed, if completed { "ready" } else if running { "running" } else { "failed" }), color: Some(theme.background), on_cancel: move |_| menu.set(Some(InputAction::Back))) {
+    element! { Dialog(title: format!("{} ultrareview · {} · {}", if completed { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed, if completed { "ready" } else if running { "running" } else { "failed" }), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             MixedText(contents: stage_contents) Text(content: review_counts_line(session)) Text(content: session.session_url.clone(), dim: true)
             WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, "dismiss" => MenuAction::Dismiss, _ => MenuAction::Back,
-            })))
+            })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
         }
     }}.into_any()
 }
@@ -416,7 +430,7 @@ fn render_ultraplan_detail(
     session: &RemoteSessionDetailData,
     phase: Option<&str>,
     can_kill: bool,
-    pending: State<Option<InputAction>>,
+    pending: State<Vec<InputAction>>,
     mut pending_menu: State<Option<MenuAction>>,
     theme: Theme,
 ) -> AnyElement<'static> {
@@ -449,19 +463,23 @@ fn render_ultraplan_detail(
         })
         .unwrap_or("working");
     let mut menu = pending;
+    // The choice list takes Escape before the `Dialog` does; CC's `Select`
+    // has no cancel of its own and leaves it to `Dialog.onCancel`, so the list
+    // gets the same one.
+    let mut choice_cancel = pending;
     let can_kill = can_kill && running;
     let mut options = vec![option("Review in Claude Code on the web", "open")];
     if can_kill {
         options.push(option("Stop ultraplan", "stop"));
     }
     options.push(option("Back", "back"));
-    element! { Dialog(title: format!("{} ultraplan · {} · {status}", if phase == Some("plan_ready") { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed), color: Some(theme.background), on_cancel: move |_| menu.set(Some(InputAction::Back))) {
+    element! { Dialog(title: format!("{} ultraplan · {} · {status}", if phase == Some("plan_ready") { crate::constants::figures::DIAMOND_FILLED } else { crate::constants::figures::DIAMOND_OPEN }, session.elapsed), color: Some(theme.background), on_cancel: move |_| menu.write().push(InputAction::Back)) {
         View(flex_direction: FlexDirection::Column, row_gap: 1u32) {
             Text(content: format!("{} {} {verb} · {} {}", 1 + spawns, if spawns == 0 { "agent" } else { "agents" }, session.tool_uses.len(), if session.tool_uses.len() == 1 { "tool call" } else { "tool calls" }))
             #(last.map(|last| element! { Text(content: last, dim: true) })) Text(content: session.session_url.clone(), dim: true)
             WizardChoice(options: options, on_select: move |value: String| pending_menu.set(Some(match value.as_str() {
                 "open" => MenuAction::Open, "stop" => MenuAction::Stop, _ => MenuAction::Back,
-            })))
+            })), on_cancel: move |_| choice_cancel.write().push(InputAction::Back))
         }
     }}.into_any()
 }
@@ -500,5 +518,196 @@ mod tests {
         data.progress.bugs_verified = 2;
         data.progress.bugs_refuted = 1;
         assert_eq!(review_counts_line(&data), "2 findings · 1 refuted");
+    }
+
+    type Shared<T> = std::sync::Arc<std::sync::Mutex<Vec<T>>>;
+
+    #[derive(Default, Props)]
+    struct RemoteProbeProps {
+        dones: Shared<crate::types::command::LocalCommandUiDone>,
+        actions: Shared<RemoteSessionDetailAction>,
+        kind: RemoteDetailKind,
+    }
+
+    #[component]
+    fn RemoteProbe(props: &RemoteProbeProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut open = hooks.use_state(|| true);
+        let mut action_count = hooks.use_state(|| 0usize);
+        // F9 is the probe's own key: a frame showing its count has seen every
+        // key sent before it.
+        let mut barrier = hooks.use_state(|| 0usize);
+        hooks.use_propagated_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event.event() {
+                if key.code == KeyCode::F(9) {
+                    barrier.set(barrier.get() + 1);
+                }
+            }
+        });
+        let dones = props.dones.clone();
+        let actions = props.actions.clone();
+        element! { View(flex_direction: FlexDirection::Column) {
+            Text(content: format!(
+                "{} actions={} barrier={}",
+                if open.get() { "open" } else { "closed" },
+                action_count.get(),
+                barrier.get()
+            ))
+            #(open.get().then(|| element! { RemoteSessionDetailDialog(
+                session: Some(RemoteSessionDetailData {
+                    session_id: "s-1".to_string(),
+                    title: "remote work".to_string(),
+                    status: TaskStatus::Running,
+                    kind: props.kind.clone(),
+                    ..Default::default()
+                }),
+                on_done: move |done| {
+                    dones.lock().unwrap().push(done);
+                    open.set(false);
+                },
+                on_action: move |action| {
+                    actions.lock().unwrap().push(action);
+                    action_count.set(action_count.get() + 1);
+                },
+            ) }))
+        }}
+    }
+
+    /// CC `RemoteSessionDetailDialog.tsx:513-526`: the plain view's raw keys
+    /// are space and return to close, `t` to teleport, and ← only with an
+    /// `onBack`; it has no `confirm:yes`, so `y` does nothing, and Ctrl+Space
+    /// or Shift+Space is 'space', not ' ' (`ink/events/keyboard-event.ts:33-52`).
+    #[test]
+    fn plain_view_keys_close_teleport_and_ignore_the_rest_like_official() {
+        use futures::StreamExt;
+        let dismissed = crate::types::command::LocalCommandUiDone {
+            result: Some("Remote session details dismissed".to_string()),
+            display: Some(crate::types::command::CommandResultDisplay::System),
+            ..Default::default()
+        };
+        futures::executor::block_on(async {
+            for close in [KeyCode::Enter, KeyCode::Char(' ')] {
+                let dones = Shared::default();
+                let actions = Shared::default();
+                let (tx, rx) = async_channel::unbounded();
+                let store = crate::state::store::AppStore::new(Default::default(), None);
+                let mut app = element! {
+                    ContextProvider(value: Context::owned(store)) {
+                        ContextProvider(value: Context::owned(
+                            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+                        )) {
+                            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                                RemoteProbe(dones: dones.clone(), actions: actions.clone())
+                            }
+                        }
+                    }
+                };
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(rx).with_size(100, 30),
+                ));
+                let mut wait = async |needle: &str| -> String {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut last = String::new();
+                    while std::time::Instant::now() < deadline {
+                        let next = crate::utils::race(frames.next(), async {
+                            futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
+                            None
+                        })
+                        .await;
+                        if let Some(canvas) = next {
+                            last = canvas.to_string();
+                            if last.contains(needle) {
+                                return last;
+                            }
+                        }
+                    }
+                    panic!("missing {needle:?}; final frame: {last}");
+                };
+                let send = |code, modifiers| {
+                    let mut key = KeyEvent::new(KeyEventKind::Press, code);
+                    key.modifiers = modifiers;
+                    tx.try_send(TerminalEvent::Key(key)).unwrap();
+                };
+                wait("Remote session details").await;
+                send(KeyCode::Char('t'), KeyModifiers::NONE);
+                wait("open actions=1").await;
+                assert_eq!(
+                    *actions.lock().unwrap(),
+                    vec![RemoteSessionDetailAction::Teleport("s-1".to_string())]
+                );
+                send(KeyCode::Char('y'), KeyModifiers::NONE);
+                send(KeyCode::Char(' '), KeyModifiers::CONTROL);
+                send(KeyCode::Char(' '), KeyModifiers::SHIFT);
+                send(KeyCode::Left, KeyModifiers::NONE);
+                send(KeyCode::F(9), KeyModifiers::NONE);
+                let frame = wait("barrier=1").await;
+                assert!(frame.contains("open actions=1"), "{close:?}\n{frame}");
+                assert!(dones.lock().unwrap().is_empty(), "{close:?}");
+                send(close, KeyModifiers::NONE);
+                wait("closed actions=1").await;
+                assert_eq!(*dones.lock().unwrap(), vec![dismissed.clone()], "{close:?}");
+            }
+        });
+    }
+
+    /// CC `RemoteSessionDetailDialog.tsx:149-151,346-347`: the ultraplan and
+    /// review views cancel through `goBackOrClose`, which closes with the
+    /// dismissal when there is no `onBack`.
+    #[test]
+    fn menu_views_close_on_escape_without_on_back_like_official() {
+        use futures::StreamExt;
+        futures::executor::block_on(async {
+            for (kind, title) in [
+                (RemoteDetailKind::Review, "ultrareview"),
+                (RemoteDetailKind::Ultraplan { phase: None }, "ultraplan"),
+            ] {
+                let dones = Shared::default();
+                let (tx, rx) = async_channel::unbounded();
+                let store = crate::state::store::AppStore::new(Default::default(), None);
+                let mut app = element! {
+                    ContextProvider(value: Context::owned(store)) {
+                        ContextProvider(value: Context::owned(
+                            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+                        )) {
+                            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                                RemoteProbe(dones: dones.clone(), kind: kind.clone())
+                            }
+                        }
+                    }
+                };
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(rx).with_size(100, 30),
+                ));
+                let mut wait = async |needle: &str| {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while std::time::Instant::now() < deadline {
+                        let next = crate::utils::race(frames.next(), async {
+                            futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
+                            None
+                        })
+                        .await;
+                        if next.is_some_and(|canvas| canvas.to_string().contains(needle)) {
+                            return;
+                        }
+                    }
+                    panic!("missing {needle:?}");
+                };
+                wait(title).await;
+                tx.try_send(TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::Esc,
+                )))
+                .unwrap();
+                wait("closed").await;
+                assert_eq!(
+                    *dones.lock().unwrap(),
+                    vec![crate::types::command::LocalCommandUiDone {
+                        result: Some("Remote session details dismissed".to_string()),
+                        display: Some(crate::types::command::CommandResultDisplay::System),
+                        ..Default::default()
+                    }],
+                    "{title}"
+                );
+            }
+        });
     }
 }

@@ -552,12 +552,17 @@ pub fn BackgroundTasksDialog<'a>(
     let mut view =
         hooks.use_state(move || initial_id.map(ViewState::Detail).unwrap_or(ViewState::List));
     let mut selected = hooks.use_state(|| 0usize);
-    let mut pending = hooks.use_state(|| None::<InputAction>);
-    let mut pending_action = hooks.use_state(|| None::<BackgroundTasksDialogAction>);
+    // The keys of one read, and the details' callbacks, in order: CC runs
+    // every one's handler.
+    let mut pending = hooks.use_state(Vec::<InputAction>::new);
+    let mut pending_action = hooks.use_state(Vec::<BackgroundTasksDialogAction>::new);
     let mut pending_done = hooks.use_state(|| None::<LocalCommandUiDone>);
-    let owner_action = { pending_action.read().clone() };
-    if let Some(action) = owner_action {
-        pending_action.set(None);
+    let owner_actions = if pending_action.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *pending_action.write())
+    };
+    for action in owner_actions {
         dispatch_action(props, action, live_store.as_ref());
     }
     let done = { pending_done.read().clone() };
@@ -568,10 +573,15 @@ pub fn BackgroundTasksDialog<'a>(
     if selected.get() >= items.len() && !items.is_empty() {
         selected.set(items.len() - 1);
     }
-    let action = { *pending.read() };
-    if let Some(action) = action {
-        pending.set(None);
-        let current = items.get(selected.get());
+    let actions = if pending.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *pending.write())
+    };
+    // CC's handlers read the render's `selectedIndex`; only the arrows'
+    // updates are functional.
+    let current = items.get(selected.get());
+    for action in actions {
         match action {
             InputAction::Previous => selected.set(selected.get().saturating_sub(1)),
             InputAction::Next => {
@@ -666,25 +676,6 @@ pub fn BackgroundTasksDialog<'a>(
             InputAction::Accept,
             list_active,
         ),
-        (
-            "confirm:no",
-            ContextName::Confirmation,
-            InputAction::Back,
-            true,
-        ),
-        ("task:back", ContextName::Task, InputAction::Back, true),
-        (
-            "task:stop",
-            ContextName::Task,
-            InputAction::Stop,
-            list_active,
-        ),
-        (
-            "task:foreground",
-            ContextName::Task,
-            InputAction::Foreground,
-            list_active,
-        ),
     ] {
         let mut pending = pending;
         use_keybinding(
@@ -694,11 +685,36 @@ pub fn BackgroundTasksDialog<'a>(
             context,
             move || active,
             move || {
-                pending.set(Some(action));
+                pending.write().push(action);
                 true
             },
         );
     }
+    // CC `:315-393` `handleKeyDown`, the list's raw `onKeyDown` (Escape is
+    // `Dialog`'s `onCancel`). CC's `e.key` (`ink/events/keyboard-event.ts:33-52`)
+    // is 'left' under any modifier and a letter's own name under Ctrl (and
+    // under Alt as CSI-u terminals report it; the legacy ESC-prefixed Alt,
+    // which CC leaves as the raw sequence, reads the same here) — so the
+    // first Ctrl+X of the `chat:killAgents` chord stops the selected task, as
+    // in CC. Its `preventDefault` stops nothing else from hearing the key.
+    hooks.use_propagated_terminal_events({
+        let mut pending = pending;
+        move |event| {
+            let TerminalEvent::Key(key) = event.event() else {
+                return;
+            };
+            if !list_active || key.kind == KeyEventKind::Release {
+                return;
+            }
+            let action = match key.code {
+                KeyCode::Left => InputAction::Back,
+                KeyCode::Char('x') => InputAction::Stop,
+                KeyCode::Char('f') => InputAction::Foreground,
+                _ => return,
+            };
+            pending.write().push(action);
+        }
+    });
 
     if let ViewState::Detail(id) = current_view {
         // CC `:460-465` reads the task itself, not the list: a teammate the
@@ -722,17 +738,17 @@ pub fn BackgroundTasksDialog<'a>(
         // `onDone()`, which is the default display with no result); dream's
         // is wrapped in the dismissal.
         return match &item.detail {
-            BackgroundTaskDetailData::Shell(data) => element! { ShellDetailDialog(key: format!("shell-{}", item.id), shell: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_shell: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
-            BackgroundTaskDetailData::Agent(data) => element! { AsyncAgentDetailDialog(key: format!("agent-{}", item.id), agent: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill_agent: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
-            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(key: format!("session-{}", item.id), session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone()))), on_action: move |action| stop.set(Some(BackgroundTasksDialogAction::Remote(action)))) }.into_any(),
+            BackgroundTaskDetailData::Shell(data) => element! { ShellDetailDialog(key: format!("shell-{}", item.id), shell: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.write().push(InputAction::Back), on_kill_shell: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone()))) }.into_any(),
+            BackgroundTaskDetailData::Agent(data) => element! { AsyncAgentDetailDialog(key: format!("agent-{}", item.id), agent: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.write().push(InputAction::Back), on_kill_agent: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone()))) }.into_any(),
+            BackgroundTaskDetailData::Remote(data) => element! { RemoteSessionDetailDialog(key: format!("session-{}", item.id), session: Some(data.clone()), on_done: move |result| done.set(Some(result)), on_back: move |_| back.write().push(InputAction::Back), on_kill: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone())), on_action: move |action| stop.write().push(BackgroundTasksDialogAction::Remote(action))) }.into_any(),
             BackgroundTaskDetailData::Teammate(data) => {
                 let kill_id = item_id.clone();
                 let foreground_id = item_id.clone();
                 // CC :517-523: foregrounding enters the teammate view, then
                 // `onDone('Viewing teammate', { display: 'system' })`.
-                element! { InProcessTeammateDetailDialog(key: format!("teammate-{}", item.id), teammate: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(kill_id.clone()))), on_foreground: move |_| { stop.set(Some(BackgroundTasksDialogAction::Foreground(foreground_id.clone()))); done.set(Some(system_done("Viewing teammate"))); }) }.into_any()
+                element! { InProcessTeammateDetailDialog(key: format!("teammate-{}", item.id), teammate: Some(data.clone()), on_done: move |_| done.set(Some(LocalCommandUiDone::default())), on_back: move |_| back.write().push(InputAction::Back), on_kill: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(kill_id.clone())), on_foreground: move |_| { stop.write().push(BackgroundTasksDialogAction::Foreground(foreground_id.clone())); done.set(Some(system_done("Viewing teammate"))); }) }.into_any()
             },
-            BackgroundTaskDetailData::Dream(data) => element! { DreamDetailDialog(key: format!("dream-{}", item.id), task: Some(data.clone()), on_done: move |_| done.set(Some(system_done("Background tasks dialog dismissed"))), on_back: move |_| back.set(Some(InputAction::Back)), on_kill: move |_| stop.set(Some(BackgroundTasksDialogAction::Stop(item_id.clone())))) }.into_any(),
+            BackgroundTaskDetailData::Dream(data) => element! { DreamDetailDialog(key: format!("dream-{}", item.id), task: Some(data.clone()), on_done: move |_| done.set(Some(system_done("Background tasks dialog dismissed"))), on_back: move |_| back.write().push(InputAction::Back), on_kill: move |_| stop.write().push(BackgroundTasksDialogAction::Stop(item_id.clone()))) }.into_any(),
             BackgroundTaskDetailData::Unsupported => { view.set(ViewState::List); element! { Fragment }.into_any() }
         };
     }
@@ -882,7 +898,7 @@ pub fn BackgroundTasksDialog<'a>(
         push_group(None, item_rows(&dream_tasks, &row_context));
     }
     let mut cancel = pending;
-    element! { Dialog(title: "Background tasks".to_string(), subtitle: (!subtitle.is_empty()).then_some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| cancel.set(Some(InputAction::Back))) {
+    element! { Dialog(title: "Background tasks".to_string(), subtitle: (!subtitle.is_empty()).then_some(subtitle), color: Some(theme.background), input_guide: Some(guide), on_cancel: move |_| cancel.write().push(InputAction::Back)) {
         #(if items.is_empty() {
             vec![element! { Text(content: "No tasks currently running".to_string(), color: theme.inactive) }.into_any()]
         } else {
@@ -1664,9 +1680,23 @@ mod tests {
         mut hooks: Hooks,
     ) -> impl Into<AnyElement<'static>> {
         let mut open = hooks.use_state(|| true);
+        // F9 is the probe's own key: a frame showing its count has seen every
+        // key sent before it.
+        let mut barrier = hooks.use_state(|| 0usize);
+        hooks.use_propagated_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event.event() {
+                if key.code == KeyCode::F(9) {
+                    barrier.set(barrier.get() + 1);
+                }
+            }
+        });
         let dones = props.dones.clone();
         element! { View(flex_direction: FlexDirection::Column) {
-            Text(content: if open.get() { "live-open" } else { "live-closed" })
+            Text(content: format!(
+                "{} barrier={}",
+                if open.get() { "live-open" } else { "live-closed" },
+                barrier.get()
+            ))
             #(open.get().then(|| element! { BackgroundTasksDialog(
                 tool_use_context: props.context.clone(), app_store: props.store.clone(),
                 on_done: move |done| {
@@ -1864,6 +1894,172 @@ mod tests {
                     "{key:?}"
                 );
             }
+        });
+    }
+
+    /// CC `InProcessTeammateDetailDialog.tsx:50-64` with the dialog's
+    /// `:506-527`: in a teammate's details ← returns to the list, x (Ctrl+X
+    /// too) stops it (the details then leave with it, back to the list), f
+    /// views it and closes with "Viewing teammate", and a bare space closes
+    /// with the bare `onDone()`.
+    #[test]
+    fn teammate_details_go_back_stop_view_and_close_like_official() {
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(Default::default(), None);
+            let register = |task| crate::utils::task::framework::register_task(task, &store);
+            register(teammate("t-alpha", "alpha", "smoke", 2));
+            register(teammate("t-beta", "beta", "smoke", 1));
+            register(teammate("t-gamma", "gamma", "smoke", 0));
+            let dones = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut app = live_dialog(&store, dones.clone());
+            let (tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            wait_probe_frame(&mut frames, "Team: smoke (4)").await;
+            press(&tx, KeyCode::Down);
+            wait_probe_frame(
+                &mut frames,
+                &format!("{} @alpha", crate::constants::figures::get().pointer),
+            )
+            .await;
+            press(&tx, KeyCode::Enter);
+            wait_probe_frame(&mut frames, "@alpha (working)").await;
+            press(&tx, KeyCode::Left);
+            wait_probe_frame(&mut frames, "Team: smoke (4)").await;
+            press(&tx, KeyCode::Enter);
+            wait_probe_frame(&mut frames, "@alpha (working)").await;
+            // Ctrl+Space and Shift+Space are CC's 'space', not ' ': they leave
+            // the details open.
+            for modifiers in [KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
+                let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(' '));
+                key.modifiers = modifiers;
+                tx.try_send(TerminalEvent::Key(key)).unwrap();
+            }
+            press(&tx, KeyCode::F(9));
+            let frame = wait_probe_frame(&mut frames, "barrier=1").await;
+            assert!(frame.contains("@alpha (working)"), "{frame}");
+            assert!(dones.lock().unwrap().is_empty());
+            // Ctrl+X is CC's 'x'.
+            let mut ctrl_x = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('x'));
+            ctrl_x.modifiers = KeyModifiers::CONTROL;
+            tx.try_send(TerminalEvent::Key(ctrl_x)).unwrap();
+            wait_probe_frame(&mut frames, "Team: smoke (3)").await;
+            assert_ne!(
+                store
+                    .get()
+                    .tasks
+                    .get("t-alpha")
+                    .map(|task| task.status().to_string())
+                    .as_deref(),
+                Some("running")
+            );
+            press(&tx, KeyCode::Enter);
+            wait_probe_frame(&mut frames, "@beta (working)").await;
+            press(&tx, KeyCode::Char('f'));
+            wait_probe_frame(&mut frames, "live-closed").await;
+            assert_eq!(store.get().viewing_agent_task_id.as_deref(), Some("t-beta"));
+            assert_eq!(
+                *dones.lock().unwrap(),
+                vec![system_done("Viewing teammate")]
+            );
+
+            dones.lock().unwrap().clear();
+            let mut app = live_dialog(&store, dones.clone());
+            let (tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            wait_probe_frame(&mut frames, "Team: smoke (3)").await;
+            press(&tx, KeyCode::Down);
+            wait_probe_frame(
+                &mut frames,
+                &format!("{} @beta", crate::constants::figures::get().pointer),
+            )
+            .await;
+            press(&tx, KeyCode::Enter);
+            wait_probe_frame(&mut frames, "@beta (working)").await;
+            press(&tx, KeyCode::Char(' '));
+            wait_probe_frame(&mut frames, "live-closed").await;
+            assert_eq!(*dones.lock().unwrap(), vec![LocalCommandUiDone::default()]);
+        });
+    }
+
+    /// Ink hands every key of one read to the details' `onKeyDown` in turn
+    /// (`ink/components/App.tsx:614-620`): x then space in one read both stop
+    /// the shell (`ShellDetailDialog.tsx:109-112`) and close the details
+    /// (`:103-105`).
+    #[test]
+    fn one_read_of_keys_runs_every_handler_like_official() {
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(Default::default(), None);
+            crate::utils::task::framework::register_task(live_shell("live-a"), &store);
+            crate::utils::task::framework::register_task(live_shell("live-b"), &store);
+            let dones = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut app = live_dialog(&store, dones.clone());
+            let (tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            wait_probe_frame(&mut frames, "2 active shells").await;
+            press(&tx, KeyCode::Enter);
+            wait_probe_frame(&mut frames, "Shell details").await;
+            press(&tx, KeyCode::Char('x'));
+            press(&tx, KeyCode::Char(' '));
+            wait_probe_frame(&mut frames, "live-closed").await;
+            assert_eq!(
+                *dones.lock().unwrap(),
+                vec![system_done("Shell details dismissed")]
+            );
+            assert_eq!(
+                store
+                    .get()
+                    .tasks
+                    .get("live-a")
+                    .map(|task| task.status().to_string())
+                    .as_deref(),
+                Some("killed")
+            );
+        });
+    }
+
+    /// CC `:315-377`: in the list ← closes the dialog and x stops the selected
+    /// task. CC's `e.key` (`ink/events/keyboard-event.ts:33-52`) is 'x' under
+    /// Ctrl too but 'X' under Shift.
+    #[test]
+    fn list_keys_close_and_stop_by_the_key_name_like_official() {
+        futures::executor::block_on(async {
+            let store = crate::state::store::AppStore::new(Default::default(), None);
+            crate::utils::task::framework::register_task(live_shell("live-a"), &store);
+            crate::utils::task::framework::register_task(live_shell("live-b"), &store);
+            let dones = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut app = live_dialog(&store, dones.clone());
+            let (tx, config) = mock_terminal();
+            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
+            wait_probe_frame(&mut frames, "2 active shells").await;
+            let send = |code, modifiers| {
+                let mut key = KeyEvent::new(KeyEventKind::Press, code);
+                key.modifiers = modifiers;
+                tx.try_send(TerminalEvent::Key(key)).unwrap();
+            };
+            send(KeyCode::Char('X'), KeyModifiers::SHIFT);
+            send(KeyCode::Down, KeyModifiers::NONE);
+            // The selection moving with both shells still listed shows Shift+X
+            // stopped nothing.
+            let pointer = crate::constants::figures::get().pointer;
+            let frame = wait_probe_frame(&mut frames, &format!("{pointer} command-live-b")).await;
+            assert!(frame.contains("2 active shells"), "{frame}");
+            send(KeyCode::Char('x'), KeyModifiers::CONTROL);
+            wait_probe_frame(&mut frames, "1 active shell").await;
+            let status = |id: &str| {
+                store
+                    .get()
+                    .tasks
+                    .get(id)
+                    .map(|task| task.status().to_string())
+            };
+            assert_eq!(status("live-a").as_deref(), Some("running"));
+            assert_eq!(status("live-b").as_deref(), Some("killed"));
+            send(KeyCode::Left, KeyModifiers::NONE);
+            wait_probe_frame(&mut frames, "live-closed").await;
+            assert_eq!(
+                *dones.lock().unwrap(),
+                vec![system_done("Background tasks dialog dismissed")]
+            );
         });
     }
 

@@ -44,19 +44,24 @@ pub fn AsyncAgentDetailDialog<'a>(
     props: &mut AsyncAgentDetailDialogProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let Some(agent) = props.agent.clone() else {
-        return element! { Fragment }.into_any();
+    // Every hook runs before the absent-agent return, so the hook order never
+    // depends on the prop.
+    let running = props
+        .agent
+        .as_ref()
+        .is_some_and(|agent| agent.status == TaskStatus::Running);
+    // The keys of one read, in order: CC runs every one's handler.
+    let mut pending = hooks.use_state(Vec::<Action>::new);
+    let actions = if pending.read().is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *pending.write())
     };
-    let mut pending = hooks.use_state(|| None::<Action>);
-    let action = { *pending.read() };
-    if let Some(action) = action {
-        pending.set(None);
+    for action in actions {
         match action {
             Action::Done => (props.on_done)(()),
             Action::Back if !props.on_back.is_default() => (props.on_back)(()),
-            Action::Stop
-                if agent.status == TaskStatus::Running && !props.on_kill_agent.is_default() =>
-            {
+            Action::Stop if running && !props.on_kill_agent.is_default() => {
                 (props.on_kill_agent)(())
             }
             _ => {}
@@ -65,35 +70,44 @@ pub fn AsyncAgentDetailDialog<'a>(
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|runtime| runtime.clone());
-    for (name, context, action, active) in [
-        ("confirm:yes", ContextName::Confirmation, Action::Done, true),
-        ("task:close", ContextName::Task, Action::Done, true),
-        (
-            "task:back",
-            ContextName::Task,
-            Action::Back,
-            !props.on_back.is_default(),
-        ),
-        (
-            "task:stop",
-            ContextName::Task,
-            Action::Stop,
-            agent.status == TaskStatus::Running && !props.on_kill_agent.is_default(),
-        ),
-    ] {
-        let mut pending = pending;
-        use_keybinding(
-            &mut hooks,
-            runtime.clone(),
-            name,
-            context,
-            move || active,
-            move || {
-                pending.set(Some(action));
-                true
-            },
-        );
-    }
+    // CC `:46-52`.
+    use_keybinding(
+        &mut hooks,
+        runtime,
+        "confirm:yes",
+        ContextName::Confirmation,
+        || true,
+        move || {
+            pending.write().push(Action::Done);
+            true
+        },
+    );
+    // CC `:59-69` `handleKeyDown`, the dialog's raw `onKeyDown`. CC's
+    // `e.key` (`ink/events/keyboard-event.ts:33-52`) is ' ' only for a space
+    // with no modifier, 'left' under any modifier, and a letter's own name
+    // under Ctrl (and under Alt as CSI-u terminals report it; the legacy
+    // ESC-prefixed Alt, which CC leaves as the raw sequence, reads the same
+    // here); its `preventDefault` stops nothing else from hearing the key.
+    let has_back = !props.on_back.is_default();
+    let can_kill = running && !props.on_kill_agent.is_default();
+    hooks.use_propagated_terminal_events(move |event| {
+        let TerminalEvent::Key(key) = event.event() else {
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let action = match key.code {
+            KeyCode::Char(' ') if key.modifiers.is_empty() => Action::Done,
+            KeyCode::Left if has_back => Action::Back,
+            KeyCode::Char('x') if can_kill => Action::Stop,
+            _ => return,
+        };
+        pending.write().push(action);
+    });
+    let Some(agent) = props.agent.clone() else {
+        return element! { Fragment }.into_any();
+    };
     let theme = hooks.use_context::<Theme>();
     let status = if agent.status == TaskStatus::Running {
         None
@@ -153,7 +167,7 @@ pub fn AsyncAgentDetailDialog<'a>(
         Dialog(
             title: format!("{} › {}", agent.agent_type.as_deref().unwrap_or("agent"), if agent.description.is_empty() { "Async agent" } else { &agent.description }),
             subtitle: Some(subtitle), color: Some(theme.background), input_guide: Some(guide),
-            on_cancel: move |_| { let mut done = done; done.set(Some(Action::Done)); },
+            on_cancel: move |_| { let mut done = done; done.write().push(Action::Done); },
         ) {
             View(flex_direction: FlexDirection::Column) {
                 #((agent.status == TaskStatus::Running && !activities.is_empty()).then(|| element! { View(flex_direction: FlexDirection::Column) {
