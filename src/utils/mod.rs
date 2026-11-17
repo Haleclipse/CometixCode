@@ -92,6 +92,7 @@ pub mod handle_prompt_submit;
 pub mod hash;
 pub mod heatmap;
 pub mod hooks;
+pub mod horizontal_scroll;
 pub mod http;
 pub mod hyperlink;
 pub mod ide;

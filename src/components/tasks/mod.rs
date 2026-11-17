@@ -15,9 +15,7 @@ pub mod task_status_utils;
 
 pub use async_agent_detail_dialog::{AsyncAgentDetailData, AsyncAgentDetailDialog};
 pub use background_task::{BackgroundTask, BackgroundTaskData};
-pub use background_task_status::{
-    BackgroundTaskStatus, BackgroundTaskStatusData, TeammatePillData,
-};
+pub use background_task_status::BackgroundTaskStatus;
 pub use background_tasks_dialog::{
     BackgroundTaskCategory, BackgroundTaskDetailData, BackgroundTasksDialog,
     BackgroundTasksDialogAction, BackgroundTasksDialogItem,

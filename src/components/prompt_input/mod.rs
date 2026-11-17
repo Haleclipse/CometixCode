@@ -54,13 +54,8 @@ use crate::components::prompt_input::prompt_input_queued_commands::PromptInputQu
 use crate::components::prompt_input::prompt_input_stash_notice::PromptInputStashNotice;
 use crate::components::quick_open_dialog::QuickOpenDialog;
 #[cfg(test)]
-use crate::components::tasks::AsyncAgentDetailData;
-use crate::components::tasks::background_tasks_dialog::{
-    BackgroundTaskCategory, BackgroundTaskDetailData, BackgroundTasksDialog,
-    BackgroundTasksDialogItem,
-};
-#[cfg(test)]
-use crate::components::tasks::task_status_utils::TaskStatus;
+use crate::components::tasks::background_tasks_dialog::BackgroundTaskCategory;
+use crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog;
 use crate::components::teams::teams_dialog::{
     TeammateStatusData, TeamsDialog, TeamsDialogAction, TeamsDialogData,
 };
@@ -134,39 +129,6 @@ struct PromptStash {
     cursor_offset: usize,
     mode: PromptInputMode,
     pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
-}
-
-/// Maps to: CC `components/tasks/BackgroundTaskStatus.tsx:49-57` — the footer
-/// pill's task set. Same source as the dialog items, minus (ant builds only)
-/// panel agents: `isPanelAgentTask` = local_agent with
-/// `agentType !== 'main-session'` (CC `LocalAgentTask.tsx:216-218`), excluded
-/// behind the build-time `USER_TYPE === 'ant'` define → the
-/// `anthropic_internal` cargo feature. The dialog does NOT apply this
-/// exclusion.
-fn prompt_pill_tasks(
-    items: &[BackgroundTasksDialogItem],
-) -> Vec<crate::tasks::pill_label::PillTask> {
-    use crate::tasks::pill_label::PillTask;
-    items
-        .iter()
-        .filter_map(|item| match item.category {
-            // Monitor-kind shells are not distinguished by the shell snapshot
-            // yet (Bash parity batch); every shell counts as a plain shell.
-            BackgroundTaskCategory::Shell => Some(PillTask::LocalBash { is_monitor: false }),
-            BackgroundTaskCategory::LocalAgent => {
-                if cfg!(feature = "anthropic_internal") {
-                    if let BackgroundTaskDetailData::Agent(agent) = &item.detail {
-                        if agent.agent_type.as_deref() != Some("main-session") {
-                            return None;
-                        }
-                    }
-                }
-                Some(PillTask::LocalAgent)
-            }
-            // The items source only produces Shell + LocalAgent today.
-            _ => None,
-        })
-        .collect()
 }
 
 /// Maps to CC `PromptInput.tsx:598-619` `cachedTeams` — the team behind the
@@ -804,6 +766,14 @@ pub fn PromptInput<'a>(
         use_app_state(&mut hooks, |state| state.viewing_agent_task_id.is_some());
     // CC `:443`.
     let view_selection_mode = use_app_state(&mut hooks, |state| state.view_selection_mode);
+    // The footer's tasks part and hints as its left side reads them, for the
+    // height budget below.
+    let footer_tasks_state = use_app_state(
+        &mut hooks,
+        prompt_input_footer_left_side::tasks_footer_state,
+    );
+    let footer_has_task_items =
+        crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks).is_some_and(|tasks| !tasks.is_empty());
     let initial_model = initial_app_state
         .as_ref()
         .and_then(|state| state.main_loop_model.clone());
@@ -1087,9 +1057,6 @@ pub fn PromptInput<'a>(
     });
     let background_task_items =
         crate::components::tasks::background_tasks_dialog::background_task_items(&tasks);
-    // Maps to: CC BackgroundTaskStatus.tsx:49-57 `runningTasks` — the pill's
-    // set (ant builds exclude panel agents); the pill label + count read it.
-    let pill_tasks = prompt_pill_tasks(&background_task_items);
     let team_context = use_app_state(&mut hooks, |state| state.team_context.clone());
     // CC `PromptInput.tsx:600` `useMemo(..., [teamContext])` (identity dep);
     // the dialog rows here also read `tasks`.
@@ -1428,12 +1395,10 @@ pub fn PromptInput<'a>(
     // dialog-open gate is `isBackgroundTask(t) && t.type !==
     // 'in_process_teammate'` with NO ant panel-agent exclusion, and the
     // dialog items (BackgroundTasksDialog.tsx:225-228) carry none either;
-    // only the pill's visibility/count set (BackgroundTaskStatus.tsx:49-57,
-    // `pill_tasks` above) excludes panel agents. So the Tasks footer entry
-    // (the route to the dialog) gates on the UNexcluded item set while the
-    // pill label + count keep the excluded set; the pill itself hides via
-    // `background_task_count > 0` in the footer. In external (non-ant)
-    // builds the two sets are identical.
+    // only the pill's set (BackgroundTaskStatus.tsx:49-57, read by the pill
+    // itself) excludes panel agents. So the Tasks footer entry (the route to
+    // the dialog) gates on the UNexcluded item set while the pill keeps the
+    // excluded set. In external (non-ant) builds the two sets are identical.
     let has_background_tasks = !background_task_items.is_empty();
     let footer_items = [
         has_background_tasks.then_some(FooterItem::Tasks),
@@ -3449,8 +3414,19 @@ pub fn PromptInput<'a>(
             prompt_input_footer::footer_has_items(
                 input_mode.get(),
                 show_vim_insert_footer,
-                background_task_items.len(),
+                &footer_tasks_state,
                 team_member_count,
+            ),
+            prompt_input_footer_left_side::left_side_row_count(
+                &footer_tasks_state,
+                exit_hint.is_some(),
+                false,
+                input_mode.get(),
+                props.permission_mode,
+                team_member_count,
+                !suppress_hint && !show_vim_insert_footer,
+                props.is_loading,
+                footer_has_task_items,
             ),
         )
     };
@@ -3696,17 +3672,15 @@ pub fn PromptInput<'a>(
                             is_loading: props.is_loading,
                             permission_mode: props.permission_mode,
                             status_indicator_count: status_indicator_count,
-                            // Maps to: CC BackgroundTaskStatus.tsx:199-208 —
-                            // the pill renders getPillLabel(runningTasks);
-                            // count and label come from the same
-                            // post-exclusion set.
-                            background_task_count: pill_tasks.len(),
-                            background_tasks_label: crate::tasks::pill_label::get_pill_label(&pill_tasks),
                             teammate_count: team_member_count,
-                            // Maps to: CC PromptInput.tsx:3064-3066.
+                            // Maps to: CC PromptInput.tsx:3064-3068.
                             tasks_selected: tasks_selected,
                             teams_selected: teams_selected,
                             bridge_selected: bridge_selected,
+                            // SEAM: CC's `teammateFooterIndex` state
+                            // (`:529`) and the footer keys that move it are
+                            // not ported; 0 is its initial value.
+                            teammate_footer_index: 0usize,
                             vim_mode: show_vim_insert_footer.then(|| "INSERT".to_string()),
                             mode: input_mode.get(),
                             is_pasting: false,
@@ -3977,81 +3951,10 @@ mod tests {
                 expected,
                 "{status}, backgrounded={backgrounded}"
             );
-            let pills = prompt_pill_tasks(&shells);
-            assert_eq!(pills.len(), expected);
             if expected == 1 {
-                assert_eq!(crate::tasks::pill_label::get_pill_label(&pills), "1 shell");
                 assert_eq!(shells[0].start_time, 1234);
             }
         }
-    }
-
-    #[test]
-    fn pill_tasks_project_items_and_apply_the_ant_panel_exclusion() {
-        use crate::tasks::pill_label::PillTask;
-        fn agent_item(id: &str, agent_type: &str) -> BackgroundTasksDialogItem {
-            BackgroundTasksDialogItem {
-                id: id.to_string(),
-                category: BackgroundTaskCategory::LocalAgent,
-                label: id.to_string(),
-                status: TaskStatus::Running,
-                start_time: 0,
-                row: None,
-                detail: BackgroundTaskDetailData::Agent(AsyncAgentDetailData {
-                    agent_type: Some(agent_type.to_string()),
-                    ..Default::default()
-                }),
-                team_name: None,
-            }
-        }
-        let shell = BackgroundTasksDialogItem {
-            id: "shell-1".to_string(),
-            category: BackgroundTaskCategory::Shell,
-            label: "sleep".to_string(),
-            status: TaskStatus::Running,
-            start_time: 0,
-            row: None,
-            detail: BackgroundTaskDetailData::Unsupported,
-            team_name: None,
-        };
-        let items = vec![
-            shell,
-            agent_item("agent-main", "main-session"),
-            agent_item("agent-panel", "worker"),
-        ];
-        let pills = prompt_pill_tasks(&items);
-        assert!(matches!(
-            pills[0],
-            PillTask::LocalBash { is_monitor: false }
-        ));
-        if cfg!(feature = "anthropic_internal") {
-            // CC BackgroundTaskStatus.tsx:49-57 — ant builds exclude panel
-            // agents (agentType !== 'main-session') from the pill only.
-            assert_eq!(pills.len(), 2);
-        } else {
-            assert_eq!(pills.len(), 3);
-        }
-
-        // Gate difference (CC useBackgroundTaskNavigation.ts:81-83): the
-        // dialog-open gate has NO panel-agent exclusion — it reads the raw
-        // item set (`has_background_tasks = !background_task_items.is_empty()`),
-        // so a panel-agent-only set still opens the dialog in ant builds even
-        // though the pill set is empty. In external builds the two sets are
-        // identical.
-        let panel_only = vec![agent_item("agent-panel", "worker")];
-        let panel_only_pills = prompt_pill_tasks(&panel_only);
-        if cfg!(feature = "anthropic_internal") {
-            assert!(
-                panel_only_pills.is_empty(),
-                "pill set applies the ant exclusion"
-            );
-        } else {
-            assert_eq!(panel_only_pills.len(), 1);
-        }
-        assert!(
-            !panel_only.is_empty(),
-            "the dialog-open gate's set is unexcluded in both builds"
-        );
     }
 
     #[component]

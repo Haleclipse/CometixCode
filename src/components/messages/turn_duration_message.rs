@@ -13,34 +13,11 @@ use iocraft::prelude::*;
 /// by `isBackgroundTask` and fed to `getPillLabel`; the projection enum stands
 /// in for CC's `BackgroundTaskState` union (`tasks/pill_label.rs`).
 fn pill_tasks_from_app_state(state: &crate::state::app_state_store::AppState) -> Vec<PillTask> {
-    use crate::tasks::types::TaskState;
     state
         .tasks
         .values()
         .filter(|task| crate::tasks::types::is_background_task(task))
-        .filter_map(|task| match task.as_ref() {
-            TaskState::LocalShell(shell) => Some(PillTask::LocalBash {
-                is_monitor: shell.kind.as_deref() == Some("monitor"),
-            }),
-            // CC `pillLabel.ts:29-36` dedupes by `identity.teamName`.
-            TaskState::InProcessTeammate(teammate) => Some(PillTask::InProcessTeammate {
-                team_name: teammate.identity.team_name.clone(),
-            }),
-            TaskState::LocalAgent(_) => Some(PillTask::LocalAgent),
-            TaskState::Dream(_) => Some(PillTask::Dream),
-            TaskState::Other(other) => match other.task_type.as_str() {
-                "local_workflow" => Some(PillTask::LocalWorkflow),
-                "monitor_mcp" => Some(PillTask::MonitorMcp),
-                // SEAM (producer missing): the Other stub carries no
-                // isUltraplan/ultraplanPhase fields and no Rust site writes
-                // remote_agent entries yet.
-                "remote_agent" => Some(PillTask::RemoteAgent {
-                    is_ultraplan: false,
-                    ultraplan_phase: None,
-                }),
-                _ => None,
-            },
-        })
+        .filter_map(|task| crate::tasks::pill_label::pill_task(task))
         .collect()
 }
 

@@ -131,6 +131,18 @@ pub struct FooterTaskProjection {
     pub is_in_process_teammate: bool,
 }
 
+/// A task as `shouldHideTasksFooter` reads it. Panel agents count only in
+/// ant builds, where CC's `"external" === 'ant'` gate holds.
+pub fn footer_task_projection(task: &crate::tasks::types::TaskState) -> FooterTaskProjection {
+    FooterTaskProjection {
+        is_background: crate::tasks::types::is_background_task(task),
+        is_panel_agent: crate::utils::build_profile::build_audience().is_internal()
+            && crate::tasks::local_agent_task::is_panel_agent_task(task),
+        is_in_process_teammate:
+            crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task).is_some(),
+    }
+}
+
 pub fn should_hide_tasks_footer(tasks: &[FooterTaskProjection], show_spinner_tree: bool) -> bool {
     if !show_spinner_tree {
         return false;

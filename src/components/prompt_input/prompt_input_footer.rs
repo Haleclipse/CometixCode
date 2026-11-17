@@ -95,11 +95,6 @@ pub struct FooterProps {
     pub is_loading: bool,
     pub permission_mode: PermissionMode,
     pub status_indicator_count: usize,
-    pub background_task_count: usize,
-    /// Maps to: CC `BackgroundTaskStatus.tsx:199-208` — the pill text is
-    /// `getPillLabel(runningTasks)` (`tasks/pillLabel.ts`), computed by the
-    /// owner from the same set `background_task_count` gates on.
-    pub background_tasks_label: String,
     pub teammate_count: usize,
     /// Maps to: CC `PromptInputFooter.tsx:58-60` `tasksSelected` /
     /// `teamsSelected` / `bridgeSelected`, which PromptInput derives from the
@@ -109,6 +104,9 @@ pub struct FooterProps {
     pub tasks_selected: bool,
     pub teams_selected: bool,
     pub bridge_selected: bool,
+    /// Maps to: CC `PromptInputFooter.tsx` `teammateFooterIndex`, passed to the
+    /// left side (`:194`).
+    pub teammate_footer_index: usize,
     pub vim_mode: Option<String>,
     pub mode: PromptInputMode,
     pub is_pasting: bool,
@@ -124,12 +122,14 @@ pub struct FooterProps {
 pub fn footer_has_items(
     mode: PromptInputMode,
     vim_mode_active: bool,
-    background_task_count: usize,
+    tasks_state: &super::prompt_input_footer_left_side::TasksFooterState,
     teammate_count: usize,
 ) -> bool {
     mode == PromptInputMode::Bash
         || vim_mode_active
-        || background_task_count > 0
+        || tasks_state.shows_tasks_pill()
+        || tasks_state.has_teammate_pills()
+        || tasks_state.is_viewing_completed_teammate
         || teammate_count > 0
 }
 
@@ -152,6 +152,10 @@ pub fn footer_row_should_render(
         || has_footer_items
 }
 
+/// `left_side_rows` is what the left side takes
+/// (`prompt_input_footer_left_side::left_side_row_count`): two when the
+/// teammate pills sit above the mode.
+#[allow(clippy::too_many_arguments)]
 fn footer_body_height_for(
     exit_hint_visible: bool,
     is_searching: bool,
@@ -161,6 +165,7 @@ fn footer_body_height_for(
     notification_row_count: usize,
     status_indicator_count: usize,
     has_footer_items: bool,
+    left_side_rows: usize,
 ) -> usize {
     if footer_row_should_render(
         exit_hint_visible,
@@ -172,12 +177,15 @@ fn footer_body_height_for(
         status_indicator_count,
         has_footer_items,
     ) {
-        (notification_row_count + status_indicator_count).max(1)
+        (notification_row_count + status_indicator_count)
+            .max(left_side_rows)
+            .max(1)
     } else {
         0
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn footer_height_for(
     status_line_configured: bool,
     exit_hint_visible: bool,
@@ -188,6 +196,7 @@ pub fn footer_height_for(
     notification_row_count: usize,
     status_indicator_count: usize,
     has_footer_items: bool,
+    left_side_rows: usize,
 ) -> usize {
     // Height MUST track the same condition as the mount
     // (`status_line_should_render`), not the text. They used to differ, on the
@@ -211,6 +220,7 @@ pub fn footer_height_for(
         notification_row_count,
         status_indicator_count,
         has_footer_items,
+        left_side_rows,
     )
 }
 
@@ -277,10 +287,18 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     let suppress_hint = props.suppress_hint || status_line_configured || props.is_searching;
     let exit_hint_visible = props.exit_hint.is_some();
     let has_status_line = status_line_should_render(status_line_configured, exit_hint_visible);
+    // The left side's tasks part and hints, read as `ModeIndicator` reads
+    // them.
+    let tasks_state = use_app_state(
+        &mut hooks,
+        super::prompt_input_footer_left_side::tasks_footer_state,
+    );
+    let has_task_items =
+        crate::hooks::use_tasks_v2::use_tasks_v2(&mut hooks).is_some_and(|tasks| !tasks.is_empty());
     let has_footer_items = footer_has_items(
         props.mode,
         props.vim_mode.is_some(),
-        props.background_task_count,
+        &tasks_state,
         props.teammate_count,
     );
     let footer_body_height = footer_body_height_for(
@@ -292,6 +310,18 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
         notification_row_count,
         props.status_indicator_count,
         has_footer_items,
+        super::prompt_input_footer_left_side::left_side_row_count(
+            &tasks_state,
+            exit_hint_visible,
+            props.is_pasting,
+            props.mode,
+            props.permission_mode,
+            props.teammate_count,
+            // The left side's own hint flag: no INSERT indicator either.
+            !suppress_hint && !(props.vim_mode.as_deref() == Some("INSERT") && !props.is_searching),
+            props.is_loading,
+            has_task_items,
+        ),
     );
     let has_footer_row = footer_body_height > 0;
     let has_right_side = notification_row_count > 0 || props.status_indicator_count > 0;
@@ -341,8 +371,6 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                 history_failed_match: props.history_failed_match,
                                 is_loading: props.is_loading,
                                 permission_mode: props.permission_mode,
-                                background_task_count: props.background_task_count,
-                                background_tasks_label: props.background_tasks_label.clone(),
                                 teammate_count: props.teammate_count,
                                 // CC :130-132 `pillSelected` also clears when the
                                 // pointer is inside CoordinatorTaskPanel
@@ -352,6 +380,7 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                 // formula when the panel lands.
                                 tasks_selected: props.tasks_selected,
                                 teams_selected: props.teams_selected,
+                                teammate_footer_index: props.teammate_footer_index,
                             )
                         }
                         #(if has_right_side {
@@ -587,6 +616,7 @@ mod tests {
                 0,
                 0,
                 false,
+                1,
             ),
             1,
             "configured status line with text suppresses shortcut hint and owns one row"
@@ -602,6 +632,7 @@ mod tests {
                 1,
                 0,
                 false,
+                1,
             ),
             1,
             "loading hint and notification share the official footer row"
@@ -617,6 +648,7 @@ mod tests {
                 0,
                 0,
                 false,
+                1,
             ),
             1,
             "active permission mode renders even when shortcut hints are suppressed"
@@ -632,6 +664,7 @@ mod tests {
                 0,
                 2,
                 false,
+                1,
             ),
             2,
             "right-side status indicators keep their official stacked footer rows"
@@ -655,6 +688,7 @@ mod tests {
                 0,
                 0,
                 true,
+                1,
             ),
             2,
             "status line row + footer-pill body row must both be budgeted"
@@ -670,13 +704,36 @@ mod tests {
                 0,
                 0,
                 true,
+                1,
             ),
             1,
             "footer pills alone own one body row"
         );
-        assert!(footer_has_items(PromptInputMode::Prompt, false, 2, 0));
-        assert!(footer_has_items(PromptInputMode::Bash, false, 0, 0));
-        assert!(!footer_has_items(PromptInputMode::Prompt, false, 0, 0));
+        assert_eq!(
+            footer_height_for(
+                false,
+                false,
+                false,
+                true,
+                false,
+                PermissionMode::Plan,
+                0,
+                0,
+                true,
+                2,
+            ),
+            2,
+            "teammate pills above the mode take two body rows"
+        );
+        use super::super::prompt_input_footer_left_side::TasksFooterState;
+        let tasks = TasksFooterState {
+            running_task_count: 2,
+            ..Default::default()
+        };
+        assert!(footer_has_items(PromptInputMode::Prompt, false, &tasks, 0));
+        let none = TasksFooterState::default();
+        assert!(footer_has_items(PromptInputMode::Bash, false, &none, 0));
+        assert!(!footer_has_items(PromptInputMode::Prompt, false, &none, 0));
     }
 
     #[component]
@@ -910,6 +967,15 @@ mod tests {
         let store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             initial.footer_selection = raw_selection;
+            // A main-session agent: the pill counts it in every build.
+            let mut agent = crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                "agent-1", "running",
+            );
+            agent.agent_type = "main-session".to_string();
+            std::sync::Arc::make_mut(&mut initial.tasks).insert(
+                "agent-1".to_string(),
+                std::sync::Arc::new(crate::tasks::types::TaskState::LocalAgent(agent)),
+            );
             crate::state::store::AppStore::new(initial, None)
         });
         let tasks_selected = props.tasks_selected;
@@ -920,8 +986,6 @@ mod tests {
                     children: crate::state::app_state::ProviderChildren::new(move || element! {
                         Footer(
                             suppress_hint: false,
-                            background_task_count: 1usize,
-                            background_tasks_label: "1 shell".to_string(),
                             tasks_selected: tasks_selected,
                         )
                     }.into_any()),
@@ -930,11 +994,12 @@ mod tests {
         }
     }
 
-    /// The background of the tasks pill's first cell.
-    fn tasks_pill_background(
+    /// Whether the tasks pill's first cell is drawn selected: CC's
+    /// `SummaryPill` inverts it (`BackgroundTaskStatus.tsx:285-289`).
+    fn tasks_pill_selected(
         raw_selection: Option<crate::state::app_state_store::FooterItem>,
         tasks_selected: bool,
-    ) -> Option<Color> {
+    ) -> bool {
         let canvas = element!(
             FooterWithTasksPill(raw_selection: raw_selection, tasks_selected: tasks_selected)
         )
@@ -943,10 +1008,12 @@ mod tests {
         let (y, line) = text
             .lines()
             .enumerate()
-            .find(|(_, line)| line.contains("1 shell"))
+            .find(|(_, line)| line.contains("1 local agent"))
             .unwrap_or_else(|| panic!("no pill in canvas=\n{text}"));
-        let x = line[..line.find("1 shell").unwrap()].chars().count();
-        canvas.cell(x, y).and_then(|cell| cell.background_color)
+        let x = line[..line.find("1 local agent").unwrap()].chars().count();
+        canvas
+            .cell(x, y)
+            .is_some_and(|cell| cell.text_style().is_some_and(|style| style.invert))
     }
 
     #[test]
@@ -954,9 +1021,8 @@ mod tests {
         use crate::state::app_state_store::FooterItem;
         // CC PromptInput.tsx:663-682 hands the pills the owner's effective
         // selection as props; the raw AppState value does not decide it.
-        let highlight = Some(theme::current().suggestion);
-        assert_eq!(tasks_pill_background(Some(FooterItem::Tasks), false), None);
-        assert_eq!(tasks_pill_background(None, true), highlight);
+        assert!(!tasks_pill_selected(Some(FooterItem::Tasks), false));
+        assert!(tasks_pill_selected(None, true));
     }
 
     /// Flat AppState fixture for bridge visibility tests (CC AppStateStore.ts

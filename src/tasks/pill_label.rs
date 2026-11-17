@@ -49,6 +49,36 @@ pub enum PillTask {
     Dream,
 }
 
+/// A task's pill projection: CC hands `getPillLabel` and `pillNeedsCta` the
+/// task itself; this keeps what they read of it. `None` for an `Other` task
+/// of a type the label does not know.
+pub fn pill_task(task: &crate::tasks::types::TaskState) -> Option<PillTask> {
+    use crate::tasks::types::TaskState;
+    match task {
+        TaskState::LocalShell(shell) => Some(PillTask::LocalBash {
+            is_monitor: shell.kind.as_deref() == Some("monitor"),
+        }),
+        // CC `pillLabel.ts:29-36` dedupes by `identity.teamName`.
+        TaskState::InProcessTeammate(teammate) => Some(PillTask::InProcessTeammate {
+            team_name: teammate.identity.team_name.clone(),
+        }),
+        TaskState::LocalAgent(_) => Some(PillTask::LocalAgent),
+        TaskState::Dream(_) => Some(PillTask::Dream),
+        TaskState::Other(other) => match other.task_type.as_str() {
+            "local_workflow" => Some(PillTask::LocalWorkflow),
+            "monitor_mcp" => Some(PillTask::MonitorMcp),
+            // SEAM (producer missing): the Other stub carries no
+            // isUltraplan/ultraplanPhase fields and no Rust site writes
+            // remote_agent entries yet.
+            "remote_agent" => Some(PillTask::RemoteAgent {
+                is_ultraplan: false,
+                ultraplan_phase: None,
+            }),
+            _ => None,
+        },
+    }
+}
+
 fn same_variant(a: &PillTask, b: &PillTask) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }

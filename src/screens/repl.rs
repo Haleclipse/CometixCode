@@ -21178,6 +21178,62 @@ mod tests {
         assert_eq!(pending, vec!["draft!".to_string()]);
     }
 
+    /// CC `PromptInputFooterLeftSide.tsx:474-498`: with a teammate running and
+    /// a permission mode on, the teammate pills take a footer row of their
+    /// own and the mode the row below, both under the input row — the
+    /// footer's fixed height budgets the two rows.
+    #[tokio::test]
+    async fn teammate_pills_and_the_mode_both_fit_under_the_input_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        Arc::make_mut(&mut initial.tool_permission_context).mode =
+            crate::types::permissions::PermissionMode::Plan;
+        let store = crate::state::store::AppStore::new(initial, None);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                IsolatedRepl(app_store: Some(store.clone()))
+            }
+        }
+        .into_any();
+        let mut frames = Box::pin(
+            app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 30)),
+        );
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            let lines = canvas_lines(&frame);
+            let Some(pills) = lines
+                .iter()
+                .position(|line| line.contains("@main") && line.contains("shift + ↓ to expand"))
+            else {
+                continue;
+            };
+            if lines
+                .get(pills + 1)
+                .is_some_and(|line| line.contains("plan mode"))
+            {
+                assert!(
+                    lines[..pills]
+                        .iter()
+                        .any(|line| line.trim_start().starts_with(PROMPT_MODE_CHAR)),
+                    "the input row stays: {lines:#?}"
+                );
+                break;
+            }
+        }
+    }
+
     /// CC `PromptInput.tsx:1336-1342` with `useTypeahead.tsx:1854-1857`: an
     /// agent suggestion accepted with Enter while a teammate is selected
     /// completes the input, submits nothing and opens the transcript. Then

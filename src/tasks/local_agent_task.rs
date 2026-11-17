@@ -305,6 +305,13 @@ pub fn is_local_agent_task(task: &TaskState) -> Option<&LocalAgentTaskState> {
     }
 }
 
+/// Maps to CC `LocalAgentTask.tsx:216-218` `isPanelAgentTask(t)`: a local
+/// agent other than the main session, which ant builds show in the
+/// coordinator panel instead of the background tasks pill.
+pub fn is_panel_agent_task(task: &TaskState) -> bool {
+    is_local_agent_task(task).is_some_and(|task| task.agent_type != "main-session")
+}
+
 /// Maps to CC `updateTaskState<LocalAgentTaskState>(taskId, setAppState,
 /// updater)` (`utils/task/framework.ts:48-72`). The updater receives the
 /// stored state and returns `None` for CC's `return task` — the same
