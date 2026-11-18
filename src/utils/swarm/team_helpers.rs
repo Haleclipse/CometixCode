@@ -388,17 +388,25 @@ pub(crate) fn remove_member_from_team(team_name: &str, tmux_pane_id: &str) -> bo
     let Some(mut record) = read_team_file(team_name) else {
         return false;
     };
-    let original_len = record.members.len();
-    record
+    // CC `:294-302` — the first member on that pane.
+    let Some(member_index) = record
         .members
-        .retain(|member| member.tmux_pane_id != tmux_pane_id);
-    if record.members.len() == original_len {
+        .iter()
+        .position(|member| member.tmux_pane_id == tmux_pane_id)
+    else {
         return false;
-    }
+    };
+    record.members.remove(member_index);
+    // CC `:305-310` — and the pane's one entry in the hidden list.
     if let Some(hidden) = &mut record.hidden_pane_ids {
-        hidden.retain(|value| value != tmux_pane_id);
+        if let Some(hidden_index) = hidden.iter().position(|value| value == tmux_pane_id) {
+            hidden.remove(hidden_index);
+        }
     }
     write_team_record(record);
+    crate::utils::debug::log_for_debugging(&format!(
+        "[TeammateTool] Removed member with pane {tmux_pane_id} from team {team_name}"
+    ));
     true
 }
 

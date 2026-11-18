@@ -200,22 +200,6 @@ pub fn default_binding_blocks() -> Vec<KeybindingBlock> {
     );
 
     block(
-        ContextName::Custom("Teams".to_string()),
-        &[
-            ("up", "teams:previous"),
-            ("down", "teams:next"),
-            ("enter", "teams:accept"),
-            ("left", "teams:back"),
-            ("k", "teams:kill"),
-            ("s", "teams:shutdown"),
-            ("h", "teams:toggleVisibility"),
-            ("shift+h", "teams:toggleAllVisibility"),
-            ("p", "teams:promptOrPrune"),
-        ],
-        &mut bindings,
-    );
-
-    block(
         ContextName::ThemePicker,
         &[("ctrl+t", "theme:toggleSyntaxHighlighting")],
         &mut bindings,

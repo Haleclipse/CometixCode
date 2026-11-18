@@ -192,6 +192,7 @@ pub mod system_prompt_type;
 pub mod system_theme;
 pub mod task;
 pub mod tasks;
+pub mod team_discovery;
 #[cfg(feature = "anthropic_internal")]
 pub mod team_memory_ops;
 pub mod teammate;

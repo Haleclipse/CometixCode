@@ -56,9 +56,7 @@ use crate::components::quick_open_dialog::QuickOpenDialog;
 #[cfg(test)]
 use crate::components::tasks::background_tasks_dialog::BackgroundTaskCategory;
 use crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog;
-use crate::components::teams::teams_dialog::{
-    TeammateStatusData, TeamsDialog, TeamsDialogAction, TeamsDialogData,
-};
+use crate::components::teams::teams_dialog::TeamsDialog;
 use crate::components::thinking_toggle::ThinkingToggle;
 use crate::components::vim_text_input::{VimMode, VimTextInput};
 use crate::hooks::notifs::external_editor_hint::{
@@ -134,49 +132,28 @@ struct PromptStash {
 }
 
 /// Maps to CC `PromptInput.tsx:598-619` `cachedTeams` — the team behind the
-/// footer's teams pill: none when swarms are off, in in-process mode (which
-/// navigates teammates with Shift+Up/Down instead), or without a
-/// `teamContext`. The dialog's teammate rows come from the teammate tasks;
-/// CC's dialog loads them from the team file.
-fn prompt_teams_data(
+/// footer's teams pill, derived from `teamContext` with no filesystem I/O:
+/// none when swarms are off, in in-process mode (which navigates teammates
+/// with Shift+Up/Down instead), or without a `teamContext`. The dialog reads
+/// its teammates from the team file itself.
+fn prompt_cached_teams(
     team_context: Option<&crate::hooks::use_inbox_poller::InboxPollerTeamContext>,
-    tasks: &std::collections::BTreeMap<String, std::sync::Arc<crate::tasks::types::TaskState>>,
-) -> Option<TeamsDialogData> {
+) -> Vec<crate::utils::team_discovery::TeamSummary> {
     if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
-        return None;
+        return Vec::new();
     }
     if crate::utils::swarm::backends::registry::is_in_process_enabled() {
-        return None;
+        return Vec::new();
     }
-    let team_context = team_context?;
-    Some(TeamsDialogData {
-        team_name: team_context.team_name.clone(),
-        supports_hide_show: false,
-        teammates: crate::tasks::in_process_teammate_task::get_all_in_process_teammate_tasks(tasks)
-            .into_iter()
-            .filter(|task| task.identity.team_name == team_context.team_name)
-            .map(|task| TeammateStatusData {
-                agent_id: task.identity.agent_id.clone(),
-                name: task.identity.agent_name.clone(),
-                status: task.status.clone(),
-                is_hidden: false,
-                mode: serde_json::to_value(task.permission_mode)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_string)),
-                model: task.model.clone(),
-                color: task
-                    .identity
-                    .color
-                    .as_deref()
-                    .and_then(parse_agent_color_name)
-                    .map(|color| color.theme_key()),
-                worktree_path: None,
-                cwd: None,
-                prompt: Some(task.prompt.clone()),
-                tasks: Vec::new(),
-            })
-            .collect(),
-    })
+    let Some(team_context) = team_context else {
+        return Vec::new();
+    };
+    vec![crate::utils::team_discovery::TeamSummary {
+        name: team_context.team_name.clone(),
+        member_count: prompt_team_member_count(Some(team_context)),
+        running_count: 0,
+        idle_count: 0,
+    }]
 }
 
 /// Maps to CC `TeamStatus.tsx` — the pill counts `teamContext.teammates`
@@ -1049,8 +1026,7 @@ pub fn PromptInput<'a>(
     let local_command_ui_active = props.is_local_command_ui_active;
     let search_dialog_active =
         show_quick_open.get() || show_global_search.get() || show_history_picker.get();
-    // CC `:415`: the footer's running count and team selector, and the teams
-    // dialog's rows, read the tasks.
+    // CC `:415`: the footer's running count and team selector read the tasks.
     let tasks = use_app_state(&mut hooks, |state| state.tasks.clone());
     // Maps to: CC `useAppState(s => s.mcp.resources)` and
     // `useAppState(s => s.agentDefinitions.activeAgents)` consumed by
@@ -1061,24 +1037,23 @@ pub fn PromptInput<'a>(
         state.agent_definitions.active_agents.clone()
     });
     let team_context = use_app_state(&mut hooks, |state| state.team_context.clone());
-    // CC `PromptInput.tsx:600` `useMemo(..., [teamContext])` (identity dep);
-    // the dialog rows here also read `tasks`.
-    let teams_dialog_data = hooks.use_memo(
+    // CC `PromptInput.tsx:600` `useMemo(..., [teamContext])` (identity dep).
+    let cached_teams = hooks.use_memo(
         {
             let team_context = team_context.clone();
-            let tasks = std::sync::Arc::clone(&tasks);
-            move || prompt_teams_data(team_context.as_deref(), &tasks)
+            move || prompt_cached_teams(team_context.as_deref())
         },
-        (
-            team_context
-                .as_ref()
-                .map(|context| std::sync::Arc::as_ptr(context) as usize),
-            std::sync::Arc::as_ptr(&tasks) as usize,
-        ),
+        team_context
+            .as_ref()
+            .map(|context| std::sync::Arc::as_ptr(context) as usize),
     );
-    let team_member_count = teams_dialog_data
-        .as_ref()
-        .map_or(0, |_| prompt_team_member_count(team_context.as_deref()));
+    // CC `:636` `teamsFooterVisible`.
+    let teams_footer_visible = !cached_teams.is_empty();
+    let team_member_count = if teams_footer_visible {
+        prompt_team_member_count(team_context.as_deref())
+    } else {
+        0
+    };
     let prompt_dialog_active = search_dialog_active
         || show_model_picker.get()
         || show_fast_mode_picker.get()
@@ -1431,7 +1406,7 @@ pub fn PromptInput<'a>(
     let footer_permission_mode = viewed_teammate_permission_mode.unwrap_or(props.permission_mode);
     let footer_items = [
         tasks_footer_visible.then_some(FooterItem::Tasks),
-        teams_dialog_data.is_some().then_some(FooterItem::Teams),
+        teams_footer_visible.then_some(FooterItem::Teams),
         bridge_footer_visible.then_some(FooterItem::Bridge),
     ]
     .into_iter()
@@ -3186,31 +3161,13 @@ pub fn PromptInput<'a>(
         .into_any();
     }
 
-    if show_teams_dialog.get() {
+    // CC `:2795-2804`.
+    if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() && show_teams_dialog.get() {
         let mut show_for_done = show_teams_dialog;
-        // CC TeamsDialog's `setAppState` is the REPL's.
-        let teams_store = app_store.clone();
         return element! {
             TeamsDialog(
-                data: teams_dialog_data,
+                initial_teams: cached_teams.clone(),
                 on_done: move |_| show_for_done.set(false),
-                on_action: move |action: TeamsDialogAction| {
-                    let agent_id = match action {
-                        TeamsDialogAction::Kill(agent_id) => Some((agent_id, false)),
-                        TeamsDialogAction::Shutdown(agent_id) => Some((agent_id, true)),
-                        _ => None,
-                    };
-                    if let (Some((agent_id, shutdown)), Some(store)) = (agent_id, teams_store.as_ref()) {
-                        let state = store.get();
-                        if let Some(task) = crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(&agent_id, &state.tasks) {
-                            if shutdown {
-                                crate::tasks::in_process_teammate_task::request_teammate_shutdown(&task.task_id, store);
-                            } else {
-                                crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task.task_id, store);
-                            }
-                        }
-                    }
-                },
             )
         }
         .into_any();
@@ -3866,21 +3823,25 @@ mod tests {
                 },
             );
         }
-        let tasks = std::collections::BTreeMap::new();
-
         set_cli_teammate_mode_override(TeammateMode::Tmux);
+        // CC `:611-618`: the team, its teammates counted without the lead.
         assert_eq!(
-            prompt_teams_data(Some(&team_context), &tasks).map(|data| data.team_name),
-            Some("alpha".to_string())
+            prompt_cached_teams(Some(&team_context)),
+            vec![crate::utils::team_discovery::TeamSummary {
+                name: "alpha".to_string(),
+                member_count: 1,
+                running_count: 0,
+                idle_count: 0,
+            }]
         );
-        assert!(prompt_teams_data(None, &tasks).is_none());
+        assert!(prompt_cached_teams(None).is_empty());
         assert_eq!(prompt_team_member_count(Some(&team_context)), 1);
 
         // The mode is a session snapshot taken on first read.
         reset_teammate_mode_snapshot_for_test();
         set_cli_teammate_mode_override(TeammateMode::InProcess);
         assert!(
-            prompt_teams_data(Some(&team_context), &tasks).is_none(),
+            prompt_cached_teams(Some(&team_context)).is_empty(),
             "in-process mode navigates teammates with Shift+Up/Down instead"
         );
     }

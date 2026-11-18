@@ -163,7 +163,10 @@ pub fn permission_mode_display_label(mode: PermissionMode) -> &'static str {
 /// autoAccept) — symbol does not invent a separate glyph.
 pub fn permission_mode_symbol(mode: PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::Default | PermissionMode::Plan | PermissionMode::Bubble => "⏸",
+        // CC `PermissionMode.ts:48` — default has no symbol; `bubble` has no
+        // config entry and gets default's.
+        PermissionMode::Default | PermissionMode::Bubble => "",
+        PermissionMode::Plan => "⏸",
         PermissionMode::AcceptEdits
         | PermissionMode::DontAsk
         | PermissionMode::BypassPermissions
@@ -229,6 +232,8 @@ mod tests {
             "Bypass"
         );
         assert_eq!(permission_mode_symbol(PermissionMode::Plan), "⏸");
+        assert_eq!(permission_mode_symbol(PermissionMode::Default), "");
+        assert_eq!(permission_mode_symbol(PermissionMode::Bubble), "");
         assert_eq!(
             get_mode_color(PermissionMode::AcceptEdits),
             PermissionModeColor::AutoAccept
