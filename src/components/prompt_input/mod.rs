@@ -743,6 +743,10 @@ pub fn PromptInput<'a>(
         use_app_state(&mut hooks, |state| state.prompt_suggestion.clone());
     let prompt_suggestion_viewing_agent =
         use_app_state(&mut hooks, |state| state.viewing_agent_task_id.is_some());
+    // CC `PromptInputQueuedCommands.tsx:96` — `!!s.viewingAgentTaskId`: any
+    // viewed agent, teammate or local_agent, hides the queue preview.
+    let queued_commands_viewing_agent =
+        use_app_state(&mut hooks, |state| state.viewing_agent_task_id.is_some());
     // CC `:443`.
     let view_selection_mode = use_app_state(&mut hooks, |state| state.view_selection_mode);
     // The footer's tasks part and hints as its left side reads them, for the
@@ -3527,26 +3531,25 @@ pub fn PromptInput<'a>(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let queue_height =
-        if effective_viewing_agent_name.is_some() || queue_preview_commands.is_empty() {
-            0
-        } else {
-            1 + prompt_input_queued_commands::process_queued_commands(&queue_preview_commands)
-                .iter()
-                .map(|command| {
-                    command
-                        .value
-                        .lines()
-                        .map(|line| {
-                            UnicodeWidthStr::width(line)
-                                .div_ceil(text_input_columns.max(1))
-                                .max(1)
-                        })
-                        .sum::<usize>()
-                        .max(1)
-                })
-                .sum::<usize>()
-        };
+    let queue_height = if queued_commands_viewing_agent || queue_preview_commands.is_empty() {
+        0
+    } else {
+        1 + prompt_input_queued_commands::process_queued_commands(&queue_preview_commands)
+            .iter()
+            .map(|command| {
+                command
+                    .value
+                    .lines()
+                    .map(|line| {
+                        UnicodeWidthStr::width(line)
+                            .div_ceil(text_input_columns.max(1))
+                            .max(1)
+                    })
+                    .sum::<usize>()
+                    .max(1)
+            })
+            .sum::<usize>()
+    };
     let input_box_height = input_row_height + 2;
     let stash_height = usize::from(stashed_prompt.read().is_some());
     // CC PromptInput.tsx:2981-2985: `<Box marginTop={1} marginLeft={2}>` + one
@@ -3692,7 +3695,7 @@ pub fn PromptInput<'a>(
             ) {
             PromptInputQueuedCommands(
                 commands: Some(queued_commands.clone()),
-                viewing_agent: effective_viewing_agent_name.is_some(),
+                viewing_agent: queued_commands_viewing_agent,
                 use_brief_layout: use_brief_layout,
             )
             // Maps to: CC PromptInput.tsx:2981-2985, between the queued
@@ -5775,6 +5778,66 @@ mod tests {
         assert!(
             text.contains('/'),
             "the prompt input should still render the typed suggestion trigger; canvas=\n{text}"
+        );
+    }
+
+    /// CC `PromptInputQueuedCommands.tsx:96,132`: any viewed agent — a local
+    /// agent as much as a teammate — hides the leader's queue preview.
+    #[test]
+    fn the_queue_preview_hides_while_viewing_a_local_agent_like_official() {
+        let _lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::message_queue_manager::clear_command_queue();
+        crate::utils::message_queue_manager::enqueue(
+            crate::utils::message_queue_manager::QueuedCommand::new(
+                "queued for the leader",
+                "prompt",
+            ),
+        );
+        let render = |viewing: bool| {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            Arc::make_mut(&mut initial.tasks).insert(
+                "agent-q".to_string(),
+                Arc::new(crate::tasks::types::TaskState::LocalAgent(
+                    crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                        "agent-q", "running",
+                    ),
+                )),
+            );
+            if viewing {
+                initial.viewing_agent_task_id = Some("agent-q".to_string());
+            }
+            let store = crate::state::store::AppStore::new(initial, None);
+            element! {
+                ContextProvider(value: Context::owned(
+                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                )) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        crate::state::app_state::AppStateProvider(
+                            prebuilt_store: Some(store),
+                            children: crate::state::app_state::ProviderChildren::new(move || element! {
+                                View(width: 80u32) {
+                                    PromptInput(on_submit: move |_| {}, on_exit: move |_| {})
+                                }
+                            }.into_any()),
+                        )
+                    }
+                }
+            }
+            .render(Some(80))
+            .to_string()
+        };
+        let leader = render(false);
+        let viewing = render(true);
+        crate::utils::message_queue_manager::clear_command_queue();
+        assert!(
+            leader.contains("queued for the leader"),
+            "canvas=\n{leader}"
+        );
+        assert!(
+            !viewing.contains("queued for the leader"),
+            "canvas=\n{viewing}"
         );
     }
 

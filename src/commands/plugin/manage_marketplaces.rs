@@ -515,7 +515,7 @@ pub fn ManageMarketplaces(
         return element!{View(flex_direction:FlexDirection::Column){
         View(margin_bottom:1u32){Text(content:"Manage marketplaces",weight:Weight::Bold)}
         View(gap:1u32){Text(content:format!("{} +",figures.pointer),color:theme.suggestion) Text(content:"Add Marketplace",weight:Weight::Bold,color:theme.suggestion)}
-        View(margin_left:3u32){#(if exit_state.pending{element!{Text(content:format!("Press {} again to go back",exit_state.key_name.unwrap_or("")),dim:true,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true})){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
+        View(margin_left:3u32){#(if exit_state.pending{element!{Text(content:format!("Press {} again to go back",exit_state.key_name.unwrap_or("")),dim:true,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true,color:None})){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
     }}.into_any();
     }
     if view == InternalViewState::ConfirmRemove {
@@ -546,7 +546,7 @@ pub fn ManageMarketplaces(
             #((!updating).then(||process_error.read().clone()).flatten().filter(|s|!s.is_empty()).map(|message|element!{View(margin_top:1u32){Text(content:message,color:theme.error)}}))
             #((!updating).then(||element!{View(flex_direction:FlexDirection::Column,margin_top:1u32){#(menu_options.iter().enumerate().map(|(index,option)|element!{View{Text(content:format!("{} {}",if index==details_menu_index.get(){figures.pointer}else{" "},option.0),color:if index==details_menu_index.get(){theme.suggestion}else{theme.text}) #(option.1.as_ref().map(|label|element!{Text(content:format!(" {label}"),dim:true)}))}}))}}))
             #((!updating&&!crate::utils::config::should_skip_plugin_autoupdate()&&selected.auto_update).then(||element!{View(margin_top:1u32){Text(content:"Auto-update enabled. Claude Code will automatically update this marketplace and its installed plugins.",dim:true)}}))
-            View(margin_left:3u32){#(if updating{element!{Text(content:"Please wait…",dim:true,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true})){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
+            View(margin_left:3u32){#(if updating{element!{Text(content:"Please wait…",dim:true,italic:true)}.into_any()}else{element!{ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true,color:None})){Byline{ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:"select") ConfigurableShortcutHint(action:"confirm:no",context:"Confirmation",fallback:"Esc",description:"go back")}}}.into_any()})}
         }}.into_any();
         }
     }
@@ -593,7 +593,7 @@ fn ManageMarketplacesKeyHints(
     if props.exit_state.pending {
         return element!{View(margin_top:1u32){Text(content:format!("Press {} again to go back",props.exit_state.key_name.unwrap_or("")),dim:true,italic:true)}}.into_any();
     }
-    element!{View(margin_top:1u32){ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true})){Byline{
+    element!{View(margin_top:1u32){ContextProvider(value:Context::owned(crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHintStyleContext{dim:true,italic:true,color:None})){Byline{
         ConfigurableShortcutHint(action:"select:accept",context:"Select",fallback:"Enter",description:if props.has_pending_actions{"apply changes"}else{"select"})
         #((!props.has_pending_actions).then(||element!{KeyboardShortcutHint(shortcut:"u",action:"update")}))
         #((!props.has_pending_actions).then(||element!{KeyboardShortcutHint(shortcut:"r",action:"remove")}))

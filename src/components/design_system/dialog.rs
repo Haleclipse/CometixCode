@@ -97,6 +97,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                     ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                         dim: true,
                         italic: true,
+                        color: None,
                     })) {
                         #(input_guide)
                     }
@@ -127,6 +128,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                     ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                         dim: true,
                         italic: true,
+                        color: None,
                     })) {
                         #(input_guide_children)
                     }
@@ -155,6 +157,7 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
                     ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                         dim: true,
                         italic: true,
+                        color: None,
                     })) {
                         Byline {
                             KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())

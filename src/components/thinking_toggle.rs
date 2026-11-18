@@ -154,6 +154,7 @@ pub fn ThinkingToggle<'a>(
     let footer_style = KeyboardShortcutHintStyleContext {
         dim: true,
         italic: true,
+        color: None,
     };
 
     // CC :76-134.

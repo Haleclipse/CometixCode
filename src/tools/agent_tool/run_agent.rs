@@ -1256,6 +1256,22 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                             if !task.retain {
                                 return None;
                             }
+                            // The transcript write above is flushed by a
+                            // writer thread, and the view's disk bootstrap
+                            // (`REPL.tsx:996-1032`) reads and merges on
+                            // another: it can land this message before the
+                            // append does. In CC the append follows the
+                            // enqueue within one microtask run and nothing
+                            // interleaves (PORTING A7), so a message is never
+                            // already there.
+                            if task
+                                .messages
+                                .iter()
+                                .rev()
+                                .any(|known| known.uuid() == message.uuid())
+                            {
+                                return None;
+                            }
                             let mut next = task.clone();
                             next.messages.push(message.clone());
                             Some(next)

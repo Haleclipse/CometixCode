@@ -471,7 +471,7 @@ pub fn MCPListPanel<'a>(
                 }
             }
             View(padding_left: 1u32, padding_right: 1u32) {
-                ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true })) {
+                ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true, color: None })) {
                     Byline {
                         KeyboardShortcutHint(shortcut: "↑↓".to_string(), action: "navigate".to_string())
                         KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "confirm".to_string())

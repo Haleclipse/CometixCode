@@ -968,7 +968,13 @@ pub fn get_agent_transcript(agent_id: &str) -> Option<AgentTranscript> {
     get_agent_transcript_from_path(&path, agent_id)
 }
 
-fn get_agent_transcript_from_path(path: &Path, agent_id: &str) -> Option<AgentTranscript> {
+/// The read half of [`get_agent_transcript`], for a caller that resolved
+/// `getAgentTranscriptPath` itself at CC's evaluation point (`:4194`, before
+/// the first await) and reads off-thread.
+pub(crate) fn get_agent_transcript_from_path(
+    path: &Path,
+    agent_id: &str,
+) -> Option<AgentTranscript> {
     let session = load_session_structured_from_path(path);
     let agent_message_uuids = session
         .message_order

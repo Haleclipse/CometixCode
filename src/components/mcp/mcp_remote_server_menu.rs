@@ -988,7 +988,7 @@ pub fn MCPRemoteServerMenu<'a>(
                     }.into_any())
                 } else {
                     Some(element! {
-                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true })) {
+                        ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext { dim: true, italic: true, color: None })) {
                             Byline {
                                 KeyboardShortcutHint(shortcut: "↑↓".to_string(), action: "navigate".to_string())
                                 KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())

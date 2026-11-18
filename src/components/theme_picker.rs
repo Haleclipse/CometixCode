@@ -420,6 +420,7 @@ pub fn ThemePicker<'a>(
                     ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                         dim: true,
                         italic: true,
+                        color: None,
                     })) {
                         Byline {
                             KeyboardShortcutHint(shortcut: "Enter".to_string(), action: "select".to_string())

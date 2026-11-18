@@ -375,6 +375,7 @@ fn render_model_picker_content(props: &ModelPickerView, theme: Theme) -> AnyElem
     let footer_style = KeyboardShortcutHintStyleContext {
         dim: true,
         italic: true,
+        color: None,
     };
 
     element! {

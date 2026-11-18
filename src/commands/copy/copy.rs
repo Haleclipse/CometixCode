@@ -634,6 +634,7 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
                 ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                     dim: true,
                     italic: false,
+                    color: None,
                 })) {
                     Byline {
                         KeyboardShortcutHint(shortcut: "enter".to_string(), action: "copy".to_string())

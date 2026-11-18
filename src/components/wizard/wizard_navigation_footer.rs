@@ -54,6 +54,7 @@ pub fn WizardNavigationFooter(
             ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                 dim: true,
                 italic: false,
+                color: None,
             })) { #(vec![body]) }
         }
     }

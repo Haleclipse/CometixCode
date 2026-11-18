@@ -2543,6 +2543,90 @@ fn messages_memo_key(
     )
 }
 
+/// Maps to: CC `REPL.tsx:6013` `viewedAgentTask.messages ?? []` — the
+/// messages of the teammate or local agent being viewed.
+fn viewed_agent_messages(task: &crate::tasks::types::TaskState) -> &[Message] {
+    match task {
+        crate::tasks::types::TaskState::InProcessTeammate(task) => &task.messages,
+        crate::tasks::types::TaskState::LocalAgent(task) => &task.messages,
+        crate::tasks::types::TaskState::LocalShell(_)
+        | crate::tasks::types::TaskState::Dream(_)
+        | crate::tasks::types::TaskState::Other(_) => &[],
+    }
+}
+
+/// Maps to: CC `REPL.tsx:1009-1031` — the bootstrap effect's body, `void
+/// getAgentTranscript(asAgentId(taskId)).then(...)`: the read runs detached
+/// on the process runtime, so leaving the view does not cancel it; the merge
+/// re-checks the task when it lands. The path is resolved here, at the effect,
+/// as `getAgentTranscript` does before its first await
+/// (`sessionStorage.ts:4194`), so a session switched in the meantime does not
+/// redirect the read.
+fn bootstrap_local_agent_transcript(task_id: String, app_store: crate::state::store::AppStore) {
+    let path = crate::utils::session_storage::get_agent_transcript_path(&task_id);
+    let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() else {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(
+            "Process runtime unavailable for loading an agent transcript",
+        ));
+        return;
+    };
+    runtime.spawn_blocking(move || {
+        let result = crate::utils::session_storage::get_agent_transcript_from_path(&path, &task_id);
+        merge_local_agent_disk_transcript(&app_store, &task_id, result);
+    });
+}
+
+/// Maps to: CC `REPL.tsx:1011-1029` — the `setAppState` updater: only a
+/// local_agent still retained and not yet loaded takes the disk transcript;
+/// disk-only messages (by UUID) go before the live ones the stream appended.
+/// Disk-write-before-yield means live is always a suffix of disk.
+fn merge_local_agent_disk_transcript(
+    app_store: &crate::state::store::AppStore,
+    task_id: &str,
+    result: Option<crate::utils::session_storage::AgentTranscript>,
+) {
+    use crate::state::store::UpdateDecision;
+    app_store.set_state(|prev| {
+        let Some(task) = prev
+            .tasks
+            .get(task_id)
+            .and_then(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
+        else {
+            return UpdateDecision::Same(());
+        };
+        if task.disk_loaded || !task.retain {
+            return UpdateDecision::Same(());
+        }
+        let live_uuids = task
+            .messages
+            .iter()
+            .map(Message::uuid)
+            .collect::<std::collections::HashSet<_>>();
+        let mut messages = result.map_or_else(Vec::new, |result| {
+            result
+                .messages
+                .into_iter()
+                .filter(|message| !live_uuids.contains(message.uuid()))
+                .collect()
+        });
+        messages.extend(task.messages.iter().cloned());
+        let loaded = crate::tasks::local_agent_task::LocalAgentTaskState {
+            messages,
+            disk_loaded: true,
+            ..task.clone()
+        };
+        let mut next = (**prev).clone();
+        Arc::make_mut(&mut next.tasks).insert(
+            task_id.to_string(),
+            Arc::new(crate::tasks::types::TaskState::LocalAgent(loaded)),
+        );
+        UpdateDecision::Replace {
+            next: Arc::new(next),
+            result: (),
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn messages_memo_key_for_screen(
     messages: &Arc<Vec<RenderableMessage>>,
@@ -4653,6 +4737,35 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `const queuedCommands = useCommandQueue()`. The reactive
     // snapshot keeps showSpinner mounted between queued task notifications.
     let queued_commands = crate::hooks::use_command_queue::use_command_queue(&mut hooks);
+    // Maps to: CC `REPL.tsx:993-1032` — bootstrap: a retained local_agent
+    // that has not loaded disk yet reads its sidechain JSONL and UUID-merges
+    // it with whatever the stream has appended so far. The stream appends from
+    // the moment of retain (`run_agent.rs`, CC `agentToolUtils.ts:554-569`);
+    // bootstrap fills the prefix.
+    let viewing_agent_task_id = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state.viewing_agent_task_id.clone()
+    });
+    let needs_bootstrap = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state
+            .viewing_agent_task_id
+            .as_deref()
+            .and_then(|id| state.tasks.get(id))
+            .and_then(|task| crate::tasks::local_agent_task::is_local_agent_task(task))
+            .is_some_and(|task| task.retain && !task.disk_loaded)
+    });
+    hooks.use_effect(
+        {
+            let app_store = app_store.clone();
+            let viewing_agent_task_id = viewing_agent_task_id.clone();
+            move || {
+                // CC `:1008`.
+                if let Some(task_id) = viewing_agent_task_id.filter(|_| needs_bootstrap) {
+                    bootstrap_local_agent_transcript(task_id, app_store);
+                }
+            }
+        },
+        (viewing_agent_task_id, needs_bootstrap),
+    );
     let _apply_initial_launch_state = hooks.use_const({
         let app_store = app_store.clone();
         let initial_main_thread_agent_definition = initial_main_thread_agent_definition.clone();
@@ -9393,6 +9506,75 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let is_brief_only = spinner_app_snapshot.is_brief_only;
     let in_progress_tool_use_ids_value = in_progress_tool_use_ids.read().clone();
     let streaming_tool_use_ids_value = streaming_tool_use_ids.read().clone();
+    // Maps to: CC `REPL.tsx:5993-6001` — `viewedAgentTask` (teammate OR
+    // local_agent) drives the checks below; its teammate-only narrowing
+    // carries the teammate's `inProgressToolUseIDs`.
+    let viewed_agent_task = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state
+            .viewing_agent_task_id
+            .as_deref()
+            .and_then(|id| state.tasks.get(id))
+            .filter(|task| {
+                matches!(
+                    task.as_ref(),
+                    crate::tasks::types::TaskState::InProcessTeammate(_)
+                        | crate::tasks::types::TaskState::LocalAgent(_)
+                )
+            })
+            .cloned()
+    });
+    // CC `:6012-6016` — when viewing an agent, the prompt screen never falls
+    // through to the leader: it is empty until bootstrap or the stream fills
+    // it. The transcript screen keeps the leader's messages (`:5787-5789`) and
+    // returns before the agent's are looked at (`:5806`), so they are only
+    // projected for the prompt screen. Messages normalizes the array it gets
+    // (`Messages.tsx` `normalizeMessages`); the rows are cached on the agent's
+    // messages so the Messages memo key (`Arc::as_ptr`) holds while the task
+    // changes in other fields.
+    let is_transcript_screen = screen.get() == Screen::Transcript;
+    let mut viewed_agent_rows_cache = hooks.use_ref(|| {
+        Option::<(
+            Arc<crate::tasks::types::TaskState>,
+            Arc<Vec<RenderableMessage>>,
+        )>::None
+    });
+    let viewed_agent_rows = match viewed_agent_task.as_ref() {
+        Some(_) if is_transcript_screen => None,
+        Some(task) => {
+            let cached = viewed_agent_rows_cache.read().clone();
+            Some(match cached {
+                Some((source, rows)) if Arc::ptr_eq(&source, task) => rows,
+                Some((source, rows))
+                    if viewed_agent_messages(&source) == viewed_agent_messages(task) =>
+                {
+                    viewed_agent_rows_cache.set(Some((Arc::clone(task), Arc::clone(&rows))));
+                    rows
+                }
+                _ => {
+                    let rows = Arc::new(crate::utils::messages::normalize_messages(
+                        viewed_agent_messages(task),
+                    ));
+                    viewed_agent_rows_cache.set(Some((Arc::clone(task), Arc::clone(&rows))));
+                    rows
+                }
+            })
+        }
+        None => {
+            if viewed_agent_rows_cache.read().is_some() {
+                viewed_agent_rows_cache.set(None);
+            }
+            None
+        }
+    };
+    let displayed_messages = viewed_agent_rows.unwrap_or_else(|| Arc::clone(&messages));
+    // CC `:6166-6170` — the viewed teammate's own set; a viewed local agent
+    // and the transcript screen (`:5826`) keep the leader's.
+    let displayed_in_progress_tool_use_ids = match viewed_agent_task.as_deref() {
+        Some(crate::tasks::types::TaskState::InProcessTeammate(task)) if !is_transcript_screen => {
+            Arc::new(task.in_progress_tool_use_ids.clone())
+        }
+        _ => Arc::clone(&in_progress_tool_use_ids_value),
+    };
     // CC threads `conversationId` into Messages as a prop (Messages.tsx:262);
     // the row key is `${msg.uuid}-${conversationId}` (Messages.tsx:792-795).
     let conversation_generation = conversation_id.get();
@@ -9424,9 +9606,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     });
     // CC brief-only mode suppresses streamed assistant text; the spinner is
     // retained as its feedback instead. Messages gets the preview only while
-    // loading (`REPL.tsx:6180-6182`): a query `onCancel` force-ended may
-    // still stream a late delta into it.
-    let streaming_text_for_messages = if is_brief_only || !is_loading {
+    // loading and not viewing an agent (`REPL.tsx:6180-6182`): a query
+    // `onCancel` force-ended may still stream a late delta into it, and the
+    // leader's stream does not belong to an agent's transcript.
+    let streaming_text_for_messages = if is_brief_only || !is_loading || viewed_agent_task.is_some()
+    {
         None
     } else {
         streaming_text.clone()
@@ -9441,7 +9625,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     }
     let stop_hook_spinner_suffix_value =
         stop_hook_spinner_suffix(&stop_hook_spinner_state.read(), is_loading);
-    let is_empty_session = messages.is_empty() && !is_loading;
+    let is_empty_session = displayed_messages.is_empty() && !is_loading;
     let main_screen_width = terminal_cols.max(1) as u32;
     let (resume_agent_setting, current_resume_session_id, current_resume_session_name) = {
         let stores = resume_restore_stores.read();
@@ -10177,13 +10361,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 ClearTerminalOnResize(cols: terminal_cols, rows: terminal_rows)
                 ClearScreenOnGeneration(generation: redraw_generation.get())
 
+            // Maps to: CC `REPL.tsx:6159` — the prompt screen's scrollable
+            // opens with the viewed teammate's header, above Messages; the
+            // transcript screen (`:5818-5843`) has none.
+            #((!is_transcript_screen).then(|| element! {
+                crate::components::teammate_view_header::TeammateViewHeader
+            }))
+
             // Empty-session LogoHeader-equivalent. Official Messages.tsx owns
             // both LogoV2 and StatusNotices even before the first rendered row.
             // Keep the Messages owner mounted while the resume UI is active;
             // hiding LogoHeader is a prop change, not an ownership transfer.
             #(if is_empty_session {
                 Some(memoized_messages_for_screen(
-                    messages.clone(),
+                    displayed_messages.clone(),
                     conversation_generation,
                     false,
                     verbose,
@@ -10198,7 +10389,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     None,
                     screen.get(),
                     show_all_in_transcript.get(),
-                    Arc::clone(&in_progress_tool_use_ids_value),
+                    Arc::clone(&displayed_in_progress_tool_use_ids),
                     Arc::clone(&streaming_tool_use_ids_value),
                     Arc::clone(&tools),
                     theme_name,
@@ -10209,9 +10400,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
             // Messages remains the sole owner of the complete retained
             // projection and its row memo/OffscreenFreeze boundaries.
-            #(if !messages.is_empty() || is_loading {
+            #(if !displayed_messages.is_empty() || is_loading {
                 Some(memoized_messages_for_screen(
-                    messages.clone(),
+                    displayed_messages.clone(),
                     conversation_generation,
                     is_loading,
                     verbose,
@@ -10226,7 +10417,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     streaming_text_for_messages.clone(),
                     screen.get(),
                     show_all_in_transcript.get(),
-                    Arc::clone(&in_progress_tool_use_ids_value),
+                    Arc::clone(&displayed_in_progress_tool_use_ids),
                     Arc::clone(&streaming_tool_use_ids_value),
                     Arc::clone(&tools),
                     theme_name,
@@ -21095,6 +21286,532 @@ mod tests {
             _ => Vec::new(),
         };
         assert_eq!(pending, vec!["check the build".to_string()]);
+    }
+
+    /// The text of the next frame from `frames` that satisfies `accept`,
+    /// within [`REPL_SCRIPT_MAX_FRAMES`]; the last frame seen is dumped
+    /// otherwise.
+    async fn frame_text_where(
+        frames: &mut std::pin::Pin<Box<impl futures::Stream<Item = Canvas>>>,
+        accept: impl Fn(&str) -> bool,
+    ) -> String {
+        let mut last = String::new();
+        for _ in 0..REPL_SCRIPT_MAX_FRAMES {
+            let Some(frame) = frames.next().await else {
+                panic!("the REPL ended; last frame=\n{last}");
+            };
+            last = canvas_lines(&frame).join("\n");
+            if accept(&last) {
+                return last;
+            }
+        }
+        panic!("no frame matched in {REPL_SCRIPT_MAX_FRAMES} frames; last frame=\n{last}");
+    }
+
+    /// CC `REPL.tsx:5993-6016`, `:6159-6184` and `:5787-5843`: viewing a
+    /// teammate puts its transcript on the prompt screen, under its header,
+    /// and the leader's is gone from it; the transcript screen keeps the
+    /// leader's, without the header; leaving the view brings the leader's back.
+    #[tokio::test]
+    async fn a_viewed_teammates_transcript_replaces_the_leaders_on_the_prompt_screen_like_official()
+    {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut teammate =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-alpha",
+                "alpha",
+                "team",
+            );
+        teammate.prompt = "Audit the parser".to_string();
+        teammate.messages = vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "teammate question".to_string(),
+            )),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "teammate answer".to_string(),
+            )),
+        ];
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(teammate)),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let leader_messages = Arc::new(vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "leader question".to_string(),
+            )),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "leader answer".to_string(),
+            )),
+        ]);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(
+                        app_store: Some(store.clone()),
+                        initial_messages: Some(leader_messages),
+                    )
+                }
+            }
+        }
+        .into_any();
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frame_text_where(&mut frames, |text| text.contains("leader answer")).await;
+
+        crate::state::teammate_view_helpers::enter_teammate_view("task-alpha", &store);
+        let viewing = frame_text_where(&mut frames, |text| text.contains("teammate answer")).await;
+        assert!(
+            !viewing.contains("leader question") && !viewing.contains("leader answer"),
+            "the leader's transcript left:\n{viewing}"
+        );
+        let header = viewing
+            .find("Viewing @alpha · esc to return")
+            .unwrap_or_else(|| panic!("no header:\n{viewing}"));
+        let prompt = viewing
+            .find("Audit the parser")
+            .expect("the teammate's prompt");
+        let question = viewing.find("teammate question").expect("the transcript");
+        assert!(
+            header < prompt && prompt < question,
+            "header above:\n{viewing}"
+        );
+
+        // The transcript screen is the leader's, header and all gone.
+        keys.try_send(ctrl_key('o')).unwrap();
+        let transcript = frame_text_where(&mut frames, |text| text.contains("leader answer")).await;
+        assert!(
+            !transcript.contains("teammate answer"),
+            "transcript:\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("Viewing @alpha"),
+            "transcript:\n{transcript}"
+        );
+        keys.try_send(ctrl_key('o')).unwrap();
+        frame_text_where(&mut frames, |text| text.contains("teammate answer")).await;
+
+        crate::state::teammate_view_helpers::exit_teammate_view(&store);
+        let leader = frame_text_where(&mut frames, |text| text.contains("leader answer")).await;
+        assert!(!leader.contains("teammate answer"), "leader:\n{leader}");
+        assert!(!leader.contains("Viewing @alpha"), "leader:\n{leader}");
+    }
+
+    /// An assistant message holding one Bash `tool_use` with no result yet.
+    fn bash_tool_use(id: &str, command: &str) -> Message {
+        let mut tool_use = crate::utils::messages::create_assistant_message(String::new());
+        tool_use.content = vec![crate::types::message::AssistantContent::ToolUse(
+            crate::types::message::ToolUseBlock {
+                id: crate::types::ids::ToolUseId(id.to_string()),
+                name: "Bash".to_string(),
+                input: serde_json::json!({"command": command}),
+            },
+        )];
+        Message::Assistant(tool_use)
+    }
+
+    /// CC `REPL.tsx:6166-6170`: the prompt screen's Messages takes a viewed
+    /// teammate's own `inProgressToolUseIDs`, so a tool the teammate is
+    /// running reads as running — the leader's set does not hold its id.
+    #[tokio::test]
+    async fn a_viewed_teammates_running_tool_reads_as_running_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        // The plain tool row. With the fullscreen env on (the internal
+        // audience's default) every Bash command collapses into a read/search
+        // group, whose row status this port fixes at collapse time instead of
+        // reading the set (CC `CollapsedReadSearchContent.tsx:37-73`).
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let mut teammate =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-alpha",
+                "alpha",
+                "team",
+            );
+        teammate.messages = vec![bash_tool_use("toolu-teammate-1", "sleep 30")];
+        teammate
+            .in_progress_tool_use_ids
+            .insert("toolu-teammate-1".to_string());
+        let (_store, _keys, mut app, events) =
+            repl_viewing_agent(crate::tasks::types::TaskState::InProcessTeammate(teammate));
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let text = frame_text_where(&mut frames, |text| text.contains("sleep 30")).await;
+        assert!(text.contains("Running…"), "frame:\n{text}");
+        assert!(!text.contains("Waiting…"), "frame:\n{text}");
+    }
+
+    /// CC `REPL.tsx:5818-5843`: the transcript screen hands Messages the
+    /// leader's `inProgressToolUseIDs` (`:5826`) even while a teammate is
+    /// viewed. The two transcripts share a tool id here, so the set alone
+    /// decides the row: running on the teammate's prompt screen, waiting on
+    /// the leader's transcript screen.
+    #[tokio::test]
+    async fn the_transcript_screen_reads_the_leaders_running_tools_while_viewing_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        // The plain tool row, as in the test above.
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let mut teammate =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "task-alpha",
+                "alpha",
+                "team",
+            );
+        teammate.messages = vec![bash_tool_use("toolu-shared", "sleep 31")];
+        teammate
+            .in_progress_tool_use_ids
+            .insert("toolu-shared".to_string());
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.viewing_agent_task_id = Some("task-alpha".to_string());
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(teammate)),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(
+                        app_store: Some(store.clone()),
+                        initial_messages: Some(Arc::new(vec![bash_tool_use("toolu-shared", "sleep 31")])),
+                    )
+                }
+            }
+        }
+        .into_any();
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let prompt = frame_text_where(&mut frames, |text| text.contains("Viewing @alpha")).await;
+        assert!(prompt.contains("Running…"), "prompt screen:\n{prompt}");
+        keys.try_send(ctrl_key('o')).unwrap();
+        let transcript = frame_text_where(&mut frames, |text| {
+            !text.contains("Viewing @alpha") && text.contains("sleep 31")
+        })
+        .await;
+        assert!(transcript.contains("Waiting…"), "transcript:\n{transcript}");
+        assert!(
+            !transcript.contains("Running…"),
+            "transcript:\n{transcript}"
+        );
+    }
+
+    /// CC `REPL.tsx:6012-6016`: viewing an agent with no messages yet shows
+    /// its empty transcript — Messages still renders, logo first — and not
+    /// the leader's.
+    #[tokio::test]
+    async fn viewing_an_agent_with_no_messages_shows_an_empty_transcript_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let leader_messages = Arc::new(vec![Message::Assistant(
+            crate::utils::messages::create_assistant_message("leader answer".to_string()),
+        )]);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(
+                        app_store: Some(store.clone()),
+                        initial_messages: Some(leader_messages),
+                    )
+                }
+            }
+        }
+        .into_any();
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        frame_text_where(&mut frames, |text| text.contains("leader answer")).await;
+        crate::state::teammate_view_helpers::enter_teammate_view("task-alpha", &store);
+        let viewing = frame_text_where(&mut frames, |text| {
+            text.contains("Viewing @alpha") && text.contains("Cometix Code")
+        })
+        .await;
+        assert!(!viewing.contains("leader answer"), "viewing:\n{viewing}");
+    }
+
+    /// CC `REPL.tsx:6180-6182`: Messages gets the leader's streaming preview
+    /// only while no agent is viewed; it comes back when the view is left
+    /// and the query is still streaming.
+    #[tokio::test]
+    async fn the_leaders_streaming_preview_is_withheld_while_viewing_an_agent_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut initial.tasks).insert(
+            "task-alpha".to_string(),
+            Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-alpha",
+                    "alpha",
+                    "team",
+                ),
+            )),
+        );
+        let store = crate::state::store::AppStore::new(initial, None);
+        let (handle, query_events, _query_commands) = held_query_handle("held-viewing-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let streaming_text = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|snapshot| snapshot.streaming_text.clone())
+        };
+        while !probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.query_active && snapshot.show_spinner)
+        {
+            frames.next().await.expect("the REPL ended");
+        }
+        for event in [
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial reply\n"}}),
+        ] {
+            query_events
+                .send(QueryEvent::Stream(
+                    crate::types::message::StreamEvent::ApiEvent {
+                        event,
+                        ttft_ms: None,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        frame_text_where(&mut frames, |text| text.contains("partial reply")).await;
+
+        crate::state::teammate_view_helpers::enter_teammate_view("task-alpha", &store);
+        let viewing = frame_text_where(&mut frames, |text| text.contains("Viewing @alpha")).await;
+        assert!(!viewing.contains("partial reply"), "viewing:\n{viewing}");
+        assert_eq!(streaming_text(), None);
+
+        crate::state::teammate_view_helpers::exit_teammate_view(&store);
+        frame_text_where(&mut frames, |text| {
+            !text.contains("Viewing @alpha") && text.contains("partial reply")
+        })
+        .await;
+        assert!(
+            streaming_text().is_some_and(|text| text.contains("partial reply")),
+            "the preview is back"
+        );
+    }
+
+    /// CC `REPL.tsx:996-1032`: a retained local agent that has not loaded
+    /// disk yet is bootstrapped when it comes into view. It enters the view
+    /// as a fresh retain leaves it (`teammateViewHelpers.ts:71`, no messages
+    /// yet); its sidechain transcript, written the way a run writes it, fills
+    /// the task, which is marked loaded, and the prompt screen shows it.
+    ///
+    /// The merge order against messages the stream already appended is the
+    /// unit test below. On screen it only holds while no live row rendered
+    /// first: Messages' slice anchor (`Messages.tsx:360-393`, applied at
+    /// `:681` in the non-fullscreen path) stays on the row that started the
+    /// previous render, so CC too hides a prefix that lands above it.
+    #[tokio::test]
+    async fn a_viewed_retained_local_agent_is_bootstrapped_from_disk_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        let root =
+            std::env::temp_dir().join(format!("cometix-t4d-bootstrap-{}", uuid::Uuid::new_v4()));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _projects =
+            crate::utils::session_storage::set_test_projects_dir_override(root.join("projects"));
+        let _project = PinnedProjectDir::at(&project);
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::bootstrap::state::switch_session("session-t4d-bootstrap", None);
+        crate::utils::session_storage::clear_agent_transcript_subdir("agent-boot");
+
+        let disk_prompt = Message::User(crate::utils::messages::create_user_message(
+            "disk-only prompt".to_string(),
+        ));
+        let disk_reply = Message::Assistant(crate::utils::messages::create_assistant_message(
+            "disk-only reply".to_string(),
+        ));
+        crate::utils::session_storage::record_typed_sidechain_transcript(
+            &[disk_prompt.clone(), disk_reply.clone()],
+            "agent-boot",
+            None,
+            &project,
+        )
+        .expect("sidechain write");
+        crate::utils::session_storage::flush_session_storage()
+            .await
+            .unwrap();
+
+        let mut agent = crate::tasks::local_agent_task::local_agent_task_state_for_test(
+            "agent-boot",
+            "running",
+        );
+        agent.retain = true;
+        let (store, _keys, mut app, events) =
+            repl_viewing_agent(crate::tasks::types::TaskState::LocalAgent(agent));
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        // The mount's effect hands the read to the process runtime; the merge
+        // lands as a store change, and the frame it brings shows the transcript.
+        let text = frame_text_where(&mut frames, |text| {
+            text.contains("disk-only prompt") && text.contains("disk-only reply")
+        })
+        .await;
+        assert!(
+            text.find("disk-only prompt") < text.find("disk-only reply"),
+            "frame=\n{text}"
+        );
+        match store
+            .get()
+            .tasks
+            .get("agent-boot")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::LocalAgent(task)) => {
+                assert!(task.disk_loaded);
+                assert_eq!(
+                    task.messages
+                        .iter()
+                        .map(|message| message.uuid().to_string())
+                        .collect::<Vec<_>>(),
+                    vec![
+                        disk_prompt.uuid().to_string(),
+                        disk_reply.uuid().to_string()
+                    ]
+                );
+            }
+            other => panic!("the agent task is gone: {other:?}"),
+        }
+        crate::bootstrap::state::switch_session(&previous_session_id, previous_project_dir);
+    }
+
+    /// CC `REPL.tsx:1011-1029`: the disk transcript's messages the stream has
+    /// not appended yet (by UUID) go first, the live ones after; a task no
+    /// longer retained, or already loaded, is left alone.
+    #[test]
+    fn the_disk_bootstrap_merges_by_uuid_and_only_into_a_retained_unloaded_agent_like_official() {
+        let message = |text: &str| {
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                text.to_string(),
+            ))
+        };
+        let (first, second, third) = (message("first"), message("second"), message("third"));
+        let task = |retain: bool, disk_loaded: bool| {
+            let mut agent = crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                "agent-m", "running",
+            );
+            agent.retain = retain;
+            agent.disk_loaded = disk_loaded;
+            agent.messages = vec![third.clone()];
+            agent
+        };
+        let store_with = |agent: crate::tasks::local_agent_task::LocalAgentTaskState| {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            Arc::make_mut(&mut initial.tasks).insert(
+                "agent-m".to_string(),
+                Arc::new(crate::tasks::types::TaskState::LocalAgent(agent)),
+            );
+            crate::state::store::AppStore::new(initial, None)
+        };
+        let agent_of = |store: &crate::state::store::AppStore| match store
+            .get()
+            .tasks
+            .get("agent-m")
+            .map(|task| task.as_ref())
+        {
+            Some(crate::tasks::types::TaskState::LocalAgent(task)) => task.clone(),
+            _ => unreachable!(),
+        };
+        let disk = || {
+            Some(crate::utils::session_storage::AgentTranscript {
+                messages: vec![first.clone(), second.clone(), third.clone()],
+                content_replacements: Vec::new(),
+            })
+        };
+
+        let store = store_with(task(true, false));
+        merge_local_agent_disk_transcript(&store, "agent-m", disk());
+        let merged = agent_of(&store);
+        assert!(merged.disk_loaded);
+        assert_eq!(
+            merged.messages,
+            vec![first.clone(), second.clone(), third.clone()]
+        );
+
+        let store = store_with(task(true, false));
+        merge_local_agent_disk_transcript(&store, "agent-m", None);
+        let merged = agent_of(&store);
+        assert!(merged.disk_loaded);
+        assert_eq!(merged.messages, vec![third.clone()]);
+
+        for (retain, disk_loaded) in [(false, false), (true, true)] {
+            let store = store_with(task(retain, disk_loaded));
+            let before = store.get();
+            merge_local_agent_disk_transcript(&store, "agent-m", disk());
+            assert!(
+                Arc::ptr_eq(&before, &store.get()),
+                "retain={retain} loaded={disk_loaded}"
+            );
+        }
     }
 
     /// CC `useBackgroundTaskNavigation.ts:181-225` and `PromptInput.tsx:

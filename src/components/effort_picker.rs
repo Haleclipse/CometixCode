@@ -675,6 +675,7 @@ pub fn EffortPicker<'a>(
                         ContextProvider(value: Context::owned(KeyboardShortcutHintStyleContext {
                             dim: true,
                             italic: false,
+                            color: None,
                         })) {
                             Byline {
                                 KeyboardShortcutHint(shortcut: "←/→".to_string(), action: "adjust".to_string())
