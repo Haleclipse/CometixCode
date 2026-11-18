@@ -11,7 +11,8 @@ pub struct KeyboardShortcutHintStyleContext {
     pub italic: bool,
     /// The parent's resolved foreground color, which the hint's own uncolored
     /// Ink `<Text>` inherits — e.g. `theme.inactive` under a `<Text dimColor>`
-    /// parent (`TeammateViewHeader.tsx:30-33`).
+    /// parent such as Dialog's footer (`Dialog.tsx:87-88`). No call site sets
+    /// it yet; those footers still pass SGR `dim` (UI-021).
     pub color: Option<Color>,
 }
 
@@ -23,6 +24,31 @@ pub struct KeyboardShortcutHintProps {
     pub bold: bool,
     pub dim: bool,
     pub italic: bool,
+}
+
+/// Maps to: CC `KeyboardShortcutHint.tsx:38-58` as the segments of its
+/// `<Text>`, for a call site that nests the hint inside its own `<Text>` so
+/// the hint wraps with the surrounding text (PORTING `Explicit structured Ink
+/// text-flow carrier`). Uncolored segments take the outer `Text`'s color, as
+/// the nested Ink `<Text>` inherits it.
+pub fn keyboard_shortcut_hint_segments(
+    shortcut: &str,
+    action: &str,
+    parens: bool,
+    bold: bool,
+) -> Vec<StyledSegment> {
+    let mut shortcut = StyledSegment::new(shortcut);
+    shortcut.styles.bold = bold.then_some(true);
+    let mut segments = Vec::with_capacity(4);
+    if parens {
+        segments.push(StyledSegment::new("("));
+    }
+    segments.push(shortcut);
+    segments.push(StyledSegment::new(format!(" to {action}")));
+    if parens {
+        segments.push(StyledSegment::new(")"));
+    }
+    segments
 }
 
 #[component]
@@ -106,6 +132,29 @@ mod tests {
         assert_eq!(style.weight, Weight::Light);
         assert!(style.italic);
         assert_eq!(style.color, None);
+    }
+
+    /// CC `KeyboardShortcutHint.tsx:44-57`: the same text as the component,
+    /// the shortcut bold only when asked, no color of its own.
+    #[test]
+    fn keyboard_shortcut_hint_segments_match_the_official_text() {
+        let text = |segments: &[StyledSegment]| {
+            segments
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<String>()
+        };
+        let plain = keyboard_shortcut_hint_segments("esc", "return", false, false);
+        assert_eq!(text(&plain), "esc to return");
+        assert!(
+            plain
+                .iter()
+                .all(|segment| segment.styles.bold.is_none() && segment.styles.color.is_none())
+        );
+        let wrapped = keyboard_shortcut_hint_segments("ctrl+o", "expand", true, true);
+        assert_eq!(text(&wrapped), "(ctrl+o to expand)");
+        assert_eq!(wrapped[1].text, "ctrl+o");
+        assert_eq!(wrapped[1].styles.bold, Some(true));
     }
 
     /// An uncolored Ink `<Text>` takes its parent's color: under `<Text
