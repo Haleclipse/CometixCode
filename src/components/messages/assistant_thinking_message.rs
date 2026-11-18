@@ -29,6 +29,9 @@ pub struct AssistantThinkingMessageProps {
     /// Default true (factory `expandThinking`, `AppState.expand_thinking`).
     /// When false, show the collapsed `∴ Thinking (ctrl+o to expand)` hint.
     pub expand_by_default: bool,
+    /// CC prop (AssistantThinkingMessage.tsx:19-20): hide this block entirely
+    /// — a past thinking block on the transcript screen.
+    pub hide_in_transcript: bool,
 }
 
 #[component]
@@ -40,6 +43,10 @@ pub fn AssistantThinkingMessage(
     // CC `:30-32`: a block with no thinking text (a signature alone) renders
     // nothing.
     if props.content.is_empty() {
+        return element! { View }.into_any();
+    }
+    // CC `:34-36`.
+    if props.hide_in_transcript {
         return element! { View }.into_any();
     }
     // Single-source rule (user-authorized L2, v3 2026-08-01): `expand_by_default`

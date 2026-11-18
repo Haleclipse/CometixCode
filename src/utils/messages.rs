@@ -1925,6 +1925,39 @@ pub fn text_for_resubmit(
     ))
 }
 
+/// Maps to CC `utils/messages.ts:2921-2925` `StreamingThinking` — the last
+/// thinking block the stream delivered, shown on the transcript screen
+/// (`REPL.tsx:1258`, `Messages.tsx:441-449,997-1009`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StreamingThinking {
+    pub thinking: String,
+    pub is_streaming: bool,
+    /// Epoch milliseconds (`Date.now()`).
+    pub streaming_ended_at: Option<u64>,
+}
+
+/// Maps to CC `utils/messages.ts:2963-2975` — the `handleMessageFromStream`
+/// branch that captures a complete thinking block for real-time display in
+/// transcript mode: an assistant message holding a `thinking` block yields a
+/// finished `StreamingThinking` (thinking deltas only update the length,
+/// `:3075`, so it is never mid-stream here).
+pub fn streaming_thinking_from_message(
+    message: &crate::types::message::Message,
+    now_ms: u64,
+) -> Option<StreamingThinking> {
+    let crate::types::message::Message::Assistant(assistant) = message else {
+        return None;
+    };
+    assistant.content.iter().find_map(|block| match block {
+        crate::types::message::AssistantContent::Thinking { text, .. } => Some(StreamingThinking {
+            thinking: text.clone(),
+            is_streaming: false,
+            streaming_ended_at: Some(now_ms),
+        }),
+        _ => None,
+    })
+}
+
 /// Maps to CC utils/messages.ts:2839-2858#getAssistantMessageText.
 pub fn get_assistant_message_text(message: &crate::types::message::Message) -> Option<String> {
     let crate::types::message::Message::Assistant(assistant) = message else {

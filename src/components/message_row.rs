@@ -62,6 +62,9 @@ pub struct MessageRowProps {
     /// changes. The pool-change re-render happens one level up, where CC's
     /// `Messages` comparator does compare it (`Messages.tsx:1079-1087`).
     pub tools: Arc<Vec<crate::types::tools::Tool>>,
+    /// Maps to: CC `MessageRow.tsx:44` `lastThinkingBlockId`, computed by
+    /// `Messages.tsx:455-481` and handed to `Message` at `:213`.
+    pub last_thinking_block_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +80,9 @@ struct MessageRowRenderKey {
     expand_thinking: bool,
     expand_collapsed_read_search: bool,
     columns: u16,
+    /// CC `MessageRow.tsx:333-341`: compared only for a row with thinking
+    /// content (`hasThinkingContent`), so it is `None` for every other row.
+    last_thinking_block_id: Option<String>,
     /// Not an `areMessageRowPropsEqual` term: React re-renders the row's
     /// themed descendants past the memo when the ThemeProvider value changes,
     /// and iocraft reads context only in an update. It also keys the
@@ -186,6 +192,7 @@ impl Component for MessageRow {
                                 // CC `MessageRow.tsx:201` `tools={tools}`.
                                 tools: Arc::clone(&props.tools),
                                 is_active_collapsed_group: is_active_collapsed_group,
+                                last_thinking_block_id: props.last_thinking_block_id.clone(),
                             )
                         }
                     }
@@ -229,6 +236,7 @@ fn message_row_static_key(
         props.columns,
         &props.in_progress_tool_use_ids,
         &props.streaming_tool_use_ids,
+        props.last_thinking_block_id.as_deref(),
         theme,
     )
 }
@@ -248,6 +256,7 @@ fn message_row_static_key_from_parts(
     columns: u16,
     in_progress_tool_use_ids: &HashSet<String>,
     streaming_tool_use_ids: &HashSet<String>,
+    last_thinking_block_id: Option<&str>,
     theme: ThemeName,
 ) -> Option<MessageRowRenderKey> {
     // A row may skip re-rendering only when it renders statically AND CC's
@@ -279,6 +288,9 @@ fn message_row_static_key_from_parts(
         expand_thinking,
         expand_collapsed_read_search,
         columns,
+        last_thinking_block_id: crate::components::message::has_thinking_content(message)
+            .then(|| last_thinking_block_id.map(str::to_string))
+            .flatten(),
         theme,
     })
 }
@@ -298,6 +310,7 @@ pub(crate) fn message_row_static_memo_key(
     columns: u16,
     in_progress_tool_use_ids: &HashSet<String>,
     streaming_tool_use_ids: &HashSet<String>,
+    last_thinking_block_id: Option<&str>,
     theme: ThemeName,
 ) -> Option<String> {
     message_row_static_key_from_parts(
@@ -314,6 +327,7 @@ pub(crate) fn message_row_static_memo_key(
         columns,
         in_progress_tool_use_ids,
         streaming_tool_use_ids,
+        last_thinking_block_id,
         theme,
     )
     .as_ref()
@@ -699,6 +713,7 @@ mod tests {
                 100,
                 &HashSet::new(),
                 streaming,
+                None,
                 ThemeName::Dark,
             )
         };

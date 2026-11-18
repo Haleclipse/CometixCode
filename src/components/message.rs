@@ -42,6 +42,10 @@ pub struct MessageProps {
     /// `MessageRow.tsx:142-147` and handed to `CollapsedReadSearchContent` as
     /// `isActiveGroup` (`:277`).
     pub is_active_collapsed_group: bool,
+    /// Maps to: CC `Message.tsx:77` `lastThinkingBlockId` — on the transcript
+    /// screen, the one thinking block left visible (`Messages.tsx:455-481`);
+    /// `None` hides none.
+    pub last_thinking_block_id: Option<String>,
 }
 
 #[component]
@@ -64,6 +68,7 @@ pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
             props.expand_thinking,
             &props.in_progress_tool_use_ids,
             props.lookups.as_deref(),
+            props.last_thinking_block_id.as_deref(),
         ),
         RenderableMessageKind::System(message) => render_system(
             message,
@@ -294,18 +299,16 @@ fn render_assistant(
     expand_thinking: bool,
     in_progress_tool_use_ids: &HashSet<String>,
     lookups: Option<&MessageLookups>,
+    last_thinking_block_id: Option<&str>,
 ) -> AnyElement<'static> {
-    use crate::types::message::AssistantContent;
-
     // CC Message.tsx:115-138: the per-block map inside a full-width column.
-    let blocks: Vec<AnyElement<'static>> = message
-        .content
-        .iter()
-        .filter(|block| !matches!(block, AssistantContent::MessageIdentity(_)))
-        .map(|block| {
+    let blocks: Vec<AnyElement<'static>> = assistant_content_blocks(message)
+        .enumerate()
+        .map(|(index, block)| {
             render_assistant_block(
                 block,
                 row_uuid,
+                index,
                 add_margin,
                 can_animate,
                 verbose,
@@ -313,6 +316,7 @@ fn render_assistant(
                 expand_thinking,
                 in_progress_tool_use_ids,
                 lookups,
+                last_thinking_block_id,
             )
         })
         .collect();
@@ -324,12 +328,46 @@ fn render_assistant(
     .into_any()
 }
 
+/// The blocks of CC's `message.message.content`: the `MessageIdentity` sibling
+/// is Rust's carrier for CC's envelope fields, not a content block.
+pub(crate) fn assistant_content_blocks(
+    message: &crate::types::message::AssistantMessage,
+) -> impl Iterator<Item = &crate::types::message::AssistantContent> {
+    message.content.iter().filter(|block| {
+        !matches!(
+            block,
+            crate::types::message::AssistantContent::MessageIdentity(_)
+        )
+    })
+}
+
+/// Maps to: CC `Message.tsx:133` `thinkingBlockId={`${message.uuid}:${index}`}`.
+pub(crate) fn thinking_block_id(row_uuid: &str, index: usize) -> String {
+    format!("{row_uuid}:{index}")
+}
+
+/// Maps to: CC `Message.tsx:489-497` `hasThinkingContent` — the rows whose
+/// memo compares `lastThinkingBlockId` (`MessageRow.tsx:333-341`).
+pub(crate) fn has_thinking_content(message: &RenderableMessage) -> bool {
+    let RenderableMessageKind::Assistant { message } = &message.kind else {
+        return false;
+    };
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            crate::types::message::AssistantContent::Thinking { .. }
+                | crate::types::message::AssistantContent::RedactedThinking { .. }
+        )
+    })
+}
+
 /// Maps to: CC `AssistantMessageBlock` (`Message.tsx:415-489`) — the switch
 /// on `param.type`.
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_block(
     block: &crate::types::message::AssistantContent,
     row_uuid: &str,
+    block_index: usize,
     add_margin: bool,
     can_animate: bool,
     verbose: bool,
@@ -337,6 +375,7 @@ fn render_assistant_block(
     expand_thinking: bool,
     in_progress_tool_use_ids: &HashSet<String>,
     lookups: Option<&MessageLookups>,
+    last_thinking_block_id: Option<&str>,
 ) -> AnyElement<'static> {
     use crate::types::message::AssistantContent;
 
@@ -350,20 +389,27 @@ fn render_assistant_block(
             )
         }
         .into_any(),
-        AssistantContent::Thinking { text, .. } => element! {
-            AssistantThinkingMessage(
-                content: text.clone(),
-                // The per-row `expanded` seam died with `AssistantMessageKind`
-                // — every constructor wrote false. CC drives expansion from
-                // verbose/transcript mode.
-                expanded: false,
-                add_margin: add_margin,
-                verbose: verbose,
-                is_transcript_mode: is_transcript_mode,
-                expand_by_default: expand_thinking,
-            )
+        AssistantContent::Thinking { text, .. } => {
+            // CC `:453-462`: on the transcript screen only the last thinking
+            // block shows.
+            let is_last_thinking = last_thinking_block_id
+                .is_none_or(|last| last == thinking_block_id(row_uuid, block_index));
+            element! {
+                AssistantThinkingMessage(
+                    content: text.clone(),
+                    // The per-row `expanded` seam died with `AssistantMessageKind`
+                    // — every constructor wrote false. CC drives expansion from
+                    // verbose/transcript mode.
+                    expanded: false,
+                    add_margin: add_margin,
+                    verbose: verbose,
+                    is_transcript_mode: is_transcript_mode,
+                    expand_by_default: expand_thinking,
+                    hide_in_transcript: is_transcript_mode && !is_last_thinking,
+                )
+            }
+            .into_any()
         }
-        .into_any(),
         // CC `Message.tsx:444-447`: the placeholder shows only in transcript
         // mode or verbose. The authorized deviation that shows thinking on the
         // main screen (expanded by default, a collapsed hint when turned off)

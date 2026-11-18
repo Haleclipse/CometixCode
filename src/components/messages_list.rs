@@ -8,7 +8,7 @@
 use super::design_system::divider::Divider;
 use super::logo_v2::logo_v2::Logo;
 use super::message_row::{MessageRow, message_row_static_memo_key};
-use super::messages::StreamingAssistantTextMessage;
+use super::messages::{AssistantThinkingMessage, StreamingAssistantTextMessage};
 use super::status_notices::StatusNotices;
 use crate::components::offscreen_freeze::OffscreenFreeze;
 use crate::screens::repl::Screen;
@@ -61,6 +61,110 @@ pub(crate) struct MessagesPreparedPipeline {
     pub lookups: Arc<MessageLookups>,
     pub has_truncated_messages: bool,
     pub hidden_message_count: usize,
+}
+
+/// Maps to: CC `Messages.tsx:460-480`, the backward search inside
+/// `lastThinkingBlockId` over `normalizedMessages` (`:436-439`, empty
+/// messages filtered out): the current turn's last thinking block as
+/// `${uuid}:${index}`, `"no-thinking"` when a user message that holds no
+/// tool_result — the previous turn — comes first, or `None` when there is
+/// neither.
+///
+/// Seam: a tool's `newMessages` (a Skill's body, a Read's file metadata —
+/// meta user messages without a tool_result) are in CC's array and end the
+/// search there. This port puts them in the history as model-only entries
+/// with no render row (`HistoryEntry::ModelOnly`), so they are not in these
+/// rows and the search passes them; a resumed session has them as rows.
+pub(crate) fn last_thinking_block_in_turn(normalized: &[RenderableMessage]) -> Option<String> {
+    use crate::types::message::{AssistantContent, Message, UserContent};
+    for row in normalized.iter().rev() {
+        match &row.kind {
+            RenderableMessageKind::Assistant { message } => {
+                let blocks: Vec<_> =
+                    crate::components::message::assistant_content_blocks(message).collect();
+                if let Some(index) = blocks
+                    .iter()
+                    .rposition(|block| matches!(block, AssistantContent::Thinking { .. }))
+                {
+                    return Some(crate::components::message::thinking_block_id(
+                        &row.uuid, index,
+                    ));
+                }
+            }
+            RenderableMessageKind::User { message } => {
+                // A message holding a tool_result is never empty, so it is
+                // passed over before the emptiness check needs a copy.
+                if message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, UserContent::ToolResult(_)))
+                {
+                    continue;
+                }
+                // CC's `normalizedMessages` drops what `isNotEmptyMessage`
+                // rejects — the tool-use interrupt marker among them — so the
+                // search passes over it.
+                if !crate::utils::messages::is_not_empty_message(&Message::User(message.clone())) {
+                    continue;
+                }
+                return Some("no-thinking".to_string());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The memo-key stand-in for a `StreamingThinking`: CC compares the object by
+/// reference, and every capture takes its own `streamingEndedAt`, so the end
+/// time and the text length tell captures apart without copying the text.
+pub(crate) fn streaming_thinking_memo_key(
+    streaming_thinking: Option<&crate::utils::messages::StreamingThinking>,
+) -> Option<(bool, Option<u64>, usize)> {
+    streaming_thinking.map(|thinking| {
+        (
+            thinking.is_streaming,
+            thinking.streaming_ended_at,
+            thinking.thinking.len(),
+        )
+    })
+}
+
+/// Maps to: CC `Messages.tsx:441-449` `isStreamingThinkingVisible` — while
+/// streaming, or for 30s after it ended.
+pub(crate) fn is_streaming_thinking_visible(
+    streaming_thinking: Option<&crate::utils::messages::StreamingThinking>,
+    now_ms: u64,
+) -> bool {
+    let Some(streaming_thinking) = streaming_thinking else {
+        return false;
+    };
+    if streaming_thinking.is_streaming {
+        return true;
+    }
+    streaming_thinking
+        .streaming_ended_at
+        .is_some_and(|ended_at| now_ms.saturating_sub(ended_at) < STREAMING_THINKING_VISIBLE_MS)
+}
+
+/// Maps to: CC `Messages.tsx:446` / `REPL.tsx:1269` — how long a finished
+/// streaming thinking block stays on the transcript screen.
+pub(crate) const STREAMING_THINKING_VISIBLE_MS: u64 = 30_000;
+
+/// Maps to: CC `Messages.tsx:455-481` `lastThinkingBlockId`.
+pub(crate) fn last_thinking_block_id(
+    hide_past_thinking: bool,
+    is_streaming_thinking_visible: bool,
+    normalized: &[RenderableMessage],
+) -> Option<String> {
+    if !hide_past_thinking {
+        return None;
+    }
+    // CC `:457-458`: an id no completed block matches, hiding them all.
+    if is_streaming_thinking_visible {
+        return Some("streaming".to_string());
+    }
+    last_thinking_block_in_turn(normalized)
 }
 
 /// Borrow-preserving Rust view over CC `computeSliceStart(...)`'s suffix.
@@ -1145,6 +1249,12 @@ struct MessagesImplProps {
     /// `hasContentAfterIndex` (`:811`), whose port counterparts still classify
     /// by tool name.
     pub tools: Arc<Vec<crate::types::tools::Tool>>,
+    /// Maps to: CC `Messages.tsx:272` `hidePastThinking` — the transcript
+    /// screen shows only the current turn's last thinking block.
+    pub hide_past_thinking: bool,
+    /// Maps to: CC `Messages.tsx:274` `streamingThinking`, which only the
+    /// transcript screen receives (`REPL.tsx:5836`).
+    pub streaming_thinking: Option<Arc<crate::utils::messages::StreamingThinking>>,
 }
 
 fn messages_memo_key(
@@ -1208,6 +1318,9 @@ struct MessageRowsMemoKey {
     /// own static key, which is where CC's `areMessageRowPropsEqual` deliberately
     /// ignores the pool.
     tool_pool: String,
+    /// CC `Messages.tsx:834` hands every row `lastThinkingBlockId`; the rows
+    /// with thinking content re-render on its change (`MessageRow.tsx:333-341`).
+    last_thinking_block_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,11 +1338,13 @@ fn message_rows_memo_key(
     in_progress_tool_use_ids: &HashSet<String>,
     streaming_tool_use_ids: &HashSet<String>,
     tools: &[crate::types::tools::Tool],
+    last_thinking_block_id: Option<&str>,
     theme: ThemeName,
 ) -> MessageRowsMemoKey {
     MessageRowsMemoKey {
         render_range: None,
         tool_pool: tool_pool_memo_key(tools),
+        last_thinking_block_id: last_thinking_block_id.map(str::to_string),
         collapsed_ptr: Arc::as_ptr(&prepared.collapsed) as usize,
         collapsed_len: prepared.collapsed.len(),
         conversation_id,
@@ -1282,6 +1397,8 @@ struct MessageRowsProps {
     pub streaming_tool_use_ids: Arc<HashSet<String>>,
     /// Maps to: CC `Messages.tsx:822` `tools={tools}` on each `MessageRow`.
     pub tools: Arc<Vec<crate::types::tools::Tool>>,
+    /// Maps to: CC `Messages.tsx:834` `lastThinkingBlockId` on each row.
+    pub last_thinking_block_id: Option<String>,
     /// The resolved theme MessagesImpl rendered under, for the memo keys.
     pub theme: ThemeName,
 }
@@ -1325,6 +1442,7 @@ impl Component for MessageRows {
             &props.in_progress_tool_use_ids,
             &props.streaming_tool_use_ids,
             &props.tools,
+            props.last_thinking_block_id.as_deref(),
             props.theme,
         );
 
@@ -1395,6 +1513,7 @@ impl Component for MessageRows {
         let in_progress_tool_use_ids = Arc::clone(&props.in_progress_tool_use_ids);
         let streaming_tool_use_ids = Arc::clone(&props.streaming_tool_use_ids);
         let tools = Arc::clone(&props.tools);
+        let last_thinking_block_id = props.last_thinking_block_id.clone();
         let theme = props.theme;
         let rendered_count = end.saturating_sub(start);
 
@@ -1428,6 +1547,7 @@ impl Component for MessageRows {
                     columns,
                     &in_progress_tool_use_ids,
                     &streaming_tool_use_ids,
+                    last_thinking_block_id.as_deref(),
                     theme,
                 );
                 let is_static = static_memo_key.is_some();
@@ -1461,6 +1581,8 @@ impl Component for MessageRows {
                             streaming_tool_use_ids: Arc::clone(&streaming_tool_use_ids),
                             // CC `Messages.tsx:822` `tools={tools}`.
                             tools: Arc::clone(&tools),
+                            // CC `Messages.tsx:834`.
+                            last_thinking_block_id: last_thinking_block_id.clone(),
                         )
                     }
                 }
@@ -1530,6 +1652,11 @@ struct MessagesMemoKey {
     streaming_tool_use_ids: Vec<String>,
     /// CC `Messages.tsx:1079-1087` — see [`tool_pool_memo_key`].
     tool_pool: String,
+    /// CC props `hidePastThinking` / `streamingThinking`, which the default
+    /// comparison covers — the latter through
+    /// [`streaming_thinking_memo_key`].
+    hide_past_thinking: bool,
+    streaming_thinking: Option<(bool, Option<u64>, usize)>,
     /// Not a CC comparator term: React re-renders a context consumer past
     /// `React.memo` (ThemeProvider.tsx:136), which iocraft does not.
     theme: ThemeName,
@@ -1655,6 +1782,39 @@ impl Component for MessagesImpl {
             crate::state::app_state::use_app_state(&mut hooks, |state| {
                 state.expand_collapsed_read_search
             });
+        // CC `Messages.tsx:441-449` is a `useMemo` over `streamingThinking`:
+        // the clock is read when the value changes, and REPL's timer clears it
+        // at 30s (`REPL.tsx:1261-1277`).
+        let streaming_thinking_visible = hooks.use_memo(
+            || {
+                is_streaming_thinking_visible(
+                    props.streaming_thinking.as_deref(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
+                )
+            },
+            streaming_thinking_memo_key(props.streaming_thinking.as_deref()),
+        );
+        // CC `Messages.tsx:455-481`, a `useMemo` over `normalizedMessages`,
+        // `hidePastThinking` and the visibility; off the transcript screen it
+        // returns before searching. `normalize_messages` is the identity here,
+        // so the search reads the rows Messages was given.
+        let last_thinking_block_id = hooks.use_memo(
+            || {
+                last_thinking_block_id(
+                    props.hide_past_thinking,
+                    streaming_thinking_visible,
+                    &props.messages,
+                )
+            },
+            (
+                messages_key.clone(),
+                props.hide_past_thinking,
+                streaming_thinking_visible,
+            ),
+        );
         let next_key = MessagesMemoKey {
             render_range: props.render_range,
             messages: messages_key,
@@ -1678,6 +1838,8 @@ impl Component for MessagesImpl {
             in_progress_tool_use_ids: tool_use_id_set_memo_key(&props.in_progress_tool_use_ids),
             streaming_tool_use_ids: tool_use_id_set_memo_key(&props.streaming_tool_use_ids),
             tool_pool: tool_pool_memo_key(&props.tools),
+            hide_past_thinking: props.hide_past_thinking,
+            streaming_thinking: streaming_thinking_memo_key(props.streaming_thinking.as_deref()),
             theme: theme_name,
         };
 
@@ -1808,6 +1970,7 @@ impl Component for MessagesImpl {
             &props.in_progress_tool_use_ids,
             &props.streaming_tool_use_ids,
             &props.tools,
+            last_thinking_block_id.as_deref(),
             theme_name,
         );
         rows_key.can_animate = can_animate;
@@ -1834,6 +1997,7 @@ impl Component for MessagesImpl {
                             // CC `Messages.tsx:822` `tools={tools}` — the row
                             // map is this component in the port's L1 split.
                             tools: Arc::clone(&props.tools),
+                            last_thinking_block_id: last_thinking_block_id.clone(),
                             theme: theme_name,
                         )
                     }
@@ -1847,6 +2011,32 @@ impl Component for MessagesImpl {
                 element! {
                     // Official Messages.tsx streaming preview uses marginTop={1}.
                     StreamingAssistantTextMessage(content: streaming_text, add_margin: true)
+                }
+                .into(),
+            );
+        }
+
+        // Maps to: CC `Messages.tsx:997-1009`. Its `!isBriefOnly` holds
+        // wherever this renders: only the transcript site passes
+        // `streamingThinking`, and it passes no `isBriefOnly`
+        // (`REPL.tsx:5819-5842`), so that stays at its `false` default.
+        if let Some(streaming_thinking) = props
+            .streaming_thinking
+            .as_ref()
+            .filter(|_| streaming_thinking_visible)
+        {
+            children.push(
+                element! {
+                    View(margin_top: 1u32) {
+                        AssistantThinkingMessage(
+                            content: streaming_thinking.thinking.clone(),
+                            add_margin: false,
+                            is_transcript_mode: true,
+                            verbose: props.verbose,
+                            expand_by_default: expand_thinking,
+                            hide_in_transcript: false,
+                        )
+                    }
                 }
                 .into(),
             );
@@ -1922,6 +2112,12 @@ pub struct MessagesProps {
     /// Maps to: CC `Messages.tsx:251` `tools: Tools` — the live main-loop pool
     /// REPL hands down at `REPL.tsx:5821` (transcript) and `:6162` (prompt).
     pub tools: Arc<Vec<crate::types::tools::Tool>>,
+    /// Maps to: CC `Messages.tsx:272` `hidePastThinking` — `true` only from
+    /// the transcript site (`REPL.tsx:5835`).
+    pub hide_past_thinking: bool,
+    /// Maps to: CC `Messages.tsx:274` `streamingThinking` — passed only from
+    /// the transcript site (`REPL.tsx:5836`).
+    pub streaming_thinking: Option<Arc<crate::utils::messages::StreamingThinking>>,
 }
 
 /// Maps to CC `components/Messages.tsx`.
@@ -1953,6 +2149,8 @@ pub fn Messages(props: &MessagesProps) -> impl Into<AnyElement<'static>> {
             in_progress_tool_use_ids: Arc::clone(&props.in_progress_tool_use_ids),
             streaming_tool_use_ids: Arc::clone(&props.streaming_tool_use_ids),
             tools: Arc::clone(&props.tools),
+            hide_past_thinking: props.hide_past_thinking,
+            streaming_thinking: props.streaming_thinking.clone(),
         )
     }
 }
@@ -3717,6 +3915,7 @@ mod tests {
                 &HashSet::new(),
                 &HashSet::new(),
                 pool,
+                None,
                 ThemeName::Dark,
             )
         };
@@ -3772,6 +3971,7 @@ mod tests {
                 in_progress,
                 streaming,
                 &pool,
+                None,
                 ThemeName::Dark,
             )
         };
@@ -5371,5 +5571,292 @@ mod tests {
         assert!(is_user_continuation(&rows, 1));
         assert!(has_content_after_index(&rows, 2));
         assert!(!has_content_after_index(&rows, 0));
+    }
+
+    fn thinking_row(uuid: &str, text: &str) -> RenderableMessage {
+        RenderableMessage::assistant_block(
+            uuid,
+            crate::types::message::AssistantContent::Thinking {
+                text: text.to_string(),
+                signature: String::new(),
+            },
+        )
+    }
+
+    fn text_row(uuid: &str, text: &str) -> RenderableMessage {
+        RenderableMessage::assistant_block(
+            uuid,
+            crate::types::message::AssistantContent::Text(text.to_string()),
+        )
+    }
+
+    /// Two turns: the earlier one's thinking, then the current one's first
+    /// thinking, a tool round trip, and its last thinking.
+    fn two_thinking_turns() -> Vec<RenderableMessage> {
+        vec![
+            RenderableMessage::user("q1", "first question"),
+            thinking_row("t-old", "OLD_THOUGHT"),
+            text_row("a1", "first answer"),
+            RenderableMessage::user("q2", "second question"),
+            thinking_row("t-first", "FIRST_THOUGHT"),
+            tool_use_named("tool", "toolu_1", "Bash", "ls"),
+            tool_result("result", "toolu_1", ToolResultStatus::Success),
+            thinking_row("t-last", "LAST_THOUGHT"),
+            text_row("a2", "second answer"),
+        ]
+    }
+
+    /// CC `Messages.tsx:460-480`: the search runs back from the end, passes
+    /// over tool results and the tool-use interrupt marker (which
+    /// `isNotEmptyMessage` drops), and stops at the previous turn's prompt.
+    #[test]
+    fn last_thinking_block_in_turn_matches_official_backward_search() {
+        assert_eq!(
+            last_thinking_block_in_turn(&two_thinking_turns()).as_deref(),
+            Some("t-last:0")
+        );
+
+        let mut no_thinking_this_turn = two_thinking_turns();
+        no_thinking_this_turn.truncate(4);
+        assert_eq!(
+            last_thinking_block_in_turn(&no_thinking_this_turn).as_deref(),
+            Some("no-thinking")
+        );
+
+        let interrupted = vec![
+            RenderableMessage::user("q1", "question"),
+            thinking_row("t1", "THOUGHT"),
+            RenderableMessage::user(
+                "interrupt",
+                crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE,
+            ),
+        ];
+        assert_eq!(
+            last_thinking_block_in_turn(&interrupted).as_deref(),
+            Some("t1:0")
+        );
+
+        assert_eq!(last_thinking_block_in_turn(&[text_row("a", "x")]), None);
+    }
+
+    /// CC `Messages.tsx:441-449,455-459`.
+    #[test]
+    fn streaming_thinking_visibility_and_the_hidden_id_match_official() {
+        let finished_at = |ended_at| crate::utils::messages::StreamingThinking {
+            thinking: "t".to_string(),
+            is_streaming: false,
+            streaming_ended_at: Some(ended_at),
+        };
+        let now = 1_000_000;
+        assert!(!is_streaming_thinking_visible(None, now));
+        assert!(is_streaming_thinking_visible(
+            Some(&crate::utils::messages::StreamingThinking {
+                thinking: "t".to_string(),
+                is_streaming: true,
+                streaming_ended_at: None,
+            }),
+            now
+        ));
+        assert!(is_streaming_thinking_visible(
+            Some(&finished_at(now - 29_999)),
+            now
+        ));
+        assert!(!is_streaming_thinking_visible(
+            Some(&finished_at(now - 30_000)),
+            now
+        ));
+
+        let rows = two_thinking_turns();
+        assert_eq!(last_thinking_block_id(false, true, &rows), None);
+        assert_eq!(last_thinking_block_id(false, false, &rows), None);
+        assert_eq!(
+            last_thinking_block_id(true, true, &rows).as_deref(),
+            Some("streaming")
+        );
+        assert_eq!(
+            last_thinking_block_id(true, false, &rows).as_deref(),
+            Some("t-last:0")
+        );
+        assert_eq!(last_thinking_block_id(true, false, &[]), None);
+    }
+
+    fn render_thinking_messages(
+        screen: Screen,
+        streaming_thinking: Option<Arc<crate::utils::messages::StreamingThinking>>,
+    ) -> String {
+        let input = Arc::new(two_thinking_turns());
+        let tools = Arc::new(crate::tools::get_all_base_tools());
+        let current_theme = *theme::current();
+        element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        Messages(
+                            messages: Arc::clone(&input),
+                            tools: Arc::clone(&tools),
+                            screen: screen,
+                            verbose: screen == Screen::Transcript,
+                            hide_logo: true,
+                            is_loading: false,
+                            hide_past_thinking: screen == Screen::Transcript,
+                            streaming_thinking: streaming_thinking.clone(),
+                        )
+                    }.into_any()),
+                )
+            }
+        }
+        .render(Some(100))
+        .to_string()
+    }
+
+    /// CC `Messages.tsx:455-481`, `Message.tsx:449-461`: the transcript
+    /// screen shows only the current turn's last thinking block; the prompt
+    /// screen hides none (Cometix shows thinking there, expanded by default).
+    #[test]
+    fn the_transcript_screen_shows_only_the_turns_last_thinking() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let transcript = render_thinking_messages(Screen::Transcript, None);
+        assert!(
+            transcript.contains("LAST_THOUGHT"),
+            "transcript:\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("OLD_THOUGHT") && !transcript.contains("FIRST_THOUGHT"),
+            "transcript:\n{transcript}"
+        );
+
+        let prompt = render_thinking_messages(Screen::Prompt, None);
+        for thought in ["OLD_THOUGHT", "FIRST_THOUGHT", "LAST_THOUGHT"] {
+            assert!(prompt.contains(thought), "prompt:\n{prompt}");
+        }
+    }
+
+    /// CC `Messages.tsx:457-458,997-1009`: while the streaming thinking is
+    /// visible the transcript hides every completed thinking block and shows
+    /// that one after the rows.
+    #[test]
+    fn visible_streaming_thinking_replaces_the_transcripts_thinking_blocks() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let transcript = render_thinking_messages(
+            Screen::Transcript,
+            Some(Arc::new(crate::utils::messages::StreamingThinking {
+                thinking: "LIVE_THOUGHT".to_string(),
+                is_streaming: false,
+                streaming_ended_at: Some(now),
+            })),
+        );
+        assert!(
+            !transcript.contains("LAST_THOUGHT"),
+            "transcript:\n{transcript}"
+        );
+        let live = transcript
+            .find("LIVE_THOUGHT")
+            .unwrap_or_else(|| panic!("transcript:\n{transcript}"));
+        let answer = transcript.find("second answer").expect("the last row");
+        assert!(answer < live, "after the rows:\n{transcript}");
+    }
+
+    /// The transcript's Messages with a streaming thinking that each F9
+    /// toggles on (ended now) or off, on a settled, not-loading conversation.
+    #[component]
+    fn StreamingThinkingToggle(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut shown = hooks.use_state(|| false);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(KeyEvent {
+                code: KeyCode::F(9),
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                shown.set(!shown.get());
+            }
+        });
+        let messages = hooks.use_const(|| Arc::new(two_thinking_turns()));
+        let tools = hooks.use_const(|| Arc::new(crate::tools::get_all_base_tools()));
+        let streaming_thinking = hooks.use_memo(
+            || {
+                shown.get().then(|| {
+                    Arc::new(crate::utils::messages::StreamingThinking {
+                        thinking: "LIVE_THOUGHT".to_string(),
+                        is_streaming: false,
+                        streaming_ended_at: Some(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as u64,
+                        ),
+                    })
+                })
+            },
+            shown.get(),
+        );
+        element! {
+            Messages(
+                messages: Arc::clone(&messages),
+                tools: Arc::clone(&tools),
+                screen: Screen::Transcript,
+                verbose: true,
+                hide_logo: true,
+                is_loading: false,
+                hide_past_thinking: true,
+                streaming_thinking: streaming_thinking,
+            )
+        }
+    }
+
+    /// The memo keys on a mounted tree (`MessagesMemoKey`,
+    /// `MessageRowsMemoKey`, the thinking row's static key): when the
+    /// streaming thinking comes and goes on a settled conversation, the turn's
+    /// last thinking row hides and comes back and the streaming block appears
+    /// and leaves — none of them kept from the frame before.
+    #[test]
+    fn a_mounted_transcript_follows_the_streaming_thinking_coming_and_going() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        futures::executor::block_on(async {
+            let (keys, events) = futures::channel::mpsc::unbounded();
+            let current_theme = *theme::current();
+            let mut app = element! {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            StreamingThinkingToggle
+                        }.into_any()),
+                    )
+                }
+            };
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 40),
+            ));
+            let without =
+                |frame: &str| frame.contains("LAST_THOUGHT") && !frame.contains("LIVE_THOUGHT");
+            let with =
+                |frame: &str| !frame.contains("LAST_THOUGHT") && frame.contains("LIVE_THOUGHT");
+            let first = frames.next().await.expect("a frame").to_string();
+            assert!(without(&first), "frame=\n{first}");
+            for expected_with in [true, false] {
+                keys.unbounded_send(TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::F(9),
+                )))
+                .unwrap();
+                let frame = frames.next().await.expect("a frame").to_string();
+                let matches = if expected_with {
+                    with(&frame)
+                } else {
+                    without(&frame)
+                };
+                assert!(
+                    matches,
+                    "streaming thinking {expected_with}, frame=\n{frame}"
+                );
+            }
+        });
     }
 }
