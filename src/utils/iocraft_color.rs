@@ -15,7 +15,8 @@ use crate::utils::theme::Theme;
 /// names preserve CC's `ansi:<name>` fallback; unknown values leave terminal
 /// color unchanged via `Color::Reset`.
 pub fn to_iocraft_color(color: Option<&str>, theme: Theme) -> Color {
-    let Some(color) = color else {
+    // `:16` `if (!color)`: an empty name is no color either.
+    let Some(color) = color.filter(|color| !color.is_empty()) else {
         return theme.agent_cyan;
     };
     if let Some(agent_color) = parse_agent_color_name(color) {
@@ -50,6 +51,7 @@ mod tests {
     fn to_iocraft_color_preserves_agent_theme_and_ansi_fallbacks() {
         let theme = *crate::utils::theme::current();
         assert_eq!(to_iocraft_color(None, theme), theme.agent_cyan);
+        assert_eq!(to_iocraft_color(Some(""), theme), theme.agent_cyan);
         assert_eq!(to_iocraft_color(Some("purple"), theme), theme.agent_purple);
         assert_eq!(to_iocraft_color(Some("redBright"), theme), Color::Red);
         assert_eq!(to_iocraft_color(Some("unknown"), theme), Color::Reset);

@@ -41,13 +41,75 @@ fn is_visible_mailbox_message(text: &str) -> bool {
     if crate::utils::teammate_mailbox::is_shutdown_approved(text).is_some() {
         return false;
     }
-    match serde_json::from_str::<serde_json::Value>(text) {
+    match crate::utils::json::parse_json_value(text) {
         Ok(parsed) => !matches!(
             parsed.get("type").and_then(serde_json::Value::as_str),
             Some("idle_notification" | "teammate_terminated")
         ),
         Err(_) => true,
     }
+}
+
+/// One visible message of a mailbox attachment (CC `AttachmentMessage.tsx:76-127`).
+fn mailbox_message_row(
+    message: &crate::utils::attachments::TeammateMailboxMessage,
+    is_transcript_mode: bool,
+    theme: &Theme,
+) -> AnyElement<'static> {
+    let parsed = crate::utils::json::parse_json_value(&message.text).ok();
+    // `:90-101`: a task assignment as one row.
+    if let Some(parsed) = parsed.as_ref().filter(|parsed| {
+        parsed.get("type").and_then(serde_json::Value::as_str) == Some("task_assignment")
+    }) {
+        // The fields are JSX children; `parsedMsg.assignedBy || msg.from`.
+        let assigned_by = if super::is_truthy(parsed.get("assignedBy")) {
+            super::jsx_text(parsed.get("assignedBy"))
+        } else {
+            message.from.clone()
+        };
+        // CC's five Texts all shrink in Yoga; iocraft rounds shrinking text
+        // widths apart (UI-047), so only the subject shrinks and the rest
+        // keep their width (PORTING `Ink row box holding wrapping text`,
+        // UI-058).
+        return element! {
+            View(padding_left: 2u32) {
+                View(flex_shrink: 0.0f32) {
+                    Text(content: format!("{} ", crate::constants::figures::BLACK_CIRCLE))
+                }
+                View(flex_shrink: 0.0f32) {
+                    Text(content: "Task assigned: ".to_string())
+                }
+                View(flex_shrink: 0.0f32) {
+                    Text(
+                        content: format!("#{}", super::jsx_text(parsed.get("taskId"))),
+                        weight: Weight::Bold,
+                    )
+                }
+                Text(content: format!(" - {}", super::jsx_text(parsed.get("subject"))))
+                View(flex_shrink: 0.0f32) {
+                    Text(content: format!(" (from {assigned_by})"), color: theme.inactive)
+                }
+            }
+        }
+        .into_any();
+    }
+    // `:105-114`.
+    if let Some(element) =
+        super::plan_approval_message::try_render_plan_approval_message(&message.text, &message.from)
+    {
+        return element;
+    }
+    // `:117-127`: the sender, with the content formatted.
+    element! {
+        super::user_teammate_message::TeammateMessageContent(
+            display_name: message.from.clone(),
+            color: Some(crate::utils::iocraft_color::to_iocraft_color(message.color.as_deref(), *theme)),
+            content: super::plan_approval_message::format_teammate_message_content(&message.text),
+            summary: message.summary.clone(),
+            is_transcript_mode: is_transcript_mode,
+        )
+    }
+    .into_any()
 }
 
 fn basename(path: &str) -> &str {
@@ -157,13 +219,29 @@ pub fn AttachmentMessage(
     // only its visible messages — shutdown approvals, idle notifications and
     // termination notices are hidden, and with none left it renders null.
     if let Some(Attachment::TeammateMailbox { messages }) = props.attachment.as_ref() {
+        let visible_messages = messages
+            .iter()
+            .filter(|message| is_visible_mailbox_message(&message.text))
+            .collect::<Vec<_>>();
         if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
-            || !messages
-                .iter()
-                .any(|message| is_visible_mailbox_message(&message.text))
+            || visible_messages.is_empty()
         {
             return element! { Fragment }.into_any();
         }
+        let theme = *theme;
+        let is_transcript_mode = props.is_transcript_mode;
+        // `:74-131`: each visible message as a task assignment row, a plan
+        // approval, or the sender with the formatted content.
+        let rows = visible_messages
+            .into_iter()
+            .map(|message| mailbox_message_row(message, is_transcript_mode, &theme))
+            .collect::<Vec<_>>();
+        return element! {
+            View(flex_direction: FlexDirection::Column) {
+                #(rows)
+            }
+        }
+        .into_any();
     }
 
     // CC `AttachmentMessage.tsx:477-481` `TaskStatusMessage`: on ant builds a
@@ -516,18 +594,8 @@ pub fn AttachmentMessage(
         Some(Attachment::QueuedCommand { prompt, .. }) => {
             format!("Queued command: {}", prompt_text(&prompt))
         }
-        // SEAM: CC `:74-131` renders each visible message (task assignment
-        // row, plan approval, `TeammateMessageContent`); this summary line
-        // stands in until that is ported.
-        Some(Attachment::TeammateMailbox { messages }) => {
-            let count = messages
-                .iter()
-                .filter(|message| is_visible_mailbox_message(&message.text))
-                .count();
-            format!(
-                "Teammate mailbox: {count} {}",
-                if count == 1 { "message" } else { "messages" }
-            )
+        Some(Attachment::TeammateMailbox { .. }) => {
+            unreachable!("mailbox attachments render in the typed branch above")
         }
         Some(Attachment::McpResource { name, server, .. }) => {
             format!("Read MCP resource {name} from {server}")
@@ -730,12 +798,101 @@ mod tests {
 
         let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
         assert_eq!(render(&hidden), "");
-        assert!(!render(&with_visible).is_empty());
+        assert_eq!(
+            render(&with_visible),
+            format!("@worker{}", crate::constants::figures::figures().pointer)
+        );
         drop(_teams);
         let _teams = EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
         if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
             assert_eq!(render(&with_visible), "");
         }
+    }
+
+    #[test]
+    fn teammate_mailbox_renders_each_visible_message_like_official() {
+        // CC AttachmentMessage.tsx:74-131: a task assignment row, a plan
+        // approval box, else the sender and summary — with the content,
+        // formatted, only in the transcript.
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let mail = |from: &str, text: String, summary: Option<&str>| {
+            crate::utils::attachments::TeammateMailboxMessage {
+                from: from.to_string(),
+                text,
+                timestamp: "t".to_string(),
+                color: Some("green".to_string()),
+                summary: summary.map(str::to_string),
+            }
+        };
+        let messages = vec![
+            mail(
+                "lead",
+                serde_json::json!({"type": "task_assignment", "taskId": "7", "subject": "Review", "assignedBy": ""})
+                    .to_string(),
+                None,
+            ),
+            mail(
+                "lead",
+                serde_json::json!({
+                    "type": "plan_approval_response",
+                    "requestId": "r",
+                    "approved": true,
+                    "timestamp": "t",
+                })
+                .to_string(),
+                None,
+            ),
+            mail(
+                "worker",
+                serde_json::json!({
+                    "type": "shutdown_request",
+                    "requestId": "r",
+                    "from": "worker",
+                    "reason": "done",
+                    "timestamp": "t",
+                })
+                .to_string(),
+                Some("wrapping up"),
+            ),
+        ];
+        let render = |is_transcript_mode: bool| {
+            element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    View(width: 80u32) {
+                        AttachmentMessage(
+                            attachment: Some(Attachment::TeammateMailbox { messages: messages.clone() }),
+                            add_margin: false,
+                            verbose: false,
+                            is_transcript_mode: is_transcript_mode,
+                        )
+                    }
+                }
+            }
+            .render(Some(80))
+            .to_string()
+        };
+        let pointer = crate::constants::figures::figures().pointer;
+        let compact = render(false);
+        // `parsedMsg.assignedBy || msg.from`.
+        assert!(
+            compact.contains(&format!(
+                "  {} Task assigned: #7 - Review (from lead)",
+                crate::constants::figures::BLACK_CIRCLE
+            )),
+            "{compact}"
+        );
+        assert!(compact.contains("✓ Plan Approved by lead"), "{compact}");
+        assert!(
+            compact.contains(&format!("@worker{pointer} wrapping up")),
+            "{compact}"
+        );
+        assert!(!compact.contains("[Shutdown Request"), "{compact}");
+        let transcript = render(true);
+        assert!(
+            transcript.contains("[Shutdown Request from worker] done"),
+            "{transcript}"
+        );
     }
 
     #[test]

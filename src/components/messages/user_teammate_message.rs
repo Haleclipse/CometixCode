@@ -1,7 +1,9 @@
 //! Maps to: CC `components/messages/UserTeammateMessage.tsx`.
 
-use crate::components::markdown::Markdown;
 use crate::components::message_response::MessageResponse;
+use crate::components::messages::plan_approval_message::try_render_plan_approval_message;
+use crate::components::messages::shutdown_message::try_render_shutdown_message;
+use crate::components::messages::task_assignment_message::try_render_task_assignment_message;
 use crate::constants::figures::figures;
 use crate::constants::xml::TEAMMATE_MESSAGE_TAG;
 use crate::utils::theme::Theme;
@@ -13,40 +15,6 @@ struct ParsedTeammateMessage {
     content: String,
     color: Option<String>,
     summary: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum StructuredTeammateMessage {
-    PlanApprovalRequest {
-        from: String,
-        plan_file_path: String,
-        plan_content: String,
-    },
-    PlanApprovalResponse {
-        approved: bool,
-        feedback: Option<String>,
-    },
-    ShutdownRequest {
-        from: String,
-        reason: Option<String>,
-    },
-    ShutdownRejected {
-        from: String,
-        reason: String,
-    },
-    ShutdownApproved,
-    TaskAssignment {
-        task_id: String,
-        subject: String,
-        description: Option<String>,
-        assigned_by: String,
-    },
-    TaskCompleted {
-        task_id: String,
-        task_subject: Option<String>,
-    },
-    IdleNotification,
-    TeammateTerminated,
 }
 
 #[derive(Default, Props)]
@@ -61,15 +29,28 @@ pub struct UserTeammateMessageProps {
     pub is_transcript_mode: bool,
 }
 
+/// Maps to: CC `UserTeammateMessage.tsx:66-167` `UserTeammateMessage` — each
+/// message as the first renderer that takes it: plan approval, shutdown, task
+/// assignment, a completed task, else the sender and summary.
 #[component]
 pub fn UserTeammateMessage(
     props: &UserTeammateMessageProps,
     hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<Theme>();
+    let theme = *hooks.use_context::<Theme>();
+    // `:71-84`: shutdown approvals and termination notices are dropped first,
+    // so they leave no empty wrapper behind.
     let messages = parse_or_fallback_teammate_messages(&props.content, &props.sender)
         .into_iter()
-        .filter(|message| !should_hide_message(&message.content))
+        .filter(|message| {
+            if crate::utils::teammate_mailbox::is_shutdown_approved(&message.content).is_some() {
+                return false;
+            }
+            !matches!(
+                parsed_type(&message.content).as_deref(),
+                Some("teammate_terminated")
+            )
+        })
         .collect::<Vec<_>>();
 
     if messages.is_empty() {
@@ -82,9 +63,12 @@ pub fn UserTeammateMessage(
             margin_top: if props.add_margin { 1u32 } else { 0u32 },
             width: 100pct,
         ) {
-            #(messages.into_iter().map(|message| {
+            #(messages.into_iter().filter_map(|message| {
+                let color = Some(crate::utils::iocraft_color::to_iocraft_color(
+                    message.color.as_deref(),
+                    theme,
+                ));
                 let display_name = display_name(&message.teammate_id);
-                let color = teammate_color(message.color.as_deref(), &theme);
                 render_teammate_message(
                     display_name,
                     color,
@@ -99,6 +83,8 @@ pub fn UserTeammateMessage(
     .into_any()
 }
 
+/// One message of [`UserTeammateMessage`] (`:91-165`); `None` for an idle
+/// notification, which renders nothing.
 fn render_teammate_message(
     display_name: String,
     color: Option<Color>,
@@ -106,192 +92,114 @@ fn render_teammate_message(
     summary: Option<String>,
     is_transcript_mode: bool,
     theme: &Theme,
-) -> AnyElement<'static> {
-    match parse_structured_teammate_message(&content) {
-        Some(StructuredTeammateMessage::PlanApprovalRequest {
-            from,
-            plan_file_path,
-            plan_content,
-        }) => element! {
-            View(
-                flex_direction: FlexDirection::Column,
-                margin_top: 1u32,
-                border_style: BorderStyle::Round,
-                border_color: theme.plan_mode,
-                padding_left: 1u32,
-                padding_right: 1u32,
-            ) {
-                Text(content: format!("Plan Approval Request from {from}"), color: theme.plan_mode, weight: Weight::Bold)
-                View(
-                    flex_direction: FlexDirection::Column,
-                    border_style: BorderStyle::Dashed,
-                    border_color: theme.subtle,
-                    border_left: false,
-                    border_right: false,
-                    padding_left: 1u32,
-                    padding_right: 1u32,
-                ) {
-                    Markdown(content: plan_content)
-                }
-                Text(content: format!("Plan file: {plan_file_path}"), color: theme.inactive)
-            }
-        }
-        .into_any(),
-        Some(StructuredTeammateMessage::PlanApprovalResponse { approved, feedback }) => {
-            let (label, color, border_color) = if approved {
-                (
-                    format!("✓ Plan Approved by {display_name}"),
-                    theme.success,
-                    theme.success,
-                )
-            } else {
-                (
-                    format!("✗ Plan Rejected by {display_name}"),
-                    theme.error,
-                    theme.error,
-                )
-            };
-            element! {
-                View(
-                    flex_direction: FlexDirection::Column,
-                    margin_top: 1u32,
-                    border_style: BorderStyle::Round,
-                    border_color: border_color,
-                    padding_left: 1u32,
-                    padding_right: 1u32,
-                ) {
-                    Text(content: label, color: color, weight: Weight::Bold)
-                    #(if approved {
-                        Some(element! {
-                            Text(content: "You can now proceed with implementation. Your plan mode restrictions have been lifted.".to_string())
-                        }.into_any())
-                    } else {
-                        feedback
-                            .filter(|value| !value.trim().is_empty())
-                            .map(|value| element! {
-                                View(
-                                    border_style: BorderStyle::Dashed,
-                                    border_color: theme.subtle,
-                                    border_left: false,
-                                    border_right: false,
-                                    padding_left: 1u32,
-                                    padding_right: 1u32,
-                                ) {
-                                    Text(content: format!("Feedback: {value}"), color: theme.text)
-                                }
-                            }.into_any())
-                    })
-                    #(if approved { None } else {
-                        Some(element! {
-                            Text(content: "Please revise your plan based on the feedback and call ExitPlanMode again.".to_string(), color: theme.inactive)
-                        })
-                    })
-                }
-            }
-            .into_any()
-        }
-        Some(StructuredTeammateMessage::ShutdownRequest { from, reason }) => element! {
-            View(
-                flex_direction: FlexDirection::Column,
-                margin_top: 1u32,
-                border_style: BorderStyle::Round,
-                border_color: theme.warning,
-                padding_left: 1u32,
-                padding_right: 1u32,
-            ) {
-                Text(content: format!("Shutdown request from {from}"), color: theme.warning, weight: Weight::Bold)
-                #(reason.filter(|value| !value.trim().is_empty()).map(|value| element! {
-                    Text(content: format!("Reason: {value}"), color: theme.text)
-                }))
-            }
-        }
-        .into_any(),
-        Some(StructuredTeammateMessage::ShutdownRejected { from, reason }) => element! {
-            View(
-                flex_direction: FlexDirection::Column,
-                margin_top: 1u32,
-                border_style: BorderStyle::Round,
-                border_color: theme.subtle,
-                padding_left: 1u32,
-                padding_right: 1u32,
-            ) {
-                Text(content: format!("Shutdown rejected by {from}"), color: theme.subtle, weight: Weight::Bold)
-                View(
-                    border_style: BorderStyle::Dashed,
-                    border_color: theme.subtle,
-                    border_left: false,
-                    border_right: false,
-                    padding_left: 1u32,
-                    padding_right: 1u32,
-                ) {
-                    Text(content: format!("Reason: {reason}"), color: theme.text)
-                }
-                Text(content: "Teammate is continuing to work. You may request shutdown again later.".to_string(), color: theme.inactive)
-            }
-        }
-        .into_any(),
-        Some(StructuredTeammateMessage::TaskAssignment {
-            task_id,
-            subject,
-            description,
-            assigned_by,
-        }) => element! {
-            View(
-                flex_direction: FlexDirection::Column,
-                margin_top: 1u32,
-                border_style: BorderStyle::Round,
-                border_color: theme.agent_cyan,
-                padding_left: 1u32,
-                padding_right: 1u32,
-            ) {
-                Text(content: format!("Task #{task_id} assigned by {assigned_by}"), color: theme.agent_cyan, weight: Weight::Bold)
-                Text(content: subject, weight: Weight::Bold)
-                #(description.filter(|value| !value.trim().is_empty()).map(|value| element! {
-                    Text(content: value, color: theme.inactive)
-                }))
-            }
-        }
-        .into_any(),
-        Some(StructuredTeammateMessage::TaskCompleted {
-            task_id,
-            task_subject,
-        }) => {
-            let suffix = task_subject
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| format!(" ({value})"))
-                .unwrap_or_default();
-            element! {
-                View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                    Text(content: format!("@{display_name}{}", figures().pointer), color: color, wrap: TextWrap::NoWrap)
-                    MessageResponse(content: format!("✓ Completed task #{task_id}{suffix}"), color: Some(theme.success))
-                }
-            }
-            .into_any()
-        }
-        Some(
-            StructuredTeammateMessage::ShutdownApproved
-            | StructuredTeammateMessage::IdleNotification
-            | StructuredTeammateMessage::TeammateTerminated,
-        ) => element! { View }.into_any(),
-        None => element! {
-            View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-                View(flex_direction: FlexDirection::Row) {
-                    Text(content: format!("@{display_name}{}", figures().pointer), color: color, wrap: TextWrap::NoWrap)
-                    #(summary.filter(|value| !value.trim().is_empty()).map(|value| element! {
-                        Text(content: format!(" {value}"), color: theme.text)
-                    }))
-                }
-                #(if is_transcript_mode {
-                    Some(element! {
-                        View(padding_left: 2u32) {
-                            Ansi(content: content)
-                        }
-                    })
-                } else { None })
-            }
-        }
-        .into_any(),
+) -> Option<AnyElement<'static>> {
+    if let Some(element) = try_render_plan_approval_message(&content, &display_name) {
+        return Some(element);
     }
+    if let Some(element) = try_render_shutdown_message(&content) {
+        return Some(element);
+    }
+    if let Some(element) = try_render_task_assignment_message(&content) {
+        return Some(element);
+    }
+    let parsed = crate::utils::json::parse_json_value(&content).ok();
+    match parsed
+        .as_ref()
+        .and_then(|value| value.get("type"))
+        .and_then(serde_json::Value::as_str)
+    {
+        // `:124-127`: processed silently.
+        Some("idle_notification") => None,
+        // `:130-150`.
+        Some("task_completed") => {
+            let parsed = parsed.as_ref()?;
+            // JSX children; `taskCompleted.taskSubject &&` is JS truthiness.
+            let task_id = super::jsx_text(parsed.get("taskId"));
+            let task_subject = super::is_truthy(parsed.get("taskSubject"))
+                .then(|| super::jsx_text(parsed.get("taskSubject")));
+            let mut segments = vec![StyledSegment::new(format!(" Completed task #{task_id}"))];
+            if let Some(subject) = task_subject {
+                let mut subject_segment = StyledSegment::new(format!(" ({subject})"));
+                subject_segment.styles.color = Some(theme.inactive);
+                segments.push(subject_segment);
+            }
+            // Only the text after the mark shrinks (PORTING `Ink row box
+            // holding wrapping text`).
+            Some(
+                element! {
+                    View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+                        Text(content: format!("@{display_name}{}", figures().pointer), color: color)
+                        MessageResponse {
+                            View(flex_shrink: 0.0f32) {
+                                Text(content: "✓".to_string(), color: theme.success)
+                            }
+                            Text(segments: segments)
+                        }
+                    }
+                }
+                .into_any(),
+            )
+        }
+        _ => Some(
+            element! {
+                TeammateMessageContent(
+                    display_name: display_name,
+                    color: color,
+                    content: content,
+                    summary: summary,
+                    is_transcript_mode: is_transcript_mode,
+                )
+            }
+            .into_any(),
+        ),
+    }
+}
+
+#[derive(Default, Props)]
+pub struct TeammateMessageContentProps {
+    pub display_name: String,
+    pub color: Option<Color>,
+    pub content: String,
+    pub summary: Option<String>,
+    pub is_transcript_mode: bool,
+}
+
+/// Maps to: CC `UserTeammateMessage.tsx:181-203` `TeammateMessageContent` —
+/// the sender and summary, with the content only in the transcript.
+#[component]
+pub fn TeammateMessageContent(
+    props: &TeammateMessageContentProps,
+) -> impl Into<AnyElement<'static>> {
+    // `summary &&`: an empty summary shows nothing.
+    let summary = props.summary.clone().filter(|summary| !summary.is_empty());
+    element! {
+        View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
+            // The sender keeps its width and only the summary wraps
+            // (PORTING `Ink row box holding wrapping text`).
+            View {
+                View(flex_shrink: 0.0f32) {
+                    Text(content: format!("@{}{}", props.display_name, figures().pointer), color: props.color)
+                }
+                #(summary.map(|summary| element! {
+                    Text(content: format!(" {summary}"))
+                }))
+            }
+            #(props.is_transcript_mode.then(|| element! {
+                View(padding_left: 2u32) {
+                    Ansi(content: props.content.clone())
+                }
+            }))
+        }
+    }
+}
+
+/// The `type` of a JSON message (`jsonParse(...)?.type`).
+fn parsed_type(content: &str) -> Option<String> {
+    crate::utils::json::parse_json_value(content)
+        .ok()?
+        .get("type")?
+        .as_str()
+        .map(str::to_string)
 }
 
 fn parse_or_fallback_teammate_messages(
@@ -369,79 +277,6 @@ fn display_name(teammate_id: &str) -> String {
     }
 }
 
-fn teammate_color(color: Option<&str>, theme: &Theme) -> Option<Color> {
-    match color.unwrap_or_default().to_ascii_lowercase().as_str() {
-        "red" => Some(theme.agent_red),
-        "blue" => Some(theme.agent_blue),
-        "green" => Some(theme.agent_green),
-        "yellow" => Some(theme.agent_yellow),
-        "purple" => Some(theme.agent_purple),
-        "orange" => Some(theme.agent_orange),
-        "pink" => Some(theme.agent_pink),
-        "cyan" => Some(theme.agent_cyan),
-        _ => Some(theme.agent_cyan),
-    }
-}
-
-fn should_hide_message(content: &str) -> bool {
-    matches!(
-        parse_structured_teammate_message(content),
-        Some(
-            StructuredTeammateMessage::ShutdownApproved
-                | StructuredTeammateMessage::IdleNotification
-                | StructuredTeammateMessage::TeammateTerminated
-        )
-    )
-}
-
-fn parse_structured_teammate_message(content: &str) -> Option<StructuredTeammateMessage> {
-    let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
-    let message_type = value.get("type")?.as_str()?;
-    match message_type {
-        "plan_approval_request" => Some(StructuredTeammateMessage::PlanApprovalRequest {
-            from: string_field(&value, "from").unwrap_or_else(|| "teammate".to_string()),
-            plan_file_path: string_field(&value, "planFilePath").unwrap_or_default(),
-            plan_content: string_field(&value, "planContent").unwrap_or_default(),
-        }),
-        "plan_approval_response" => Some(StructuredTeammateMessage::PlanApprovalResponse {
-            approved: value
-                .get("approved")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false),
-            feedback: string_field(&value, "feedback"),
-        }),
-        "shutdown_request" => Some(StructuredTeammateMessage::ShutdownRequest {
-            from: string_field(&value, "from").unwrap_or_else(|| "teammate".to_string()),
-            reason: string_field(&value, "reason"),
-        }),
-        "shutdown_approved" => Some(StructuredTeammateMessage::ShutdownApproved),
-        "shutdown_rejected" => Some(StructuredTeammateMessage::ShutdownRejected {
-            from: string_field(&value, "from").unwrap_or_else(|| "teammate".to_string()),
-            reason: string_field(&value, "reason").unwrap_or_default(),
-        }),
-        "task_assignment" => Some(StructuredTeammateMessage::TaskAssignment {
-            task_id: string_field(&value, "taskId").unwrap_or_default(),
-            subject: string_field(&value, "subject").unwrap_or_default(),
-            description: string_field(&value, "description"),
-            assigned_by: string_field(&value, "assignedBy").unwrap_or_default(),
-        }),
-        "task_completed" => Some(StructuredTeammateMessage::TaskCompleted {
-            task_id: string_field(&value, "taskId").unwrap_or_default(),
-            task_subject: string_field(&value, "taskSubject"),
-        }),
-        "idle_notification" => Some(StructuredTeammateMessage::IdleNotification),
-        "teammate_terminated" => Some(StructuredTeammateMessage::TeammateTerminated),
-        _ => None,
-    }
-}
-
-fn string_field(value: &serde_json::Value, field: &str) -> Option<String> {
-    value
-        .get(field)
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,8 +346,10 @@ mod tests {
 
         let rendered = render_message(content, false);
         assert!(rendered.contains("@worker"));
-        assert!(rendered.contains("Completed task #42"));
-        assert!(rendered.contains("tests"));
+        assert!(
+            rendered.contains("✓ Completed task #42 (tests)"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -554,5 +391,18 @@ mod tests {
         assert!(task.contains("Task #7 assigned by lead"));
         assert!(task.contains("Review"));
         assert!(task.contains("Check diff"));
+    }
+
+    #[test]
+    fn a_shutdown_request_missing_its_timestamp_is_plain_text() {
+        // CC ShutdownRequestMessageSchema (teammateMailbox.ts:720-728): no
+        // timestamp, no shutdown box — the message falls to
+        // TeammateMessageContent.
+        let rendered = render_message(
+            r#"<teammate-message teammate_id="leader">{"type":"shutdown_request","requestId":"r","from":"leader"}</teammate-message>"#.to_string(),
+            false,
+        );
+        assert!(!rendered.contains("Shutdown request from"), "{rendered}");
+        assert!(rendered.contains("@leader"), "{rendered}");
     }
 }

@@ -481,16 +481,25 @@ pub fn create_idle_notification(
     completed_status: Option<&str>,
     failure_reason: Option<&str>,
 ) -> Value {
-    serde_json::json!({
+    let mut message = serde_json::json!({
         "type": "idle_notification",
         "from": agent_id,
         "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "idleReason": idle_reason,
-        "summary": summary,
-        "completedTaskId": completed_task_id,
-        "completedStatus": completed_status,
-        "failureReason": failure_reason,
-    })
+    });
+    // CC `:418-430` sets each from an optional; `jsonStringify` leaves the
+    // undefined ones out rather than writing `null`.
+    for (key, value) in [
+        ("idleReason", idle_reason),
+        ("summary", summary),
+        ("completedTaskId", completed_task_id),
+        ("completedStatus", completed_status),
+        ("failureReason", failure_reason),
+    ] {
+        if let Some(value) = value {
+            message[key] = Value::from(value);
+        }
+    }
+    message
 }
 
 /// Maps to: CC `utils/teammateMailbox.ts#isIdleNotification`.
@@ -558,13 +567,28 @@ pub fn create_shutdown_request_message(
     from: &str,
     reason: Option<&str>,
 ) -> Value {
-    serde_json::json!({
+    let mut message = serde_json::json!({
         "type": "shutdown_request",
         "requestId": request_id,
         "from": from,
-        "reason": reason,
         "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    })
+    });
+    // CC sets `reason: params.reason`; an undefined one is left out by
+    // `jsonStringify`, where a `null` would fail the schema's optional string.
+    if let Some(reason) = reason {
+        message["reason"] = Value::from(reason);
+    }
+    message
+}
+
+/// A field that is a string (zod `z.string()`).
+fn has_string_field(message: &Value, field: &str) -> bool {
+    message.get(field).is_some_and(Value::is_string)
+}
+
+/// A field that is absent or a string (zod `z.string().optional()`).
+fn has_optional_string_field(message: &Value, field: &str) -> bool {
+    message.get(field).is_none_or(Value::is_string)
 }
 
 /// Maps to: CC `teammateMailbox.ts#createShutdownApprovedMessage`.
@@ -603,33 +627,41 @@ pub fn create_shutdown_rejected_message(request_id: &str, from: &str, reason: &s
     })
 }
 
-/// Maps to: CC `teammateMailbox.ts#isShutdownRequest`.
+/// Maps to: CC `teammateMailbox.ts:868-880` `isShutdownRequest` —
+/// `ShutdownRequestMessageSchema` (`:720-728`).
 pub fn is_shutdown_request(message_text: &str) -> Option<Value> {
     let parsed = parse_json_value(message_text).ok()?;
-    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_request")).then_some(parsed)
-}
-
-/// Maps to: CC `teammateMailbox.ts#isShutdownApproved`.
-pub fn is_shutdown_approved(message_text: &str) -> Option<Value> {
-    let parsed = parse_json_value(message_text).ok()?;
-    // CC `:737-746` `ShutdownApprovedMessageSchema().safeParse`: the literal
-    // type, string `requestId`/`from`/`timestamp`, and `paneId`/`backendType`
-    // strings when present.
-    let string_field = |field: &str| parsed.get(field).is_some_and(Value::is_string);
-    let optional_string_field = |field: &str| parsed.get(field).is_none_or(Value::is_string);
-    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_approved")
-        && string_field("requestId")
-        && string_field("from")
-        && string_field("timestamp")
-        && optional_string_field("paneId")
-        && optional_string_field("backendType"))
+    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_request")
+        && has_string_field(&parsed, "requestId")
+        && has_string_field(&parsed, "from")
+        && has_optional_string_field(&parsed, "reason")
+        && has_string_field(&parsed, "timestamp"))
     .then_some(parsed)
 }
 
-/// Maps to: CC `teammateMailbox.ts#isShutdownRejected`.
+/// Maps to: CC `teammateMailbox.ts:902-913` `isShutdownApproved` —
+/// `ShutdownApprovedMessageSchema` (`:737-746`).
+pub fn is_shutdown_approved(message_text: &str) -> Option<Value> {
+    let parsed = parse_json_value(message_text).ok()?;
+    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_approved")
+        && has_string_field(&parsed, "requestId")
+        && has_string_field(&parsed, "from")
+        && has_string_field(&parsed, "timestamp")
+        && has_optional_string_field(&parsed, "paneId")
+        && has_optional_string_field(&parsed, "backendType"))
+    .then_some(parsed)
+}
+
+/// Maps to: CC `teammateMailbox.ts:919-931` `isShutdownRejected` —
+/// `ShutdownRejectedMessageSchema` (`:755-763`).
 pub fn is_shutdown_rejected(message_text: &str) -> Option<Value> {
     let parsed = parse_json_value(message_text).ok()?;
-    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_rejected")).then_some(parsed)
+    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_rejected")
+        && has_string_field(&parsed, "requestId")
+        && has_string_field(&parsed, "from")
+        && has_string_field(&parsed, "reason")
+        && has_string_field(&parsed, "timestamp"))
+    .then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isSandboxPermissionResponse`.
@@ -708,16 +740,23 @@ pub fn create_plan_approval_response_message(
 /// Maps to: CC `teammateMailbox.ts#isPlanApprovalResponse`.
 pub fn is_plan_approval_response(message_text: &str) -> Option<Value> {
     let parsed = parse_json_value(message_text).ok()?;
+    // CC `:702-711`: `feedback` a string when present, and `permissionMode`
+    // absent or a known mode.
     let valid = parsed.get("type").and_then(Value::as_str) == Some("plan_approval_response")
         && parsed.get("requestId").and_then(Value::as_str).is_some()
         && parsed.get("approved").and_then(Value::as_bool).is_some()
+        && has_optional_string_field(&parsed, "feedback")
         && parsed.get("timestamp").and_then(Value::as_str).is_some()
-        && parsed
-            .get("permissionMode")
-            .and_then(Value::as_str)
-            .map(crate::utils::permissions::permission_mode::external_permission_mode_from_string)
-            .unwrap_or(Some(crate::types::permissions::PermissionMode::Default))
-            .is_some();
+        && match parsed.get("permissionMode") {
+            None => true,
+            Some(Value::String(mode)) => {
+                crate::utils::permissions::permission_mode::external_permission_mode_from_string(
+                    mode,
+                )
+                .is_some()
+            }
+            Some(_) => false,
+        };
     valid.then_some(parsed)
 }
 
@@ -1191,5 +1230,53 @@ mod tests {
         let created = create_shutdown_approved_message("r", "worker", Some("%1"), Some("tmux"));
         assert_eq!(created["paneId"], "%1");
         assert!(is_shutdown_approved(&created.to_string()).is_some());
+    }
+
+    #[test]
+    fn shutdown_requests_and_rejections_follow_the_official_schemas() {
+        // CC teammateMailbox.ts:720-728 and :755-763.
+        let request = create_shutdown_request_message("r", "lead", None);
+        assert!(request.get("reason").is_none());
+        assert!(is_shutdown_request(&request.to_string()).is_some());
+        let with_reason = create_shutdown_request_message("r", "lead", Some("done"));
+        assert!(is_shutdown_request(&with_reason.to_string()).is_some());
+        let mut no_timestamp = request.clone();
+        no_timestamp.as_object_mut().unwrap().remove("timestamp");
+        assert!(is_shutdown_request(&no_timestamp.to_string()).is_none());
+        let mut null_reason = request;
+        null_reason["reason"] = Value::Null;
+        assert!(is_shutdown_request(&null_reason.to_string()).is_none());
+
+        let rejected = serde_json::json!({
+            "type": "shutdown_rejected", "requestId": "r", "from": "worker",
+            "reason": "busy", "timestamp": "t",
+        });
+        assert!(is_shutdown_rejected(&rejected.to_string()).is_some());
+        let mut no_reason = rejected;
+        no_reason.as_object_mut().unwrap().remove("reason");
+        assert!(is_shutdown_rejected(&no_reason.to_string()).is_none());
+
+        // `feedback` must be a string when present, and `permissionMode` one
+        // of the five external modes (`:702-711`, `coreSchemas.ts:337-339`).
+        let response = serde_json::json!({
+            "type": "plan_approval_response", "requestId": "r", "approved": false,
+            "feedback": 3, "timestamp": "t",
+        });
+        assert!(is_plan_approval_response(&response.to_string()).is_none());
+        for mode in [Value::Null, serde_json::json!("auto"), serde_json::json!(1)] {
+            let response = serde_json::json!({
+                "type": "plan_approval_response", "requestId": "r", "approved": true,
+                "timestamp": "t", "permissionMode": mode,
+            });
+            assert!(
+                is_plan_approval_response(&response.to_string()).is_none(),
+                "{mode}"
+            );
+        }
+        let response = serde_json::json!({
+            "type": "plan_approval_response", "requestId": "r", "approved": true,
+            "timestamp": "t", "permissionMode": "plan",
+        });
+        assert!(is_plan_approval_response(&response.to_string()).is_some());
     }
 }

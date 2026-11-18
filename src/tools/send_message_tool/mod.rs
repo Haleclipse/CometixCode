@@ -561,8 +561,11 @@ fn send_message_output_for_context(
                     true,
                     None,
                     // CC :456 embeds the INTERNAL mode string ('auto' stays
-                    // 'auto' on the wire; the receiver schema accepts it) —
-                    // the external projection would collapse Auto → default.
+                    // 'auto' on the wire) — the external projection would
+                    // collapse Auto → default. The receiver's
+                    // `PermissionModeSchema` (`coreSchemas.ts:337-339`)
+                    // accepts the five external modes only, so an 'auto'
+                    // response fails `isPlanApprovalResponse` there.
                     Some(
                         crate::utils::permissions::permission_mode::permission_mode_internal_name(
                             mode_to_inherit,
