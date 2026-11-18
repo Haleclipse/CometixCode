@@ -80,6 +80,17 @@ pub enum Screen {
     Transcript,
 }
 
+/// Maps to: CC `screens/REPL.tsx:1811-1815` `frozenTranscriptState` — taken
+/// when the transcript screen opens so it keeps showing the conversation as
+/// it was then. `messages_length` counts history entries, the port of CC's
+/// `messages` array (the rows are their projection). CC also records
+/// `streamingToolUsesLength`; the transcript site explains why this port
+/// reads the live streaming id set instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrozenTranscriptState {
+    messages_length: usize,
+}
+
 /// Maps to: CC `screens/REPL.tsx:858-903` `Props` launch subset, including
 /// the full CLI-resume `initial*` package and `mainThreadAgentDefinition`.
 ///
@@ -4408,9 +4419,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let has_interruptible_tool_in_progress =
         hooks.use_const(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     // Maps to CC `REPL.tsx:1255` `useState<StreamingToolUse[]>`, reduced to the
-    // id set `Messages.tsx:690` actually consumes. Covers the window between a
-    // tool_use block reaching the transcript and its id entering
-    // `in_progress_tool_use_ids` (`MessageRow.tsx:85-88`).
+    // id set `Messages.tsx:690` reads. Covers the window between a tool_use
+    // block reaching the transcript and its id entering
+    // `in_progress_tool_use_ids` (`MessageRow.tsx:85-88`). CC also draws the
+    // array itself as synthetic rows while a block's input streams
+    // (`Messages.tsx:515-540`); that, the array's order, and its lifetime
+    // (added at `content_block_start`, cleared at `message_stop` and when a
+    // query starts) are not ported.
     let mut streaming_tool_use_ids =
         hooks.use_state(|| Arc::new(std::collections::HashSet::<String>::new()));
     let mut main_thread_agent_definition =
@@ -5588,6 +5603,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to: CC REPL `screen` + `showAllInTranscript`.
     let screen = hooks.use_state(Screen::default);
     let show_all_in_transcript = hooks.use_state(|| false);
+    // Maps to: CC REPL.tsx:1811-1815 `frozenTranscriptState`.
+    let frozen_transcript_state = hooks.use_state(|| Option::<FrozenTranscriptState>::None);
     let mut should_exit = hooks.use_state(|| false);
     let process_exit_code = hooks
         .try_use_context::<Arc<std::sync::atomic::AtomicI32>>()
@@ -9566,7 +9583,69 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             None
         }
     };
-    let displayed_messages = viewed_agent_rows.unwrap_or_else(|| Arc::clone(&messages));
+    // Maps to: CC `REPL.tsx:5787-5789` — while frozen, the transcript screen
+    // shows `messages.slice(0, messagesLength)`: the history as it was when
+    // the screen opened, projected like the live rows; a history no longer
+    // than that shows whole, as the slice does. The rows are cached on the
+    // history Arc and the length, so the Messages memo key (an Arc address)
+    // holds until the history changes. The live rows go through the cache too:
+    // it keeps every Arc the frozen screen showed alive until its replacement
+    // exists, so the replacement cannot take the freed address and pass the
+    // memo key as the same rows.
+    let mut frozen_transcript_rows_cache = hooks
+        .use_ref(|| Option::<(Arc<Vec<HistoryEntry>>, usize, Arc<Vec<RenderableMessage>>)>::None);
+    let frozen_transcript_rows = match frozen_transcript_state.get() {
+        Some(frozen) if is_transcript_screen => {
+            let cached = frozen_transcript_rows_cache.read().clone();
+            Some(match cached {
+                Some((source, length, rows))
+                    if Arc::ptr_eq(&source, &history_snapshot)
+                        && length == frozen.messages_length =>
+                {
+                    rows
+                }
+                _ => {
+                    let rows = if frozen.messages_length < history_snapshot.len() {
+                        Arc::new(project_history_rows(
+                            &history_snapshot[..frozen.messages_length],
+                        ))
+                    } else {
+                        Arc::clone(&messages)
+                    };
+                    frozen_transcript_rows_cache.set(Some((
+                        Arc::clone(&history_snapshot),
+                        frozen.messages_length,
+                        Arc::clone(&rows),
+                    )));
+                    rows
+                }
+            })
+        }
+        _ => {
+            if frozen_transcript_rows_cache.read().is_some() {
+                frozen_transcript_rows_cache.set(None);
+            }
+            None
+        }
+    };
+    let displayed_messages = frozen_transcript_rows
+        .or(viewed_agent_rows)
+        .unwrap_or_else(|| Arc::clone(&messages));
+    // Maps to: CC `REPL.tsx:5563-5574` `handleEnterTranscript` /
+    // `handleExitTranscript`, handed to GlobalKeybindingHandlers
+    // (`:5774-5775`). Entering records the history length this render saw, as
+    // CC's `useCallback` over `messages.length` does.
+    let handle_enter_transcript: Arc<dyn Fn() + Send + Sync> = {
+        let messages_length = history_snapshot.len();
+        Arc::new(move || {
+            let mut frozen_transcript_state = frozen_transcript_state;
+            frozen_transcript_state.set(Some(FrozenTranscriptState { messages_length }));
+        })
+    };
+    let handle_exit_transcript: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut frozen_transcript_state = frozen_transcript_state;
+        frozen_transcript_state.set(None);
+    });
     // CC `:6166-6170` — the viewed teammate's own set; a viewed local agent
     // and the transcript screen (`:5826`) keep the leader's.
     let displayed_in_progress_tool_use_ids = match viewed_agent_task.as_deref() {
@@ -10337,6 +10416,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             redraw_generation: Some(redraw_generation),
             screen: Some(screen),
             show_all_in_transcript: Some(show_all_in_transcript),
+            on_enter_transcript: Some(Arc::clone(&handle_enter_transcript)),
+            on_exit_transcript: Some(Arc::clone(&handle_exit_transcript)),
         )
         crate::hooks::use_command_keybindings::CommandKeybindingHandlers(
             pending_command: Some(pending_keybinding_command),
@@ -10414,10 +10495,28 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     messages_selector_visible,
                     classifier_approvals.read().clone(),
                     status_notice_context.clone(),
-                    streaming_text_for_messages.clone(),
+                    // CC's transcript Messages has no `streamingText`
+                    // (`REPL.tsx:5819-5843`); the prompt site's is `:6180-6182`.
+                    if is_transcript_screen {
+                        None
+                    } else {
+                        streaming_text_for_messages.clone()
+                    },
                     screen.get(),
                     show_all_in_transcript.get(),
                     Arc::clone(&displayed_in_progress_tool_use_ids),
+                    // CC freezes the transcript's `streamingToolUses` to its
+                    // first `streamingToolUsesLength` entries (`:5790-5792`).
+                    // On the frozen rows that slice and CC's live array agree:
+                    // an entry added after the freeze, including every one
+                    // after a `message_stop` clears the array, is for a block
+                    // outside the frozen prefix, and an `input_json_delta`
+                    // only moves the block that started last. The freeze only
+                    // keeps new synthetic streaming rows off the screen
+                    // (`Messages.tsx:515-540`), which this port does not draw,
+                    // so the transcript takes the same live id set the prompt
+                    // screen does. How that set's lifetime differs from CC's
+                    // array belongs to the streamingToolUses port.
                     Arc::clone(&streaming_tool_use_ids_value),
                     Arc::clone(&tools),
                     theme_name,
@@ -21651,6 +21750,145 @@ mod tests {
             streaming_text().is_some_and(|text| text.contains("partial reply")),
             "the preview is back"
         );
+    }
+
+    /// CC `REPL.tsx:5563-5574,5786-5792,5819-5843`: the transcript screen
+    /// shows the conversation as it was when it opened — no streaming preview,
+    /// and a message that arrives while it is open stays off it — until it
+    /// closes; reopening freezes it again where the conversation is then.
+    #[tokio::test]
+    async fn the_transcript_screen_freezes_where_it_opened_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, query_events, _query_commands) = held_query_handle("held-transcript-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let initial_messages = Arc::new(vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "first question".to_string(),
+            )),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "first answer".to_string(),
+            )),
+        ]);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(
+                        app_store: Some(store.clone()),
+                        initial_messages: Some(initial_messages),
+                    )
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        while !probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.query_active && snapshot.show_spinner)
+        {
+            frames.next().await.expect("the REPL ended");
+        }
+        for event in [
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial reply\n"}}),
+        ] {
+            query_events
+                .send(QueryEvent::Stream(
+                    crate::types::message::StreamEvent::ApiEvent {
+                        event,
+                        ttft_ms: None,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        frame_text_where(&mut frames, |text| text.contains("partial reply")).await;
+
+        // Opened mid-stream: the transcript has no streaming preview.
+        keys.try_send(ctrl_key('o')).unwrap();
+        let opened = frame_text_where(&mut frames, |text| {
+            text.contains("Showing detailed transcript")
+        })
+        .await;
+        assert!(opened.contains("first answer"), "transcript:\n{opened}");
+        assert!(!opened.contains("partial reply"), "transcript:\n{opened}");
+
+        // A message that lands while it is open stays off it. Nothing on the
+        // frozen screen changes, so ctrl+e (show all / collapse) brings each
+        // frame until the REPL has taken the message in.
+        query_events
+            .send(QueryEvent::Message(Message::Assistant(
+                crate::utils::messages::create_assistant_message("late answer".to_string()),
+            )))
+            .await
+            .unwrap();
+        let has_late_answer = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|snapshot| {
+                    snapshot.model_messages.iter().any(|message| {
+                        crate::utils::messages::get_assistant_message_text(message).as_deref()
+                            == Some("late answer")
+                    })
+                })
+        };
+        let mut show_all = false;
+        let mut toggles = 0;
+        let frozen = loop {
+            let taken_in = has_late_answer();
+            toggles += 1;
+            assert!(
+                toggles <= REPL_SCRIPT_MAX_FRAMES,
+                "the REPL never took in the late message"
+            );
+            keys.try_send(ctrl_key('e')).unwrap();
+            show_all = !show_all;
+            let footer = if show_all {
+                "ctrl+e to collapse"
+            } else {
+                "ctrl+e to show all"
+            };
+            let frame = frame_text_where(&mut frames, |text| text.contains(footer)).await;
+            if taken_in {
+                break frame;
+            }
+        };
+        assert!(frozen.contains("first answer"), "transcript:\n{frozen}");
+        assert!(!frozen.contains("late answer"), "transcript:\n{frozen}");
+
+        keys.try_send(ctrl_key('o')).unwrap();
+        let prompt = frame_text_where(&mut frames, |text| {
+            !text.contains("Showing detailed transcript") && text.contains("late answer")
+        })
+        .await;
+        assert!(prompt.contains("first answer"), "prompt:\n{prompt}");
+
+        keys.try_send(ctrl_key('o')).unwrap();
+        let reopened = frame_text_where(&mut frames, |text| {
+            text.contains("Showing detailed transcript")
+        })
+        .await;
+        assert!(reopened.contains("late answer"), "transcript:\n{reopened}");
     }
 
     /// CC `REPL.tsx:996-1032`: a retained local agent that has not loaded
