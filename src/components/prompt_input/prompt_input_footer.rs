@@ -325,8 +325,20 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     );
     let has_footer_row = footer_body_height > 0;
     let has_right_side = notification_row_count > 0 || props.status_indicator_count > 0;
+    // Maps to: CC `PromptInputFooter.tsx:124-132` — the pill un-highlights
+    // once the pointer has moved into CoordinatorTaskPanel; a count of 0 is
+    // the bash-only case, where the pill is the only selectable item.
+    let coordinator_task_count =
+        crate::components::coordinator_agent_status::use_coordinator_task_count(&mut hooks);
+    let coordinator_task_index = use_app_state(&mut hooks, |state| state.coordinator_task_index);
+    let pill_selected =
+        props.tasks_selected && (coordinator_task_count == 0 || coordinator_task_index < 0);
+    // `:227` `"external" === 'ant' && <CoordinatorTaskPanel />`: mounted even
+    // while it renders null, since its tick is what evicts a task dismissed
+    // with `x`, which no longer counts as visible.
+    let mount_coordinator_panel = crate::utils::build_profile::build_audience().is_internal();
 
-    if !has_status_line && !has_footer_row {
+    if !has_status_line && !has_footer_row && !mount_coordinator_panel {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
@@ -372,13 +384,8 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                 is_loading: props.is_loading,
                                 permission_mode: props.permission_mode,
                                 teammate_count: props.teammate_count,
-                                // CC :130-132 `pillSelected` also clears when the
-                                // pointer is inside CoordinatorTaskPanel
-                                // (`coordinatorTaskIndex >= 0`). The panel is not
-                                // ported and the index never leaves its -1
-                                // default, so it is `tasksSelected`; restore the
-                                // formula when the panel lands.
-                                tasks_selected: props.tasks_selected,
+                                // CC :193 `tasksSelected={pillSelected}`.
+                                tasks_selected: pill_selected,
                                 teams_selected: props.teams_selected,
                                 teammate_footer_index: props.teammate_footer_index,
                             )
@@ -422,6 +429,9 @@ pub fn Footer(props: &FooterProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
             } else {
                 None
             })
+            #(mount_coordinator_panel.then(|| element! {
+                crate::components::coordinator_agent_status::CoordinatorTaskPanel
+            }))
         }
     }
     .into_any()

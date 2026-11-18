@@ -429,6 +429,26 @@ fn hand_input_to_agent(
     });
 }
 
+/// Maps to CC `PromptInput.tsx:534-542` `setCoordinatorTaskIndex` — the value
+/// or an updater of the previous one; an unchanged index returns `prev`.
+fn set_coordinator_task_index(
+    store: &crate::state::store::AppStore,
+    update: impl FnOnce(i32) -> i32,
+) {
+    store.set_state(|prev| {
+        let next = update(prev.coordinator_task_index);
+        if next == prev.coordinator_task_index {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut state = (**prev).clone();
+        state.coordinator_task_index = next;
+        crate::state::store::UpdateDecision::Replace {
+            next: Arc::new(state),
+            result: (),
+        }
+    });
+}
+
 /// Maps to CC `PromptInput.tsx:1845-1883`, `handleCycleMode`'s first branch:
 /// while a teammate is viewed with agent swarms on, its permission mode
 /// cycles instead of the leader's, from the leader's context with the
@@ -1383,15 +1403,49 @@ pub fn PromptInput<'a>(
             true
         },
     );
+    // Maps to: CC `:529-567` — the CoordinatorTaskPanel selection: -1 is the
+    // pill, 0 `main`, 1..N the agent rows (`AppStateStore.ts:100-103`).
+    let coordinator_task_index = use_app_state(&mut hooks, |state| state.coordinator_task_index);
+    let viewing_agent_task_id =
+        use_app_state(&mut hooks, |state| state.viewing_agent_task_id.clone());
+    // The names the panel shows count toward its rows in the height budget.
+    let agent_name_registry =
+        use_app_state(&mut hooks, |state| Arc::clone(&state.agent_name_registry));
+    let coordinator_task_count =
+        crate::components::coordinator_agent_status::coordinator_task_count(&tasks);
+    // `:544-557`: the pill renders only for background tasks the panel does
+    // not list; without it the -1 sentinel would select nothing, so the
+    // minimum is the `main` row.
+    let has_bg_task_pill = {
+        let is_internal = crate::utils::build_profile::build_audience().is_internal();
+        tasks.values().any(|task| {
+            crate::tasks::types::is_background_task(task)
+                && !(is_internal && crate::tasks::local_agent_task::is_panel_agent_task(task))
+        })
+    };
+    let min_coordinator_index = if has_bg_task_pill { -1 } else { 0 };
+    // `:558-567`: clamp the index when the list shrinks beneath it. CC's
+    // effect, as a render-body write that settles (an unchanged value writes
+    // nothing).
+    if let Some(store) = app_store.as_ref() {
+        if coordinator_task_index >= coordinator_task_count as i32 {
+            set_coordinator_task_index(store, |_| {
+                min_coordinator_index.max(coordinator_task_count as i32 - 1)
+            });
+        } else if coordinator_task_index < min_coordinator_index {
+            set_coordinator_task_index(store, |_| min_coordinator_index);
+        }
+    }
     // Maps to: CC PromptInput.tsx:625-635 `tasksFooterVisible`: any running
-    // task, of any kind, unless the teammate tree holds them all
-    // (`shouldHideTasksFooter`). The ant coordinator panel's count is not
-    // ported.
+    // task, of any kind, or (ant) a panel with rows — it lists retained
+    // completed agents too — unless the teammate tree holds them all
+    // (`shouldHideTasksFooter`). The count is already 0 off ant builds.
     let running_task_count = tasks
         .values()
         .filter(|task| task.status() == "running")
         .count();
-    let tasks_footer_visible = running_task_count > 0 && !footer_tasks_state.hide_tasks_footer;
+    let tasks_footer_visible = (running_task_count > 0 || coordinator_task_count > 0)
+        && !footer_tasks_state.hide_tasks_footer;
     // CC `:466`, `:477-485`: the running teammates in name order, and whether
     // the tasks pill is a team selector — teammates running, or one in view.
     let in_process_teammates =
@@ -1465,10 +1519,13 @@ pub fn PromptInput<'a>(
                 });
             }
             // CC `:688-691`: selecting the tasks pill starts the team
-            // selector at the leader (the coordinator index is ant-only).
+            // selector at the leader and the panel at its first row.
             if item == Some(FooterItem::Tasks) {
                 let mut teammate_footer_index = teammate_footer_index;
                 teammate_footer_index.set(0);
+                if let Some(store) = store.as_ref() {
+                    set_coordinator_task_index(store, |_| min_coordinator_index);
+                }
             }
         }
     };
@@ -1515,7 +1572,19 @@ pub fn PromptInput<'a>(
             "footer:up".to_string(),
             Box::new({
                 let navigate_footer = navigate_footer.clone();
+                let store = app_store.clone();
                 move || {
+                    // CC `:2258-2268`: up moves within the coordinator task
+                    // list before leaving the pill (the count is 0 off ant).
+                    if tasks_selected
+                        && coordinator_task_count > 0
+                        && coordinator_task_index > min_coordinator_index
+                    {
+                        if let Some(store) = store.as_ref() {
+                            set_coordinator_task_index(store, |prev| prev - 1);
+                        }
+                        return true;
+                    }
                     navigate_footer(-1, true);
                     true
                 }
@@ -1527,7 +1596,18 @@ pub fn PromptInput<'a>(
                 let navigate_footer = navigate_footer.clone();
                 let select = select_footer_item.clone();
                 let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
+                let store = app_store.clone();
                 move || {
+                    // CC `:2270-2283`: down moves within the list and never
+                    // leaves the pill.
+                    if tasks_selected && coordinator_task_count > 0 {
+                        if coordinator_task_index < coordinator_task_count as i32 - 1 {
+                            if let Some(store) = store.as_ref() {
+                                set_coordinator_task_index(store, |prev| prev + 1);
+                            }
+                        }
+                        return true;
+                    }
                     if tasks_selected && !is_teammate_mode {
                         set_show_bashes_dialog(true);
                         select(None);
@@ -1576,6 +1656,7 @@ pub fn PromptInput<'a>(
                 let select = select_footer_item.clone();
                 let set_show_bashes_dialog = props.set_show_bashes_dialog.clone();
                 let in_process_teammates = in_process_teammates.clone();
+                let tasks = Arc::clone(&tasks);
                 move || {
                     // CC `:2307-2310`: while an agent is being selected the
                     // pill does not open; the key is still consumed, so the
@@ -1602,11 +1683,34 @@ pub fn PromptInput<'a>(
                                 }
                             }
                         }
-                        // CC `:2327-2338`: without the ant coordinator
-                        // panel's rows, the dialog opens.
+                        // CC `:2327-2338`: `main` returns to the leader, an
+                        // agent row opens that agent's view, and anything
+                        // else (no panel rows, the pill itself) opens the
+                        // dialog.
                         Some(FooterItem::Tasks) => {
-                            set_show_bashes_dialog(true);
-                            select(None);
+                            let selected_task_id = usize::try_from(coordinator_task_index - 1)
+                                .ok()
+                                .and_then(|index| {
+                                    crate::components::coordinator_agent_status::get_visible_agent_tasks(
+                                        &tasks,
+                                    )
+                                    .get(index)
+                                    .map(|task| task.task_id.clone())
+                                });
+                            if coordinator_task_index == 0 && coordinator_task_count > 0 {
+                                if let Some(store) = store.as_ref() {
+                                    crate::state::teammate_view_helpers::exit_teammate_view(store);
+                                }
+                            } else if let (Some(store), Some(task_id)) =
+                                (store.as_ref(), selected_task_id)
+                            {
+                                crate::state::teammate_view_helpers::enter_teammate_view(
+                                    &task_id, store,
+                                );
+                            } else {
+                                set_show_bashes_dialog(true);
+                                select(None);
+                            }
                         }
                         Some(FooterItem::Teams) => {
                             show_teams_dialog.set(true);
@@ -1632,6 +1736,63 @@ pub fn PromptInput<'a>(
                 let select = select_footer_item.clone();
                 move || {
                     select(None);
+                    true
+                }
+            }),
+        ),
+        (
+            // CC `:2369-2391`. No default binding carries this action
+            // (`defaultBindings.ts:233-244`), so it runs only when a user
+            // binds it; the rows' `x to stop` hint names that key.
+            "footer:close".to_string(),
+            Box::new({
+                let store = app_store.clone();
+                let select = select_footer_item.clone();
+                let tasks = Arc::clone(&tasks);
+                let viewing_agent_task_id = viewing_agent_task_id.clone();
+                let mut input = input;
+                let mut cursor_offset = cursor_offset;
+                move || {
+                    if !tasks_selected || coordinator_task_index < 1 {
+                        // Not handled — `x` falls through to type-to-exit.
+                        return false;
+                    }
+                    let visible =
+                        crate::components::coordinator_agent_status::get_visible_agent_tasks(
+                            &tasks,
+                        );
+                    let Some(task) = visible.get(coordinator_task_index as usize - 1) else {
+                        return false;
+                    };
+                    // The selected row IS the viewed agent: `x` types into
+                    // the steering input instead, through CC's `onChange`,
+                    // which deselects the footer (`:1194-1199`); the undo
+                    // snapshot and the rest of `onChange` follow from the
+                    // render-body input diff, as for the type-to-exit path.
+                    if view_selection_mode
+                        == crate::state::app_state_store::ViewSelectionMode::ViewingAgent
+                        && viewing_agent_task_id.as_deref() == Some(task.task_id.as_str())
+                    {
+                        select(None);
+                        let mut current = input.read().clone();
+                        let offset =
+                            crate::utils::cursor::clamp_cursor(&current, cursor_offset.get());
+                        current.insert(offset, 'x');
+                        input.set(current);
+                        cursor_offset.set(offset + 1);
+                        return true;
+                    }
+                    if let Some(store) = store.as_ref() {
+                        crate::state::teammate_view_helpers::stop_or_dismiss_agent(
+                            &task.task_id,
+                            store,
+                        );
+                        if task.status != "running" {
+                            set_coordinator_task_index(store, |index| {
+                                min_coordinator_index.max(index - 1)
+                            });
+                        }
+                    }
                     true
                 }
             }),
@@ -3532,6 +3693,9 @@ pub fn PromptInput<'a>(
                 props.is_loading,
                 footer_has_task_items,
             ),
+        ) + crate::components::coordinator_agent_status::coordinator_task_panel_height(
+            &tasks,
+            &agent_name_registry,
         )
     };
     // Match CC PromptInput's natural-height behavior. In iocraft inline
@@ -5630,6 +5794,441 @@ mod tests {
         let text = canvas.to_string();
         assert!(text.contains(" reviewer "), "canvas=\n{text}");
         assert!(text.lines().filter(|line| line.contains('─')).count() >= 2);
+    }
+
+    /// The next frame, or a failure if none comes: the guard turns a wait for
+    /// a frame that never renders into a prompt failure instead of the
+    /// harness timeout.
+    async fn guarded_frame<S>(frames: &mut S) -> Canvas
+    where
+        S: futures::Stream<Item = Canvas> + Unpin,
+    {
+        tokio::time::timeout(Duration::from_secs(10), frames.next())
+            .await
+            .expect("no frame came")
+            .expect("the prompt ended")
+    }
+
+    /// Frames until one satisfies `done`, as a named step. The guard fails the
+    /// step if no such frame comes — frames that keep coming (the panel's
+    /// tick draws one a second) cannot hold the wait open.
+    async fn frame_until<S>(
+        frames: &mut S,
+        step: &str,
+        mut done: impl FnMut(&Canvas) -> bool,
+    ) -> Canvas
+    where
+        S: futures::Stream<Item = Canvas> + Unpin,
+    {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let frame = frames.next().await.expect("the prompt ended");
+                if done(&frame) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{step}: no such frame came"))
+    }
+
+    /// A local agent task for the coordinator panel tests, started a minute
+    /// ago plus `start` ms: a running row's elapsed time then changes every
+    /// second, so the panel's tick keeps drawing frames.
+    fn panel_agent(
+        id: &str,
+        status: &str,
+        start: u64,
+        description: &str,
+    ) -> crate::tasks::local_agent_task::LocalAgentTaskState {
+        let mut task = crate::tasks::local_agent_task::local_agent_task_state_for_test(id, status);
+        let start = crate::utils::task::framework::now_ms().saturating_sub(60_000) + start;
+        task.start_time_ms = start;
+        task.end_time_ms = (status != "running").then_some(start + 3_000);
+        task.description = description.to_string();
+        task
+    }
+
+    /// PromptInput over `store`, with `footer:close` bound to `x` in the
+    /// Footer context when `bind_close` (CC binds it nowhere by default),
+    /// counting the task dialog opens in `dialogs`.
+    fn coordinator_prompt(
+        store: crate::state::store::AppStore,
+        bind_close: bool,
+        dialogs: Arc<AtomicUsize>,
+    ) -> AnyElement<'static> {
+        let mut bindings = crate::keybindings::default_bindings::default_bindings();
+        if bind_close {
+            bindings.push(crate::keybindings::types::ParsedBinding {
+                chord: crate::keybindings::parser::parse_chord("x"),
+                action: Some("footer:close".to_string()),
+                context: crate::keybindings::types::ContextName::Footer,
+            });
+        }
+        element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::new(bindings)
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let dialogs = dialogs.clone();
+                            element! {
+                                PromptInput(
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                    set_show_bashes_dialog: move |open: bool| {
+                                        if open {
+                                            dialogs.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    },
+                                )
+                            }
+                            .into_any()
+                        }),
+                    )
+                }
+            }
+        }
+        .into_any()
+    }
+
+    fn coordinator_store(
+        tasks: Vec<crate::tasks::types::TaskState>,
+        names: &[(&str, &str)],
+    ) -> crate::state::store::AppStore {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        for task in tasks {
+            Arc::make_mut(&mut initial.tasks).insert(task.id().to_string(), Arc::new(task));
+        }
+        for (name, agent_id) in names {
+            Arc::make_mut(&mut initial.agent_name_registry)
+                .insert(name.to_string(), crate::types::ids::as_agent_id(*agent_id));
+        }
+        initial.footer_selection = Some(FooterItem::Tasks);
+        crate::state::store::AppStore::new(initial, None)
+    }
+
+    /// CC `PromptInputFooter.tsx:227` with `CoordinatorAgentStatus.tsx` and
+    /// the footer keys at `PromptInput.tsx:2257-2338`: on ant builds the
+    /// panel lists `main` and the background agents under the footer, the
+    /// tasks pill starts on `main` when no other background task shows a
+    /// pill, down moves into the rows, Enter views the selected agent and,
+    /// back on `main`, the leader. External builds have no panel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn coordinator_panel_lists_agents_and_footer_keys_steer_them_like_official() {
+        use crate::constants::figures::{BLACK_CIRCLE, PAUSE_ICON, PLAY_ICON};
+        let is_internal = crate::utils::build_profile::build_audience().is_internal();
+        let figures = crate::constants::figures::get();
+        let store = coordinator_store(
+            vec![
+                crate::tasks::types::TaskState::LocalAgent(panel_agent(
+                    "arunning",
+                    "running",
+                    10,
+                    "scan the tree",
+                )),
+                crate::tasks::types::TaskState::LocalAgent(panel_agent(
+                    "adone",
+                    "completed",
+                    20,
+                    "write the notes",
+                )),
+            ],
+            &[("scout", "arunning")],
+        );
+        let dialogs = Arc::new(AtomicUsize::new(0));
+        let mut app = coordinator_prompt(store.clone(), false, dialogs.clone());
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 30),
+            ));
+        let main_selected = format!("{} {BLACK_CIRCLE} main", figures.pointer);
+        let first = guarded_frame(&mut frames).await;
+
+        if !is_internal {
+            // `"external" === 'ant'` is false: no panel, no rows, and the
+            // index stays on the pill.
+            let text = canvas_lines(&first).join("\n");
+            assert!(!text.contains(" main"), "{text}");
+            assert!(!text.contains("scan the tree"), "{text}");
+            assert_eq!(store.get().coordinator_task_index, -1);
+            return;
+        }
+
+        // Only panel agents run, so there is no pill and `main` is the
+        // first selectable row (`:544-567`); the rows sort by start time.
+        // The left side points at the panel (`PromptInputFooterLeftSide
+        // .tsx:589-599`) with `↓ to manage`: it is handed `pillSelected`
+        // (`PromptInputFooter.tsx:193`), false once the pointer is in the
+        // panel.
+        let mut text = canvas_lines(&first).join("\n");
+        if !text.contains(&main_selected) {
+            let frame = frame_until(&mut frames, "main selected", |frame| {
+                canvas_lines(frame).join("\n").contains(&main_selected)
+            })
+            .await;
+            text = canvas_lines(&frame).join("\n");
+        }
+        assert_eq!(store.get().coordinator_task_index, 0);
+        assert!(text.contains("↓ to manage"), "{text}");
+        let rows = text
+            .lines()
+            .skip_while(|line| !line.contains(" main"))
+            .take(3)
+            .map(str::trim_end)
+            .collect::<Vec<_>>();
+        assert!(
+            rows[1].starts_with(&format!(
+                "  {} scout: scan the tree {PLAY_ICON} ",
+                figures.circle
+            )),
+            "{rows:#?}"
+        );
+        assert_eq!(
+            rows[2],
+            format!("  {} write the notes {PAUSE_ICON} 3s", figures.circle),
+            "{rows:#?}"
+        );
+        // The budget holds the input box above the panel: its rule lines
+        // are both on screen.
+        assert!(
+            text.lines().filter(|line| line.contains('─')).count() >= 2,
+            "{text}"
+        );
+
+        // Down selects the first agent row and shows its hint. Each key waits
+        // for the frame drawn in the state it acts on, since the handlers
+        // read the render they were made in.
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        let frame = frame_until(&mut frames, "first agent row selected", |frame| {
+            canvas_lines(frame)
+                .join("\n")
+                .contains(&format!("{} {} scout:", figures.pointer, figures.circle))
+        })
+        .await;
+        let text = canvas_lines(&frame).join("\n");
+        assert!(text.contains("· x to stop"), "{text}");
+        assert_eq!(store.get().coordinator_task_index, 1);
+
+        // Enter views it; up and Enter on `main` return to the leader.
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        frame_until(&mut frames, "agent viewed", |frame| {
+            store.get().viewing_agent_task_id.as_deref() == Some("arunning")
+                && canvas_lines(frame)
+                    .join("\n")
+                    .contains(&format!("{} {BLACK_CIRCLE} scout:", figures.pointer))
+        })
+        .await;
+        keys.try_send(key(KeyCode::Up)).unwrap();
+        frame_until(&mut frames, "main selected again", |frame| {
+            canvas_lines(frame)
+                .join("\n")
+                .contains(&format!("{} {} main", figures.pointer, figures.circle))
+        })
+        .await;
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        frame_until(&mut frames, "leader viewed", |_| {
+            store.get().viewing_agent_task_id.is_none()
+        })
+        .await;
+        assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    }
+
+    /// CC `PromptInput.tsx:2369-2391` `footer:close`, bound by the user: on
+    /// the row being viewed it types `x` through `onChange`, which deselects
+    /// the footer; on a finished row it dismisses it and steps the index
+    /// back; on a running row it stops the agent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn footer_close_types_dismisses_or_stops_like_official() {
+        if !crate::utils::build_profile::build_audience().is_internal() {
+            return;
+        }
+        let store = coordinator_store(
+            vec![
+                crate::tasks::types::TaskState::LocalAgent(panel_agent(
+                    "arunning",
+                    "running",
+                    10,
+                    "scan the tree",
+                )),
+                crate::tasks::types::TaskState::LocalAgent(panel_agent(
+                    "adone",
+                    "completed",
+                    20,
+                    "write the notes",
+                )),
+            ],
+            &[],
+        );
+        let dialogs = Arc::new(AtomicUsize::new(0));
+        let mut app = coordinator_prompt(store.clone(), true, dialogs.clone());
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 30),
+            ));
+        let pointer = crate::constants::figures::get().pointer;
+        frame_until(&mut frames, "main selected", |_| {
+            store.get().coordinator_task_index == 0
+        })
+        .await;
+
+        // View the running agent, then `x` on its own row types into the
+        // input and leaves the footer. Each key waits for a frame drawn in
+        // the state it acts on: the handlers read the render they were made
+        // in, as CC's `useKeybindings` closures do.
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        frame_until(&mut frames, "first agent row selected", |frame| {
+            canvas_lines(frame)
+                .join("\n")
+                .contains(&format!("{pointer} "))
+                && store.get().coordinator_task_index == 1
+        })
+        .await;
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        frame_until(&mut frames, "agent viewed", |_| {
+            store.get().viewing_agent_task_id.as_deref() == Some("arunning")
+        })
+        .await;
+        keys.try_send(key(KeyCode::Char('x'))).unwrap();
+        frame_until(&mut frames, "x typed into the input", |frame| {
+            input_row(frame).contains('x')
+        })
+        .await;
+        assert_eq!(store.get().footer_selection, None);
+        assert_eq!(
+            store.get().tasks["arunning"].status(),
+            "running",
+            "the viewed agent is not stopped"
+        );
+
+        // Back in the footer on the finished row: `x` dismisses it and the
+        // index steps back to the running row.
+        crate::state::teammate_view_helpers::exit_teammate_view(&store);
+        store.replace_with(|state| {
+            state.footer_selection = Some(FooterItem::Tasks);
+            state.coordinator_task_index = 2;
+        });
+        frame_until(&mut frames, "finished row selected", |frame| {
+            canvas_lines(frame).join("\n").contains("x to clear")
+        })
+        .await;
+        keys.try_send(key(KeyCode::Char('x'))).unwrap();
+        // `x to stop` is the running row's own hint: the frame is drawn at
+        // the stepped-back index, which the next key's handler then reads.
+        frame_until(&mut frames, "finished row dismissed", |frame| {
+            let state = store.get();
+            let dismissed = match state.tasks.get("adone").map(|task| task.as_ref()) {
+                Some(crate::tasks::types::TaskState::LocalAgent(task)) => {
+                    task.evict_after == Some(0)
+                }
+                _ => true,
+            };
+            dismissed
+                && state.coordinator_task_index == 1
+                && canvas_lines(frame).join("\n").contains("x to stop")
+        })
+        .await;
+
+        // `x` on the running row stops it: `stopOrDismissAgent` aborts its
+        // controller and leaves the state for the run loop to settle
+        // (`teammateViewHelpers.ts:123-126`); the index stays.
+        let running_abort = match store.get().tasks["arunning"].as_ref() {
+            crate::tasks::types::TaskState::LocalAgent(task) => task.abort_controller.clone(),
+            _ => panic!("the running agent is a local agent"),
+        };
+        keys.try_send(key(KeyCode::Char('x'))).unwrap();
+        frame_until(&mut frames, "running agent aborted", |_| {
+            running_abort.is_aborted()
+        })
+        .await;
+        assert_eq!(store.get().tasks["arunning"].status(), "running");
+        assert_eq!(store.get().coordinator_task_index, 1);
+        assert_eq!(dialogs.load(Ordering::SeqCst), 0);
+    }
+
+    /// CC `PromptInput.tsx:544-567`, `:629-635`, `PromptInputFooter.tsx:
+    /// 124-132`: with another background task showing a pill, the index
+    /// starts on the pill (-1) and the pill is highlighted; with only
+    /// finished panel agents the tasks footer item stays, held by the panel's
+    /// rows.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_pill_and_the_panel_share_the_tasks_selection_like_official() {
+        if !crate::utils::build_profile::build_audience().is_internal() {
+            return;
+        }
+        let shell = crate::tasks::local_shell_task::guards::LocalShellTaskState {
+            id: "bshell".into(),
+            task_type: "local_bash".into(),
+            status: "running".into(),
+            description: "a local shell".into(),
+            command: "sleep 60".into(),
+            result: None,
+            notified: false,
+            shell_command: None,
+            unregister_cleanup: None,
+            last_reported_total_lines: 0,
+            is_backgrounded: true,
+            agent_id: None,
+            tool_use_id: None,
+            kind: None,
+            start_time_ms: 1,
+            end_time_ms: None,
+        };
+        let store = coordinator_store(
+            vec![
+                crate::tasks::types::TaskState::LocalShell(shell),
+                crate::tasks::types::TaskState::LocalAgent(panel_agent(
+                    "arunning",
+                    "running",
+                    10,
+                    "scan the tree",
+                )),
+            ],
+            &[],
+        );
+        let mut app = coordinator_prompt(store.clone(), false, Arc::default());
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 30),
+            ));
+        let first = guarded_frame(&mut frames).await;
+        assert_eq!(store.get().coordinator_task_index, -1);
+        let text = canvas_lines(&first).join("\n");
+        assert!(text.contains(" main"), "{text}");
+        assert!(
+            !text.contains(&format!("{} ", crate::constants::figures::get().pointer)),
+            "no panel row is selected while the pill is: {text}"
+        );
+        keys.try_send(key(KeyCode::Down)).unwrap();
+        frame_until(&mut frames, "down moves from the pill to main", |_| {
+            store.get().coordinator_task_index == 0
+        })
+        .await;
+
+        // Only a finished panel agent: no running task, yet the item stays.
+        let store = coordinator_store(
+            vec![crate::tasks::types::TaskState::LocalAgent(panel_agent(
+                "adone",
+                "completed",
+                20,
+                "write the notes",
+            ))],
+            &[],
+        );
+        let mut app = coordinator_prompt(store.clone(), false, Arc::default());
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 30),
+            ));
+        let text = canvas_lines(&guarded_frame(&mut frames).await).join("\n");
+        assert!(text.contains("write the notes"), "{text}");
+        assert_eq!(store.get().footer_selection, Some(FooterItem::Tasks));
     }
 
     #[test]

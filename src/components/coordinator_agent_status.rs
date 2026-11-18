@@ -1,418 +1,652 @@
 //! Maps to: CC `components/CoordinatorAgentStatus.tsx`.
 //!
-//! AppState selectors, click handlers, and eviction timers stay outside this
-//! render slice. This module preserves official visible-task filtering, count
-//! math, and row rendering from a caller-provided coordinator-task snapshot.
+//! The steerable list of background agents under the prompt footer. It
+//! exists on ant builds only: CC gates the mount (`PromptInputFooter.tsx:227`)
+//! and the count (`:127`) on `"external" === 'ant'`.
+//!
+//! The rows' `onClick` / `onMouseEnter` handlers need Ink's mouse tracking,
+//! which only fullscreen turns on, so on the inline path hover is always false
+//! and the rows are plain text.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::constants::figures::{BLACK_CIRCLE, PAUSE_ICON, PLAY_ICON};
+use crate::state::app_state::{use_app_state, use_app_state_store};
+use crate::state::app_state_store::FooterItem;
+use crate::tasks::local_agent_task::{
+    LocalAgentTaskState, is_local_agent_task, is_panel_agent_task,
+};
+use crate::tasks::types::TaskState;
 use crate::utils::format::{format_duration, format_number};
-use crate::utils::truncate::truncate_to_width;
+use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CoordinatorTaskStatus {
-    #[default]
-    Running,
-    Completed,
-    Failed,
-    Killed,
-}
-
-impl CoordinatorTaskStatus {
-    pub fn as_official_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Killed => "killed",
-        }
-    }
-}
-
-/// Maps to: CC `components/tasks/taskStatusUtils.tsx#isTerminalStatus`.
-pub fn coordinator_is_terminal_status(status: CoordinatorTaskStatus) -> bool {
-    matches!(
-        status,
-        CoordinatorTaskStatus::Completed
-            | CoordinatorTaskStatus::Failed
-            | CoordinatorTaskStatus::Killed
-    )
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CoordinatorAgentProgress {
-    pub token_count: Option<u64>,
-    pub last_activity: Option<String>,
-    pub summary: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CoordinatorAgentTask {
-    pub id: String,
-    pub status: CoordinatorTaskStatus,
-    pub start_time_ms: u64,
-    pub end_time_ms: Option<u64>,
-    pub total_paused_ms: Option<u64>,
-    pub description: String,
-    pub progress: Option<CoordinatorAgentProgress>,
-    pub pending_message_count: usize,
-    /// Maps to CC `LocalAgentTaskState.evictAfter`; `Some(0)` means immediate
-    /// dismiss and should not be visible.
-    pub evict_after_ms: Option<u64>,
-}
-
-/// Maps to: CC `CoordinatorAgentStatus.tsx#getVisibleAgentTasks`.
-pub fn get_visible_agent_tasks(tasks: &[CoordinatorAgentTask]) -> Vec<CoordinatorAgentTask> {
+/// Maps to: CC `CoordinatorAgentStatus.tsx:40-49` `getVisibleAgentTasks` —
+/// the panel's tasks, minus one dismissed with `x` (`evictAfter === 0`), by
+/// start time. The sort is stable, as JS's is.
+pub fn get_visible_agent_tasks(
+    tasks: &BTreeMap<String, Arc<TaskState>>,
+) -> Vec<&LocalAgentTaskState> {
     let mut visible = tasks
-        .iter()
-        .filter(|task| task.evict_after_ms != Some(0))
-        .cloned()
+        .values()
+        .filter(|task| is_panel_agent_task(task))
+        .filter_map(|task| is_local_agent_task(task))
+        .filter(|task| task.evict_after != Some(0))
         .collect::<Vec<_>>();
     visible.sort_by_key(|task| task.start_time_ms);
     visible
 }
 
-/// Maps to: CC `CoordinatorAgentStatus.tsx#useCoordinatorTaskCount` return
-/// shape, with the build/audience gate supplied by the caller.
-pub fn coordinator_task_count(visible_task_count: usize, is_ant_build: bool) -> usize {
-    if !is_ant_build || visible_task_count == 0 {
-        0
-    } else {
-        visible_task_count + 1
+/// Maps to: CC `CoordinatorAgentStatus.tsx:124-131` `useCoordinatorTaskCount`
+/// — the visible rows plus the `main` row, or 0 on external builds and when
+/// there are none. The panel's tick evicts expired tasks from `tasks`, so the
+/// count needs no tick of its own.
+pub fn use_coordinator_task_count(hooks: &mut Hooks) -> usize {
+    let tasks = use_app_state(hooks, |state| Arc::clone(&state.tasks));
+    coordinator_task_count(&tasks)
+}
+
+/// The body of [`use_coordinator_task_count`], for callers that already hold
+/// the tasks.
+pub fn coordinator_task_count(tasks: &BTreeMap<String, Arc<TaskState>>) -> usize {
+    if !crate::utils::build_profile::build_audience().is_internal() {
+        return 0;
+    }
+    match get_visible_agent_tasks(tasks).len() {
+        0 => 0,
+        count => count + 1,
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CoordinatorMainLineDisplay {
-    pub prefix: String,
-    pub bullet: String,
-    pub dim: bool,
-    pub bold: bool,
-    pub text: String,
-}
-
-/// Maps to: CC `CoordinatorAgentStatus.tsx#MainLine` display derivation.
-pub fn coordinator_main_line_display(
-    is_selected: bool,
-    is_viewed: bool,
-    hover: bool,
-) -> CoordinatorMainLineDisplay {
-    let fig = crate::constants::figures::get();
-    CoordinatorMainLineDisplay {
-        prefix: if is_selected || hover {
-            format!("{} ", fig.pointer)
-        } else {
-            "  ".to_string()
-        },
-        bullet: if is_viewed {
-            BLACK_CIRCLE.to_string()
-        } else {
-            fig.circle.to_string()
-        },
-        dim: !is_selected && !is_viewed && !hover,
-        bold: is_viewed,
-        text: "main".to_string(),
+/// Rows the mounted panel takes: `marginTop={1}`, the `main` row and each
+/// visible task's line(s) (`:98-115`), or nothing when it renders null. The
+/// footer height budget reserves them; a row is one line unless its name or
+/// description carries line breaks (see `agent_line`).
+pub fn coordinator_task_panel_height(
+    tasks: &BTreeMap<String, Arc<TaskState>>,
+    agent_name_registry: &indexmap::IndexMap<String, crate::types::ids::AgentId>,
+) -> usize {
+    if coordinator_task_count(tasks) == 0 {
+        return 0;
     }
+    let name_by_agent_id = name_by_agent_id(agent_name_registry);
+    2 + get_visible_agent_tasks(tasks)
+        .into_iter()
+        .map(|task| agent_line_height(task, name_by_agent_id.get(task.task_id.as_str()).copied()))
+        .sum::<usize>()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoordinatorAgentLineDisplay {
-    pub prefix: String,
-    pub bullet: String,
-    pub name: Option<String>,
-    pub description: String,
-    pub sep: String,
-    pub elapsed: String,
-    pub token_text: String,
-    pub queued_text: String,
-    pub hint_text: String,
-    pub dim: bool,
-    pub bold: bool,
-    pub running: bool,
+/// CC `:88-92` `nameByAgentId`: the registry inverted; a later name for the
+/// same id wins.
+fn name_by_agent_id(
+    agent_name_registry: &indexmap::IndexMap<String, crate::types::ids::AgentId>,
+) -> std::collections::HashMap<&str, &str> {
+    agent_name_registry
+        .iter()
+        .map(|(name, agent_id)| (agent_id.0.as_str(), name.as_str()))
+        .collect()
 }
 
-/// Maps to: CC `CoordinatorAgentStatus.tsx#AgentLine` display derivation.
-pub fn coordinator_agent_line_display(
-    task: &CoordinatorAgentTask,
-    name: Option<&str>,
-    is_selected: bool,
-    is_viewed: bool,
-    hover: bool,
-    columns: usize,
-    now_ms: u64,
-) -> CoordinatorAgentLineDisplay {
-    let fig = crate::constants::figures::get();
-    let is_running = !coordinator_is_terminal_status(task.status);
-    let paused_ms = task.total_paused_ms.unwrap_or(0);
-    let elapsed_ms = if is_running {
-        now_ms
-            .saturating_sub(task.start_time_ms)
-            .saturating_sub(paused_ms)
-    } else {
-        task.end_time_ms
-            .unwrap_or(task.start_time_ms)
-            .saturating_sub(task.start_time_ms)
-            .saturating_sub(paused_ms)
-    };
-    let elapsed = format_duration(elapsed_ms);
-    let token_text = task
-        .progress
-        .as_ref()
-        .and_then(|progress| progress.token_count)
-        .filter(|tokens| *tokens > 0)
-        .map(|tokens| {
-            let arrow = if task
-                .progress
-                .as_ref()
-                .and_then(|progress| progress.last_activity.as_ref())
-                .is_some()
-            {
-                fig.arrow_down
-            } else {
-                fig.arrow_up
-            };
-            format!(" · {} {} tokens", arrow, format_number(tokens))
-        })
-        .unwrap_or_default();
-    let queued_text = if task.pending_message_count > 0 {
-        format!(" · {} queued", task.pending_message_count)
-    } else {
-        String::new()
-    };
-    let display_description = task
-        .progress
-        .as_ref()
-        .and_then(|progress| progress.summary.as_deref())
-        .unwrap_or(&task.description);
-    let highlighted = is_selected || hover;
-    let prefix = if highlighted {
-        format!("{} ", fig.pointer)
-    } else {
-        "  ".to_string()
-    };
-    let bullet = if is_viewed { BLACK_CIRCLE } else { fig.circle };
-    let sep = if is_running { PLAY_ICON } else { PAUSE_ICON };
-    let name_part = name.map(|name| format!("{name}: ")).unwrap_or_default();
-    let hint_text = if is_selected && !is_viewed {
-        format!(" · x to {}", if is_running { "stop" } else { "clear" })
-    } else {
-        String::new()
-    };
-    let suffix_part = format!(" {sep} {elapsed}{token_text}{queued_text}{hint_text}");
-    let used = UnicodeWidthStr::width(prefix.as_str())
-        + UnicodeWidthStr::width(format!("{bullet} ").as_str())
-        + UnicodeWidthStr::width(name_part.as_str())
-        + UnicodeWidthStr::width(suffix_part.as_str());
-    let available = columns.saturating_sub(used);
-    let description = truncate_to_width(display_description, available);
-
-    CoordinatorAgentLineDisplay {
-        prefix,
-        bullet: bullet.to_string(),
-        name: name.map(ToOwned::to_owned),
-        description,
-        sep: sep.to_string(),
-        elapsed,
-        token_text,
-        queued_text,
-        hint_text,
-        dim: !highlighted && !is_viewed,
-        bold: is_viewed,
-        running: is_running,
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CoordinatorAgentStatusData {
-    pub tasks: Vec<CoordinatorAgentTask>,
-    pub viewing_agent_task_id: Option<String>,
-    pub selected_index: Option<usize>,
-    pub agent_names: Vec<(String, String)>,
-    pub columns: usize,
-    pub now_ms: u64,
-}
-
-#[derive(Default, Props)]
-pub struct CoordinatorTaskPanelProps {
-    pub data: CoordinatorAgentStatusData,
-}
-
-/// Maps to: CC `components/CoordinatorAgentStatus.tsx#CoordinatorTaskPanel`.
+/// Maps to: CC `CoordinatorAgentStatus.tsx:51-117` `CoordinatorTaskPanel`.
 #[component]
-pub fn CoordinatorTaskPanel(props: &CoordinatorTaskPanelProps) -> impl Into<AnyElement<'static>> {
-    let data = props.data.clone();
-    let visible_tasks = get_visible_agent_tasks(&data.tasks);
+pub fn CoordinatorTaskPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let theme = *hooks.use_context::<Theme>();
+    let tasks = use_app_state(&mut hooks, |state| Arc::clone(&state.tasks));
+    let viewing_agent_task_id =
+        use_app_state(&mut hooks, |state| state.viewing_agent_task_id.clone());
+    let agent_name_registry =
+        use_app_state(&mut hooks, |state| Arc::clone(&state.agent_name_registry));
+    let coordinator_task_index = use_app_state(&mut hooks, |state| state.coordinator_task_index);
+    let tasks_selected = use_app_state(&mut hooks, |state| {
+        state.footer_selection == Some(FooterItem::Tasks)
+    });
+    let selected_index = tasks_selected.then_some(coordinator_task_index);
+    let store = use_app_state_store(&mut hooks);
+    let (columns, _) = hooks.use_terminal_size();
+
+    let has_tasks = tasks.values().any(|task| is_panel_agent_task(task));
+
+    // `:63-87`: a 1s tick while panel tasks exist — evict the ones past their
+    // `evictAfter` deadline, then re-render for the elapsed times. The tick
+    // reads the store at fire time, as CC reads `tasksRef.current`.
+    let mut tick = hooks.use_state(|| 0u64);
+    hooks.use_interval(
+        move || {
+            let now = crate::utils::task::framework::now_ms();
+            let expired = store
+                .get()
+                .tasks
+                .values()
+                .filter(|task| is_panel_agent_task(task))
+                .filter_map(|task| is_local_agent_task(task))
+                // `(t.evictAfter ?? Infinity) <= now`.
+                .filter(|task| task.evict_after.is_some_and(|deadline| deadline <= now))
+                .map(|task| task.task_id.clone())
+                .collect::<Vec<_>>();
+            for task_id in expired {
+                crate::utils::task::framework::evict_terminal_task(&task_id, &store);
+            }
+            tick.set(tick.get().wrapping_add(1));
+        },
+        has_tasks.then_some(Duration::from_secs(1)),
+    );
+
+    let visible_tasks = get_visible_agent_tasks(&tasks);
     if visible_tasks.is_empty() {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
-    let name_by_agent_id = data
-        .agent_names
-        .iter()
-        .map(|(name, id)| (id.clone(), name.clone()))
-        .collect::<std::collections::HashMap<_, _>>();
-    let main = coordinator_main_line_display(
-        data.selected_index == Some(0),
-        data.viewing_agent_task_id.is_none(),
-        false,
-    );
+
+    let name_by_agent_id = name_by_agent_id(&agent_name_registry);
+    let now = crate::utils::task::framework::now_ms();
+
+    let mut rows = vec![main_line(
+        selected_index == Some(0),
+        viewing_agent_task_id.is_none(),
+        &theme,
+    )];
+    rows.extend(visible_tasks.iter().enumerate().map(|(index, task)| {
+        agent_line(
+            task,
+            name_by_agent_id.get(task.task_id.as_str()).copied(),
+            selected_index == Some(index as i32 + 1),
+            viewing_agent_task_id.as_deref() == Some(task.task_id.as_str()),
+            usize::from(columns),
+            now,
+            &theme,
+        )
+    }));
 
     element! {
         View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: format!("{}{} {}", main.prefix, main.bullet, main.text), dim: main.dim, weight: if main.bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-            }
-            #(visible_tasks.into_iter().enumerate().map(|(index, task)| {
-                let line = coordinator_agent_line_display(
-                    &task,
-                    name_by_agent_id.get(&task.id).map(String::as_str),
-                    data.selected_index == Some(index + 1),
-                    data.viewing_agent_task_id.as_deref() == Some(task.id.as_str()),
-                    false,
-                    data.columns,
-                    data.now_ms,
-                );
-                element! {
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: line.prefix, dim: line.dim, weight: if line.bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                        Text(content: format!("{} ", line.bullet), dim: line.dim, weight: if line.bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                        #(line.name.as_ref().map(|name| element! {
-                            Fragment {
-                                Text(content: name.clone(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                Text(content: ": ".to_string(), dim: line.dim, weight: if line.bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                            }
-                        }))
-                        Text(content: format!("{} {} {}{}{}{}", line.description, line.sep, line.elapsed, line.token_text, line.queued_text, line.hint_text), dim: line.dim, weight: if line.bold { Weight::Bold } else { Weight::Normal }, wrap: TextWrap::NoWrap)
-                    }
-                }
-            }).collect::<Vec<_>>())
+            #(rows)
         }
     }
     .into_any()
 }
 
+/// Maps to: CC `CoordinatorAgentStatus.tsx:133-157` `MainLine`. Its `Text`
+/// is `ThemedText`, whose `dimColor` is the `inactive` foreground
+/// (`ThemedText.tsx:108-111`), not ANSI dim.
+fn main_line(is_selected: bool, is_viewed: bool, theme: &Theme) -> AnyElement<'static> {
+    let figures = crate::constants::figures::get();
+    let prefix = if is_selected {
+        format!("{} ", figures.pointer)
+    } else {
+        "  ".to_string()
+    };
+    let bullet = if is_viewed {
+        BLACK_CIRCLE
+    } else {
+        figures.circle
+    };
+    element! {
+        View {
+            Text(
+                content: format!("{prefix}{bullet} main"),
+                color: (!is_selected && !is_viewed).then_some(theme.inactive),
+                weight: if is_viewed { Weight::Bold } else { Weight::Normal },
+                wrap: TextWrap::NoWrap,
+            )
+        }
+    }
+    .into_any()
+}
+
+/// Maps to: CC `CoordinatorAgentStatus.tsx:167-257` `AgentLine`.
+///
+/// CC's `<Text>` wraps; here the row does not (`NoWrap`, UI-057). The
+/// description is already truncated to the width the rest leaves
+/// (`:216-226`), so the two differ only when the name and suffix alone
+/// overrun the row. The footer is a fixed height budget, and a wrapped row's
+/// height would follow the elapsed time: the `PromptInput-scoped footer
+/// layout wake` carrier could wake the budget owner on the tick, but the
+/// owner and the panel would each read the clock, and across a second
+/// boundary their row heights would disagree.
+fn agent_line(
+    task: &LocalAgentTaskState,
+    name: Option<&str>,
+    is_selected: bool,
+    is_viewed: bool,
+    columns: usize,
+    now: u64,
+    theme: &Theme,
+) -> AnyElement<'static> {
+    let figures = crate::constants::figures::get();
+    // `taskStatusUtils.ts#isTerminalStatus`, the same predicate.
+    let is_running = !crate::task::is_terminal_task_status(&task.status);
+    // `task.totalPausedMs ?? 0`: only in-process teammates write it
+    // (`inProcessRunner.ts:1187`), so a local agent's is always 0.
+    let elapsed_ms = if is_running {
+        now.saturating_sub(task.start_time_ms)
+    } else {
+        task.end_time_ms
+            .unwrap_or(task.start_time_ms)
+            .saturating_sub(task.start_time_ms)
+    };
+    let elapsed = format_duration(elapsed_ms);
+
+    // `:186-195`: the arrow follows the activity state, as Spinner's does.
+    let token_count = task.progress.as_ref().map(|progress| progress.token_count);
+    let arrow = if task
+        .progress
+        .as_ref()
+        .is_some_and(|progress| progress.last_activity.is_some())
+    {
+        figures.arrow_down
+    } else {
+        figures.arrow_up
+    };
+    let token_text = match token_count {
+        Some(tokens) if tokens > 0 => format!(" · {arrow} {} tokens", format_number(tokens)),
+        _ => String::new(),
+    };
+
+    let queued_count = task.pending_messages.len();
+    let queued_text = if queued_count > 0 {
+        format!(" · {queued_count} queued")
+    } else {
+        String::new()
+    };
+
+    let display_description = display_description(task);
+
+    let prefix = if is_selected {
+        format!("{} ", figures.pointer)
+    } else {
+        "  ".to_string()
+    };
+    let bullet = if is_viewed {
+        BLACK_CIRCLE
+    } else {
+        figures.circle
+    };
+    let dim = !is_selected && !is_viewed;
+
+    let sep = if is_running { PLAY_ICON } else { PAUSE_ICON };
+    // `:209-226`: the name is the steering handle — kept out of truncation
+    // and undimmed.
+    let name_part = name.map(|name| format!("{name}: ")).unwrap_or_default();
+    let hint_part = if is_selected && !is_viewed {
+        format!(" · x to {}", if is_running { "stop" } else { "clear" })
+    } else {
+        String::new()
+    };
+    let suffix_part = format!(" {sep} {elapsed}{token_text}{queued_text}{hint_part}");
+    let available_for_desc = columns as isize
+        - UnicodeWidthStr::width(prefix.as_str()) as isize
+        - UnicodeWidthStr::width(format!("{bullet} ").as_str()) as isize
+        - UnicodeWidthStr::width(name_part.as_str()) as isize
+        - UnicodeWidthStr::width(suffix_part.as_str()) as isize;
+    // `wrapText(.., 'truncate-end')` (`ink/wrap-text.ts:15-37`) gives `…` at
+    // one column even for text that fits; iocraft's `wrap_text` keeps such
+    // text, so that column is taken here — per line, as iocraft truncates, so
+    // the row keeps the lines `agent_line_height` counts.
+    let truncated = match available_for_desc.max(0) as usize {
+        1 => display_description
+            .split('\n')
+            .map(|_| "…")
+            .collect::<Vec<_>>()
+            .join("\n"),
+        available => wrap_text(display_description, available, TextWrap::TruncateEnd),
+    };
+
+    // `:228-245`, its nested `<Text>`s as segments (PORTING `Explicit
+    // structured Ink text-flow carrier`): `None` inherits the row's style.
+    // These are `ThemedText`s, so `dimColor` is the `inactive` foreground
+    // (`ThemedText.tsx:108-111`); `dimColor={false}` sets no color, so the
+    // name keeps the row's — the `:209` comment's "undimmed" is not what
+    // renders.
+    let mut segments = vec![StyledSegment::new(format!("{prefix}{bullet} "))];
+    if let Some(name) = name {
+        let mut name_segment = StyledSegment::new(name);
+        name_segment.styles.bold = Some(true);
+        segments.push(name_segment);
+        segments.push(StyledSegment::new(": "));
+    }
+    segments.push(StyledSegment::new(format!(
+        "{truncated} {sep} {elapsed}{token_text}"
+    )));
+    if queued_count > 0 {
+        let mut queued_segment = StyledSegment::new(queued_text);
+        queued_segment.styles.color = Some(theme.warning);
+        segments.push(queued_segment);
+    }
+    if !hint_part.is_empty() {
+        let mut hint_segment = StyledSegment::new(hint_part);
+        hint_segment.styles.color = Some(theme.inactive);
+        segments.push(hint_segment);
+    }
+
+    element! {
+        View {
+            Text(
+                segments: segments,
+                color: dim.then_some(theme.inactive),
+                weight: if is_viewed { Weight::Bold } else { Weight::Normal },
+                wrap: TextWrap::NoWrap,
+            )
+        }
+    }
+    .into_any()
+}
+
+/// CC `:201` `task.progress?.summary || task.description` — an empty summary
+/// is falsy.
+fn display_description(task: &LocalAgentTaskState) -> &str {
+    task.progress
+        .as_ref()
+        .and_then(|progress| progress.summary.as_deref())
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or(&task.description)
+}
+
+/// Lines an [`agent_line`] takes: one, plus each line break in the name or
+/// the description, which are model-written and drawn as they are; the
+/// suffix has none. Truncation is per line and never removes a break, so
+/// this holds at any width.
+fn agent_line_height(task: &LocalAgentTaskState, name: Option<&str>) -> usize {
+    1 + name.map_or(0, |name| name.matches('\n').count())
+        + display_description(task).matches('\n').count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::local_agent_task::local_agent_task_state_for_test;
 
-    fn task(id: &str, start: u64) -> CoordinatorAgentTask {
-        CoordinatorAgentTask {
-            id: id.to_string(),
-            status: CoordinatorTaskStatus::Running,
-            start_time_ms: start,
-            description: format!("working {id}"),
-            ..CoordinatorAgentTask::default()
-        }
+    fn tasks_of(tasks: Vec<LocalAgentTaskState>) -> Arc<BTreeMap<String, Arc<TaskState>>> {
+        Arc::new(
+            tasks
+                .into_iter()
+                .map(|task| (task.task_id.clone(), Arc::new(TaskState::LocalAgent(task))))
+                .collect(),
+        )
+    }
+
+    fn task(id: &str, start: u64, status: &str) -> LocalAgentTaskState {
+        let mut task = local_agent_task_state_for_test(id, status);
+        task.start_time_ms = start;
+        task.description = format!("working {id}");
+        task
     }
 
     #[test]
-    fn coordinator_visible_tasks_filter_and_sort_like_official() {
-        let tasks = vec![
-            CoordinatorAgentTask {
-                evict_after_ms: Some(0),
-                ..task("hidden", 30)
-            },
-            task("b", 20),
-            task("a", 10),
-        ];
-        let visible = get_visible_agent_tasks(&tasks);
+    fn visible_tasks_drop_dismissed_and_main_session_and_sort_by_start() {
+        // CC CoordinatorAgentStatus.tsx:40-49 with LocalAgentTask.tsx:216-218.
+        let mut dismissed = task("ahidden", 30, "completed");
+        dismissed.evict_after = Some(0);
+        let mut main_session = task("smain", 5, "running");
+        main_session.agent_type = "main-session".to_string();
+        let mut later = task("aexpiring", 40, "completed");
+        later.evict_after = Some(u64::MAX);
+        let tasks = tasks_of(vec![
+            dismissed,
+            main_session,
+            task("bsecond", 20, "running"),
+            task("cfirst", 10, "running"),
+            later,
+        ]);
         assert_eq!(
-            visible.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            vec!["a", "b"]
+            get_visible_agent_tasks(&tasks)
+                .iter()
+                .map(|task| task.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cfirst", "bsecond", "aexpiring"]
         );
-        assert_eq!(coordinator_task_count(visible.len(), true), 3);
-        assert_eq!(coordinator_task_count(visible.len(), false), 0);
+        // `:127-129`: the rows plus `main`, on ant builds only.
+        let expected = if crate::utils::build_profile::build_audience().is_internal() {
+            4
+        } else {
+            0
+        };
+        assert_eq!(coordinator_task_count(&tasks), expected);
+        assert_eq!(
+            coordinator_task_panel_height(&tasks, &indexmap::IndexMap::new()),
+            if expected == 0 { 0 } else { expected + 1 }
+        );
+        assert_eq!(coordinator_task_count(&tasks_of(Vec::new())), 0);
     }
 
     #[test]
-    fn coordinator_main_line_matches_official_prefix_bullet_dim_rules() {
-        let line = coordinator_main_line_display(false, true, false);
-        assert_eq!(line.prefix, "  ");
-        assert_eq!(line.bullet, BLACK_CIRCLE);
-        assert!(line.bold);
-        assert!(!line.dim);
-        let selected = coordinator_main_line_display(true, false, false);
-        assert!(
-            selected
-                .prefix
-                .contains(crate::constants::figures::get().pointer)
+    fn panel_height_counts_line_breaks_in_names_and_descriptions() {
+        // A model-written description or name with a line break draws more
+        // than one line; the budget follows what is drawn.
+        let mut multi = task("amulti", 10, "running");
+        multi.description = "first\nsecond\nthird".to_string();
+        let tasks = tasks_of(vec![multi.clone(), task("aplain", 20, "running")]);
+        let mut registry = indexmap::IndexMap::new();
+        registry.insert(
+            "two\nlines".to_string(),
+            crate::types::ids::as_agent_id("aplain"),
         );
-        assert!(!selected.dim);
-    }
-
-    #[test]
-    fn coordinator_agent_line_uses_summary_elapsed_tokens_queued_and_hint() {
-        let line = coordinator_agent_line_display(
-            &CoordinatorAgentTask {
-                status: CoordinatorTaskStatus::Running,
-                start_time_ms: 1_000,
-                description: "static description".to_string(),
-                progress: Some(CoordinatorAgentProgress {
-                    token_count: Some(12_500),
-                    last_activity: Some("read".to_string()),
-                    summary: Some("AI summary".to_string()),
-                }),
-                pending_message_count: 2,
-                ..task("agent-1", 1_000)
-            },
-            Some("research"),
-            true,
-            false,
-            false,
-            120,
-            62_000,
-        );
-        assert_eq!(line.name.as_deref(), Some("research"));
-        assert_eq!(line.description, "AI summary");
-        assert_eq!(line.sep, PLAY_ICON);
-        assert_eq!(line.elapsed, "1m 1s");
-        assert!(line.token_text.contains("12.5k tokens"));
-        assert_eq!(line.queued_text, " · 2 queued");
-        assert_eq!(line.hint_text, " · x to stop");
-    }
-
-    #[test]
-    fn coordinator_agent_line_completed_uses_pause_and_clear_hint() {
-        let line = coordinator_agent_line_display(
-            &CoordinatorAgentTask {
-                status: CoordinatorTaskStatus::Completed,
-                start_time_ms: 1_000,
-                end_time_ms: Some(4_000),
-                total_paused_ms: Some(1_000),
-                description: "done".to_string(),
-                ..task("agent-1", 1_000)
-            },
-            None,
-            true,
-            false,
-            false,
-            80,
-            10_000,
-        );
-        assert_eq!(line.sep, PAUSE_ICON);
-        assert_eq!(line.elapsed, "2s");
-        assert_eq!(line.hint_text, " · x to clear");
-    }
-
-    #[test]
-    fn coordinator_panel_renders_main_and_agent_rows() {
-        let text = element! {
-            CoordinatorTaskPanel(data: CoordinatorAgentStatusData {
-                tasks: vec![task("agent-1", 1_000)],
-                viewing_agent_task_id: Some("agent-1".to_string()),
-                selected_index: Some(1),
-                agent_names: vec![("research".to_string(), "agent-1".to_string())],
-                columns: 120,
-                now_ms: 61_000,
-            })
+        if crate::utils::build_profile::build_audience().is_internal() {
+            // margin + main + (1 + 2) + (1 + 1)
+            assert_eq!(coordinator_task_panel_height(&tasks, &registry), 7);
+        } else {
+            assert_eq!(coordinator_task_panel_height(&tasks, &registry), 0);
         }
-        .render(Some(140))
-        .to_string();
-        assert!(text.contains("main"), "canvas=\n{text}");
-        assert!(
-            text.contains("research: working agent-1"),
-            "canvas=\n{text}"
+        let theme = *crate::utils::theme::current();
+        for columns in [80, 51, 40] {
+            let text = line_text(
+                agent_line(&multi, None, false, false, columns, 5_000, &theme),
+                columns as u16,
+            );
+            assert_eq!(
+                text.lines().filter(|line| !line.trim().is_empty()).count(),
+                agent_line_height(&multi, None),
+                "columns={columns}\n{text}"
+            );
+        }
+    }
+
+    fn line_canvas(element: AnyElement<'static>, width: u16) -> Canvas {
+        let mut element = element;
+        element.render(Some(width as usize))
+    }
+
+    fn line_text(element: AnyElement<'static>, width: u16) -> String {
+        line_canvas(element, width).to_string()
+    }
+
+    /// The foreground and ANSI dim of the first cell of `needle`.
+    fn style_at(canvas: &Canvas, needle: &str) -> (Option<Color>, bool, Weight) {
+        let text = canvas.to_string();
+        let (y, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} not in\n{text}"));
+        let x = UnicodeWidthStr::width(&line[..line.find(needle).unwrap()]);
+        let style = canvas
+            .cell(x, y)
+            .and_then(|cell| cell.text_style())
+            .cloned()
+            .unwrap_or_default();
+        (style.color, style.dim, style.weight)
+    }
+
+    #[test]
+    fn main_line_marks_selection_and_view() {
+        // CC `:133-157`; `dimColor` is the inactive foreground.
+        let theme = *crate::utils::theme::current();
+        let figures = crate::constants::figures::get();
+        assert_eq!(
+            line_text(main_line(false, true, &theme), 40).trim_end(),
+            format!("  {BLACK_CIRCLE} main")
         );
-        assert!(text.contains(PLAY_ICON), "canvas=\n{text}");
+        assert_eq!(
+            line_text(main_line(true, false, &theme), 40).trim_end(),
+            format!("{} {} main", figures.pointer, figures.circle)
+        );
+        let idle = line_canvas(main_line(false, false, &theme), 40);
+        assert_eq!(
+            style_at(&idle, "main"),
+            (Some(theme.inactive), false, Weight::Normal)
+        );
+        let viewed = line_canvas(main_line(false, true, &theme), 40);
+        assert_eq!(style_at(&viewed, "main"), (None, false, Weight::Bold));
+    }
+
+    #[test]
+    fn agent_line_shows_name_summary_elapsed_tokens_queued_and_hint() {
+        // CC `:167-245`.
+        let theme = *crate::utils::theme::current();
+        let figures = crate::constants::figures::get();
+        let mut running = task("aworker", 1_000, "running");
+        running.description = "static description".to_string();
+        running.progress = Some(crate::tasks::local_agent_task::AgentProgress {
+            token_count: 12_500,
+            summary: Some("AI summary".to_string()),
+            ..Default::default()
+        });
+        running.pending_messages = vec!["one".to_string(), "two".to_string()];
+        let text = line_text(
+            agent_line(&running, Some("research"), true, false, 120, 62_000, &theme),
+            120,
+        );
+        assert_eq!(
+            text.trim_end(),
+            format!(
+                "{} {} research: AI summary {PLAY_ICON} 1m 1s · {} 12.5k tokens · 2 queued · x to stop",
+                figures.pointer, figures.circle, figures.arrow_up
+            )
+        );
+
+        // A finished agent's time stops at its end; the hint says clear, and
+        // an empty summary falls back to the description.
+        let mut done = task("adone", 1_000, "completed");
+        done.end_time_ms = Some(3_000);
+        done.progress = Some(crate::tasks::local_agent_task::AgentProgress {
+            summary: Some(String::new()),
+            ..Default::default()
+        });
+        let text = line_text(agent_line(&done, None, true, false, 80, 99_000, &theme), 80);
+        assert_eq!(
+            text.trim_end(),
+            format!(
+                "{} {} working adone {PAUSE_ICON} 2s · x to clear",
+                figures.pointer, figures.circle
+            )
+        );
+
+        // `:216-226`: the description gives way to the name and suffix, which
+        // take 50 columns here, with an ellipsis; viewing the row drops the
+        // hint.
+        let text = line_text(
+            agent_line(&running, Some("research"), true, true, 55, 62_000, &theme),
+            55,
+        );
+        assert_eq!(
+            text.trim_end(),
+            format!(
+                "{} {BLACK_CIRCLE} research: AI s… {PLAY_ICON} 1m 1s · {} 12.5k tokens · 2 queued",
+                figures.pointer, figures.arrow_up
+            )
+        );
+        assert_eq!(UnicodeWidthStr::width(text.trim_end()), 55, "{text}");
+
+        // At one column the description is `…`, as Ink's truncate gives even
+        // for text that fits (`wrap-text.ts:20-21`).
+        let mut short = task("ashort", 1_000, "running");
+        short.description = "a".to_string();
+        let suffix_width = UnicodeWidthStr::width(format!(" {PLAY_ICON} 1m 1s").as_str());
+        let columns = 2 + 2 + 1 + suffix_width;
+        let text = line_text(
+            agent_line(&short, None, false, false, columns, 62_000, &theme),
+            columns as u16,
+        );
+        assert!(text.contains(&format!(" … {PLAY_ICON}")), "{text}");
+    }
+
+    #[test]
+    fn agent_line_colors_follow_themed_text() {
+        // CC `:228-245` through `ThemedText`: an inactive row is the inactive
+        // foreground, the name inside it keeps that color but is bold
+        // (`dimColor={false}` sets no color), the queued count is warning and
+        // the hint inactive — none of it ANSI dim.
+        let theme = *crate::utils::theme::current();
+        let mut queued = task("aqueued", 1_000, "running");
+        queued.pending_messages = vec!["one".to_string()];
+        let row = line_canvas(
+            agent_line(&queued, Some("scout"), false, false, 120, 5_000, &theme),
+            120,
+        );
+        assert_eq!(
+            style_at(&row, "working"),
+            (Some(theme.inactive), false, Weight::Normal)
+        );
+        assert_eq!(
+            style_at(&row, "scout"),
+            (Some(theme.inactive), false, Weight::Bold)
+        );
+        assert_eq!(
+            style_at(&row, "1 queued"),
+            (Some(theme.warning), false, Weight::Normal)
+        );
+        let selected = line_canvas(
+            agent_line(&queued, Some("scout"), true, false, 120, 5_000, &theme),
+            120,
+        );
+        assert_eq!(
+            style_at(&selected, "working"),
+            (None, false, Weight::Normal)
+        );
+        assert_eq!(
+            style_at(&selected, "x to stop"),
+            (Some(theme.inactive), false, Weight::Normal)
+        );
+    }
+
+    /// CC `:63-87`: the panel's 1s tick evicts a finished, notified task past
+    /// its `evictAfter` deadline, and the panel stops listing it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_tick_evicts_tasks_past_their_deadline() {
+        use futures::StreamExt;
+        if !crate::utils::build_profile::build_audience().is_internal() {
+            return;
+        }
+        let mut expired = task("aexpired", 10, "completed");
+        expired.end_time_ms = Some(20);
+        expired.notified = true;
+        expired.evict_after = Some(1);
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.tasks = tasks_of(vec![expired, task("arunning", 30, "running")]);
+        let store = crate::state::store::AppStore::new(state, None);
+        let mut panel = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(store.clone()),
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        CoordinatorTaskPanel
+                    }.into_any()),
+                )
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(panel.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 10),
+            ));
+        let first = frames.next().await.expect("the panel ended").to_string();
+        assert!(first.contains("working aexpired"), "{first}");
+        // The tick is a 1s interval; the timeout only guards against a
+        // panel that never evicts.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while store.get().tasks.contains_key("aexpired") {
+                frames.next().await.expect("the panel ended");
+            }
+        })
+        .await
+        .expect("the tick evicts the expired task");
+        loop {
+            let frame = frames.next().await.expect("the panel ended").to_string();
+            if !frame.contains("working aexpired") {
+                assert!(frame.contains("working arunning"), "{frame}");
+                break;
+            }
+        }
     }
 }

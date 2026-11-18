@@ -128,6 +128,9 @@ pub struct TasksFooterState {
     pub is_kill_agents_confirm_showing: bool,
     /// CC `:513` `shouldHideTasksFooter(tasks, showSpinnerTree)`.
     pub hide_tasks_footer: bool,
+    /// CC `:502-504` `hasCoordinatorTasks`: on ant builds, the coordinator
+    /// panel has rows.
+    pub has_coordinator_tasks: bool,
 }
 
 impl TasksFooterState {
@@ -244,6 +247,9 @@ pub fn tasks_footer_state(state: &crate::state::app_state_store::AppState) -> Ta
             &footer_tasks,
             show_spinner_tree,
         ),
+        has_coordinator_tasks: is_internal
+            && !crate::components::coordinator_agent_status::get_visible_agent_tasks(&state.tasks)
+                .is_empty(),
     }
 }
 
@@ -482,8 +488,10 @@ fn ModeIndicator(props: &ModeIndicatorProps, mut hooks: Hooks) -> impl Into<AnyE
             .into_any(),
         );
     }
-    // CC `:589-599`.
-    if tasks_part && props.show_hint && !has_teams {
+    // CC `:589-599`: also when only the coordinator panel has rows, which
+    // shows no pill — the hint is then the panel's only way in. The row is
+    // already budgeted: the hint needs `show_hint`, so no hint is suppressed.
+    if (tasks_part || tasks_state.has_coordinator_tasks) && props.show_hint && !has_teams {
         parts.push(
             element! {
                 Text(

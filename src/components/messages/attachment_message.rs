@@ -136,6 +136,18 @@ pub fn AttachmentMessage(
         return element! { Fragment }.into_any();
     }
 
+    // CC `AttachmentMessage.tsx:477-481` `TaskStatusMessage`: on ant builds a
+    // killed task's status is shown in the CoordinatorTaskPanel, so the chat
+    // renders it null.
+    if crate::utils::build_profile::build_audience().is_internal()
+        && matches!(
+            props.attachment.as_ref(),
+            Some(Attachment::TaskStatus { status, .. }) if status == "killed"
+        )
+    {
+        return element! { Fragment }.into_any();
+    }
+
     if let Some(Attachment::SkillListing {
         skill_count,
         is_initial,
