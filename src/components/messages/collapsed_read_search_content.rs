@@ -40,15 +40,15 @@ pub struct CollapsedReadSearchContentProps {
     pub in_progress_tool_use_ids: Arc<HashSet<String>>,
     /// CC `shouldAnimate` (`:38`).
     pub should_animate: bool,
-    /// CC prop (`:39`). NOT part of the expansion decision here (single-source
-    /// ruling, see `expand_by_default`); still threaded to the per-entry
-    /// result renderers below.
+    /// CC prop (`:39`). Not part of the expansion decision here (see
+    /// `expand_by_default`); still threaded to the per-entry renderers below.
     pub verbose: bool,
     pub is_transcript_mode: bool,
-    /// @cometix offset: no CC counterpart. The single source of the expansion
-    /// decision, replacing CC's verbose gate (`:229`): when true, render
+    /// @cometix offset: no CC counterpart. Outside the transcript screen it
+    /// takes the place of CC's verbose gate (`:229`): when true, render
     /// per-tool rows instead of the one-line summary; `verbose` does not take
-    /// part in it. Default true (factory `expandCollapsedReadSearch`,
+    /// part in it. The transcript screen expands regardless, as CC's does
+    /// (`Message.tsx:274`). Default true (factory `expandCollapsedReadSearch`,
     /// `AppState.expand_collapsed_read_search`).
     pub expand_by_default: bool,
     /// CC `tools` (`:40`).
@@ -365,10 +365,11 @@ pub fn CollapsedReadSearchContent(
         std::time::Duration::from_millis(MIN_HINT_DISPLAY_MS),
     );
 
-    // @cometix offset: the expand switch alone decides expansion; `verbose`
-    // is deliberately excluded (CC gates on verbose, `:229`).
-    let show_expanded = props.expand_by_default;
-    let show_full = show_expanded || props.is_transcript_mode;
+    // CC `:229` expands on `verbose`, which `Message.tsx:274` passes as
+    // `verbose || isTranscriptMode`: the transcript screen always expands.
+    // @cometix offset: elsewhere the expand switch takes `verbose`'s place, so
+    // `--verbose` alone does not expand a group on the prompt screen.
+    let show_expanded = props.expand_by_default || props.is_transcript_mode;
 
     if show_expanded {
         // CC `:228-285`.
@@ -414,7 +415,7 @@ pub fn CollapsedReadSearchContent(
                         }
                     }
                 }))
-                #(relevant_memories(&message, true, true, theme))
+                #(relevant_memories(&message, theme))
             }
         }
         .into_any();
@@ -605,17 +606,13 @@ pub fn CollapsedReadSearchContent(
     if is_active_group {
         summary.push(plain("…"));
     }
-    // CC `:589` `{' '}<CtrlOToExpand />` — itself a `<Text dimColor>`. The
-    // transcript screen already shows everything, so the hint is left off
-    // there (with the `@cometix offset` expansion switch, not CC's verbose
-    // path, deciding).
-    if !show_full {
-        if let Some(hint) = ctrl_o_to_expand {
-            summary.push(plain(" "));
-            let mut hint = plain(hint);
-            hint.styles.color = Some(theme.inactive);
-            summary.push(hint);
-        }
+    // CC `:589` `{' '}<CtrlOToExpand />` — itself a `<Text dimColor>`, absent
+    // in a subagent or virtual list.
+    if let Some(hint) = ctrl_o_to_expand {
+        summary.push(plain(" "));
+        let mut hint = plain(hint);
+        hint.styles.color = Some(theme.inactive);
+        summary.push(hint);
     }
 
     element! {
@@ -674,32 +671,22 @@ pub fn CollapsedReadSearchContent(
                     )
                 }
             }))
-            // Not in CC's summary path; the transcript screen shows them here
-            // as CC's does through its verbose path (`:271-282`).
-            #(relevant_memories(&message, show_full, false, theme))
         }
     }
     .into_any()
 }
 
-/// CC `:271-282` — each recalled memory under `⎿  Recalled <name>`, its
-/// content indented below. `expanded` is CC's verbose path, where each memory
-/// takes a top margin; the transcript screen's summary path lists them
-/// without one.
+/// CC `:271-282` — the expanded group's recalled memories, each under
+/// `⎿  Recalled <name>` with a top margin, its content indented below.
 fn relevant_memories(
     message: &CollapsedReadSearchGroup,
-    show: bool,
-    expanded: bool,
     theme: Theme,
 ) -> Option<AnyElement<'static>> {
-    (show && !message.relevant_memories.is_empty()).then(|| {
+    (!message.relevant_memories.is_empty()).then(|| {
         element! {
             View(flex_direction: FlexDirection::Column) {
                 #(message.relevant_memories.iter().map(|memory| element! {
-                    View(
-                        flex_direction: FlexDirection::Column,
-                        margin_top: if expanded { 1u32 } else { 0u32 },
-                    ) {
+                    View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                         Text(content: format!("  ⎿  Recalled {}", basename(&memory.path)), color: theme.inactive)
                         #((!memory.content.is_empty()).then(|| element! {
                             View(padding_left: 5u32) {
@@ -990,8 +977,7 @@ mod tests {
     }
 
     /// CC `:592-609`: the latest hint shows under the line only while the
-    /// group is active; a finished group shows none, the transcript screen
-    /// included.
+    /// group is active; a finished group shows none.
     #[test]
     fn the_hint_shows_only_while_the_group_is_active() {
         let mut message = group(1, 0, 0);
@@ -1005,16 +991,50 @@ mod tests {
         )
         .to_string();
         assert!(active.contains("⎿  src/main.rs"), "canvas=\n{active}");
-        for options in [
-            Render::default(),
+        let idle = render(message, Render::default()).to_string();
+        assert!(!idle.contains("⎿  src/main.rs"), "canvas=\n{idle}");
+    }
+
+    /// CC `Message.tsx:274` passes `verbose || isTranscriptMode`, and `:229`
+    /// expands on it: the transcript screen shows the per-tool rows even with
+    /// the expand switch off, where the prompt screen shows the summary.
+    #[test]
+    fn the_transcript_screen_expands_with_the_switch_off() {
+        let mut message = group(1, 0, 0);
+        message.verbose_entries = vec![read_use(
+            "toolu_read",
+            serde_json::json!({"file_path":"src/main.rs"}),
+        )];
+        let transcript = render(
+            message.clone(),
             Render {
                 transcript: true,
+                verbose: true,
+                lookups: read_result_lookups("toolu_read", false),
                 ..Default::default()
             },
-        ] {
-            let idle = render(message.clone(), options).to_string();
-            assert!(!idle.contains("⎿  src/main.rs"), "canvas=\n{idle}");
-        }
+        )
+        .to_string();
+        assert!(
+            transcript.contains("Read(src/main.rs)"),
+            "canvas=\n{transcript}"
+        );
+        assert!(!transcript.contains("Read 1 file"), "canvas=\n{transcript}");
+
+        let prompt = render(
+            message,
+            Render {
+                verbose: true,
+                lookups: read_result_lookups("toolu_read", false),
+                ..Default::default()
+            },
+        )
+        .to_string();
+        assert!(
+            prompt.contains("Read 1 file (ctrl+o to expand)"),
+            "canvas=\n{prompt}"
+        );
+        assert!(!prompt.contains("Read(src/main.rs)"), "canvas=\n{prompt}");
     }
 
     /// CC `:142`: the group's error is any of its tool uses errored, read from
