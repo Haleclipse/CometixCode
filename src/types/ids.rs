@@ -40,19 +40,24 @@ pub fn as_agent_id(id: impl Into<String>) -> AgentId {
     AgentId(id.into())
 }
 
-/// Maps to: CC `types/ids.ts#toAgentId`.
+/// Maps to: CC `types/ids.ts#toAgentId` — `/^a(?:.+-)?[0-9a-f]{16}$/`: lower
+/// case hex only, and the label is `.+`, which matches no line terminator.
 pub fn to_agent_id(s: &str) -> Option<AgentId> {
     let rest = s.strip_prefix('a')?;
     let suffix = if rest.len() == 16 {
         rest
     } else {
         let (label, suffix) = rest.rsplit_once('-')?;
-        if label.is_empty() {
+        if label.is_empty()
+            || label
+                .chars()
+                .any(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+        {
             return None;
         }
         suffix
     };
-    (suffix.len() == 16 && suffix.chars().all(|ch| ch.is_ascii_hexdigit()))
+    (suffix.len() == 16 && suffix.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f')))
         .then(|| AgentId(s.to_string()))
 }
 
@@ -82,5 +87,12 @@ mod tests {
         assert!(super::to_agent_id("a-0123456789abcdef").is_none());
         assert!(super::to_agent_id("a0123456789abcdeg").is_none());
         assert!(super::to_agent_id("a0123456789abcde").is_none());
+        assert!(super::to_agent_id("aDEADBEEFDEADBEEF").is_none());
+        assert!(super::to_agent_id("ax\ny-0123456789abcdef").is_none());
+        assert!(super::to_agent_id("ax\u{2028}y-0123456789abcdef").is_none());
+        assert_eq!(
+            super::to_agent_id("ax\ty-0123456789abcdef").map(|id| id.0),
+            Some("ax\ty-0123456789abcdef".to_string())
+        );
     }
 }

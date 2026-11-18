@@ -22769,6 +22769,22 @@ mod tests {
                 ),
             )),
         );
+        // The spawn that made the task also put the teammate in teamContext
+        // (`spawnMultiAgent.ts:964-983`), which is where `@` completion finds
+        // it (`useTypeahead.tsx:762-773`).
+        initial.team_context = Some(Arc::new(
+            crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                team_name: "team".to_string(),
+                teammates: std::collections::BTreeMap::from([(
+                    "alpha@team".to_string(),
+                    crate::hooks::use_inbox_poller::InboxPollerTeammateInfo {
+                        name: "alpha".to_string(),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        ));
         let store = crate::state::store::AppStore::new(initial, None);
         let teammate = || match store
             .get()

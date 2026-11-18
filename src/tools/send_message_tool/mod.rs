@@ -145,37 +145,66 @@ async fn send_message_output_for_tool_call(
         .and_then(|value| value.as_str())
         .map(str::to_string);
     if let Some(prompt) = plain_text.as_deref().filter(|_| recipient != "*") {
-        // CC `SendMessageTool.ts:810-813` `setAppStateForTasks ?? setAppState`.
-        match crate::tasks::local_agent_task::queue_pending_message(
-            &recipient,
-            prompt.to_string(),
-            context.app_store.store_for_tasks(),
-        ) {
-            crate::tasks::local_agent_task::QueuePendingMessageResult::Queued => {
-                return SendMessageOutput {
-                    success: true,
-                    message: format!(
-                        "Message queued for delivery to {recipient} at its next tool round."
-                    ),
-                    recipients: Vec::new(),
-                    request_id: None,
-                    target: None,
-                    routing: None,
-                };
-            }
-            crate::tasks::local_agent_task::QueuePendingMessageResult::NotRunning { status } => {
-                return resume_stopped_or_evicted_agent(
-                    &recipient,
-                    prompt,
-                    context,
-                    Some(status.as_str()),
+        // CC `SendMessageTool.ts:803-806` — a registered name first, then a
+        // raw agent id. `toAgentId` validates the createAgentId format, so a
+        // teammate name that is not registered falls through to the team.
+        let app_state = context.get_app_state();
+        let agent_id = app_state
+            .agent_name_registry
+            .get(&recipient)
+            .cloned()
+            .or_else(|| crate::types::ids::to_agent_id(&recipient));
+        if let Some(crate::types::ids::AgentId(agent_id)) = agent_id {
+            // CC `:808` `isLocalAgentTask(task) && !isMainSessionTask(task)`;
+            // a main-session task takes the evicted branch.
+            let is_main_session = matches!(
+                app_state.tasks.get(&agent_id).map(|task| task.as_ref()),
+                Some(crate::tasks::types::TaskState::LocalAgent(task))
+                    if crate::tasks::local_main_session_task::is_main_session_task(task)
+            );
+            drop(app_state);
+            let queued = if is_main_session {
+                crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound
+            } else {
+                // CC `:810-813` `setAppStateForTasks ?? setAppState`.
+                crate::tasks::local_agent_task::queue_pending_message(
+                    &agent_id,
+                    prompt.to_string(),
+                    context.app_store.store_for_tasks(),
                 )
-                .await;
-            }
-            crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound => {
-                if crate::types::ids::to_agent_id(&recipient).is_some() {
-                    return resume_stopped_or_evicted_agent(&recipient, prompt, context, None)
-                        .await;
+            };
+            match queued {
+                crate::tasks::local_agent_task::QueuePendingMessageResult::Queued => {
+                    return SendMessageOutput {
+                        success: true,
+                        message: format!(
+                            "Message queued for delivery to {recipient} at its next tool round."
+                        ),
+                        recipients: Vec::new(),
+                        request_id: None,
+                        target: None,
+                        routing: None,
+                    };
+                }
+                crate::tasks::local_agent_task::QueuePendingMessageResult::NotRunning {
+                    status,
+                } => {
+                    return resume_stopped_or_evicted_agent(
+                        &agent_id,
+                        &recipient,
+                        prompt,
+                        context,
+                        Some(status.as_str()),
+                    )
+                    .await;
+                }
+                // CC `:846-849` — evicted from state: resume from the disk
+                // transcript, for a registered name or a raw agent id alike.
+                crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound => {
+                    return resume_stopped_or_evicted_agent(
+                        &agent_id, &recipient, prompt, context, None,
+                    )
+                    .await;
                 }
             }
         }
@@ -183,7 +212,10 @@ async fn send_message_output_for_tool_call(
     send_message_output_for_context(input, Some(context))
 }
 
+/// `agent_id` is the resolved id CC passes to `resumeAgentBackground`;
+/// `recipient` is `input.to`, which every message names.
 async fn resume_stopped_or_evicted_agent(
+    agent_id: &str,
     recipient: &str,
     prompt: &str,
     context: &crate::tool::ToolUseContext,
@@ -191,7 +223,7 @@ async fn resume_stopped_or_evicted_agent(
 ) -> SendMessageOutput {
     match crate::tools::agent_tool::resume_agent::resume_agent_background(
         crate::tools::agent_tool::resume_agent::ResumeAgentBackgroundParams {
-            agent_id: recipient,
+            agent_id,
             prompt,
             tool_use_context: context,
             invoking_request_id: None,
@@ -230,12 +262,13 @@ async fn resume_stopped_or_evicted_agent(
                     "Agent \"{recipient}\" is registered but has no transcript to resume. It may have been cleaned up. ({error})"
                 )
             };
+            // CC `:838-843`, `:864-870` — `{ success: false, message }` only.
             SendMessageOutput {
                 success: false,
                 message,
                 recipients: Vec::new(),
                 request_id: None,
-                target: Some(recipient.to_string()),
+                target: None,
                 routing: None,
             }
         }
@@ -351,63 +384,9 @@ fn send_message_output_for_context(
         .and_then(|value| value.get("type"))
         .and_then(|value| value.as_str());
 
-    // Maps to CC `SendMessageTool.ts` local-agent routing branch before
-    // ambient teammate mailbox routing.
-    if structured_type.is_none() && recipient != "*" {
-        // CC `SendMessageTool.ts:810-813` `setAppStateForTasks ?? setAppState`;
-        // with no context there is no task to queue into.
-        let queued = context.map_or(
-            crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound,
-            |context| {
-                crate::tasks::local_agent_task::queue_pending_message(
-                    &recipient,
-                    plain_text.clone().unwrap_or_default(),
-                    context.app_store.store_for_tasks(),
-                )
-            },
-        );
-        match queued {
-            crate::tasks::local_agent_task::QueuePendingMessageResult::Queued => {
-                return SendMessageOutput {
-                    success: true,
-                    message: format!(
-                        "Message queued for delivery to {recipient} at its next tool round."
-                    ),
-                    recipients: Vec::new(),
-                    request_id: None,
-                    target: None,
-                    routing: None,
-                };
-            }
-            crate::tasks::local_agent_task::QueuePendingMessageResult::NotRunning { status } => {
-                return SendMessageOutput {
-                    success: false,
-                    message: format!(
-                        "Agent \"{recipient}\" is stopped ({status}) and could not be resumed: resume is unavailable in this context."
-                    ),
-                    recipients: Vec::new(),
-                    request_id: None,
-                    target: Some(recipient),
-                    routing: None,
-                };
-            }
-            crate::tasks::local_agent_task::QueuePendingMessageResult::NotFound => {
-                if crate::types::ids::to_agent_id(&recipient).is_some() {
-                    return SendMessageOutput {
-                        success: false,
-                        message: format!(
-                            "Agent \"{recipient}\" had no active task; resume from transcript is unavailable in this context."
-                        ),
-                        recipients: Vec::new(),
-                        request_id: None,
-                        target: Some(recipient),
-                        routing: None,
-                    };
-                }
-            }
-        }
-    }
-
+    // The in-process subagent route (CC `SendMessageTool.ts:800-873`) has
+    // one owner, `send_message_output_for_tool_call`, which returns before
+    // this for every recipient it resolves.
     let team_name = current_team_name_for_context(context);
     let sender = sender_name_for_context(context);
     let sender_color = sender_color_for_context(team_name.as_deref(), &sender);
@@ -1187,46 +1166,64 @@ mod tests {
     static SEND_MESSAGE_TEAM_MAILBOX_TEST_LOCK: std::sync::LazyLock<TestStateLock> =
         std::sync::LazyLock::new(TestStateLock::new);
 
+    fn register_running_agent(agent_id: &str, store: &crate::state::store::AppStore) {
+        crate::tasks::local_agent_task::register_async_agent(
+            crate::tasks::local_agent_task::RegisterAsyncAgentParams {
+                agent_id: agent_id.to_string(),
+                description: "inspect".to_string(),
+                prompt: "read files".to_string(),
+                selected_agent: crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
+                    "general-purpose",
+                    "Use for general tasks",
+                    crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
+                ),
+                tool_use_id: None,
+            },
+            store,
+        );
+    }
+
+    /// The write CC `AgentTool.tsx:969-978` makes for a named async agent.
+    fn register_agent_name(store: &crate::state::store::AppStore, name: &str, agent_id: &str) {
+        store.replace_with(|state| {
+            let mut next = state.agent_name_registry.as_ref().clone();
+            next.insert(name.to_string(), crate::types::ids::as_agent_id(agent_id));
+            state.agent_name_registry = std::sync::Arc::new(next);
+        });
+    }
+
+    fn send_plain_text(
+        to: &str,
+        context: &crate::tool::ToolUseContext,
+    ) -> super::SendMessageOutput {
+        futures::executor::block_on(super::send_message_output_for_tool_call(
+            &serde_json::json!({
+                "to": to,
+                "summary": "continue tests",
+                "message": "continue with tests"
+            }),
+            context,
+        ))
+    }
+
     #[test]
     fn send_message_queues_plain_text_for_running_local_agent_like_official() {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
-        let task_id = format!("agent-{}", uuid::Uuid::new_v4());
-        let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
-            "general-purpose",
-            "Use for general tasks",
-            crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
-        );
+        let task_id = crate::tools::agent_tool::run_agent::create_agent_id(None);
         let context = crate::tool::ToolUseContext::default();
         let store = context.app_store.store_for_tasks();
-        crate::tasks::local_agent_task::register_async_agent(
-            crate::tasks::local_agent_task::RegisterAsyncAgentParams {
-                agent_id: task_id.clone(),
-                description: "inspect".to_string(),
-                prompt: "read files".to_string(),
-                selected_agent: agent,
-                tool_use_id: None,
-            },
-            store,
-        );
+        register_running_agent(&task_id, store);
 
-        let output = super::send_message_output_for_context(
-            &serde_json::json!({
-                "to": task_id,
-                "summary": "continue tests",
-                "message": "continue with tests"
-            }),
-            Some(&context),
-        );
+        let output = send_plain_text(&task_id, &context);
 
         assert!(output.success);
-        assert!(output.message.contains("queued for delivery"));
+        assert_eq!(
+            output.message,
+            format!("Message queued for delivery to {task_id} at its next tool round.")
+        );
         assert_eq!(
             crate::tasks::local_agent_task::drain_pending_messages(&task_id, store),
             vec!["continue with tests".to_string()]
@@ -1235,58 +1232,90 @@ mod tests {
     }
 
     #[test]
-    fn send_message_reports_stopped_local_agent_resume_gap_explicitly() {
+    fn send_message_routes_a_registered_name_to_its_agent() {
+        // CC `SendMessageTool.ts:804-806` — the registry resolves the name;
+        // the reply names `input.to`.
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::message_queue_manager::clear_command_queue();
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
-        let task_id = format!("agent-{}", uuid::Uuid::new_v4());
-        let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
-            "general-purpose",
-            "Use for general tasks",
-            crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
-        );
+        let task_id = crate::tools::agent_tool::run_agent::create_agent_id(None);
         let context = crate::tool::ToolUseContext::default();
         let store = context.app_store.store_for_tasks();
-        crate::tasks::local_agent_task::register_async_agent(
-            crate::tasks::local_agent_task::RegisterAsyncAgentParams {
-                agent_id: task_id.clone(),
-                description: "inspect".to_string(),
-                prompt: "read files".to_string(),
-                selected_agent: agent,
-                tool_use_id: None,
-            },
-            store,
+        register_running_agent(&task_id, store);
+        register_agent_name(store, "worker", &task_id);
+
+        let output = send_plain_text("worker", &context);
+
+        assert!(output.success);
+        assert_eq!(
+            output.message,
+            "Message queued for delivery to worker at its next tool round."
         );
-        crate::tasks::local_agent_task::complete_agent_task(
-            &crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun {
-                agent_id: task_id.clone(),
-                agent_type: "general-purpose".to_string(),
-                content: vec!["done".to_string()],
-                messages: Vec::new(),
-                total_tool_use_count: 0,
-                total_duration_ms: 1,
-                total_tokens: 2,
-                usage: None,
-            },
-            store,
+        assert_eq!(
+            crate::tasks::local_agent_task::drain_pending_messages(&task_id, store),
+            vec!["continue with tests".to_string()]
         );
-        let output = super::send_message_output_for_context(
-            &serde_json::json!({
-                "to": task_id,
-                "summary": "continue tests",
-                "message": "continue with tests"
-            }),
-            Some(&context),
-        );
-        assert!(!output.success);
-        assert!(output.message.contains("could not be resumed"));
-        crate::utils::message_queue_manager::clear_command_queue();
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    #[test]
+    fn send_message_resumes_a_registered_name_whose_task_was_evicted_by_its_id() {
+        // CC `SendMessageTool.ts:846-871` — no task in state: resume from the
+        // disk transcript under the registered id.
+        let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
+            .lock()
+            .unwrap();
+        let task_id = crate::tools::agent_tool::run_agent::create_agent_id(None);
+        let context = crate::tool::ToolUseContext::default();
+        register_agent_name(context.app_store.store_for_tasks(), "worker", &task_id);
+
+        let output = send_plain_text("worker", &context);
+
+        assert_eq!(
+            super::send_message_output_json(&output),
+            serde_json::json!({
+                "success": false,
+                "message": format!(
+                    "Agent \"worker\" is registered but has no transcript to resume. It may have been cleaned up. (No transcript found for agent ID: {task_id})"
+                ),
+            })
+        );
+    }
+
+    #[test]
+    fn send_message_does_not_queue_into_a_main_session_task() {
+        // CC `SendMessageTool.ts:808` `!isMainSessionTask(task)` — a backgrounded
+        // main session takes the evicted branch even while it runs.
+        let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
+        let context = crate::tool::ToolUseContext::default();
+        let store = context.app_store.store_for_tasks();
+        let registration = crate::tasks::local_main_session_task::register_main_session_task(
+            "background session",
+            store,
+            None,
+            None,
+        );
+        register_agent_name(store, "main", &registration.task_id);
+
+        let output = send_plain_text("main", &context);
+
+        assert!(!output.success);
+        assert!(
+            output
+                .message
+                .starts_with("Agent \"main\" is registered but has no transcript to resume."),
+            "{}",
+            output.message
+        );
+        assert!(
+            crate::tasks::local_agent_task::drain_pending_messages(&registration.task_id, store)
+                .is_empty()
+        );
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&registration.task_id);
     }
 
     #[test]
@@ -1368,6 +1397,8 @@ mod tests {
                 assert!(!output.success);
                 assert!(output.message.contains("could not be resumed"));
                 assert!(output.message.contains("No transcript found"));
+                // CC `:838-843` returns no `target`.
+                assert_eq!(super::send_message_output_json(&output).get("target"), None);
             }
             _ => panic!("unexpected output variant"),
         }
@@ -1380,27 +1411,53 @@ mod tests {
         let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
             .lock()
             .unwrap();
-        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+        let agent_id = crate::tools::agent_tool::run_agent::create_agent_id(None);
+        let context = crate::tool::ToolUseContext::default();
+        let output = send_plain_text(&agent_id, &context);
+        // CC `SendMessageTool.ts:846-871` — a raw id with no task takes the
+        // same disk-resume branch as a registered name, and its wording.
+        assert!(!output.success);
+        assert_eq!(
+            output.message,
+            format!(
+                "Agent \"{agent_id}\" is registered but has no transcript to resume. It may have been cleaned up. (No transcript found for agent ID: {agent_id})"
+            )
+        );
+    }
+
+    #[test]
+    fn send_message_sends_an_unresolved_name_to_the_mailbox_even_over_a_local_agent_task() {
+        // CC `SendMessageTool.ts:803-806` — only a registered name or a
+        // `toAgentId`-shaped id reaches the subagent route, so a teammate
+        // name goes to its inbox even when a local agent task is keyed by it.
+        let _lock = SEND_MESSAGE_TEAM_MAILBOX_TEST_LOCK.lock().unwrap();
+        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
             .lock()
             .unwrap();
-        let agent_id = crate::tools::agent_tool::run_agent::create_agent_id(None);
-        // With a context, so the lookup itself (not a missing store) is what
-        // finds no task.
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _guards = seed_team_for_send_message("alpha");
+        crate::utils::task::disk_output::reset_task_output_dir_for_test();
         let context = crate::tool::ToolUseContext::default();
-        let output = super::send_message_output_for_context(
-            &serde_json::json!({
-                "to": agent_id,
-                "summary": "continue tests",
-                "message": "continue with tests"
-            }),
-            Some(&context),
-        );
-        assert!(!output.success);
+        let store = context.app_store.store_for_tasks();
+        register_running_agent("reviewer", store);
+
+        let output = send_plain_text("reviewer", &context);
+
+        assert!(output.success);
+        assert_eq!(output.message, "Message sent to reviewer's inbox");
         assert!(
-            output
-                .message
-                .contains("resume from transcript is unavailable")
+            crate::tasks::local_agent_task::drain_pending_messages("reviewer", store).is_empty()
         );
+        let inbox = crate::utils::teammate_mailbox::read_mailbox("reviewer", Some("alpha"));
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].text, "continue with tests");
+        let _ = crate::utils::task::disk_output::cleanup_task_output("reviewer");
     }
 
     /// Seeds the team both in memory AND on disk: broadcast and

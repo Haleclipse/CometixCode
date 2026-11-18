@@ -735,6 +735,12 @@ pub struct AppState {
     /// `updated === task` reference guard (framework.ts:59) expressible as
     /// `Arc::ptr_eq` in `update_task_state`.
     pub tasks: Arc<std::collections::BTreeMap<String, Arc<TaskState>>>,
+    /// Maps to: CC `AppStateStore.ts:161-163` `agentNameRegistry: Map<string,
+    /// AgentId>` — name → agent id, written by the Agent tool when it starts a
+    /// named background agent (`AgentTool.tsx:969-978`), latest wins on a
+    /// collision. Ordered as a JS `Map` iterates: by first insertion, which a
+    /// later write to the same name keeps.
+    pub agent_name_registry: Arc<indexmap::IndexMap<String, crate::types::ids::AgentId>>,
     // Footer layout wakes are NOT AppState: row-visibility flips bump the
     // PromptInput-scoped FooterLayoutWake (L1, PORTING.md;
     // components/prompt_input/footer_layout_wake.rs), replacing the deleted
@@ -763,9 +769,8 @@ impl Default for AppState {
     /// NOT yet ported (2026-08-02 2nd-addendum audit; MODULE_MAP row is
     /// partial): the teammate plan-mode-required initial mode
     /// (AppStateStore.ts:457-466 + main.tsx:4028-4034) — no caller applies it
-    /// today — and the agentNameRegistry / plugins / sessionHooks /
-    /// initialMessage fields (trivial
-    /// constants in CC whose subsystems are unported).
+    /// today — and the plugins / sessionHooks / initialMessage fields
+    /// (trivial constants in CC whose subsystems are unported).
     fn default() -> Self {
         Self {
             auth_version: 0,
@@ -838,6 +843,7 @@ impl Default for AppState {
             spinner_tip: None,
             todos: Arc::new(std::collections::BTreeMap::new()),
             tasks: Arc::new(std::collections::BTreeMap::new()),
+            agent_name_registry: Arc::new(indexmap::IndexMap::new()),
             claude_ai_limits: Arc::new(crate::services::claude_ai_limits::ClaudeAiLimits::default()),
             // CC `AppStateStore.ts:445` is optional with no default entry.
             is_ultraplan_mode: None,

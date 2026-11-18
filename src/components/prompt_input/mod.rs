@@ -2905,6 +2905,23 @@ pub fn PromptInput<'a>(
                 })
         })
         .map_or((None, None), |(name, color)| (Some(name), color));
+    // Maps to: CC `useSwarmBanner.ts:108-122` — a viewed local agent
+    // (`getActiveAgentForInput` → `named_agent`): the first registered name
+    // whose id is the task's, its description, and its agent type, whose
+    // color `getAgentColor` looks up at render.
+    let viewed_named_agent = use_app_state(&mut hooks, |state| {
+        let crate::state::selectors::ActiveAgentForInput::NamedAgent { task } =
+            crate::state::selectors::get_active_agent_for_input(state)
+        else {
+            return None;
+        };
+        let name = state
+            .agent_name_registry
+            .iter()
+            .find(|(_, agent_id)| agent_id.0 == task.task_id)
+            .map(|(name, _)| name.clone());
+        Some((name, task.description.clone(), task.agent_type.clone()))
+    });
     let input_for_placeholder = input.read().clone();
     let prompt_placeholder = use_prompt_input_placeholder::prompt_input_placeholder(
         use_prompt_input_placeholder::PromptPlaceholderInput {
@@ -3562,6 +3579,12 @@ pub fn PromptInput<'a>(
     if effective_viewing_agent_name.is_some() {
         swarm_banner_input.viewed_teammate_name = effective_viewing_agent_name.clone();
         swarm_banner_input.viewed_teammate_color = viewing_agent_color_name.clone();
+    }
+    if let Some((name, description, agent_type)) = viewed_named_agent {
+        swarm_banner_input.background_agent_name = name;
+        swarm_banner_input.background_agent_description = Some(description);
+        swarm_banner_input.background_agent_color =
+            crate::tools::agent_tool::agent_color_manager::get_agent_color(&agent_type);
     }
     let swarm_banner = use_swarm_banner::swarm_banner(&swarm_banner_input);
     let teammate_prompt_color = swarm_banner_input
@@ -5607,6 +5630,85 @@ mod tests {
         let text = canvas.to_string();
         assert!(text.contains(" reviewer "), "canvas=\n{text}");
         assert!(text.lines().filter(|line| line.contains('─')).count() >= 2);
+    }
+
+    #[test]
+    fn prompt_input_banner_names_a_viewed_local_agent_from_the_registry() {
+        // CC useSwarmBanner.ts:108-122 — a viewed local agent shows its
+        // registered name, else its description, over /rename's name, on
+        // `getAgentColor(agentType) ?? 'cyan_FOR_SUBAGENTS_ONLY'`.
+        crate::tools::agent_tool::agent_color_manager::set_agent_color(
+            "banner-probe",
+            Some(crate::tools::agent_tool::agent_color_manager::AgentColorName::Red),
+        );
+        let render = |registered: bool, agent_type: &str| {
+            let mut task = crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                "aworker0000000001",
+                "running",
+            );
+            task.description = "inspect files".to_string();
+            task.agent_type = agent_type.to_string();
+            let mut state = crate::state::app_state_store::AppState::default();
+            Arc::make_mut(&mut state.tasks).insert(
+                "aworker0000000001".to_string(),
+                Arc::new(crate::tasks::types::TaskState::LocalAgent(task)),
+            );
+            state.viewing_agent_task_id = Some("aworker0000000001".to_string());
+            if registered {
+                Arc::make_mut(&mut state.agent_name_registry).insert(
+                    "worker".to_string(),
+                    crate::types::ids::as_agent_id("aworker0000000001"),
+                );
+            }
+            let current_theme = *theme::current();
+            element! {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        initial_state: Some(state),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            View(width: 80u32) {
+                                PromptInput(
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                    swarm_banner_input: use_swarm_banner::SwarmBannerInput {
+                                        standalone_name: Some("solo".to_string()),
+                                        ..Default::default()
+                                    },
+                                )
+                            }
+                        }.into_any()),
+                    )
+                }
+            }
+            .render(Some(80))
+        };
+        let background_at = |canvas: &iocraft::Canvas, needle: &str| {
+            let text = canvas.to_string();
+            let (y, line) = text
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains(needle))?;
+            let x = UnicodeWidthStr::width(&line[..line.find(needle)?]);
+            canvas.cell(x, y).and_then(|cell| cell.background_color)
+        };
+        let current_theme = *theme::current();
+
+        let canvas = render(true, "banner-probe");
+        let text = canvas.to_string();
+        assert!(text.contains(" @worker "), "canvas=\n{text}");
+        assert!(!text.contains(" solo "), "canvas=\n{text}");
+        assert_eq!(
+            background_at(&canvas, "@worker"),
+            Some(current_theme.color(ThemeColorKey::AgentRed))
+        );
+        let canvas = render(false, "general-purpose");
+        let text = canvas.to_string();
+        assert!(text.contains(" inspect files "), "canvas=\n{text}");
+        assert_eq!(
+            background_at(&canvas, "inspect files"),
+            Some(current_theme.color(ThemeColorKey::AgentCyan))
+        );
+        crate::tools::agent_tool::agent_color_manager::set_agent_color("banner-probe", None);
     }
 
     #[test]

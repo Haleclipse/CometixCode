@@ -1269,13 +1269,11 @@ fn direct_agent_suggestions(
     input: &str,
     cursor_offset: usize,
     team_context: Option<&crate::hooks::use_inbox_poller::InboxPollerTeamContext>,
+    agent_name_registry: Option<&indexmap::IndexMap<String, crate::types::ids::AgentId>>,
     active_tasks: Option<
         &std::collections::BTreeMap<String, Arc<crate::tasks::types::TaskState>>,
     >,
 ) -> Vec<SuggestionItem> {
-    if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
-        return Vec::new();
-    }
     let cursor = crate::utils::cursor::clamp_cursor(input, cursor_offset);
     let before = &input[..cursor];
     let marker = before.rfind('@');
@@ -1301,12 +1299,6 @@ fn direct_agent_suggestions(
     let mut suggestions = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |name: &str, description: String| {
-        if name == crate::utils::swarm::constants::TEAM_LEAD_NAME
-            || !name.to_ascii_lowercase().starts_with(&partial)
-            || !seen.insert(name.to_string())
-        {
-            return;
-        }
         suggestions.push(SuggestionItem {
             id: format!("dm-{name}"),
             display_text: format!("@{name}"),
@@ -1321,27 +1313,37 @@ fn direct_agent_suggestions(
             color: None,
         });
     };
-    if let Some(team_context) = team_context {
-        for teammate in team_context.teammates.values() {
-            push(&teammate.name, "send message".to_string());
+    // CC `useTypeahead.tsx:762-773` — only this source sits behind
+    // `isAgentSwarmsEnabled() && state.teamContext`.
+    if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+        if let Some(team_context) = team_context {
+            for teammate in team_context.teammates.values() {
+                if teammate.name == crate::utils::swarm::constants::TEAM_LEAD_NAME
+                    || !teammate.name.to_lowercase().starts_with(&partial)
+                {
+                    continue;
+                }
+                seen.insert(teammate.name.as_str());
+                push(&teammate.name, "send message".to_string());
+            }
         }
     }
-    // CC's second source is `state.agentNameRegistry`. Cometix reads the
-    // same live names off the teammate tasks in `AppState.tasks`; preserve
-    // their status suffix while avoiding a second registry or suggestion
-    // owner.
-    if let Some(active_tasks) = active_tasks {
-        for task in active_tasks.values() {
-            if let Some(teammate) =
-                crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
-            {
-                let description = if teammate.status.is_empty() {
-                    "send message".to_string()
-                } else {
-                    format!("send message · {}", teammate.status)
-                };
-                push(&teammate.identity.agent_name, description);
+    // CC `:775-784` — named background subagents, in registration order;
+    // the status suffix comes from the task the name points at.
+    if let Some(agent_name_registry) = agent_name_registry {
+        for (name, agent_id) in agent_name_registry {
+            if seen.contains(name.as_str()) || !name.to_lowercase().starts_with(&partial) {
+                continue;
             }
+            let status = active_tasks
+                .and_then(|tasks| tasks.get(&agent_id.0))
+                .map(|task| task.status())
+                .filter(|status| !status.is_empty());
+            let description = match status {
+                Some(status) => format!("send message · {status}"),
+                None => "send message".to_string(),
+            };
+            push(name, description);
         }
     }
     suggestions
@@ -1481,6 +1483,10 @@ pub fn use_typeahead(
     let active_tasks =
         crate::state::app_state::use_app_state_maybe_outside_of_provider(hooks, |state| {
             state.tasks.clone()
+        });
+    let agent_name_registry =
+        crate::state::app_state::use_app_state_maybe_outside_of_provider(hooks, |state| {
+            state.agent_name_registry.clone()
         });
     let mcp_clients =
         crate::state::app_state::use_app_state_maybe_outside_of_provider(hooks, |state| {
@@ -1666,6 +1672,7 @@ pub fn use_typeahead(
             input,
             cursor_offset,
             team_context.flatten().as_deref(),
+            agent_name_registry.as_deref(),
             active_tasks.as_deref(),
         )
     } else {
@@ -2974,5 +2981,110 @@ mod tests {
                 submit_action: false,
             })
         );
+    }
+
+    #[test]
+    fn direct_agent_suggestions_take_teammates_then_the_name_registry() {
+        // CC useTypeahead.tsx:762-784 — the teammates behind the swarm gate,
+        // then every registered name not already listed, in registration
+        // order, with its task's status; the registry is not gated, and only
+        // the team source skips `team-lead`.
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let mut team_context = crate::hooks::use_inbox_poller::InboxPollerTeamContext::default();
+        // Keys in insertion order, so the map order is CC's `Object.values`.
+        for (id, name) in [
+            ("1@t", crate::utils::swarm::constants::TEAM_LEAD_NAME),
+            ("2@t", "walker"),
+            ("3@t", "runner"),
+        ] {
+            team_context.teammates.insert(
+                id.to_string(),
+                crate::hooks::use_inbox_poller::InboxPollerTeammateInfo {
+                    name: name.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut registry = indexmap::IndexMap::new();
+        for (name, agent_id) in [
+            ("worker", "aworker0000000001"),
+            ("walker", "awalker0000000001"),
+            ("idle", "aidle000000000001"),
+            (
+                crate::utils::swarm::constants::TEAM_LEAD_NAME,
+                "alead000000000001",
+            ),
+            ("Wired", "awired0000000001a"),
+        ] {
+            registry.insert(name.to_string(), crate::types::ids::as_agent_id(agent_id));
+        }
+        let tasks = std::collections::BTreeMap::from([(
+            "aworker0000000001".to_string(),
+            Arc::new(crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test(
+                    "aworker0000000001",
+                    "running",
+                ),
+            )),
+        )]);
+        let rows = |input: &str| {
+            direct_agent_suggestions(
+                input,
+                input.len(),
+                Some(&team_context),
+                Some(&registry),
+                Some(&tasks),
+            )
+            .into_iter()
+            .map(|item| (item.display_text, item.description))
+            .collect::<Vec<_>>()
+        };
+        let row = |name: &str, description: &str| (name.to_string(), description.to_string());
+        let lead = format!("@{}", crate::utils::swarm::constants::TEAM_LEAD_NAME);
+
+        // Opted in, swarms are on in either audience; left unset, they are
+        // on only where the build has the internal capability.
+        for opt_in in [true, false] {
+            let _teams = if opt_in {
+                crate::utils::test_env::EnvVarGuard::set(
+                    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+                    "1",
+                )
+            } else {
+                crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS")
+            };
+            let swarms = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled();
+            assert!(swarms || !opt_in);
+
+            let mut expected = Vec::new();
+            if swarms {
+                expected.extend([
+                    row("@walker", "send message"),
+                    row("@runner", "send message"),
+                ]);
+            }
+            expected.push(row("@worker", "send message · running"));
+            if !swarms {
+                expected.push(row("@walker", "send message"));
+            }
+            expected.extend([
+                row("@idle", "send message"),
+                row(&lead, "send message"),
+                row("@Wired", "send message"),
+            ]);
+            assert_eq!(rows("@"), expected, "swarms={swarms}");
+
+            // The prefix is compared case-insensitively against both sources.
+            let mut expected = Vec::new();
+            if swarms {
+                expected.push(row("@walker", "send message"));
+            }
+            expected.push(row("@worker", "send message · running"));
+            if !swarms {
+                expected.push(row("@walker", "send message"));
+            }
+            expected.push(row("@Wired", "send message"));
+            assert_eq!(rows("ask @W"), expected, "swarms={swarms}");
+        }
     }
 }

@@ -25,9 +25,12 @@ pub struct SwarmBannerInput {
     pub viewed_teammate_name: Option<String>,
     pub viewed_teammate_color: Option<String>,
     pub swarm_socket_name: Option<String>,
+    /// CC `:108-122` — `background_agent_description` is set exactly when
+    /// `getActiveAgentForInput` is `named_agent`; the name is the reverse
+    /// lookup in `agentNameRegistry` and the color `getAgentColor(agentType)`.
     pub background_agent_name: Option<String>,
     pub background_agent_description: Option<String>,
-    pub background_agent_color: Option<String>,
+    pub background_agent_color: Option<ThemeColorKey>,
     pub standalone_name: Option<String>,
     pub standalone_color: Option<String>,
     pub cli_agent: Option<String>,
@@ -73,18 +76,16 @@ pub fn swarm_banner(input: &SwarmBannerInput) -> Option<SwarmBannerInfo> {
             });
         }
     }
-    if input.background_agent_name.is_some() || input.background_agent_description.is_some() {
+    if let Some(description) = &input.background_agent_description {
         return Some(SwarmBannerInfo {
             text: input
                 .background_agent_name
                 .as_ref()
                 .map(|name| format!("@{name}"))
-                .or_else(|| input.background_agent_description.clone())
-                .unwrap_or_default(),
-            bg_color: color(
-                input.background_agent_color.as_deref(),
-                ThemeColorKey::AgentCyan,
-            ),
+                .unwrap_or_else(|| description.clone()),
+            bg_color: input
+                .background_agent_color
+                .unwrap_or(ThemeColorKey::AgentCyan),
         });
     }
     if input
@@ -119,6 +120,7 @@ mod tests {
             cli_agent: Some("cli".to_string()),
             standalone_name: Some("solo".to_string()),
             background_agent_name: Some("worker".to_string()),
+            background_agent_description: Some("inspect".to_string()),
             has_teammates: true,
             inside_tmux: Some(false),
             swarm_socket_name: Some("socket".to_string()),
@@ -140,6 +142,35 @@ mod tests {
         assert_eq!(swarm_banner(&input).unwrap().text, "solo");
         input.standalone_name = None;
         assert_eq!(swarm_banner(&input).unwrap().text, "cli");
+    }
+    #[test]
+    fn named_agent_banner_falls_back_to_the_description_and_cyan() {
+        // CC useSwarmBanner.ts:118-121 — an unregistered agent shows its
+        // description, even an empty one, ahead of /rename and --agent.
+        let mut input = SwarmBannerInput {
+            background_agent_description: Some(String::new()),
+            standalone_name: Some("solo".into()),
+            cli_agent: Some("cli".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            swarm_banner(&input),
+            Some(SwarmBannerInfo {
+                text: String::new(),
+                bg_color: ThemeColorKey::AgentCyan,
+            })
+        );
+        input.background_agent_description = Some("inspect".into());
+        input.background_agent_color = Some(ThemeColorKey::AgentRed);
+        assert_eq!(
+            swarm_banner(&input),
+            Some(SwarmBannerInfo {
+                text: "inspect".into(),
+                bg_color: ThemeColorKey::AgentRed,
+            })
+        );
+        input.background_agent_name = Some("worker".into());
+        assert_eq!(swarm_banner(&input).unwrap().text, "@worker");
     }
     #[test]
     fn standalone_reset_matches_official_truthy_name_and_color() {

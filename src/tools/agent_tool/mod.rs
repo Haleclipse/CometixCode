@@ -1662,9 +1662,12 @@ fn build_agent_spawn_plan(
     }
 }
 
-/// Maps to CC `AgentTool.tsx` async `LocalAgentTask` launch branch.
+/// Maps to CC `AgentTool.tsx` async `LocalAgentTask` launch branch. `name` is
+/// the tool input's `name` when truthy.
+#[allow(clippy::too_many_arguments)]
 fn launch_background_agent(
     agent_id: String,
+    name: Option<&str>,
     agent_definition: &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     prompt: &str,
     description: &str,
@@ -1705,6 +1708,20 @@ fn launch_background_agent(
         // CC `AgentTool.tsx:409-412` `setAppStateForTasks ?? setAppState`.
         context.app_store.store_for_tasks(),
     );
+
+    // Maps to CC `AgentTool.tsx:969-978`: register name → agentId for
+    // SendMessage routing, after the task is registered so a failed spawn
+    // leaves no stale entry. Synchronous agents are not registered.
+    if let Some(name) = name {
+        context.app_store.store_for_tasks().replace_with(|state| {
+            let mut next = state.agent_name_registry.as_ref().clone();
+            next.insert(
+                name.to_string(),
+                crate::types::ids::as_agent_id(agent_id.clone()),
+            );
+            state.agent_name_registry = std::sync::Arc::new(next);
+        });
+    }
 
     let mut background_context = context.clone();
     background_context.abort_controller = task.abort_controller.clone();
@@ -2297,6 +2314,7 @@ impl crate::tool::ToolCall for AgentTool {
             if should_run_background {
                 return launch_background_agent(
                     early_agent_id,
+                    requested_name,
                     &agent_definition,
                     prompt,
                     input_string(args, "description").unwrap_or("agent task"),
@@ -4764,6 +4782,108 @@ mod tests {
                 bash.iter()
                     .any(|result| result.contains(&dir.display().to_string())),
                 "{bash:?}"
+            );
+        }
+    }
+
+    /// CC `AgentTool.tsx:969-978` — an async launch with a `name` records
+    /// name → agentId in `agentNameRegistry` through `rootSetAppState`, so a
+    /// launch from inside a subagent lands in the root store too; a sync run
+    /// given a name records nothing.
+    #[tokio::test]
+    async fn a_named_background_agent_is_registered_and_a_named_sync_agent_is_not() {
+        use crate::tool::ToolCall;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        // Coordinator mode makes every spawn async (`:806-808`).
+        let _coordinator = EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE");
+        let fixture = AgentCwdFixture::start(false).await;
+        let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
+        let context = fixture.context();
+        let registry = || {
+            context
+                .app_store
+                .store_for_tasks()
+                .get()
+                .agent_name_registry
+                .iter()
+                .map(|(name, agent_id)| (name.clone(), agent_id.0.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        // The fork experiment makes every spawn async (`:812`), so the sync
+        // run takes its non-interactive veto.
+        let fork_veto = fork_subagent::fork_veto_environment();
+        let sync_request = fixture.agent_request(serde_json::json!({"name": "inline"}));
+        let sync = AgentTool
+            .call(
+                &sync_request.input,
+                &sync_request,
+                &context,
+                None,
+                None,
+                None,
+            )
+            .await;
+        drop(fork_veto);
+        match &sync.data {
+            crate::tool::ToolOutput::Agent(output) if output.status == "completed" => {}
+            crate::tool::ToolOutput::Agent(output) => {
+                panic!("the sync run ended {}", output.status)
+            }
+            crate::tool::ToolOutput::Composed { content, .. } => panic!("agent failed: {content}"),
+            _ => panic!("unexpected AgentTool output"),
+        }
+        assert_eq!(registry(), Vec::new());
+
+        let request = fixture.agent_request(serde_json::json!({
+            "run_in_background": true,
+            "name": "worker",
+        }));
+        let result = AgentTool
+            .call(&request.input, &request, &context, None, None, None)
+            .await;
+        let agent_id = async_launched_agent_id(&result);
+        assert_eq!(registry(), vec![("worker".to_string(), agent_id.clone())]);
+
+        // From an async subagent's context, whose `set_app_state` is fenced
+        // off (`shareSetAppState` false): the entry still reaches the root.
+        let child = crate::utils::forked_agent::create_subagent_context(
+            &context,
+            crate::utils::forked_agent::SubagentContextOverrides {
+                options: Some(context.options()),
+                agent_id: Some("aparent0000000001".to_string()),
+                agent_type: Some("general-purpose".to_string()),
+                ..Default::default()
+            },
+        );
+        let nested_request = fixture.agent_request(serde_json::json!({
+            "run_in_background": true,
+            "name": "nested",
+        }));
+        let nested = AgentTool
+            .call(
+                &nested_request.input,
+                &nested_request,
+                &child,
+                None,
+                None,
+                None,
+            )
+            .await;
+        let nested_id = async_launched_agent_id(&nested);
+        assert_eq!(
+            registry(),
+            vec![
+                ("worker".to_string(), agent_id.clone()),
+                ("nested".to_string(), nested_id.clone()),
+            ]
+        );
+        for id in [&agent_id, &nested_id] {
+            let notification = wait_for_task_notification(&queue_changes, id).await;
+            assert!(
+                notification.contains("<status>completed</status>"),
+                "{notification}"
             );
         }
     }
