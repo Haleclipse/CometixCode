@@ -21,8 +21,9 @@ pub struct MessageProps {
     pub can_animate: bool,
     pub verbose: bool,
     pub is_transcript_mode: bool,
-    /// Cometix extension carriers (user-authorized L2, 2026-07-31; CC verbose
-    /// pattern) — prop threading for the two display preferences.
+    /// @cometix offset: no CC counterpart. Carriers for the two display
+    /// preferences (expand thinking, expand read/search groups), threaded the
+    /// way CC threads `verbose`.
     pub expand_thinking: bool,
     pub expand_collapsed_read_search: bool,
     /// Maps to: CC `Message.tsx` `inProgressToolUseIDs` / `lookups` props, the
@@ -32,10 +33,15 @@ pub struct MessageProps {
     pub lookups: Option<Arc<MessageLookups>>,
     /// Maps to: CC `Message.tsx:62` `tools: Tools` (destructured at `:87`) —
     /// the live main-loop pool arriving from `MessageRow.tsx:201`. Forwarded on
-    /// to `GroupedToolUseContent` (`:250`); CC also hands it to `UserMessage`
-    /// (`:121`), `AssistantMessage` (`:175`) and `CollapsedReadSearchContent`
-    /// (`:275`), which this port's counterparts do not consume yet.
+    /// to `GroupedToolUseContent` (`:250`) and `CollapsedReadSearchContent`
+    /// (`:275`); CC also hands it to `UserMessage` (`:121`) and
+    /// `AssistantMessage` (`:175`), which this port's counterparts do not
+    /// consume yet.
     pub tools: Arc<Vec<crate::types::tools::Tool>>,
+    /// Maps to: CC `Message.tsx:74` `isActiveCollapsedGroup`, computed by
+    /// `MessageRow.tsx:142-147` and handed to `CollapsedReadSearchContent` as
+    /// `isActiveGroup` (`:277`).
+    pub is_active_collapsed_group: bool,
 }
 
 #[component]
@@ -93,14 +99,19 @@ pub fn Message(props: &MessageProps) -> impl Into<AnyElement<'static>> {
             )
         }
         .into_any(),
+        // CC `Message.tsx:263-279`.
         RenderableMessageKind::CollapsedReadSearch(message) => element! {
             CollapsedReadSearchContent(
                 message: Some(message.clone()),
                 add_margin: props.add_margin,
-                can_animate: props.can_animate,
+                in_progress_tool_use_ids: Arc::clone(&props.in_progress_tool_use_ids),
+                should_animate: props.can_animate,
                 verbose: props.verbose,
                 is_transcript_mode: props.is_transcript_mode,
                 expand_by_default: props.expand_collapsed_read_search,
+                tools: Arc::clone(&props.tools),
+                lookups: props.lookups.clone(),
+                is_active_group: props.is_active_collapsed_group,
             )
         }
         .into_any(),

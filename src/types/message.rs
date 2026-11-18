@@ -1770,6 +1770,11 @@ pub struct GroupedToolUseMessage {
     pub results: Vec<RenderableMessage>,
 }
 
+/// One tool use of a collapsed group — the `tool_use` content block of each
+/// assistant message in CC's `CollapsedReadSearchGroup.messages`. Its state
+/// is not stored: `CollapsedReadSearchContent` reads it from `lookups` and the
+/// in-progress set when it renders (CC `CollapsedReadSearchContent.tsx:71-79`),
+/// and its result from `lookups.toolResultByToolUseID`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CollapsedReadSearchEntry {
     ToolUse {
@@ -1780,15 +1785,6 @@ pub enum CollapsedReadSearchEntry {
         /// Original `ToolUseBlock.id` (`param.id` in CC), needed by loaders,
         /// classifier state, and tool-owned row projections.
         tool_use_id: Option<String>,
-        description: String,
-        status: ToolUseStatus,
-    },
-    ToolResult {
-        tool_name: String,
-        status: ToolResultStatus,
-        content: String,
-        /// CC `message.toolUseResult` — the raw the by-name renderer consumes.
-        tool_use_result: Option<serde_json::Value>,
     },
 }
 
@@ -1817,8 +1813,6 @@ pub struct CollapsedReadSearchGroup {
     pub relevant_memories: Vec<RelevantMemory>,
     pub verbose_entries: Vec<CollapsedReadSearchEntry>,
     pub hint: String,
-    pub active: bool,
-    pub errored: bool,
 }
 
 // `CompactSummaryMessage` is gone. CC has no dedicated message

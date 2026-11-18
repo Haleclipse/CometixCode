@@ -147,9 +147,8 @@ impl Component for MessageRow {
             .as_ref()
             .map(|key| format!("{}-{generation}", message_row_cache_key(key)));
         self.last_static_key = next_static_key;
-        let message = apply_row_runtime_state(message, props);
-        // CC `MessageRow.tsx:172-186`: computed AFTER the runtime-state pass,
-        // so a collapsed group reads the same liveness both places.
+        let is_active_collapsed_group = is_active_collapsed_group(&message, props);
+        // CC `MessageRow.tsx:172-186`.
         let should_animate =
             should_animate_row(&message, props.can_animate, &props.in_progress_tool_use_ids);
 
@@ -158,35 +157,21 @@ impl Component for MessageRow {
         style.size.width = iocraft::taffy::style::Dimension::percent(1.0);
         updater.set_layout_style_if_changed(style);
 
-        if let Some(cache_key) = static_cache_key {
-            updater.update_children(
-                std::iter::once(element! {
-                    OffscreenFreeze(skip_poll: true) {
-                        CachedSubtree(cache_key: cache_key, damage_on_restore: false) {
-                            View(width: 100pct, flex_direction: FlexDirection::Column) {
-                                Message(
-                                    message: message,
-                                    add_margin: props.add_margin,
-                                    can_animate: should_animate,
-                                    verbose: props.verbose,
-                                    is_transcript_mode: props.is_transcript_mode,
-                                    expand_thinking: props.expand_thinking,
-                                    expand_collapsed_read_search: props.expand_collapsed_read_search,
-                                    in_progress_tool_use_ids: Arc::clone(&props.in_progress_tool_use_ids),
-                                    lookups: props.lookups.clone(),
-                                    // CC `MessageRow.tsx:201` `tools={tools}`.
-                                    tools: Arc::clone(&props.tools),
-                                )
-                            }
-                        }
-                    }
-                }),
-                None,
-            );
-        } else {
-            updater.update_children(
-                std::iter::once(element! {
-                    OffscreenFreeze(skip_poll: true) {
+        // One call site for the row whether it is static or not (PORTING `One
+        // call site per kept child`): React keeps `<Message>` mounted when only
+        // the cache around it turns on or off, and the row's content keeps its
+        // state — a collapsed group's max counts, its hint timer — across that
+        // change. The cache is `CachedSubtree(enabled)` instead of a second
+        // branch.
+        let is_static = static_cache_key.is_some();
+        updater.update_children(
+            std::iter::once(element! {
+                OffscreenFreeze(skip_poll: true) {
+                    CachedSubtree(
+                        cache_key: static_cache_key.unwrap_or_default(),
+                        enabled: Some(is_static),
+                        damage_on_restore: false,
+                    ) {
                         View(width: 100pct, flex_direction: FlexDirection::Column) {
                             Message(
                                 message: message,
@@ -200,13 +185,14 @@ impl Component for MessageRow {
                                 lookups: props.lookups.clone(),
                                 // CC `MessageRow.tsx:201` `tools={tools}`.
                                 tools: Arc::clone(&props.tools),
+                                is_active_collapsed_group: is_active_collapsed_group,
                             )
                         }
                     }
-                }),
-                None,
-            );
-        }
+                }
+            }),
+            None,
+        );
     }
 }
 
@@ -603,46 +589,25 @@ fn should_animate_row(
     }
 }
 
-fn apply_row_runtime_state(
-    mut message: RenderableMessage,
-    props: &MessageRowProps,
-) -> RenderableMessage {
-    // Maps to: CC `MessageRow.tsx:144-147`
-    //
-    //   const isActiveCollapsedGroup =
-    //     isCollapsed &&
-    //     (hasAnyToolInProgress(msg, inProgressToolUseIDs) ||
-    //       (isLoading && !hasContentAfter))
-    //
-    // with CC's own note that `hasAnyToolInProgress` takes priority: "if tools
-    // are running, always show active regardless of what else is in the message
-    // list (avoids false finalization during parallel execution)".
-    //
-    // Cometix had only the second disjunct, so a collapsed group whose tools
-    // were still executing finalized early whenever anything followed it —
-    // exactly the parallel-execution case the CC comment calls out — and it
-    // showed as active while merely loading with no live tool at all.
-    if let RenderableMessageKind::CollapsedReadSearch(group) = &mut message.kind {
-        if crate::utils::collapse_read_search::has_any_tool_in_progress(
-            group,
-            &props.in_progress_tool_use_ids,
-        ) || (props.is_loading && !props.has_content_after)
-        {
-            group.active = true;
-        }
-    }
-
-    // Progress hydration for tool-use rows is gone with the row field itself:
-    // `render_assistant` reads `lookups.progress_messages_by_tool_use_id`
-    // directly, matching CC `MessageRow.tsx:154-155` /
-    // `getProgressMessagesFromLookup` (utils/messages.ts:1435-1443).
-
-    // The Agent display variant (and its embedded progress carrier) is
-    // gone — tool_result rows render progress through the component props
-    // channel (CC `progressMessagesForMessage`), resolved from
-    // `lookups.progress_messages_by_tool_use_id` at the mount site.
-
-    message
+/// Maps to: CC `MessageRow.tsx:142-147` —
+///
+///   const isActiveCollapsedGroup =
+///     isCollapsed &&
+///     (hasAnyToolInProgress(msg, inProgressToolUseIDs) ||
+///       (isLoading && !hasContentAfter))
+///
+/// with CC's own note that `hasAnyToolInProgress` takes priority: "if tools
+/// are running, always show active regardless of what else is in the message
+/// list (avoids false finalization during parallel execution)". Handed to
+/// `Message` as a prop (`:211`), not written into the row.
+fn is_active_collapsed_group(message: &RenderableMessage, props: &MessageRowProps) -> bool {
+    let RenderableMessageKind::CollapsedReadSearch(group) = &message.kind else {
+        return false;
+    };
+    crate::utils::collapse_read_search::has_any_tool_in_progress(
+        group,
+        &props.in_progress_tool_use_ids,
+    ) || (props.is_loading && !props.has_content_after)
 }
 
 fn sibling_tools_resolved(tool_use_id: &str, lookups: Option<&MessageLookups>) -> bool {
@@ -864,11 +829,7 @@ mod tests {
             ..Default::default()
         };
 
-        let message = apply_row_runtime_state(collapsed, &props);
-        match message.kind {
-            RenderableMessageKind::CollapsedReadSearch(group) => assert!(group.active),
-            _ => panic!("expected collapsed read/search message"),
-        }
+        assert!(is_active_collapsed_group(&collapsed, &props));
     }
 
     /// Maps to: CC `MessageRow.tsx:172-186`.
@@ -901,8 +862,6 @@ mod tests {
                 tool_name: "Read".to_string(),
                 input: None,
                 tool_use_id: Some("toolu_live".to_string()),
-                description: "Read src/main.rs".to_string(),
-                status: crate::types::message::ToolUseStatus::Queued,
             }],
             ..Default::default()
         };
@@ -933,17 +892,8 @@ mod tests {
             }
         };
 
-        let idle_row = apply_row_runtime_state(collapsed.clone(), &settled);
-        match idle_row.kind {
-            RenderableMessageKind::CollapsedReadSearch(group) => assert!(!group.active),
-            _ => panic!("expected collapsed read/search message"),
-        }
-
-        let live_row = apply_row_runtime_state(collapsed, &live);
-        match live_row.kind {
-            RenderableMessageKind::CollapsedReadSearch(group) => assert!(group.active),
-            _ => panic!("expected collapsed read/search message"),
-        }
+        assert!(!is_active_collapsed_group(&collapsed, &settled));
+        assert!(is_active_collapsed_group(&collapsed, &live));
     }
 
     // The row-hydration test that lived here is gone with the hydration

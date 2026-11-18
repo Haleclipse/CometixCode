@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::types::message::{
     Attachment, CollapsedReadSearchEntry, CollapsedReadSearchGroup, RelevantMemory,
-    RenderableMessage, RenderableMessageKind, StopHookInfo, SystemMessage, ToolResultStatus,
+    RenderableMessage, RenderableMessageKind, StopHookInfo, SystemMessage,
 };
 use crate::utils::memory_file_detection::{
     is_auto_managed_memory_file, is_auto_managed_memory_pattern, is_memory_directory,
@@ -55,21 +55,6 @@ fn user_tool_result_id(message: &RenderableMessage) -> Option<&str> {
     user_tool_result_block(message)
         .map(|tool_result| tool_result.tool_use_id.0.as_str())
         .filter(|id| !id.is_empty())
-}
-
-/// `CollapsedReadSearchEntry` still stores a status until batch C; derive it
-/// from the block exactly like the renderer does (cancel/reject prefixes, then
-/// is_error — CC UserToolResultMessage.tsx).
-fn derive_tool_result_status(tool_result: &crate::types::message::ToolResult) -> ToolResultStatus {
-    if crate::utils::messages::is_tool_cancel_message(&tool_result.content) {
-        ToolResultStatus::Canceled
-    } else if crate::utils::messages::is_plain_tool_reject_message(&tool_result.content) {
-        ToolResultStatus::Rejected
-    } else if tool_result.is_error {
-        ToolResultStatus::Error
-    } else {
-        ToolResultStatus::Success
-    }
 }
 
 /// Maps to: CC `utils/collapseReadSearch.ts:71-76`
@@ -126,7 +111,6 @@ fn is_memory_write_or_edit(tool_name: &str, tool_input: Option<&serde_json::Valu
 pub(crate) struct ToolCollapseInfo {
     pub(crate) is_collapsible: bool,
     pub(crate) kind: &'static str,
-    pub(crate) is_bash_command: bool,
     pub(crate) mcp_server_name: Option<String>,
 }
 
@@ -192,14 +176,12 @@ pub(crate) fn get_tool_search_or_read_info(
     let non_collapsible = || ToolCollapseInfo {
         is_collapsible: false,
         kind: "",
-        is_bash_command: false,
         mcp_server_name: None,
     };
     if is_memory_write_or_edit(tool_name, input) {
         return ToolCollapseInfo {
             is_collapsible: true,
             kind: "memory_write",
-            is_bash_command: false,
             mcp_server_name: None,
         };
     }
@@ -210,34 +192,40 @@ pub(crate) fn get_tool_search_or_read_info(
         "read" => ToolCollapseInfo {
             is_collapsible: true,
             kind: "read",
-            is_bash_command: false,
             mcp_server_name: None,
         },
         "search" | "grep" | "glob" | "web search" => ToolCollapseInfo {
             is_collapsible: true,
             kind: "search",
-            is_bash_command: false,
             mcp_server_name: None,
         },
         "list" | "ls" => ToolCollapseInfo {
             is_collapsible: true,
             kind: "list",
-            is_bash_command: false,
             mcp_server_name: None,
         },
-        "toolsearch" | "tool search" | "snip" | "repl" => ToolCollapseInfo {
+        // CC `:149-161` (REPL) and `:177-192`: Snip is absorbed under
+        // `HISTORY_SNIP` (on in the build, `scripts/build.ts:50`); ToolSearch
+        // only with the fullscreen environment on — otherwise it has no
+        // `isSearchOrReadCommand` and breaks the group like any other tool.
+        "snip" | "repl" => ToolCollapseInfo {
             is_collapsible: true,
             kind: "absorbed_silently",
-            is_bash_command: false,
             mcp_server_name: None,
         },
+        "toolsearch" | "tool search" if crate::utils::fullscreen::is_fullscreen_env_enabled() => {
+            ToolCollapseInfo {
+                is_collapsible: true,
+                kind: "absorbed_silently",
+                mcp_server_name: None,
+            }
+        }
         "bash" => command
             .and_then(bash_collapsible_kind)
             .or_else(|| crate::utils::fullscreen::is_fullscreen_env_enabled().then_some("bash"))
             .map(|kind| ToolCollapseInfo {
                 is_collapsible: true,
                 kind,
-                is_bash_command: true,
                 mcp_server_name: None,
             })
             .unwrap_or_else(non_collapsible),
@@ -256,7 +244,6 @@ pub(crate) fn get_tool_search_or_read_info(
             .map(|kind| ToolCollapseInfo {
                 is_collapsible: true,
                 kind,
-                is_bash_command: true,
                 mcp_server_name: None,
             })
             .unwrap_or_else(non_collapsible),
@@ -264,7 +251,6 @@ pub(crate) fn get_tool_search_or_read_info(
             .map(|server| ToolCollapseInfo {
                 is_collapsible: true,
                 kind: "mcp",
-                is_bash_command: false,
                 mcp_server_name: Some(server),
             })
             .unwrap_or_else(non_collapsible),
@@ -362,7 +348,6 @@ pub(crate) fn collapse_read_search_groups(
         relevant_memories: Vec<RelevantMemory>,
         verbose_entries: Vec<CollapsedReadSearchEntry>,
         hint: String,
-        errored: bool,
         deferred_skippable: Vec<RenderableMessage>,
     }
 
@@ -392,72 +377,6 @@ pub(crate) fn collapse_read_search_groups(
         }
     }
 
-    fn extract_quoted_tool_arg(description: &str, key: &str) -> Option<String> {
-        let needle = format!("{key}: \"");
-        let start = description.find(&needle)? + needle.len();
-        let rest = &description[start..];
-        let mut value = String::new();
-        let mut escaped = false;
-        for ch in rest.chars() {
-            if escaped {
-                value.push(ch);
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                value.push(ch);
-                escaped = true;
-                continue;
-            }
-            if ch == '"' {
-                return Some(format!("\"{value}\""));
-            }
-            value.push(ch);
-        }
-        None
-    }
-
-    /// Maps to: CC `collapseReadSearch.ts`, which classifies collapsed rows from
-    /// the tool's `param.input` rather than from rendered row text. Shell rows
-    /// need the untruncated command, which `renderToolUseMessage` folds away.
-    /// Rows recovered without a `ToolUseBlock` keep their rendered summary.
-    fn collapse_command_text<'a>(
-        tool_name: &str,
-        input: Option<&'a serde_json::Value>,
-        description: &'a str,
-    ) -> &'a str {
-        let key = match tool_name.to_ascii_lowercase().as_str() {
-            "bash" | "powershell" => "command",
-            "read" => "file_path",
-            _ => return description,
-        };
-        input
-            .and_then(|input| input.get(key))
-            .and_then(|value| value.as_str())
-            .unwrap_or(description)
-    }
-
-    fn tool_hint(tool_info: &ToolCollapseInfo, description: &str) -> String {
-        if tool_info.is_bash_command {
-            if tool_info.kind == "bash" {
-                if let Some(label) =
-                    crate::tools::bash_tool::comment_label::extract_bash_comment_label(description)
-                {
-                    return label;
-                }
-            }
-            return command_as_hint(description);
-        }
-        if tool_info.kind == "search" {
-            if let Some(pattern) = extract_quoted_tool_arg(description, "pattern") {
-                return pattern;
-            }
-            if let Some(glob) = extract_quoted_tool_arg(description, "glob") {
-                return glob;
-            }
-        }
-        description.to_string()
-    }
 
     fn is_read_search_skippable(message: &RenderableMessage) -> bool {
         if let RenderableMessageKind::Assistant { message } = &message.kind {
@@ -551,8 +470,6 @@ pub(crate) fn collapse_read_search_groups(
                 relevant_memories: group.relevant_memories,
                 verbose_entries: group.verbose_entries,
                 hint: group.hint,
-                active: false,
-                errored: group.errored,
             }),
         });
         result.extend(group.deferred_skippable);
@@ -574,6 +491,16 @@ pub(crate) fn collapse_read_search_groups(
             let tool_name = &tool_use.name.clone();
             let tool_input_owned = tool_use.input.clone();
             let tool_input = (!tool_input_owned.is_null()).then_some(&tool_input_owned);
+            // CC `latestDisplayHint` (`:810-880`): written only by the branches
+            // below that CC writes it from, each from the tool's own input.
+            let input_string = |key: &str| {
+                tool_input
+                    .and_then(|input| input.get(key))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+            };
+            let command = input_string("command");
+            let mut hint = None;
             match tool_info.kind {
                 "read" => {
                     let file_path = tool_input
@@ -593,9 +520,13 @@ pub(crate) fn collapse_read_search_groups(
                             entry.memory_read_paths.insert(file_path.to_string());
                         } else {
                             entry.read_paths.insert(file_path.to_string());
+                            // CC `:867-871`.
+                            hint = Some(crate::utils::file::get_display_path(file_path));
                         }
                     } else {
                         entry.read_operation_count += 1;
+                        // CC `:873-880` — a read command (`cat`, `ls`).
+                        hint = command.map(command_as_hint);
                     }
                 }
                 "search" => {
@@ -610,10 +541,34 @@ pub(crate) fn collapse_read_search_groups(
                         entry.memory_search_count += 1;
                     } else {
                         entry.search_count += 1;
+                        // CC `:852-858` — a search command (Bash `rg`,
+                        // PowerShell `Select-String`) has no `pattern`.
+                        hint = input_string("pattern").map(|pattern| format!("\"{pattern}\""));
                     }
                 }
-                "list" => entry.list_count += 1,
-                "bash" => entry.bash_count += 1,
+                "list" => {
+                    entry.list_count += 1;
+                    // CC `:833-838`.
+                    hint = command.map(command_as_hint);
+                }
+                "bash" => {
+                    entry.bash_count += 1;
+                    // CC `:813-831`: the command's `# comment` label if it has
+                    // one, and the command kept for the result's git scan.
+                    if let Some(command) = command {
+                        hint = Some(
+                            crate::tools::bash_tool::comment_label::extract_bash_comment_label(
+                                command,
+                            )
+                            .unwrap_or_else(|| command_as_hint(command)),
+                        );
+                        if let Some(tool_use_id) = assistant_tool_use_id(&message) {
+                            entry
+                                .bash_commands
+                                .insert(tool_use_id.to_string(), command.to_string());
+                        }
+                    }
+                }
                 "memory_write" => {
                     #[cfg(feature = "anthropic_internal")]
                     let is_team_memory =
@@ -637,128 +592,33 @@ pub(crate) fn collapse_read_search_groups(
                     if let Some(server) = tool_info.mcp_server_name.as_ref() {
                         entry.mcp_server_names.insert(server.clone());
                     }
+                    // CC `:808-811`.
+                    hint = input_string("query").map(|query| format!("\"{query}\""));
                 }
                 _ => {}
             }
-            // The baked row description is gone; hint extraction still parses
-            // the RENDERED summary (`tool_hint` pulls `pattern: "…"` out of
-            // display text), so derive it here — render-time derivation at the
-            // consumption site, same rule as the renderer itself.
-            let rendered_description = tool_input
-                .and_then(|input| {
-                    crate::components::messages::assistant_tool_use_message::render_tool_use_message(
-                        tool_name,
-                        input,
-                        crate::components::messages::user_tool_result_message::utils::ToolRenderOptions::default(),
-                    )
-                })
-                .unwrap_or_default();
+            if let Some(hint) = hint {
+                entry.hint = hint;
+            }
             if let Some(tool_use_id) = assistant_tool_use_id(&message) {
                 entry.tool_use_ids.insert(tool_use_id.to_string());
-                if tool_info.kind == "bash" {
-                    // `detect_git_operation` parses the command itself, so it
-                    // needs the untruncated `param.input` command.
-                    entry.bash_commands.insert(
-                        tool_use_id.to_string(),
-                        collapse_command_text(tool_name, tool_input, &rendered_description)
-                            .to_string(),
-                    );
-                }
             }
-            {
-                entry
-                    .verbose_entries
-                    .push(CollapsedReadSearchEntry::ToolUse {
-                        tool_name: tool_name.clone(),
-                        input: tool_input.cloned(),
-                        tool_use_id: assistant_tool_use_id(&message).map(str::to_string),
-                        description: rendered_description.clone(),
-                        // Unresolved until a matching tool result is seen. The
-                        // loop below overwrites this from the arriving
-                        // `ToolResult` (CC `CollapsedReadSearchContent.tsx:66-108`
-                        // marks the loader from the resolved result), which is
-                        // the same resolved/errored authority `lookups` carries
-                        // — so the seed never needed the row's own status.
-                        status: crate::types::message::ToolUseStatus::Queued,
-                    });
-                let hint_source =
-                    collapse_command_text(tool_name, tool_input, &rendered_description);
-                if tool_info.kind != "absorbed_silently" && !hint_source.trim().is_empty() {
-                    entry.hint = tool_hint(&tool_info, hint_source);
-                }
-            }
+            entry
+                .verbose_entries
+                .push(CollapsedReadSearchEntry::ToolUse {
+                    tool_name: tool_name.clone(),
+                    input: tool_input.cloned(),
+                    tool_use_id: assistant_tool_use_id(&message).map(str::to_string),
+                });
             continue;
         }
 
         if let Some(active_group) = group.as_mut() {
             if let Some(tool_use_id) = user_tool_result_id(&message).map(str::to_string) {
                 if active_group.tool_use_ids.contains(tool_use_id.as_str()) {
-                    if let Some(tool_result) = user_tool_result_block(&message) {
-                        let status = derive_tool_result_status(tool_result);
-                        // Maps to CC `CollapsedReadSearchContent.tsx:66-108`:
-                        // the expanded row follows the tool use, marks its
-                        // loader from the resolved result, and renders a result
-                        // summary only for a non-error use with valid output.
-                        // The tool name comes from the matched ToolUse entry —
-                        // the result row does not store it.
-                        let mut tool_name = String::new();
-                        for verbose_entry in &mut active_group.verbose_entries {
-                            if let CollapsedReadSearchEntry::ToolUse {
-                                tool_use_id: Some(entry_id),
-                                tool_name: entry_tool_name,
-                                status: tool_status,
-                                ..
-                            } = verbose_entry
-                            {
-                                if *entry_id == tool_use_id {
-                                    tool_name = entry_tool_name.clone();
-                                    *tool_status = if status == ToolResultStatus::Success {
-                                        crate::types::message::ToolUseStatus::Succeeded
-                                    } else {
-                                        crate::types::message::ToolUseStatus::Failed
-                                    };
-                                    break;
-                                }
-                            }
-                        }
-                        // Validity is the raw parsing under the tool's
-                        // own output schema — CC's single rule for every tool
-                        // (`CollapsedReadSearchContent.tsx:117-119` gates the
-                        // result render on `outputSchema.safeParse` success);
-                        // there is no display shape to probe for migrated
-                        // tools (Read, Grep).
-                        let valid_tool_output = if tool_name.eq_ignore_ascii_case("Read") {
-                            tool_result.tool_use_result.as_ref().is_some_and(|raw| {
-                                crate::tools::file_read_tool::parse_output(
-                                    &crate::tools::file_read_tool::javascript_runtime_value(raw),
-                                )
-                                .is_some()
-                            })
-                        } else if tool_name.eq_ignore_ascii_case("Grep") {
-                            tool_result.tool_use_result.as_ref().is_some_and(|raw| {
-                                crate::tools::grep_tool::ui::parse_output(raw).is_some()
-                            })
-                        } else if tool_name.eq_ignore_ascii_case("Glob") {
-                            tool_result.tool_use_result.as_ref().is_some_and(|raw| {
-                                crate::tools::glob_tool::ui::parse_output(raw).is_some()
-                            })
-                        } else {
-                            true
-                        };
-                        if status == ToolResultStatus::Success && valid_tool_output {
-                            active_group.verbose_entries.push(
-                                CollapsedReadSearchEntry::ToolResult {
-                                    tool_name,
-                                    status,
-                                    content: tool_result.content.clone(),
-                                    tool_use_result: tool_result.tool_use_result.clone(),
-                                },
-                            );
-                        }
-                        if status != ToolResultStatus::Success {
-                            active_group.errored = true;
-                        }
-                    }
+                    // The result joins the group; its state and summary are
+                    // read from `lookups` when the group renders (CC
+                    // `CollapsedReadSearchContent.tsx:71-79`).
                     if let Some(command) = active_group.bash_commands.get(tool_use_id.as_str()) {
                         // Bash carries no display shape — read the raw
                         // `toolUseResult` with the tool's own output schema.

@@ -34,7 +34,9 @@ fn row_tool_use_block(row: &RenderableMessage) -> Option<&crate::types::message:
 
 /// CC `GroupedToolUseContent.tsx:39-47` — a result message's tool_result
 /// blocks. One block per row (normalize-guaranteed), so at most one.
-fn row_tool_result_block(row: &RenderableMessage) -> Option<&crate::types::message::ToolResult> {
+pub(super) fn row_tool_result_block(
+    row: &RenderableMessage,
+) -> Option<&crate::types::message::ToolResult> {
     match &row.kind {
         crate::types::message::RenderableMessageKind::User { message } => {
             match message.first_content_block() {

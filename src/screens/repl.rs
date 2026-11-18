@@ -21426,10 +21426,11 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
-        // The plain tool row. With the fullscreen env on (the internal
-        // audience's default) every Bash command collapses into a read/search
-        // group, whose row status this port fixes at collapse time instead of
-        // reading the set (CC `CollapsedReadSearchContent.tsx:37-73`).
+        // The plain tool row, whose `Running…` line shows the set's verdict.
+        // With the fullscreen env on (the internal audience's default) every
+        // Bash command collapses into a read/search group, which reads the set
+        // too but draws no running line (CC `CollapsedReadSearchContent.tsx:
+        // 46-117`).
         let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
         let mut teammate =
             crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(

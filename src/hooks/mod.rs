@@ -35,6 +35,7 @@ pub mod use_log_messages;
 pub mod use_main_loop_model;
 pub mod use_memory_usage;
 pub mod use_merged_commands;
+pub mod use_min_display_time;
 pub mod use_plugin_recommendation_base;
 pub mod use_queue_processor;
 pub mod use_scheduled_tasks;

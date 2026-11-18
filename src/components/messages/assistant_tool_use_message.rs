@@ -203,46 +203,6 @@ pub fn AssistantToolUseMessage(
         description: raw_description,
         tag: tool_use_tag,
     };
-    let read_path_link = if props.tool_name.eq_ignore_ascii_case("Read") {
-        props.input.as_ref().and_then(|input| {
-            file_read_tool::ui::render_tool_use_path_link(
-                input,
-                props.verbose,
-                &display_parts.description,
-            )
-        })
-    } else {
-        None
-    };
-    // Edit/Write render their header path inside FilePathLink too
-    // (FileEditTool/UI.tsx:82-86, FileWriteTool/UI.tsx:130-135); they carry
-    // no suffix.
-    let file_tool_path_link = match props.tool_name.to_ascii_lowercase().as_str() {
-        "edit" | "multiedit" | "fileedit" => props.input.as_ref().and_then(|input| {
-            crate::tools::file_edit_tool::ui::render_tool_use_path_link(input, props.verbose)
-        }),
-        "write" | "filewrite" => props.input.as_ref().and_then(|input| {
-            crate::tools::file_write_tool::ui::render_tool_use_path_link(input, props.verbose)
-        }),
-        _ => None,
-    };
-    // NotebookEdit links the path too, but keeps the `@cell_id…` remainder
-    // outside the link (NotebookEditTool/UI.tsx:41-53).
-    let notebook_path_link = if props.tool_name.eq_ignore_ascii_case("NotebookEdit") {
-        props.input.as_ref().and_then(|input| {
-            let (path, label) = crate::tools::notebook_edit_tool::ui::render_tool_use_path_link(
-                input,
-                props.verbose,
-            )?;
-            let suffix = crate::tools::notebook_edit_tool::ui::render_tool_use_message_suffix(
-                input,
-                props.verbose,
-            )?;
-            Some((path, label, suffix))
-        })
-    } else {
-        None
-    };
     // Maps to CC `tool.userFacingName(input.data)` for every live row. Keep
     // the internal tool name for lookup while rendering the resolved facing
     // name (notably Grep/Glob → Search). This is the row's ONLY name source:
@@ -346,67 +306,13 @@ pub fn AssistantToolUseMessage(
                             wrap: TextWrap::TruncateEnd,
                         )
                     }
-                    // CC's squash emits suffix and ")" as separate unstyled
-                    // segments; folding them into one segment here has no
-                    // observable style, wrap, or link difference.
-                    #(if display_parts.description.is_empty() {
-                        None
-                    } else if let Some(link) = read_path_link {
-                        Some(element! {
-                            View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 1.0f32) {
-                                Text(segments: Some(vec![
-                                    StyledSegment::new("("),
-                                    file_path_link_segment(
-                                        &link.file_path,
-                                        Some(link.label),
-                                        None,
-                                    ),
-                                    StyledSegment::new(format!("{})", link.suffix)),
-                                ]))
-                            }
-                        })
-                    } else if let Some((link_path, link_label)) = file_tool_path_link {
-                        Some(element! {
-                            View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 1.0f32) {
-                                Text(segments: Some(vec![
-                                    StyledSegment::new("("),
-                                    file_path_link_segment(
-                                        &link_path,
-                                        Some(link_label),
-                                        None,
-                                    ),
-                                    StyledSegment::new(")"),
-                                ]))
-                            }
-                        })
-                    } else if let Some((link_path, link_label, suffix)) = notebook_path_link {
-                        Some(element! {
-                            View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 1.0f32) {
-                                Text(segments: Some(vec![
-                                    StyledSegment::new("("),
-                                    file_path_link_segment(
-                                        &link_path,
-                                        Some(link_label),
-                                        None,
-                                    ),
-                                    StyledSegment::new(format!("{suffix})")),
-                                ]))
-                            }
-                        })
-                    } else {
-                        Some(element! {
-                            View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 1.0f32) {
-                                Text(content: format!("({})", display_parts.description))
-                            }
-                        })
-                    })
-                    #(display_parts.tag.map(|tag| {
-                        element! {
-                            View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 0.0f32) {
-                                Text(content: format!(" {tag}"), dim: true, wrap: TextWrap::NoWrap)
-                            }
-                        }
-                    }))
+                    #(tool_use_message_elements(
+                        &props.tool_name,
+                        props.input.as_ref(),
+                        &display_parts.description,
+                        display_parts.tag,
+                        props.verbose,
+                    ))
                 }
                 #(auxiliary_element)
                 #(auxiliary_content.map(|message| {
@@ -416,6 +322,121 @@ pub fn AssistantToolUseMessage(
         }
     }
     .into_any()
+}
+
+/// The elements after a tool-use row's bold name: `({renderToolUseMessage})`
+/// in its own no-wrap box, then the trailing `renderToolUseTag` (CC
+/// `AssistantToolUseMessage.tsx:181-201`).
+pub(crate) fn tool_use_message_elements(
+    tool_name: &str,
+    input: Option<&serde_json::Value>,
+    description: &str,
+    tag: Option<String>,
+    verbose: bool,
+) -> Vec<AnyElement<'static>> {
+    let mut elements = Vec::new();
+    if let Some(segments) = tool_use_message_segments(tool_name, input, description, verbose) {
+        elements.push(
+            element! {
+                View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 1.0f32) {
+                    Text(segments: Some(segments))
+                }
+            }
+            .into_any(),
+        );
+    }
+    elements.extend(tool_use_tag_element(tag));
+    elements
+}
+
+/// `renderToolUseTag`'s node, beside the row's text.
+pub(crate) fn tool_use_tag_element(tag: Option<String>) -> Option<AnyElement<'static>> {
+    tag.map(|tag| {
+        element! {
+            View(flex_wrap: FlexWrap::NoWrap, flex_shrink: 0.0f32) {
+                Text(content: format!(" {tag}"), dim: true, wrap: TextWrap::NoWrap)
+            }
+        }
+        .into_any()
+    })
+}
+
+/// `({renderToolUseMessage})` as text segments, `None` when the tool renders
+/// no message. The main-screen row boxes them on their own
+/// (`AssistantToolUseMessage.tsx:181-198`); a collapsed group's verbose row
+/// joins them to the name in one `<Text>` (`CollapsedReadSearchContent.tsx:
+/// 100-104`) — both from the tool's same `renderToolUseMessage`.
+///
+/// The file tools' `renderToolUseMessage` wraps the path in `FilePathLink`
+/// (`FileReadTool/UI.tsx`, `FileEditTool/UI.tsx:82-86`,
+/// `FileWriteTool/UI.tsx:130-135`, `NotebookEditTool/UI.tsx:41-53`), so for
+/// them the summary is a link segment. CC's squash emits suffix and ")" as
+/// separate unstyled segments; folding them into one segment has no
+/// observable style, wrap, or link difference.
+pub(crate) fn tool_use_message_segments(
+    tool_name: &str,
+    input: Option<&serde_json::Value>,
+    description: &str,
+    verbose: bool,
+) -> Option<Vec<StyledSegment>> {
+    if description.is_empty() {
+        return None;
+    }
+    {
+        let read_path_link = if tool_name.eq_ignore_ascii_case("Read") {
+            input.and_then(|input| {
+                file_read_tool::ui::render_tool_use_path_link(input, verbose, description)
+            })
+        } else {
+            None
+        };
+        // Edit/Write carry no suffix.
+        let file_tool_path_link = match tool_name.to_ascii_lowercase().as_str() {
+            "edit" | "multiedit" | "fileedit" => input.and_then(|input| {
+                crate::tools::file_edit_tool::ui::render_tool_use_path_link(input, verbose)
+            }),
+            "write" | "filewrite" => input.and_then(|input| {
+                crate::tools::file_write_tool::ui::render_tool_use_path_link(input, verbose)
+            }),
+            _ => None,
+        };
+        // NotebookEdit keeps the `@cell_id…` remainder outside the link.
+        let notebook_path_link = if tool_name.eq_ignore_ascii_case("NotebookEdit") {
+            input.and_then(|input| {
+                let (path, label) =
+                    crate::tools::notebook_edit_tool::ui::render_tool_use_path_link(
+                        input, verbose,
+                    )?;
+                let suffix = crate::tools::notebook_edit_tool::ui::render_tool_use_message_suffix(
+                    input, verbose,
+                )?;
+                Some((path, label, suffix))
+            })
+        } else {
+            None
+        };
+        Some(if let Some(link) = read_path_link {
+            vec![
+                StyledSegment::new("("),
+                file_path_link_segment(&link.file_path, Some(link.label), None),
+                StyledSegment::new(format!("{})", link.suffix)),
+            ]
+        } else if let Some((link_path, link_label)) = file_tool_path_link {
+            vec![
+                StyledSegment::new("("),
+                file_path_link_segment(&link_path, Some(link_label), None),
+                StyledSegment::new(")"),
+            ]
+        } else if let Some((link_path, link_label, suffix)) = notebook_path_link {
+            vec![
+                StyledSegment::new("("),
+                file_path_link_segment(&link_path, Some(link_label), None),
+                StyledSegment::new(format!("{suffix})")),
+            ]
+        } else {
+            vec![StyledSegment::new(format!("({description})"))]
+        })
+    }
 }
 
 /// The row's parenthesised text and its trailing dim tag — CC's
@@ -442,7 +463,10 @@ struct AssistantToolUseDisplayParts {
 /// recover a tag from the rendered summary: that reverse-parse is what Cut E
 /// removed from the Agent row and what TaskOutput carried until the tag arm
 /// below existed.
-fn assistant_tool_use_tag(tool_name: &str, input: Option<&serde_json::Value>) -> Option<String> {
+pub(crate) fn assistant_tool_use_tag(
+    tool_name: &str,
+    input: Option<&serde_json::Value>,
+) -> Option<String> {
     match tool_name.to_ascii_lowercase().as_str() {
         "read" => input.and_then(file_read_tool::ui::render_tool_use_tag),
         "agent" | "task" => input.and_then(crate::tools::agent_tool::ui::render_tool_use_tag),

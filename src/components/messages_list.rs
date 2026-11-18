@@ -2614,6 +2614,144 @@ mod tests {
         }
     }
 
+    /// A read group mounted through Messages: running (in progress, loading)
+    /// until the store's `verbose` flips, then finished (resolved, idle).
+    #[component]
+    fn CollapsedGroupFlipMessages(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let finished = crate::state::app_state::use_app_state(&mut hooks, |state| state.verbose);
+        let running_messages = hooks.use_const(|| {
+            Arc::new(vec![tool_use_named(
+                "assistant-read",
+                "toolu_read",
+                "Read",
+                "src/main.rs",
+            )])
+        });
+        let finished_messages = hooks.use_const(|| {
+            Arc::new(vec![
+                tool_use_named("assistant-read", "toolu_read", "Read", "src/main.rs"),
+                tool_result("result-read", "toolu_read", ToolResultStatus::Success),
+            ])
+        });
+        let running = hooks.use_const(|| {
+            Arc::new(
+                ["toolu_read".to_string()]
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+            )
+        });
+        let none = hooks.use_const(|| Arc::new(HashSet::new()));
+        let tools = hooks.use_const(|| Arc::new(crate::tools::get_all_base_tools()));
+        let (messages, in_progress) = if finished {
+            (finished_messages, none)
+        } else {
+            (running_messages, running)
+        };
+        element! {
+            Messages(
+                messages: Arc::clone(&messages),
+                tools: Arc::clone(&tools),
+                is_loading: !finished,
+                in_progress_tool_use_ids: Arc::clone(&in_progress),
+            )
+        }
+    }
+
+    #[derive(Default, Props)]
+    struct CollapsedGroupFlipProbeProps {
+        pub store: Option<crate::state::store::AppStore>,
+    }
+
+    #[component]
+    fn CollapsedGroupFlipProbe(
+        props: &CollapsedGroupFlipProbeProps,
+    ) -> impl Into<AnyElement<'static>> {
+        let store = props.store.clone().expect("probe store");
+        let current_theme = *theme::current();
+        element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(store),
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        View(flex_direction: FlexDirection::Column) {
+                            CollapsedGroupFlipMessages
+                            VerboseEcho
+                        }
+                    }.into_any()),
+                )
+            }
+        }
+    }
+
+    /// Mounts `CollapsedGroupFlipProbe` and returns the mount frame and the
+    /// first frame showing the store write that finishes the read.
+    fn collapsed_group_flip_frames(expand: bool) -> (iocraft::Canvas, iocraft::Canvas) {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState {
+                expand_collapsed_read_search: expand,
+                ..Default::default()
+            },
+            None,
+        );
+        futures::executor::block_on(async {
+            let mut probe = element!(CollapsedGroupFlipProbe(store: Some(store.clone())));
+            let frames =
+                probe.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 24));
+            futures::pin_mut!(frames);
+            let running = frames.next().await.expect("mount frame");
+            store.replace_with(|state| state.verbose = true);
+            let mut finished = frames.next().await.expect("frame after the write");
+            while !finished.to_string().contains("verbose=true") {
+                finished = frames.next().await.expect("frame showing the write");
+            }
+            (running, finished)
+        })
+    }
+
+    /// CC `MessageRow.tsx` `isActiveCollapsedGroup` and
+    /// `CollapsedReadSearchContent.tsx:46-619`, through Messages: a group whose
+    /// read is in progress while loading is active — present tense, ellipsis,
+    /// the hint under it — and once the read resolved and the turn ended the
+    /// same row reads past tense with no hint. Expanded, the read's row reads
+    /// unresolved, then resolved, from the in-progress set and `lookups`.
+    #[test]
+    fn a_collapsed_group_through_messages_goes_from_active_to_finished() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+
+        let (running, finished) = collapsed_group_flip_frames(false);
+        let (running, finished) = (running.to_string(), finished.to_string());
+        assert!(
+            running.contains("Reading 1 file…") && running.contains("⎿  src/main.rs"),
+            "mount frame:\n{running}"
+        );
+        assert!(
+            finished.contains("Read 1 file (ctrl+o to expand)")
+                && !finished.contains("Reading")
+                && !finished.contains("⎿  src/main.rs"),
+            "frame after the read finished:\n{finished}"
+        );
+
+        let theme = *theme::current();
+        let (running, finished) = collapsed_group_flip_frames(true);
+        // The loader is the 2-wide cell before the name; while running it
+        // blinks, so its glyph may be a space.
+        let loader_color = |canvas: &iocraft::Canvas| {
+            let text = canvas.to_string();
+            let (y, row) = text
+                .lines()
+                .enumerate()
+                .find(|(_, row)| row.contains("Read(src/main.rs)"))
+                .unwrap_or_else(|| panic!("no expanded row:\n{text}"));
+            let x = row[..row.find("Read(").unwrap()].chars().count() - 2;
+            canvas
+                .resolved_text_style(x, y)
+                .and_then(|style| style.color)
+        };
+        assert_ne!(loader_color(&running), Some(theme.success), "{running}");
+        assert_eq!(loader_color(&finished), Some(theme.success), "{finished}");
+    }
+
     /// Previews the light theme on `p`; every key bumps a visible count so a
     /// frame always follows.
     #[component]
@@ -3284,8 +3422,12 @@ mod tests {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
         let input = Arc::new(collapsible_read_transcript(20));
+        // The expanded group rows look their tool up in the pool (CC
+        // `CollapsedReadSearchContent.tsx:63-69`).
+        let tools = Arc::new(crate::tools::get_all_base_tools());
         let render = |show_all_in_transcript: bool| {
             let input = Arc::clone(&input);
+            let tools = Arc::clone(&tools);
             let runtime = crate::keybindings::keybinding_context::KeybindingRuntime::new(vec![
                 crate::keybindings::types::ParsedBinding {
                     chord: crate::keybindings::parser::parse_chord("ctrl+y"),
@@ -3301,6 +3443,7 @@ mod tests {
                             children: crate::state::app_state::ProviderChildren::new(move || element! {
                                 Messages(
                                     messages: Arc::clone(&input),
+                                    tools: Arc::clone(&tools),
                                     screen: Screen::Transcript,
                                     verbose: true,
                                     show_all_in_transcript: show_all_in_transcript,
@@ -4230,8 +4373,6 @@ mod tests {
                 bash_count: 0,
                 mcp_call_count: 0,
                 hint,
-                active: false,
-                errored: false,
                 ..
             }) if hint == "\"needle\""
         ));
@@ -4306,14 +4447,11 @@ mod tests {
         ));
     }
 
+    /// CC `CollapsedReadSearchContent.tsx:230-255` walks the group's tool
+    /// uses and reads each one's result from `lookups` by tool-use ID when it
+    /// renders; the group keeps only the uses and absorbs the result rows.
     #[test]
-    fn collapse_read_search_keeps_verbose_tool_use_and_result_entries() {
-        // CC `CollapsedReadSearchContent.tsx:46-118,228-255` follows each
-        // assistant Read use and resolves its matching result by tool-use ID.
-        // Keep both fixture rows Read-shaped instead of borrowing the Bash-only
-        // helpers used by neighboring shell-collapse tests.
-        // No Read display shape — the raw rides the row and collapse
-        // carries it on the verbose entry.
+    fn collapse_read_search_keeps_the_tool_uses_and_absorbs_their_results() {
         let read_raw = serde_json::json!({
             "type": "text",
             "file": {
@@ -4344,6 +4482,7 @@ mod tests {
 
         let collapsed = collapse_read_search_groups(input);
 
+        assert_eq!(collapsed.len(), 2, "the result row joins the group");
         assert!(matches!(
             &collapsed[0].kind,
             RenderableMessageKind::CollapsedReadSearch(CollapsedReadSearchGroup {
@@ -4354,20 +4493,10 @@ mod tests {
                     tool_name: "Read".to_string(),
                     input: Some(serde_json::json!({"file_path":"src/main.rs"})),
                     tool_use_id: Some("toolu_read".to_string()),
-                    description: "src/main.rs".to_string(),
-                    // Seeded unresolved, then overwritten by the arriving
-                    // ToolResult in the same pass (CC
-                    // `CollapsedReadSearchContent.tsx:66-108` marks the loader
-                    // from the resolved result).
-                    status: ToolUseStatus::Succeeded,
-                },
-                CollapsedReadSearchEntry::ToolResult {
-                    tool_name: "Read".to_string(),
-                    status: ToolResultStatus::Success,
-                    content: "     1→fn main() {}".to_string(),                    tool_use_result: Some(read_raw),
                 },
             ]
         ));
+        assert_eq!(collapsed[1].uuid, "u1");
     }
 
     #[test]
@@ -4392,8 +4521,11 @@ mod tests {
         );
     }
 
+    /// An errored result joins the group like any other; its error is read
+    /// from `lookups.erroredToolUseIDs` when the group renders (CC
+    /// `CollapsedReadSearchContent.tsx:72,142`).
     #[test]
-    fn collapse_read_search_excludes_read_error_result_rows() {
+    fn collapse_read_search_absorbs_read_error_result_rows() {
         let error_result =
             RenderableMessage::user_tool_result("result-read", "toolu_read", "disk exploded", true)
                 .with_tool_use_result(Some(serde_json::Value::String("disk exploded".to_string())));
@@ -4402,17 +4534,16 @@ mod tests {
             error_result,
             RenderableMessage::user("u-error", "next prompt"),
         ]);
+        assert_eq!(collapsed.len(), 2);
         assert!(matches!(
             &collapsed[0].kind,
             RenderableMessageKind::CollapsedReadSearch(CollapsedReadSearchGroup {
                 verbose_entries,
-                errored: true,
                 ..
             }) if matches!(
                 verbose_entries.as_slice(),
                 [CollapsedReadSearchEntry::ToolUse {
                     tool_use_id: Some(tool_use_id),
-                    status: ToolUseStatus::Failed,
                     ..
                 }] if tool_use_id == "toolu_read"
             )
@@ -4440,7 +4571,6 @@ mod tests {
             &collapsed[0].kind,
             RenderableMessageKind::CollapsedReadSearch(CollapsedReadSearchGroup {
                 verbose_entries,
-                errored: false,
                 ..
             }) if matches!(
                 verbose_entries.as_slice(),
@@ -4480,8 +4610,6 @@ mod tests {
                 bash_count: 0,
                 mcp_call_count: 0,
                 hint,
-                active: false,
-                errored: false,
                 ..
             }) if hint == "$ ls src"
         ));
@@ -4523,10 +4651,10 @@ mod tests {
                 mcp_call_count: 2,
                 mcp_server_names,
                 hint,
-                active: false,
-                errored: false,
                 ..
-            }) if mcp_server_names == &vec!["claude.ai slack".to_string()] && hint == "channel: \"eng\""
+            // CC `:811-814`: only an input `query` rewrites the hint, so the
+            // second call (no query) leaves the first call's.
+            }) if mcp_server_names == &vec!["claude.ai slack".to_string()] && hint == "\"deploys\""
         ));
         assert_eq!(collapsed[1].uuid, "u1");
     }
@@ -4609,12 +4737,81 @@ mod tests {
                 memory_read_count: 1,
                 memory_search_count: 1,
                 memory_write_count: 1,
-                active: false,
-                errored: false,
                 ..
             })
         ));
         assert_eq!(collapsed[1].uuid, "u1");
+    }
+
+    /// CC `latestDisplayHint` (`collapseReadSearch.ts:810-880`): a read of an
+    /// ordinary file writes its display path (cwd-relative), while a memory
+    /// read, a memory search and a shell search with no `pattern` input write
+    /// nothing, so the earlier hint stands.
+    #[test]
+    fn collapse_read_search_hint_comes_only_from_official_hint_sources() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-collapse-hint-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let project = root.join("project");
+        let _project = crate::utils::test_env::PinnedProjectDir::at(&project);
+        let config = root.join("config");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config.display().to_string());
+        let source_file = project.join("src/lib.rs").display().to_string();
+        let memory_file = config
+            .join("session-memory/nested/session.md")
+            .display()
+            .to_string();
+        let memory_dir = config.join("session-memory/nested").display().to_string();
+        let input = vec![
+            tool_use_named("read", "toolu_read", "Read", &source_file),
+            tool_result("result-read", "toolu_read", ToolResultStatus::Success),
+            tool_use_named("mem-read", "toolu_mem_read", "Read", &memory_file),
+            tool_result(
+                "result-mem-read",
+                "toolu_mem_read",
+                ToolResultStatus::Success,
+            ),
+            tool_use_named_with_input(
+                "mem-search",
+                "toolu_mem_search",
+                "Grep",
+                Some(serde_json::json!({"pattern": "todo", "path": memory_dir})),
+                "pattern: \"todo\"",
+            ),
+            tool_result(
+                "result-mem-search",
+                "toolu_mem_search",
+                ToolResultStatus::Success,
+            ),
+            tool_use_named("bash-search", "toolu_bash_search", "Bash", "rg needle src"),
+            tool_result(
+                "result-bash-search",
+                "toolu_bash_search",
+                ToolResultStatus::Success,
+            ),
+            RenderableMessage::user("u1", "next prompt"),
+        ];
+
+        let collapsed = collapse_read_search_groups(input);
+
+        assert_eq!(collapsed.len(), 2);
+        assert!(
+            matches!(
+                &collapsed[0].kind,
+                RenderableMessageKind::CollapsedReadSearch(CollapsedReadSearchGroup {
+                    read_count: 1,
+                    search_count: 1,
+                    memory_read_count: 1,
+                    memory_search_count: 1,
+                    hint,
+                    ..
+                }) if hint == "src/lib.rs"
+            ),
+            "{:?}",
+            collapsed[0].kind
+        );
     }
 
     #[test]
@@ -4651,8 +4848,6 @@ mod tests {
                 list_count: 0,
                 memory_write_count: 1,
                 team_memory_write_count: 0,
-                active: false,
-                errored: false,
                 ..
             })
         ));
@@ -4731,17 +4926,14 @@ mod tests {
                 team_memory_read_count: 0,
                 team_memory_search_count: 0,
                 team_memory_write_count: 0,
-                active: false,
-                errored: false,
                 ..
             })
         ));
         assert_eq!(collapsed[1].uuid, "u1");
     }
 
-    #[test]
-    fn collapse_read_search_absorbs_toolsearch_without_counts_or_hint_override() {
-        let input = vec![
+    fn read_then_toolsearch() -> Vec<RenderableMessage> {
+        vec![
             tool_use_named("read-1", "toolu_read", "Read", "src/lib.rs"),
             tool_result("result-read", "toolu_read", ToolResultStatus::Success),
             tool_use_named(
@@ -4757,9 +4949,39 @@ mod tests {
                 false,
             ),
             RenderableMessage::user("u1", "next prompt"),
-        ];
+        ]
+    }
 
-        let collapsed = collapse_read_search_groups(input);
+    /// CC `collapseReadSearch.ts:177-192`: without the fullscreen environment
+    /// ToolSearch is not a search or read, so it ends the read group and stays
+    /// on screen as its own row.
+    #[test]
+    fn collapse_read_search_toolsearch_breaks_the_group_without_fullscreen() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+
+        let collapsed = collapse_read_search_groups(read_then_toolsearch());
+
+        assert!(matches!(
+            &collapsed[0].kind,
+            RenderableMessageKind::CollapsedReadSearch(CollapsedReadSearchGroup {
+                read_count: 1,
+                verbose_entries,
+                ..
+            }) if verbose_entries.iter().all(|entry| !matches!(
+                entry,
+                CollapsedReadSearchEntry::ToolUse { tool_name, .. } if tool_name == "ToolSearch"
+            ))
+        ));
+        assert_eq!(collapsed[1].uuid, "toolsearch-1");
+    }
+
+    #[test]
+    fn collapse_read_search_absorbs_toolsearch_without_counts_or_hint_override() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "1");
+
+        let collapsed = collapse_read_search_groups(read_then_toolsearch());
 
         assert_eq!(collapsed.len(), 2);
         assert!(matches!(
@@ -4777,11 +4999,6 @@ mod tests {
                 && verbose_entries.iter().any(|entry| matches!(
                     entry,
                     CollapsedReadSearchEntry::ToolUse { tool_name, .. } if tool_name == "ToolSearch"
-                ))
-                && verbose_entries.iter().any(|entry| matches!(
-                    entry,
-                    CollapsedReadSearchEntry::ToolResult { tool_name, content, .. }
-                        if tool_name == "ToolSearch" && content == "loaded"
                 ))
         ));
         assert_eq!(collapsed[1].uuid, "u1");
@@ -4823,11 +5040,6 @@ mod tests {
                 && verbose_entries.iter().any(|entry| matches!(
                     entry,
                     CollapsedReadSearchEntry::ToolUse { tool_name, .. } if tool_name == "REPL"
-                ))
-                && verbose_entries.iter().any(|entry| matches!(
-                    entry,
-                    CollapsedReadSearchEntry::ToolResult { tool_name, content, .. }
-                        if tool_name == "REPL" && content == "ok"
                 ))
         ));
         assert_eq!(collapsed[1].uuid, "u1");
@@ -4885,16 +5097,20 @@ mod tests {
                 hint,
                 verbose_entries,
                 ..
-            }) if hint == "$ Select-String -Path src\\*.rs -Pattern needle"
+            // CC `:839-882`: the read has no `file_path`, so its command is the
+            // hint; a shell search has no `pattern` and leaves it.
+            }) if hint == "$ Get-Content .\\README.md"
                 && verbose_entries.iter().any(|entry| matches!(
                     entry,
-                    CollapsedReadSearchEntry::ToolUse { tool_name, description, .. }
-                        if tool_name == "PowerShell" && description.contains("Get-Content")
+                    CollapsedReadSearchEntry::ToolUse { tool_name, input: Some(input), .. }
+                        if tool_name == "PowerShell"
+                            && input["command"].as_str().is_some_and(|command| command.contains("Get-Content"))
                 ))
                 && verbose_entries.iter().any(|entry| matches!(
                     entry,
-                    CollapsedReadSearchEntry::ToolUse { tool_name, description, .. }
-                        if tool_name == "PowerShell" && description.contains("Select-String")
+                    CollapsedReadSearchEntry::ToolUse { tool_name, input: Some(input), .. }
+                        if tool_name == "PowerShell"
+                            && input["command"].as_str().is_some_and(|command| command.contains("Select-String"))
                 ))
         ));
         assert_eq!(collapsed[1].uuid, "u1");
@@ -4927,10 +5143,7 @@ mod tests {
         assert_eq!(ids, vec!["collapsed-read-1", "thinking", "a1"]);
         assert!(matches!(
             &collapsed[0].kind,
-            RenderableMessageKind::CollapsedReadSearch(CollapsedReadSearchGroup {
-                errored: true,
-                ..
-            })
+            RenderableMessageKind::CollapsedReadSearch(_)
         ));
     }
 
@@ -5139,8 +5352,6 @@ mod tests {
                     relevant_memories: Vec::new(),
                     verbose_entries: Vec::new(),
                     hint: "Reading".to_string(),
-                    active: true,
-                    errored: false,
                 }),
             },
             RenderableMessage::assistant_block(
