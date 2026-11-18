@@ -1879,6 +1879,16 @@ pub async fn get_attachments(
     attachments.extend(get_skill_listing_attachments(tool_use_context));
     attachments.extend(get_plan_mode_attachments(messages, tool_use_context));
     attachments.extend(get_plan_mode_exit_attachment(tool_use_context));
+    // CC `:898-914`: the swarm attachments. The session-memory fork shares
+    // the lead's `teamContext`, so it would resolve as the lead and read and
+    // mark the lead's messages as ephemeral attachments; it skips the
+    // mailbox.
+    if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+        if !matches!(query_source, QuerySource::SessionMemory) {
+            attachments.extend(get_teammate_mailbox_attachments(tool_use_context));
+        }
+        attachments.extend(get_team_context_attachment(messages));
+    }
     // CC runs the agent pending-message drain for every thread alongside the
     // queued-command projection (`maybe('agent_pending_messages', …)`,
     // utils/attachments.ts:916-918, just before critical_system_reminder) —
@@ -1968,6 +1978,295 @@ fn queued_command_attachment(
         // so a `false` projects back to the absent field.
         is_meta: command.is_meta.then_some(true),
     }))
+}
+
+/// Maps to: CC `utils/attachments.ts:3532-3768` `getTeammateMailboxAttachments`
+/// — the unread messages of whoever is in view (a viewed teammate, this
+/// teammate, or the lead) delivered mid-turn, the file mailbox merged with
+/// the lead's queued inbox.
+fn get_teammate_mailbox_attachments(
+    tool_use_context: &ToolUseContext,
+) -> Vec<AttachmentContinuation> {
+    use crate::utils::teammate_mailbox::{
+        is_idle_notification, is_shutdown_approved, is_structured_protocol_message,
+    };
+    if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+        return Vec::new();
+    }
+    // `:3538-3540` `process.env.USER_TYPE !== 'ant'`.
+    if !crate::utils::build_profile::has_internal_capability(
+        crate::utils::build_profile::InternalCapability::AgentSwarms,
+    ) {
+        return Vec::new();
+    }
+
+    let app_state = tool_use_context.get_app_state();
+    let env_agent_name = crate::utils::teammate::get_agent_name();
+    let team_name = crate::utils::teammate::get_team_name(
+        app_state
+            .team_context
+            .as_ref()
+            .map(|context| context.team_name.as_str()),
+    );
+    let team_lead_status = crate::utils::teammate::is_team_lead(
+        app_state
+            .team_context
+            .as_ref()
+            .map(|context| context.lead_agent_id.as_str()),
+    );
+    let viewed_teammate = crate::state::selectors::get_viewed_teammate_task(&app_state);
+
+    // `:3557-3565`: whoever is in view — a viewed teammate's own name (`??`
+    // keeps an empty one), else this agent's, else the lead's when leading.
+    let mut agent_name = match viewed_teammate {
+        Some(teammate) => Some(teammate.identity.agent_name.clone()),
+        None => env_agent_name,
+    };
+    if agent_name.as_deref().is_none_or(str::is_empty) && team_lead_status {
+        if let Some(team_context) = app_state.team_context.as_ref() {
+            // `teammates[leadAgentId]?.name || 'team-lead'`.
+            agent_name = Some(
+                team_context
+                    .teammates
+                    .get(&team_context.lead_agent_id)
+                    .map(|teammate| teammate.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
+            );
+        }
+    }
+    let Some(agent_name) = agent_name.filter(|name| !name.is_empty()) else {
+        return Vec::new();
+    };
+
+    // `:3584-3594`: structured protocol messages stay unread for the inbox
+    // poller to route.
+    let unread_messages =
+        crate::utils::teammate_mailbox::read_unread_messages(&agent_name, team_name.as_deref())
+            .into_iter()
+            .filter(|message| !is_structured_protocol_message(&message.text))
+            .collect::<Vec<_>>();
+
+    // `:3596-3609`: the queued inbox is the lead's — not while a teammate is
+    // in view, nor for an in-process teammate, which shares the lead's state.
+    let pending_inbox_messages =
+        if viewed_teammate.is_some() || crate::utils::teammate_context::is_in_process_teammate() {
+            Vec::new()
+        } else {
+            app_state
+                .inbox
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.status == crate::hooks::use_inbox_poller::InboxMessageStatus::Pending
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+    // `:3611-3639`: both sources, deduplicated on sender, timestamp and the
+    // first 100 UTF-16 units of the text (`m.text.slice(0, 100)`).
+    let mut seen = std::collections::HashSet::new();
+    let mut all_messages = Vec::new();
+    let candidates = unread_messages
+        .iter()
+        .map(|message| {
+            (
+                &message.from,
+                &message.text,
+                &message.timestamp,
+                &message.color,
+                &message.summary,
+            )
+        })
+        .chain(pending_inbox_messages.iter().map(|message| {
+            (
+                &message.from,
+                &message.text,
+                &message.timestamp,
+                &message.color,
+                &message.summary,
+            )
+        }));
+    for (from, text, timestamp, color, summary) in candidates {
+        // In UTF-16 units, not decoded: a cut through a surrogate pair keeps
+        // the lone half, as the JS string does.
+        let prefix = text.encode_utf16().take(100).collect::<Vec<_>>();
+        if seen.insert((from.clone(), timestamp.clone(), prefix)) {
+            all_messages.push(crate::utils::attachments::TeammateMailboxMessage {
+                from: from.clone(),
+                text: text.clone(),
+                timestamp: timestamp.clone(),
+                color: color.clone(),
+                summary: summary.clone(),
+            });
+        }
+    }
+
+    // `:3641-3662`: one idle notification per agent, the latest. An idle
+    // notification with no string `from` maps to `undefined` there, which the
+    // filter always keeps, but still counts toward the size check.
+    let idle_agent_by_index = all_messages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            is_idle_notification(&message.text).map(|idle| {
+                let from = idle
+                    .get("from")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                (index, from)
+            })
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut latest_idle_by_agent = std::collections::HashMap::new();
+    for index in 0..all_messages.len() {
+        if let Some(agent) = idle_agent_by_index.get(&index) {
+            latest_idle_by_agent.insert(agent.clone(), index);
+        }
+    }
+    if idle_agent_by_index.len() > latest_idle_by_agent.len() {
+        all_messages = all_messages
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| match idle_agent_by_index.get(index) {
+                None | Some(None) => true,
+                Some(agent) => latest_idle_by_agent.get(agent) == Some(index),
+            })
+            .map(|(_, message)| message)
+            .collect();
+    }
+
+    if all_messages.is_empty() {
+        return Vec::new();
+    }
+
+    // `:3674-3684`: the attachment is built before anything is marked, so a
+    // failure below cannot lose a message.
+    let attachment = attachment_continuation(AttachmentMessage::new(Attachment::TeammateMailbox {
+        messages: all_messages.clone(),
+    }));
+
+    // `:3686-3698`.
+    if !unread_messages.is_empty() {
+        crate::utils::teammate_mailbox::mark_messages_as_read_by_predicate(
+            &agent_name,
+            team_name.as_deref(),
+            |message| !is_structured_protocol_message(&message.text),
+        );
+    }
+
+    // `:3700-3754`: the lead acts on shutdown approvals here as the inbox
+    // poller does interactively, since `-p` runs no poller.
+    // `teamLeadStatus && teamName`: an empty team name is falsy.
+    if let (true, Some(team_name)) = (
+        team_lead_status,
+        team_name.as_deref().filter(|name| !name.is_empty()),
+    ) {
+        for message in &all_messages {
+            let Some(approval) = is_shutdown_approved(&message.text) else {
+                continue;
+            };
+            let Some(teammate_to_remove) = approval
+                .get("from")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let teammate_id = app_state.team_context.as_ref().and_then(|context| {
+                context
+                    .teammates
+                    .iter()
+                    .find(|(_, teammate)| teammate.name == teammate_to_remove)
+                    .map(|(teammate_id, _)| teammate_id.clone())
+            });
+            let Some(teammate_id) = teammate_id else {
+                continue;
+            };
+            crate::utils::swarm::team_helpers::remove_teammate_from_team_file(
+                team_name,
+                Some(&teammate_id),
+                Some(&teammate_to_remove),
+            );
+            crate::utils::tasks::unassign_teammate_tasks(
+                team_name,
+                &teammate_id,
+                &teammate_to_remove,
+                crate::utils::tasks::TeammateExitReason::Shutdown,
+            );
+            // `:3735-3750`, with its two `return prev` branches.
+            tool_use_context.set_app_state_decided(|prev| {
+                if !prev
+                    .team_context
+                    .as_ref()
+                    .is_some_and(|context| context.teammates.contains_key(&teammate_id))
+                {
+                    return crate::state::store::UpdateDecision::Same(());
+                }
+                let mut next = (**prev).clone();
+                if let Some(team_context) = next.team_context.as_mut() {
+                    std::sync::Arc::make_mut(team_context)
+                        .teammates
+                        .remove(&teammate_id);
+                }
+                crate::state::store::UpdateDecision::Replace {
+                    next: std::sync::Arc::new(next),
+                    result: (),
+                }
+            });
+        }
+    }
+
+    // `:3756-3766`: the inbox messages taken are marked processed last.
+    if !pending_inbox_messages.is_empty() {
+        let pending_ids = pending_inbox_messages
+            .iter()
+            .map(|message| message.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        tool_use_context.set_app_state(|state| {
+            let inbox = std::sync::Arc::make_mut(&mut state.inbox);
+            for message in &mut inbox.messages {
+                if pending_ids.contains(&message.id) {
+                    message.status = crate::hooks::use_inbox_poller::InboxMessageStatus::Processed;
+                }
+            }
+        });
+    }
+
+    vec![attachment]
+}
+
+/// Maps to: CC `utils/attachments.ts:3774-3805` `getTeamContextAttachment` —
+/// a teammate's team coordination context, on its first turn only. The lead
+/// and sessions outside a team have no agent id here.
+fn get_team_context_attachment(messages: &[Message]) -> Vec<AttachmentContinuation> {
+    let team_name = crate::utils::teammate::get_team_name(None).filter(|name| !name.is_empty());
+    let agent_id = crate::utils::teammate::get_agent_id().filter(|id| !id.is_empty());
+    let agent_name = crate::utils::teammate::get_agent_name();
+    let (Some(team_name), Some(agent_id)) = (team_name, agent_id) else {
+        return Vec::new();
+    };
+    // `:3786-3790`: the first turn is the one with no assistant message yet.
+    if messages
+        .iter()
+        .any(|message| matches!(message, Message::Assistant(_)))
+    {
+        return Vec::new();
+    }
+    let config_dir = crate::utils::env_utils::get_claude_config_home_dir();
+    let config_dir = config_dir.display();
+    vec![attachment_continuation(AttachmentMessage::new(
+        Attachment::TeamContext {
+            agent_name: agent_name
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| agent_id.clone()),
+            team_config_path: format!("{config_dir}/teams/{team_name}/config.json"),
+            task_list_path: format!("{config_dir}/tasks/{team_name}/"),
+            agent_id,
+            team_name,
+        },
+    ))]
 }
 
 /// Maps to: CC `utils/attachments.ts:1085-1100`
@@ -4295,5 +4594,375 @@ mod tests {
         assert!(attachments.is_empty());
         assert_eq!(get_pending_lsp_diagnostic_count(), 1);
         reset_all_lsp_diagnostic_state();
+    }
+
+    #[test]
+    fn team_context_reaches_a_teammate_on_its_first_turn_only() {
+        // CC attachments.ts:3774-3805.
+        let _context_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "reviewer@alpha".to_string(),
+                agent_name: "reviewer".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: None,
+            },
+        ));
+        let config_dir = crate::utils::env_utils::get_claude_config_home_dir();
+        let config_dir = config_dir.display();
+        let attachments = get_team_context_attachment(&[]);
+        assert_eq!(attachments.len(), 1);
+        match &attachments[0].model_message {
+            Message::Attachment(message) => assert_eq!(
+                message.attachment,
+                Attachment::TeamContext {
+                    agent_id: "reviewer@alpha".to_string(),
+                    agent_name: "reviewer".to_string(),
+                    team_name: "alpha".to_string(),
+                    team_config_path: format!("{config_dir}/teams/alpha/config.json"),
+                    task_list_path: format!("{config_dir}/tasks/alpha/"),
+                }
+            ),
+            other => panic!("unexpected message {other:?}"),
+        }
+        // Once the teammate has answered, it is not repeated.
+        let answered = vec![Message::Assistant(
+            crate::utils::messages::create_assistant_message("ok".to_string()),
+        )];
+        assert!(get_team_context_attachment(&answered).is_empty());
+        // The lead (and a session outside a team) has no agent id here.
+        crate::utils::teammate::clear_dynamic_team_context();
+        assert!(get_team_context_attachment(&[]).is_empty());
+    }
+
+    /// The lead of team `alpha`, with `worker` on the team and `inbox`
+    /// queued.
+    fn lead_context(
+        inbox: Vec<crate::hooks::use_inbox_poller::InboxQueuedMessage>,
+    ) -> ToolUseContext {
+        let context = ToolUseContext::default();
+        context.app_store.store_for_tasks().replace_with(|state| {
+            let mut team = crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                team_name: "alpha".to_string(),
+                lead_agent_id: "team-lead@alpha".to_string(),
+                ..Default::default()
+            };
+            for (id, name) in [("team-lead@alpha", "team-lead"), ("worker@alpha", "worker")] {
+                team.teammates.insert(
+                    id.to_string(),
+                    crate::hooks::use_inbox_poller::InboxPollerTeammateInfo {
+                        name: name.to_string(),
+                        ..Default::default()
+                    },
+                );
+            }
+            state.team_context = Some(std::sync::Arc::new(team));
+            state.inbox =
+                std::sync::Arc::new(crate::hooks::use_inbox_poller::InboxState { messages: inbox });
+        });
+        context
+    }
+
+    fn mail(
+        from: &str,
+        text: &str,
+        timestamp: &str,
+    ) -> crate::utils::teammate_mailbox::TeammateMessageInput {
+        crate::utils::teammate_mailbox::TeammateMessageInput {
+            from: from.to_string(),
+            text: text.to_string(),
+            timestamp: timestamp.to_string(),
+            color: None,
+            summary: None,
+        }
+    }
+
+    fn queued(
+        id: &str,
+        from: &str,
+        text: &str,
+        timestamp: &str,
+    ) -> crate::hooks::use_inbox_poller::InboxQueuedMessage {
+        crate::hooks::use_inbox_poller::InboxQueuedMessage {
+            id: id.to_string(),
+            from: from.to_string(),
+            text: text.to_string(),
+            timestamp: timestamp.to_string(),
+            status: crate::hooks::use_inbox_poller::InboxMessageStatus::Pending,
+            color: None,
+            summary: None,
+        }
+    }
+
+    fn mailbox_texts(attachments: &[AttachmentContinuation]) -> Vec<String> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match &attachment.model_message {
+                Message::Attachment(message) => match &message.attachment {
+                    Attachment::TeammateMailbox { messages } => Some(
+                        messages
+                            .iter()
+                            .map(|message| message.text.clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn the_lead_gets_its_mailbox_and_queued_inbox_as_one_attachment() {
+        // CC attachments.ts:3532-3768: the file mailbox and the queued inbox
+        // merged and deduplicated, one idle notification per agent, protocol
+        // messages left unread, the rest marked read, the queued inbox marked
+        // processed, and a shutdown approval acted on. An idle notification
+        // without a `from` is always kept (`agent === undefined`).
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _context_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        // Swarms on, so the external build stops at the `USER_TYPE` gate.
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        let idle = |at: &str| {
+            serde_json::json!({"type": "idle_notification", "from": "worker", "timestamp": at})
+                .to_string()
+        };
+        let anonymous_idle =
+            serde_json::json!({"type": "idle_notification", "timestamp": "t0"}).to_string();
+        let protocol =
+            serde_json::json!({"type": "shutdown_request", "requestId": "r1", "from": "worker"})
+                .to_string();
+        let approval = serde_json::json!({
+            "type": "shutdown_approved",
+            "requestId": "r2",
+            "from": "worker",
+            "timestamp": "t5",
+        })
+        .to_string();
+        for message in [
+            mail("worker", "hello", "t1"),
+            mail("worker", &protocol, "t2"),
+            mail("worker", &anonymous_idle, "t0"),
+            mail("worker", &idle("t3"), "t3"),
+            mail("worker", &idle("t4"), "t4"),
+        ] {
+            crate::utils::teammate_mailbox::write_to_mailbox("team-lead", message, Some("alpha"))
+                .unwrap();
+        }
+        let context = lead_context(vec![
+            // The poller already queued the same message.
+            queued("q1", "worker", "hello", "t1"),
+            queued("q2", "worker", &approval, "t5"),
+        ]);
+
+        let attachments = get_teammate_mailbox_attachments(&context);
+
+        if !crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::AgentSwarms,
+        ) {
+            // `USER_TYPE !== 'ant'`: nothing is read or marked.
+            assert!(attachments.is_empty());
+            assert_eq!(
+                crate::utils::teammate_mailbox::read_unread_messages("team-lead", Some("alpha"))
+                    .len(),
+                5
+            );
+            return;
+        }
+        assert_eq!(
+            mailbox_texts(&attachments),
+            vec![
+                "hello".to_string(),
+                anonymous_idle,
+                idle("t4"),
+                approval.clone()
+            ]
+        );
+        // Only the protocol message stays unread, for the inbox poller.
+        assert_eq!(
+            crate::utils::teammate_mailbox::read_unread_messages("team-lead", Some("alpha"))
+                .into_iter()
+                .map(|message| message.text)
+                .collect::<Vec<_>>(),
+            vec![protocol]
+        );
+        let state = context.get_app_state();
+        assert!(state.inbox.messages.iter().all(|message| {
+            message.status == crate::hooks::use_inbox_poller::InboxMessageStatus::Processed
+        }));
+        // The approval removed `worker` from the team.
+        let teammates = &state.team_context.as_ref().unwrap().teammates;
+        assert!(teammates.contains_key("team-lead@alpha"));
+        assert!(!teammates.contains_key("worker@alpha"));
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+    }
+
+    #[tokio::test]
+    async fn the_session_memory_fork_does_not_read_the_lead_mailbox() {
+        // CC attachments.ts:900-910: it shares the lead's teamContext and
+        // would take the lead's messages.
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _context_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        crate::utils::teammate_mailbox::write_to_mailbox(
+            "team-lead",
+            mail("worker", "hello", "t1"),
+            Some("alpha"),
+        )
+        .unwrap();
+        let internal = crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::AgentSwarms,
+        );
+        let messages = Vec::new();
+        for (source, expected) in [
+            (QuerySource::SessionMemory, Vec::<String>::new()),
+            (
+                QuerySource::Prompt,
+                if internal {
+                    vec!["hello".to_string()]
+                } else {
+                    Vec::new()
+                },
+            ),
+        ] {
+            let mut context = lead_context(Vec::new());
+            let attachments = get_attachments(GetAttachmentMessagesParams {
+                tool_use_context: &mut context,
+                messages: &messages,
+                query_source: &source,
+                queued_commands: Vec::new(),
+            })
+            .await;
+            assert_eq!(mailbox_texts(&attachments), expected, "{source:?}");
+        }
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+    }
+
+    #[tokio::test]
+    async fn an_in_process_teammate_reads_its_own_mailbox_not_the_lead_inbox() {
+        // CC attachments.ts:3605-3608: an in-process teammate shares the
+        // lead's AppState, whose queued inbox is the lead's.
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _context_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        crate::utils::teammate_mailbox::write_to_mailbox(
+            "worker",
+            mail("team-lead", "for the worker", "t1"),
+            Some("alpha"),
+        )
+        .unwrap();
+        let context = lead_context(vec![queued("q1", "worker", "for the lead", "t2")]);
+        let teammate = crate::utils::teammate_context::create_teammate_context(
+            crate::utils::teammate_context::CreateTeammateContextConfig {
+                agent_id: "worker@alpha".to_string(),
+                agent_name: "worker".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: "parent".to_string(),
+                abort_controller: crate::tool::AbortController::default(),
+            },
+        );
+        let attachments =
+            crate::utils::teammate_context::run_with_teammate_context(teammate, async {
+                get_teammate_mailbox_attachments(&context)
+            })
+            .await;
+        if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::AgentSwarms,
+        ) {
+            assert_eq!(
+                mailbox_texts(&attachments),
+                vec!["for the worker".to_string()]
+            );
+        } else {
+            assert!(attachments.is_empty());
+        }
+        // The lead's queued message is left for the lead.
+        assert_eq!(
+            context.get_app_state().inbox.messages[0].status,
+            crate::hooks::use_inbox_poller::InboxMessageStatus::Pending
+        );
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+    }
+
+    #[tokio::test]
+    async fn team_context_follows_the_swarm_gate_not_the_query_source() {
+        // CC attachments.ts:898-914: `team_context` sits under
+        // `isAgentSwarmsEnabled()` only; the session-memory exclusion is the
+        // mailbox's.
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _context_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "reviewer@alpha".to_string(),
+                agent_name: "reviewer".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: None,
+            },
+        ));
+        let messages = Vec::new();
+        for opt_in in [true, false] {
+            let _teams = if opt_in {
+                EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1")
+            } else {
+                EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS")
+            };
+            let swarms = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled();
+            for source in [QuerySource::SessionMemory, QuerySource::Prompt] {
+                let mut context = ToolUseContext::default();
+                let attachments = get_attachments(GetAttachmentMessagesParams {
+                    tool_use_context: &mut context,
+                    messages: &messages,
+                    query_source: &source,
+                    queued_commands: Vec::new(),
+                })
+                .await;
+                let has_team_context = attachments.iter().any(|attachment| {
+                    matches!(
+                        &attachment.model_message,
+                        Message::Attachment(message)
+                            if matches!(message.attachment, Attachment::TeamContext { .. })
+                    )
+                });
+                assert_eq!(has_team_context, swarms, "{source:?} swarms={swarms}");
+            }
+        }
+        crate::utils::teammate::clear_dynamic_team_context();
     }
 }

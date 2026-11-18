@@ -574,14 +574,22 @@ pub fn create_shutdown_approved_message(
     pane_id: Option<&str>,
     backend_type: Option<&str>,
 ) -> Value {
-    serde_json::json!({
+    let mut message = serde_json::json!({
         "type": "shutdown_approved",
         "requestId": request_id,
         "from": from,
         "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        "paneId": pane_id,
-        "backendType": backend_type,
-    })
+    });
+    // CC `:800-801` sets `paneId`/`backendType` to possibly-undefined values,
+    // which `jsonStringify` leaves out; a `null` would fail
+    // `ShutdownApprovedMessageSchema`'s optional strings.
+    if let Some(pane_id) = pane_id {
+        message["paneId"] = Value::from(pane_id);
+    }
+    if let Some(backend_type) = backend_type {
+        message["backendType"] = Value::from(backend_type);
+    }
+    message
 }
 
 /// Maps to: CC `teammateMailbox.ts#createShutdownRejectedMessage`.
@@ -604,7 +612,18 @@ pub fn is_shutdown_request(message_text: &str) -> Option<Value> {
 /// Maps to: CC `teammateMailbox.ts#isShutdownApproved`.
 pub fn is_shutdown_approved(message_text: &str) -> Option<Value> {
     let parsed = parse_json_value(message_text).ok()?;
-    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_approved")).then_some(parsed)
+    // CC `:737-746` `ShutdownApprovedMessageSchema().safeParse`: the literal
+    // type, string `requestId`/`from`/`timestamp`, and `paneId`/`backendType`
+    // strings when present.
+    let string_field = |field: &str| parsed.get(field).is_some_and(Value::is_string);
+    let optional_string_field = |field: &str| parsed.get(field).is_none_or(Value::is_string);
+    (parsed.get("type").and_then(Value::as_str) == Some("shutdown_approved")
+        && string_field("requestId")
+        && string_field("from")
+        && string_field("timestamp")
+        && optional_string_field("paneId")
+        && optional_string_field("backendType"))
+    .then_some(parsed)
 }
 
 /// Maps to: CC `teammateMailbox.ts#isShutdownRejected`.
@@ -809,7 +828,12 @@ pub fn mark_messages_as_read_by_predicate(
     let Ok(_lock) = acquire_mailbox_lock(&path) else {
         return changed;
     };
+    // CC `:1117-1120`: an unreadable or empty inbox is left as it is, not
+    // overwritten with `[]`.
     let mut messages = read_mailbox_from_disk(agent_name, Some(&team)).unwrap_or_default();
+    if messages.is_empty() {
+        return changed;
+    }
     for message in &mut messages {
         if !message.read && predicate(message) {
             message.read = true;
@@ -1135,5 +1159,37 @@ mod tests {
         assert_eq!(parsed.get("reason").and_then(Value::as_str), Some("done"));
 
         crate::utils::teammate::clear_dynamic_team_context();
+    }
+
+    #[test]
+    fn shutdown_approved_follows_the_official_schema() {
+        // CC teammateMailbox.ts:737-746 and :902-913.
+        let approved = |extra: Value| {
+            let mut message = serde_json::json!({
+                "type": "shutdown_approved",
+                "requestId": "r",
+                "from": "worker",
+                "timestamp": "t",
+            });
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                message[key] = value.clone();
+            }
+            is_shutdown_approved(&message.to_string()).is_some()
+        };
+        assert!(approved(serde_json::json!({})));
+        assert!(approved(
+            serde_json::json!({"paneId": "%1", "backendType": "tmux"})
+        ));
+        assert!(!approved(serde_json::json!({"timestamp": null})));
+        assert!(!approved(serde_json::json!({"from": 1})));
+        assert!(!approved(serde_json::json!({"paneId": null})));
+        // The constructor leaves absent fields out, as `jsonStringify` drops
+        // `undefined`, so its own messages pass.
+        let created = create_shutdown_approved_message("r", "worker", None, None);
+        assert!(created.get("paneId").is_none() && created.get("backendType").is_none());
+        assert!(is_shutdown_approved(&created.to_string()).is_some());
+        let created = create_shutdown_approved_message("r", "worker", Some("%1"), Some("tmux"));
+        assert_eq!(created["paneId"], "%1");
+        assert!(is_shutdown_approved(&created.to_string()).is_some());
     }
 }

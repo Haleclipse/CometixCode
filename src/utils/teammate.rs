@@ -143,9 +143,11 @@ pub fn is_team_lead(lead_agent_id: Option<&str>) -> bool {
     let Some(lead_agent_id) = lead_agent_id.filter(|value| !value.is_empty()) else {
         return false;
     };
+    // CC `:183-198`: matching the lead, or no agent id at all — `!myAgentId`,
+    // so an empty id counts as none.
     match get_agent_id() {
-        Some(agent_id) => agent_id == lead_agent_id,
-        None => true,
+        Some(agent_id) if !agent_id.is_empty() => agent_id == lead_agent_id,
+        _ => true,
     }
 }
 
@@ -219,6 +221,13 @@ mod tests {
         set_dynamic_team_context(Some(context()));
         assert!(is_team_lead(Some("reviewer@alpha")));
         assert!(!is_team_lead(Some("team-lead@alpha")));
+
+        // CC `:193` `!myAgentId`: an empty agent id is no agent id.
+        set_dynamic_team_context(Some(DynamicTeamContext {
+            agent_id: String::new(),
+            ..context()
+        }));
+        assert!(is_team_lead(Some("team-lead@alpha")));
 
         clear_dynamic_team_context();
     }

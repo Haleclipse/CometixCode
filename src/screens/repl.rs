@@ -8649,6 +8649,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
                 let poller_local = inbox_poller_state.read().clone();
                 let app_snapshot = app_store_for_inbox.get();
+                // What the tick read, so the write-back applies only the
+                // tick's own inbox changes (`merge_inbox_update`).
+                let base_inbox = Arc::clone(&app_snapshot.inbox);
                 // P4 identity: the poll core is by-value (InboxPollMutable), so
                 // unwrap the AppState Arcs into owned copies here; fresh Arcs
                 // are minted only at the write-back boundary below.
@@ -8718,12 +8721,21 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // must return `prev` untouched or every poll schedules a
                 // render pass after the B3 flip (render storm).
                 app_store_for_inbox.set_state(|prev| {
+                    // The inbox has another writer — the mailbox attachment
+                    // marks what it delivers `processed` from the query
+                    // thread — so a whole-inbox write of this tick's copy
+                    // would undo it; CC's updaters apply to `prev`.
+                    let inbox = crate::hooks::use_inbox_poller::merge_inbox_update(
+                        &base_inbox,
+                        &state.inbox,
+                        &prev.inbox,
+                    );
                     // P4 identity: this loop rebuilds the bags every tick, so
                     // the unchanged-tick guard MUST compare by value — after
                     // the Arc migration `Arc::ptr_eq` against a rebuilt value
                     // would always be false and re-trigger the render storm.
                     if prev.team_context.as_deref() == team_context.as_ref()
-                        && *prev.inbox == state.inbox
+                        && *prev.inbox == inbox
                         && *prev.worker_sandbox_permissions == state.worker_sandbox_permissions
                         && prev.pending_sandbox_request.as_deref()
                             == state.pending_sandbox_request.as_ref()
@@ -8740,8 +8752,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     if prev.team_context.as_deref() != team_context.as_ref() {
                         next.team_context = team_context.clone().map(Arc::new);
                     }
-                    if *prev.inbox != state.inbox {
-                        next.inbox = Arc::new(state.inbox.clone());
+                    if *prev.inbox != inbox {
+                        next.inbox = Arc::new(inbox);
                     }
                     if *prev.worker_sandbox_permissions != state.worker_sandbox_permissions {
                         next.worker_sandbox_permissions =

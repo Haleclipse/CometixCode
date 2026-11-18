@@ -34,6 +34,22 @@ use crate::types::message::Attachment;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
+/// CC `AttachmentMessage.tsx:56-69`: a mailbox message is hidden when it is
+/// a shutdown approval, an idle notification or a termination notice; text
+/// that is not JSON is visible.
+fn is_visible_mailbox_message(text: &str) -> bool {
+    if crate::utils::teammate_mailbox::is_shutdown_approved(text).is_some() {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(parsed) => !matches!(
+            parsed.get("type").and_then(serde_json::Value::as_str),
+            Some("idle_notification" | "teammate_terminated")
+        ),
+        Err(_) => true,
+    }
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -134,6 +150,20 @@ pub fn AttachmentMessage(
         // Maps to CC `components/messages/nullRenderingAttachments.ts` + the
         // switch `default: return null` branch.
         return element! { Fragment }.into_any();
+    }
+
+    // CC `AttachmentMessage.tsx:52-73`: a mailbox attachment shows only with
+    // agent swarms on (otherwise the switch's `default` renders null), and
+    // only its visible messages — shutdown approvals, idle notifications and
+    // termination notices are hidden, and with none left it renders null.
+    if let Some(Attachment::TeammateMailbox { messages }) = props.attachment.as_ref() {
+        if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
+            || !messages
+                .iter()
+                .any(|message| is_visible_mailbox_message(&message.text))
+        {
+            return element! { Fragment }.into_any();
+        }
     }
 
     // CC `AttachmentMessage.tsx:477-481` `TaskStatusMessage`: on ant builds a
@@ -486,8 +516,14 @@ pub fn AttachmentMessage(
         Some(Attachment::QueuedCommand { prompt, .. }) => {
             format!("Queued command: {}", prompt_text(&prompt))
         }
+        // SEAM: CC `:74-131` renders each visible message (task assignment
+        // row, plan approval, `TeammateMessageContent`); this summary line
+        // stands in until that is ported.
         Some(Attachment::TeammateMailbox { messages }) => {
-            let count = messages.len();
+            let count = messages
+                .iter()
+                .filter(|message| is_visible_mailbox_message(&message.text))
+                .count();
             format!(
                 "Teammate mailbox: {count} {}",
                 if count == 1 { "message" } else { "messages" }
@@ -645,6 +681,63 @@ mod tests {
     /// added agent types shows the count; the initial listing and empty deltas
     /// render null. This attachment is deliberately absent from CC's
     /// null-rendering allowlist, so its row reaches the component at all.
+    #[test]
+    fn teammate_mailbox_renders_null_without_swarms_or_visible_messages() {
+        // CC AttachmentMessage.tsx:52-73: shutdown approvals, idle
+        // notifications and termination notices are hidden; with none left,
+        // or with swarms off, the attachment renders nothing.
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let render = |texts: &[String]| {
+            element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    AttachmentMessage(
+                        attachment: Some(Attachment::TeammateMailbox {
+                            messages: texts
+                                .iter()
+                                .map(|text| crate::utils::attachments::TeammateMailboxMessage {
+                                    from: "worker".to_string(),
+                                    text: text.clone(),
+                                    timestamp: "t".to_string(),
+                                    color: None,
+                                    summary: None,
+                                })
+                                .collect(),
+                        }),
+                        add_margin: false,
+                        verbose: false,
+                        is_transcript_mode: false,
+                    )
+                }
+            }
+            .render(None)
+            .to_string()
+            .trim()
+            .to_string()
+        };
+        let hidden = vec![
+            serde_json::json!({"type": "idle_notification", "from": "worker"}).to_string(),
+            serde_json::json!({"type": "teammate_terminated", "message": "gone"}).to_string(),
+            serde_json::json!({
+                "type": "shutdown_approved",
+                "requestId": "r",
+                "from": "worker",
+                "timestamp": "t",
+            })
+            .to_string(),
+        ];
+        let mut with_visible = hidden.clone();
+        with_visible.push("hello".to_string());
+
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        assert_eq!(render(&hidden), "");
+        assert!(!render(&with_visible).is_empty());
+        drop(_teams);
+        let _teams = EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
+        if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+            assert_eq!(render(&with_visible), "");
+        }
+    }
+
     #[test]
     fn agent_listing_delta_renders_added_count_like_official() {
         let render = |added: Vec<&str>, is_initial: bool| {

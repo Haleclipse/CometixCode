@@ -588,6 +588,53 @@ pub fn poll_inbox_once(
     outcome
 }
 
+/// The inbox a poll tick writes back: `prev` with the tick's own changes.
+///
+/// CC's poller writes the inbox only through `setAppState(prev => …)`
+/// updaters that append (`useInboxPoller.ts:774-790`, `:824-840`) or filter
+/// by id (`:902-906`, `:931-935`), so a change another writer makes in
+/// between — the mailbox attachment marking a message `processed`
+/// (`attachments.ts:3756-3766`) — survives. The poll core here works on a
+/// by-value copy of the `base` it read, so its `result` is applied as that
+/// same delta: ids `base` had and `result` dropped are removed, messages
+/// `result` added are appended, and every other message keeps `prev`'s
+/// state.
+pub fn merge_inbox_update(base: &InboxState, result: &InboxState, prev: &InboxState) -> InboxState {
+    let base_ids = base
+        .messages
+        .iter()
+        .map(|message| message.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let result_ids = result
+        .messages
+        .iter()
+        .map(|message| message.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut messages = prev
+        .messages
+        .iter()
+        .filter(|message| {
+            !(base_ids.contains(message.id.as_str()) && !result_ids.contains(message.id.as_str()))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let prev_ids = prev
+        .messages
+        .iter()
+        .map(|message| message.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    messages.extend(
+        result
+            .messages
+            .iter()
+            .filter(|message| {
+                !base_ids.contains(message.id.as_str()) && !prev_ids.contains(message.id.as_str())
+            })
+            .cloned(),
+    );
+    InboxState { messages }
+}
+
 /// Maps to: CC `useInboxPoller.ts` idle `useEffect` that drains pending inbox
 /// messages and removes already processed messages.
 pub fn deliver_pending_messages_when_idle(
@@ -1706,5 +1753,52 @@ mod tests {
             .unwrap_or_default();
         assert!(allow_rules.contains(&PermissionRuleValue::new("Edit", Some("/tmp".to_string()))));
         clear_dynamic_team_context();
+    }
+
+    #[test]
+    fn a_poll_tick_writes_back_its_own_inbox_changes_only() {
+        // CC useInboxPoller.ts:774-790, :824-840, :902-906, :931-935 append or
+        // filter by id against `prev`.
+        let message = |id: &str, status: InboxMessageStatus| InboxQueuedMessage {
+            id: id.to_string(),
+            from: "worker".to_string(),
+            text: id.to_string(),
+            timestamp: "t".to_string(),
+            status,
+            color: None,
+            summary: None,
+        };
+        let base = InboxState {
+            messages: vec![
+                message("kept", InboxMessageStatus::Pending),
+                message("delivered", InboxMessageStatus::Pending),
+            ],
+        };
+        // The tick delivered one message and queued a new one.
+        let result = InboxState {
+            messages: vec![
+                message("kept", InboxMessageStatus::Pending),
+                message("queued", InboxMessageStatus::Pending),
+            ],
+        };
+        // Meanwhile the mailbox attachment took `kept`, and another writer
+        // queued `other`.
+        let prev = InboxState {
+            messages: vec![
+                message("kept", InboxMessageStatus::Processed),
+                message("delivered", InboxMessageStatus::Pending),
+                message("other", InboxMessageStatus::Pending),
+            ],
+        };
+        assert_eq!(
+            merge_inbox_update(&base, &result, &prev).messages,
+            vec![
+                message("kept", InboxMessageStatus::Processed),
+                message("other", InboxMessageStatus::Pending),
+                message("queued", InboxMessageStatus::Pending),
+            ]
+        );
+        // With no other writer it is the tick's own result.
+        assert_eq!(merge_inbox_update(&base, &result, &base), result);
     }
 }
