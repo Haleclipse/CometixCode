@@ -339,48 +339,28 @@ fn get_auto_background_ms_for_agent_tool() -> Option<u64> {
 }
 
 /// Maps to CC `AgentTool.tsx:1828-1834` `resolveTeamName({ team_name },
-/// appState)` plus the teammate identity helpers
-/// (`utils/teammate.ts#getTeamName` and
-/// `utils/teammateContext.ts#isInProcessTeammate`) used before branch routing.
-///
-/// `_context` is vestigial and has been since before the 2026-08-28 review
-/// batch (byte-identical body at HEAD) — it is NOT a read this batch removed.
-/// It is CC's `appState` parameter, and CC's second leg really is a state read:
-/// `input.team_name || appState.teamContext?.teamName` (`:1833`), where
-/// `AppState.teamContext` exists here too (`app_state_store.rs:652`) and would
-/// be reached as `context.get_app_state().team_context`. The port substitutes
-/// `team_helpers::current_team_name()` — the `TEAM_TOOL_STATE` global
-/// (`team_helpers.rs:644-650`), not the store — into the argument
-/// `teammate::get_team_name` itself documents as "official
-/// `AppState.teamContext.teamName` for leader sessions"
-/// (`teammate.rs:84-89`). That substitution is the "Deviation under review"
-/// below; the parameter is kept because CC's signature carries it and closing
-/// the deviation needs it back. Left unread rather than rewired here: the
-/// swap changes leader/teammate team routing, which is neither of this batch's
-/// two findings and sits next to a live swarm batch.
+/// appState)`: `input.team_name || appState.teamContext?.teamName`, the
+/// context's app state standing for CC's `appState`. A pane teammate's state
+/// carries its own team (`computeInitialTeamContext`), and an in-process
+/// teammate reads the leader's, so no teammate identity hop is needed.
 fn resolve_team_name_for_agent_tool(
     explicit_team_name: Option<&str>,
-    _context: &crate::tool::ToolUseContext,
+    context: &crate::tool::ToolUseContext,
 ) -> Option<String> {
     if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
         return None;
     }
-    // CC `resolveTeamName` (AgentTool.tsx:1833) is `input.team_name ||
-    // appState.teamContext?.teamName` — plain `||`, so only the EMPTY string
-    // falls through to the context. A whitespace-only name is truthy in JS and
-    // is used as the team name.
+    // Plain `||`: only the EMPTY string falls through to the context. A
+    // whitespace-only name is truthy in JS and is used as the team name.
     if let Some(team_name) = truthy(explicit_team_name) {
         return Some(team_name.to_string());
     }
-
-    // Deviation under review: CC `resolveTeamName` (AgentTool.tsx:1828-1834)
-    // is only `input.team_name || appState.teamContext?.teamName`. The
-    // `getTeamName` hop below adds the teammate identity chain on top; it now
-    // reads the teammate task-local scope first, which subsumes the former
-    // registry-lookup fallback (that fallback additionally fired for
-    // non-teammate contexts CC would leave unresolved).
-    let leader_team_name = crate::utils::swarm::team_helpers::current_team_name();
-    crate::utils::teammate::get_team_name(leader_team_name.as_deref())
+    context
+        .get_app_state()
+        .team_context
+        .as_ref()
+        .map(|team_context| team_context.team_name.clone())
+        .filter(|team_name| !team_name.is_empty())
 }
 
 /// Maps to CC `utils/teammateContext.ts:70#isInProcessTeammate` at the
@@ -2861,59 +2841,41 @@ mod tests {
         );
     }
 
+    /// CC `AgentTool.tsx:1828-1834`: `input.team_name ||
+    /// appState.teamContext?.teamName` under the swarm gate — the app state's
+    /// team context and nothing else.
     #[test]
-    fn agent_tool_team_name_resolution_matches_teammate_context_order() {
+    fn agent_tool_team_name_resolution_reads_the_team_context() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let context = crate::tool::ToolUseContext::default();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         {
             let _teams = EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
             assert!(resolve_team_name_for_agent_tool(None, &context).is_none());
         }
         let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
-        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::teammate::clear_dynamic_team_context();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
-        crate::utils::swarm::team_helpers::write_team_record(
-            crate::utils::swarm::team_helpers::create_team_record(
-                "leader-team".to_string(),
-                None,
-                Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
-                None,
-                "/tmp".to_string(),
-            ),
-        );
+        assert_eq!(resolve_team_name_for_agent_tool(None, &context), None);
 
+        store.replace_with(|state| {
+            state.team_context = Some(std::sync::Arc::new(
+                crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                    team_name: "leader-team".to_string(),
+                    lead_agent_id: "team-lead@leader-team".to_string(),
+                    ..Default::default()
+                },
+            ));
+        });
         assert_eq!(
             resolve_team_name_for_agent_tool(None, &context).as_deref(),
             Some("leader-team")
-        );
-
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "worker@dynamic-team".to_string(),
-                agent_name: "worker".to_string(),
-                team_name: "dynamic-team".to_string(),
-                color: Some("green".to_string()),
-                plan_mode_required: false,
-                parent_session_id: Some("parent-session".to_string()),
-            },
-        ));
-        assert_eq!(
-            resolve_team_name_for_agent_tool(None, &context).as_deref(),
-            Some("dynamic-team")
         );
         assert_eq!(
             resolve_team_name_for_agent_tool(Some("explicit-team"), &context).as_deref(),
             Some("explicit-team")
         );
-
-        crate::utils::teammate::clear_dynamic_team_context();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
     }
 
     #[test]
@@ -3772,6 +3734,25 @@ mod tests {
         assert!(error.contains("from current session"));
     }
 
+    /// A context whose app state carries the team, as CC's does for a
+    /// teammate: a pane teammate's from `computeInitialTeamContext`
+    /// (`reconnection.ts:57-65`), an in-process teammate's being the leader's.
+    /// Only the fields the team-name resolution reads are set.
+    fn context_in_team(team_name: &str) -> crate::tool::ToolUseContext {
+        let state = crate::state::app_state_store::AppState {
+            team_context: Some(std::sync::Arc::new(
+                crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                    team_name: team_name.to_string(),
+                    lead_agent_id: format!("team-lead@{team_name}"),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        crate::tool::ToolUseContext::default()
+            .with_app_store(crate::state::store::AppStore::new(state, None))
+    }
+
     #[test]
     fn agent_tool_rejects_nested_teammate_spawn_before_backend_execution() {
         use crate::tool::ToolCall;
@@ -3807,7 +3788,7 @@ mod tests {
         let result = futures::executor::block_on(AgentTool.call(
             &request.input,
             &request,
-            &crate::tool::ToolUseContext::default(),
+            &context_in_team("alpha"),
             None,
             None,
             None,
@@ -3854,7 +3835,7 @@ mod tests {
             }),
             crate::types::permissions::PermissionMode::Default,
         );
-        let mut context = crate::tool::ToolUseContext::default();
+        let mut context = context_in_team("alpha");
         context.agent_id = Some("worker@alpha".to_string());
 
         let result = crate::utils::teammate_context::run_with_teammate_context(

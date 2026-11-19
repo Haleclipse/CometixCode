@@ -132,9 +132,11 @@ pub fn is_swarm_worker() -> bool {
 pub fn create_permission_request(
     params: CreatePermissionRequestParams,
 ) -> Result<SwarmPermissionRequest, String> {
+    // `:178` `params.teamName || getTeamName()`.
     let team_name = params
         .team_name
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .filter(|team| !team.is_empty())
+        .or_else(|| crate::utils::teammate::get_team_name(None))
         .ok_or_else(|| "Team name is required for permission requests".to_string())?;
     let worker_id = params
         .worker_id
@@ -179,8 +181,9 @@ pub fn write_permission_request(request: SwarmPermissionRequest) -> SwarmPermiss
 /// Maps to: CC `permissionSync.ts#readPendingPermissions`.
 pub fn read_pending_permissions(team_name: Option<&str>) -> Vec<SwarmPermissionRequest> {
     let Some(team) = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
         return Vec::new();
     };
@@ -201,8 +204,9 @@ pub fn read_resolved_permission(
     team_name: Option<&str>,
 ) -> Option<SwarmPermissionRequest> {
     let team = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)?;
+        .or_else(|| crate::utils::teammate::get_team_name(None))?;
     PERMISSION_STORE
         .lock()
         .unwrap()
@@ -220,8 +224,9 @@ pub fn resolve_permission(
     team_name: Option<&str>,
 ) -> bool {
     let Some(team) = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
         return false;
     };
@@ -250,8 +255,9 @@ pub fn resolve_permission(
 /// Maps to: CC `permissionSync.ts#cleanupOldResolutions`.
 pub fn cleanup_old_resolutions(team_name: Option<&str>, max_age_ms: u64) -> usize {
     let Some(team) = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
         return 0;
     };
@@ -292,8 +298,9 @@ pub fn poll_for_response(request_id: &str, team_name: Option<&str>) -> Option<Pe
 /// Maps to: CC `permissionSync.ts#deleteResolvedPermission`.
 pub fn delete_resolved_permission(request_id: &str, team_name: Option<&str>) -> bool {
     let Some(team) = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
         return false;
     };
@@ -314,11 +321,12 @@ pub fn remove_worker_response(request_id: &str, team_name: Option<&str>) {
 /// Maps to: CC `permissionSync.ts:651-667` `getLeaderName` — "Get the leader's
 /// name from the team file" via `readTeamFileAsync` (`:657`), a pure disk read.
 /// This runs on the teammate side (a teammate asking where to post a permission
-/// request), where `TEAM_TOOL_STATE` is the wrong process's snapshot entirely.
+/// request), where only the file holds the lead's name.
 pub fn get_leader_name(team_name: Option<&str>) -> Option<String> {
     let team = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)?;
+        .or_else(|| crate::utils::teammate::get_team_name(None))?;
     let record = crate::utils::swarm::team_helpers::read_team_file(&team)?;
     record
         .members
@@ -410,8 +418,9 @@ pub fn send_sandbox_permission_response_via_mailbox(
     team_name: Option<&str>,
 ) -> bool {
     let Some(team) = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
         return false;
     };
@@ -441,8 +450,9 @@ pub fn send_permission_response_via_mailbox(
     team_name: Option<&str>,
 ) -> bool {
     let Some(team) = team_name
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
     else {
         return false;
     };

@@ -126,8 +126,11 @@ pub struct SendMessageOutput {
 /// dispatching to `handleMessage`:149 / `handleBroadcast`:191 /
 /// `handleShutdownRequest`:268 / `handlePlanApproval`:434 et al.
 #[cfg(test)]
-pub(crate) fn send_message_output(input: &serde_json::Value) -> SendMessageOutput {
-    send_message_output_for_context(input, None)
+pub(crate) fn send_message_output(
+    input: &serde_json::Value,
+    context: &crate::tool::ToolUseContext,
+) -> SendMessageOutput {
+    send_message_output_for_context(input, context)
 }
 
 async fn send_message_output_for_tool_call(
@@ -209,7 +212,7 @@ async fn send_message_output_for_tool_call(
             }
         }
     }
-    send_message_output_for_context(input, Some(context))
+    send_message_output_for_context(input, context)
 }
 
 /// `agent_id` is the resolved id CC passes to `resumeAgentBackground`;
@@ -275,56 +278,34 @@ async fn resume_stopped_or_evicted_agent(
     }
 }
 
-fn current_agent_id_for_context(context: Option<&crate::tool::ToolUseContext>) -> Option<String> {
-    crate::utils::teammate::get_agent_id()
-        .or_else(|| context.and_then(|context| context.agent_id.clone()))
+/// Maps to: CC `SendMessageTool.ts:133-147` `findTeammateColor` — the color
+/// of the first teammate by that name in `appState.teamContext.teammates`.
+fn find_teammate_color(
+    team_context: Option<&crate::hooks::use_inbox_poller::InboxPollerTeamContext>,
+    name: &str,
+) -> Option<String> {
+    team_context?
+        .teammates
+        .values()
+        .find(|teammate| teammate.name == name)
+        .and_then(|teammate| teammate.color.clone())
 }
 
-fn current_team_name_for_context(context: Option<&crate::tool::ToolUseContext>) -> Option<String> {
-    crate::utils::teammate::get_team_name(None)
-        .or_else(|| {
-            context
-                .and_then(|context| context.agent_id.as_deref())
-                .and_then(crate::utils::agent_id::parse_agent_id)
-                .map(|(_, team_name)| team_name)
-        })
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
-}
-
-fn sender_name_for_context(context: Option<&crate::tool::ToolUseContext>) -> String {
+/// CC `getAgentName() || fallback`: an empty name falls back too.
+fn agent_name_or(fallback: &str) -> String {
     crate::utils::teammate::get_agent_name()
-        .or_else(|| {
-            context
-                .and_then(|context| context.agent_id.as_deref())
-                .and_then(crate::utils::agent_id::parse_agent_id)
-                .map(|(agent_name, _)| agent_name)
-        })
-        .unwrap_or_else(|| {
-            if crate::utils::teammate::is_teammate() {
-                "teammate".to_string()
-            } else {
-                crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()
-            }
-        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
-/// Maps to: CC `SendMessageTool.ts:133-147` `findTeammateColor` — an
-/// `appState.teamContext.teammates` read, NOT a team-file read; the
-/// memory-first record is this port's carrier for that AppState shape.
-fn teammate_color_by_name(team_name: Option<&str>, name: &str) -> Option<String> {
-    let team_name = team_name?;
-    crate::utils::swarm::team_helpers::memory_first_team_record(team_name).and_then(|record| {
-        record
-            .members
-            .iter()
-            .find(|member| member.name == name)
-            .and_then(|member| member.color.clone())
+/// CC `getAgentName() || (isTeammate() ? 'teammate' : TEAM_LEAD_NAME)`
+/// (`:157-158`, `:210-211`).
+fn message_sender_name() -> String {
+    agent_name_or(if crate::utils::teammate::is_teammate() {
+        "teammate"
+    } else {
+        crate::utils::swarm::constants::TEAM_LEAD_NAME
     })
-}
-
-fn sender_color_for_context(team_name: Option<&str>, sender: &str) -> Option<String> {
-    crate::utils::teammate::get_teammate_color()
-        .or_else(|| teammate_color_by_name(team_name, sender))
 }
 
 fn write_teammate_mailbox(
@@ -362,7 +343,7 @@ fn mailbox_delivery_error(target: &str, error: String) -> SendMessageOutput {
 
 fn send_message_output_for_context(
     input: &serde_json::Value,
-    context: Option<&crate::tool::ToolUseContext>,
+    context: &crate::tool::ToolUseContext,
 ) -> SendMessageOutput {
     use crate::utils::semantic_boolean::parse_json_bool;
 
@@ -387,9 +368,20 @@ fn send_message_output_for_context(
     // The in-process subagent route (CC `SendMessageTool.ts:800-873`) has
     // one owner, `send_message_output_for_tool_call`, which returns before
     // this for every recipient it resolves.
-    let team_name = current_team_name_for_context(context);
-    let sender = sender_name_for_context(context);
-    let sender_color = sender_color_for_context(team_name.as_deref(), &sender);
+    //
+    // Each handler takes its team and identity as CC's does: the message,
+    // broadcast and shutdown request read `getTeamName(appState.teamContext)`
+    // (`:156`, `:197`, `:274`), the shutdown answers `getTeamName()` with the
+    // teammate's own name (`:309-311`, `:405-406`), the plan answers
+    // `appState.teamContext` (`:440`, `:485`).
+    let team_context = context.get_app_state().team_context.clone();
+    let context_team_name = crate::utils::teammate::get_team_name(
+        team_context
+            .as_ref()
+            .map(|team_context| team_context.team_name.as_str()),
+    )
+    .filter(|team_name| !team_name.is_empty());
+    let sender_color = crate::utils::teammate::get_teammate_color();
 
     match structured_type {
         Some("shutdown_response") => {
@@ -405,7 +397,11 @@ fn send_message_output_for_context(
                 .and_then(|value| value.get("reason"))
                 .and_then(|value| value.as_str())
                 .unwrap_or("No reason provided");
-            let agent_id = current_agent_id_for_context(context);
+            // `:309-311`, `:405-406`.
+            let team_name =
+                crate::utils::teammate::get_team_name(None).filter(|name| !name.is_empty());
+            let agent_id = crate::utils::teammate::get_agent_id();
+            let sender = agent_name_or("teammate");
             let mut own_pane_id = None::<String>;
             let mut own_backend_type = None::<String>;
             if let (Some(team), Some(agent_id)) = (team_name.as_deref(), agent_id.as_deref()) {
@@ -458,15 +454,13 @@ fn send_message_output_for_context(
             if approved {
                 // CC `:353-355`, `:368-370` — both branches look the task up in
                 // `context.getAppState().tasks`.
-                let app_state = context.map(|context| context.get_app_state());
-                let task = agent_id.as_deref().zip(app_state.as_ref()).and_then(
-                    |(agent_id, app_state)| {
-                        crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(
-                            agent_id,
-                            &app_state.tasks,
-                        )
-                    },
-                );
+                let app_state = context.get_app_state();
+                let task = agent_id.as_deref().and_then(|agent_id| {
+                    crate::tasks::in_process_teammate_task::find_teammate_task_by_agent_id(
+                        agent_id,
+                        &app_state.tasks,
+                    )
+                });
                 let abort = task.and_then(|task| task.abort_controller.as_ref());
                 if own_backend_type.as_deref() == Some("in-process") {
                     // CC `:348-366`: an in-process teammate stops through its
@@ -519,22 +513,34 @@ fn send_message_output_for_context(
                 .and_then(|value| value.get("request_id"))
                 .and_then(|value| value.as_str())
                 .unwrap_or_default();
-            if sender != crate::utils::swarm::constants::TEAM_LEAD_NAME {
+            let approved = message_value
+                .and_then(|value| value.get("approve"))
+                .and_then(parse_json_bool)
+                .unwrap_or(false);
+            // `:439-446`, `:484-491`: the team context's name, and only its
+            // lead may answer — each answer refused in its own words.
+            let team_name = team_context
+                .as_ref()
+                .map(|team_context| team_context.team_name.clone());
+            if !crate::utils::teammate::is_team_lead(
+                team_context
+                    .as_ref()
+                    .map(|team_context| team_context.lead_agent_id.as_str()),
+            ) {
                 return SendMessageOutput {
                     success: false,
-                    message:
+                    message: if approved {
                         "Only the team lead can approve plans. Teammates cannot approve their own or other plans."
-                            .to_string(),
+                    } else {
+                        "Only the team lead can reject plans. Teammates cannot reject their own or other plans."
+                    }
+                    .to_string(),
                     recipients: Vec::new(),
                     request_id: (!request_id.is_empty()).then(|| request_id.to_string()),
                     target: Some(recipient),
                     routing: None,
                 };
             }
-            let approved = message_value
-                .and_then(|value| value.get("approve"))
-                .and_then(parse_json_bool)
-                .unwrap_or(false);
             // CC defaults once at the dispatch site (:909 `feedback ??
             // 'Plan needs revision'`); the same value flows into both the
             // rejection JSON (:497) and the result copy (:514).
@@ -547,9 +553,7 @@ fn send_message_output_for_context(
             // (leader 'plan' inherits as 'default'); rejection :493-499
             // carries feedback and no permissionMode.
             let response = if approved {
-                let leader_mode = context
-                    .map(|context| context.get_app_state().tool_permission_context.mode)
-                    .unwrap_or(crate::types::permissions::PermissionMode::Default);
+                let leader_mode = context.get_app_state().tool_permission_context.mode;
                 let mode_to_inherit =
                     if leader_mode == crate::types::permissions::PermissionMode::Plan {
                         crate::types::permissions::PermissionMode::Default
@@ -606,6 +610,9 @@ fn send_message_output_for_context(
             }
         }
         Some("shutdown_request") => {
+            // `:274-275`.
+            let team_name = context_team_name;
+            let sender = agent_name_or(crate::utils::swarm::constants::TEAM_LEAD_NAME);
             let request_id = crate::utils::agent_id::generate_request_id("shutdown", &recipient);
             let reason = message_value
                 .and_then(|value| value.get("reason"))
@@ -635,7 +642,9 @@ fn send_message_output_for_context(
             }
         }
         _ if recipient == "*" => {
-            let Some(team) = team_name.as_deref() else {
+            // `:197-218`.
+            let sender = message_sender_name();
+            let Some(team) = context_team_name.as_deref() else {
                 return SendMessageOutput {
                     success: false,
                     message: "Not in a team context. Create a team with Teammate spawnTeam first, or set CLAUDE_CODE_TEAM_NAME.".to_string(),
@@ -708,6 +717,8 @@ fn send_message_output_for_context(
             }
         }
         _ => {
+            // `:155-173`.
+            let sender = message_sender_name();
             let content = plain_text.unwrap_or_default();
             if let Err(error) = write_teammate_mailbox(
                 &recipient,
@@ -715,7 +726,7 @@ fn send_message_output_for_context(
                 content.clone(),
                 summary.clone(),
                 sender_color.clone(),
-                team_name.as_deref(),
+                context_team_name.as_deref(),
             ) {
                 return mailbox_delivery_error(&recipient, error);
             }
@@ -729,7 +740,7 @@ fn send_message_output_for_context(
                     sender: Some(sender),
                     sender_color,
                     target: format!("@{recipient}"),
-                    target_color: teammate_color_by_name(team_name.as_deref(), &recipient),
+                    target_color: find_teammate_color(team_context.as_deref(), &recipient),
                     summary,
                     content: Some(content),
                 }),
@@ -1446,7 +1457,7 @@ mod tests {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _guards = seed_team_for_send_message("alpha");
         crate::utils::task::disk_output::reset_task_output_dir_for_test();
-        let context = crate::tool::ToolUseContext::default();
+        let context = leader_context("alpha");
         let store = context.app_store.store_for_tasks();
         register_running_agent("reviewer", store);
 
@@ -1529,6 +1540,55 @@ mod tests {
         (config_guard, io_guard, write_guard)
     }
 
+    /// The leader's context once TeamCreate and the spawns have recorded the
+    /// team in its app state (CC `TeamCreateTool.ts:196`,
+    /// `spawnMultiAgent.ts:942-986`): what CC's `context.getAppState()` reads.
+    fn leader_context(team_name: &str) -> crate::tool::ToolUseContext {
+        let team = crate::utils::swarm::team_helpers::read_team_file(team_name).unwrap();
+        // CC's teamContext carries no self fields for the leader; the lead's
+        // entry has `assignTeammateColor(leadAgentId)` (`TeamCreateTool.ts:194-212`).
+        let teammates = team
+            .members
+            .iter()
+            .map(|member| {
+                let color = if member.agent_id == team.lead_agent_id {
+                    Some(
+                        crate::utils::swarm::teammate_layout_manager::assign_teammate_color(
+                            &member.agent_id,
+                        )
+                        .official_name()
+                        .to_string(),
+                    )
+                } else {
+                    member.color.clone()
+                };
+                (
+                    member.agent_id.clone(),
+                    crate::hooks::use_inbox_poller::InboxPollerTeammateInfo {
+                        name: member.name.clone(),
+                        agent_type: member.agent_type.clone(),
+                        color,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let state = crate::state::app_state_store::AppState {
+            team_context: Some(std::sync::Arc::new(
+                crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                    team_name: team_name.to_string(),
+                    team_file_path: team.team_file_path.clone(),
+                    lead_agent_id: team.lead_agent_id.clone(),
+                    teammates,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        crate::tool::ToolUseContext::default()
+            .with_app_store(crate::state::store::AppStore::new(state, None))
+    }
+
     #[test]
     fn send_message_routes_plain_text_to_teammate_mailbox_like_official() {
         let _lock = SEND_MESSAGE_TEAM_MAILBOX_TEST_LOCK.lock().unwrap();
@@ -1544,7 +1604,7 @@ mod tests {
             "to": "reviewer",
             "summary": "review request",
             "message": "please review this patch"
-        }));
+        }), &leader_context("alpha"));
 
         assert!(output.success);
         assert_eq!(output.message, "Message sent to reviewer's inbox");
@@ -1578,7 +1638,7 @@ mod tests {
             "to": "*",
             "summary": "team update",
             "message": "stand by for review"
-        }));
+        }), &leader_context("alpha"));
 
         assert!(output.success);
         assert_eq!(
@@ -1614,7 +1674,7 @@ mod tests {
         let output = super::send_message_output(&serde_json::json!({
             "to": "reviewer",
             "message": {"type":"shutdown_request", "reason":"done"}
-        }));
+        }), &leader_context("alpha"));
 
         assert!(output.success);
         assert_ne!(output.request_id.as_deref(), Some("mock-request"));
@@ -1641,7 +1701,7 @@ mod tests {
         let output = super::send_message_output(&serde_json::json!({
             "to": "reviewer",
             "message": {"type":"plan_approval_response", "request_id":"plan-1", "approve": true}
-        }));
+        }), &leader_context("alpha"));
 
         assert!(output.success);
         assert!(output.message.contains("Plan approved for reviewer"));
@@ -1650,6 +1710,66 @@ mod tests {
         assert_eq!(parsed["type"].as_str(), Some("plan_approval_response"));
         assert_eq!(parsed["requestId"].as_str(), Some("plan-1"));
         assert_eq!(parsed["approved"].as_bool(), Some(true));
+    }
+
+    /// CC `SendMessageTool.ts:439-446`, `:484-491`: only the lead of the app
+    /// state's team context answers a plan — not a leader with no team
+    /// context, not an in-process teammate reading its leader's — and each
+    /// answer is refused in its own words. Nothing reaches the mailbox.
+    #[tokio::test]
+    async fn plan_answers_are_refused_to_all_but_the_team_lead() {
+        let _lock = SEND_MESSAGE_TEAM_MAILBOX_TEST_LOCK.lock().unwrap();
+        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _guards = seed_team_for_send_message("alpha");
+        crate::utils::teammate::clear_dynamic_team_context();
+        let answer = |approve: bool| {
+            serde_json::json!({
+                "to": "reviewer",
+                "message": {"type":"plan_approval_response", "request_id":"plan-1", "approve": approve}
+            })
+        };
+        let approve_refusal =
+            "Only the team lead can approve plans. Teammates cannot approve their own or other plans.";
+        let reject_refusal =
+            "Only the team lead can reject plans. Teammates cannot reject their own or other plans.";
+
+        let no_team = crate::tool::ToolUseContext::default();
+        let output = super::send_message_output(&answer(true), &no_team);
+        assert!(!output.success);
+        assert_eq!(output.message, approve_refusal);
+        let output = super::send_message_output(&answer(false), &no_team);
+        assert!(!output.success);
+        assert_eq!(output.message, reject_refusal);
+
+        let teammate = crate::utils::teammate_context::create_teammate_context(
+            crate::utils::teammate_context::CreateTeammateContextConfig {
+                agent_id: "tester@alpha".to_string(),
+                agent_name: "tester".to_string(),
+                team_name: "alpha".to_string(),
+                color: Some("blue".to_string()),
+                plan_mode_required: false,
+                parent_session_id: "parent-session".to_string(),
+                abort_controller: crate::tool::AbortController::default(),
+            },
+        );
+        let leader = leader_context("alpha");
+        let output = crate::utils::teammate_context::run_with_teammate_context(teammate, async {
+            super::send_message_output(&answer(false), &leader)
+        })
+        .await;
+        assert!(!output.success);
+        assert_eq!(output.message, reject_refusal);
+
+        assert!(crate::utils::teammate_mailbox::read_mailbox("reviewer", Some("alpha")).is_empty());
     }
 
     #[test]
@@ -1682,7 +1802,7 @@ mod tests {
             "to": "tester",
             "summary": "status update",
             "message": "I found the failing test"
-        }));
+        }), &crate::tool::ToolUseContext::default());
 
         assert!(output.success);
         assert_eq!(
@@ -1707,7 +1827,7 @@ mod tests {
     /// inbox. Shutdowns are intercepted, not run.
     fn approve_shutdown_as_reviewer(
         backend: &str,
-        context: Option<&crate::tool::ToolUseContext>,
+        context: &crate::tool::ToolUseContext,
     ) -> (
         super::SendMessageOutput,
         Vec<crate::utils::teammate_mailbox::TeammateMessage>,
@@ -1725,8 +1845,7 @@ mod tests {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let _guards = seed_team_for_send_message("alpha");
-        let mut record =
-            crate::utils::swarm::team_helpers::memory_first_team_record("alpha").unwrap();
+        let mut record = crate::utils::swarm::team_helpers::read_team_file("alpha").unwrap();
         if let Some(member) = record
             .members
             .iter_mut()
@@ -1787,7 +1906,7 @@ mod tests {
     #[test]
     fn a_pane_teammate_approving_shutdown_without_a_task_shuts_its_process_down() {
         let context = crate::tool::ToolUseContext::default();
-        let (output, _) = approve_shutdown_as_reviewer("tmux", Some(&context));
+        let (output, _) = approve_shutdown_as_reviewer("tmux", &context);
         assert!(output.success);
         assert_eq!(
             output.message,
@@ -1804,7 +1923,7 @@ mod tests {
     #[test]
     fn a_teammate_found_in_app_state_after_all_takes_the_fallback_path() {
         let (context, abort) = context_with_reviewer_task();
-        let (output, _) = approve_shutdown_as_reviewer("tmux", Some(&context));
+        let (output, _) = approve_shutdown_as_reviewer("tmux", &context);
         assert_eq!(
             output.message,
             "Shutdown approved (fallback path). Agent reviewer is now exiting."
@@ -1820,7 +1939,7 @@ mod tests {
     #[test]
     fn an_in_process_teammate_approving_shutdown_aborts_its_task() {
         let (context, abort) = context_with_reviewer_task();
-        let (output, _) = approve_shutdown_as_reviewer("in-process", Some(&context));
+        let (output, _) = approve_shutdown_as_reviewer("in-process", &context);
         assert_eq!(
             output.message,
             "Shutdown approved. Sent confirmation to team-lead. Agent reviewer is now exiting."
@@ -1837,7 +1956,7 @@ mod tests {
     #[test]
     fn an_in_process_teammate_without_a_task_never_shuts_the_process_down() {
         let context = crate::tool::ToolUseContext::default();
-        let (output, _) = approve_shutdown_as_reviewer("in-process", Some(&context));
+        let (output, _) = approve_shutdown_as_reviewer("in-process", &context);
         assert_eq!(
             output.message,
             "Shutdown approved. Sent confirmation to team-lead. Agent reviewer is now exiting."
@@ -1849,7 +1968,7 @@ mod tests {
 
     #[test]
     fn shutdown_response_from_pane_teammate_includes_pane_backend_for_leader_lifecycle() {
-        let (output, inbox) = approve_shutdown_as_reviewer("tmux", None);
+        let (output, inbox) = approve_shutdown_as_reviewer("tmux", &crate::tool::ToolUseContext::default());
 
         assert!(output.success);
         assert_eq!(inbox.len(), 1);

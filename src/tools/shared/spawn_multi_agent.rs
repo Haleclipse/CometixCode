@@ -464,10 +464,20 @@ pub async fn handle_spawn_in_process(
         return Err("name and prompt are required for spawn operation".to_string());
     }
 
+    // CC `input.team_name || appState.teamContext?.teamName` (`:320-321`,
+    // `:560-561`, `:855-856`): the leader's team context.
     let team_name = input
         .team_name
         .clone()
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            context
+                .get_app_state()
+                .team_context
+                .as_ref()
+                .map(|team_context| team_context.team_name.clone())
+                .filter(|name| !name.is_empty())
+        })
         .ok_or_else(|| {
             "team_name is required for spawn operation. Either provide team_name in input or call spawnTeam first to establish team context."
                 .to_string()
@@ -909,10 +919,20 @@ pub async fn handle_spawn_pane(
         return Err("name and prompt are required for spawn operation".to_string());
     }
 
+    // CC `input.team_name || appState.teamContext?.teamName` (`:320-321`,
+    // `:560-561`, `:855-856`): the leader's team context.
     let team_name = input
         .team_name
         .clone()
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            context
+                .get_app_state()
+                .team_context
+                .as_ref()
+                .map(|team_context| team_context.team_name.clone())
+                .filter(|name| !name.is_empty())
+        })
         .ok_or_else(|| {
             "team_name is required for spawn operation. Either provide team_name in input or call spawnTeam first to establish team context."
                 .to_string()
@@ -1090,10 +1110,20 @@ pub async fn handle_spawn_separate_window(
         return Err("name and prompt are required for spawn operation".to_string());
     }
 
+    // CC `input.team_name || appState.teamContext?.teamName` (`:320-321`,
+    // `:560-561`, `:855-856`): the leader's team context.
     let team_name = input
         .team_name
         .clone()
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            context
+                .get_app_state()
+                .team_context
+                .as_ref()
+                .map(|team_context| team_context.team_name.clone())
+                .filter(|name| !name.is_empty())
+        })
         .ok_or_else(|| {
             "team_name is required for spawn operation. Either provide team_name in input or call spawnTeam first to establish team context."
                 .to_string()
@@ -1945,8 +1975,8 @@ mod tests {
     /// write, but never reaches AppState.
     ///
     /// Not covered: the team record write also refreshes `TEAM_TOOL_STATE`,
-    /// this port's process-wide stand-in for `teamContext` read by the inbox
-    /// poller and SendMessage's colors, and that write is not fenced.
+    /// this port's process-wide stand-in for `teamContext` the inbox poller
+    /// projects from, and that write is not fenced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_teammate_spawned_behind_the_writable_fence_never_reaches_app_state() {
         let _backend_lock = crate::utils::swarm::backends::registry::TEST_BACKEND_REGISTRY_LOCK

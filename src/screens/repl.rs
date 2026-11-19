@@ -9354,15 +9354,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let Some(current_request) = current_request else {
             return;
         };
+        // CC `REPL.tsx:6416-6421` passes `teamContext?.teamName`.
         let team_name = app_store_for_sandbox
             .get()
             .team_context
             .as_ref()
-            .map(|context| context.team_name.clone())
-            .or_else(|| {
-                crate::hooks::use_inbox_poller::current_team_context_from_team_record()
-                    .map(|context| context.team_name)
-            });
+            .map(|context| context.team_name.clone());
         let _ = crate::utils::swarm::permission_sync::send_sandbox_permission_response_via_mailbox(
             &current_request.worker_name,
             &current_request.request_id,

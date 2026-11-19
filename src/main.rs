@@ -245,6 +245,11 @@ fn build_interactive_launch_with_system_prompts(
     // (`main.tsx:3701-3725`), whose view is none.
     initial_state.expanded_view =
         initial_expanded_view(&crate::utils::config::load_global_config());
+    // CC `main.tsx:4155-4162`: "Compute teamContext synchronously to avoid
+    // useEffect setState during render" — a pane teammate's own team. The
+    // KAIROS `assistantTeamContext` that would take precedence is not ported.
+    initial_state.team_context =
+        crate::utils::swarm::reconnection::compute_initial_team_context().map(Arc::new);
     Ok(InteractiveLaunch {
         initial_state,
         repl_props: ReplProps {

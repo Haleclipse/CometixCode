@@ -58,22 +58,21 @@ pub struct TeamCreateOutput {
 /// Maps to: CC `TeamCreateTool.ts:64-72` `generateUniqueTeamName` — one
 /// slug draw, no retry loop and no existence re-check on the fresh slug.
 fn generate_unique_team_name(provided_name: &str) -> String {
-    if !crate::utils::swarm::team_helpers::team_record_exists(provided_name) {
+    // `:66` `if (!readTeamFile(providedName))`.
+    if crate::utils::swarm::team_helpers::read_team_file(provided_name).is_none() {
         return provided_name.to_string();
     }
     crate::utils::words::generate_word_slug()
 }
 
-/// Create the single in-memory team record.
+/// Create the team.
 /// Maps to: CC `tools/TeamCreateTool/TeamCreateTool.ts` `call` (:128), which
 /// persists via `utils/swarm/teamHelpers.ts` `writeTeamFileAsync` (:175).
 pub(crate) fn team_create_output(
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
 ) -> Result<TeamCreateOutput, String> {
-    use crate::utils::swarm::team_helpers::{
-        TEAM_TOOL_STATE, create_team_record, write_team_record_result,
-    };
+    use crate::utils::swarm::team_helpers::{create_team_record, write_team_record_result};
 
     // CC destructures the schema-validated fields verbatim (:130) — no
     // trimming; validateInput already rejected a blank team_name.
@@ -84,21 +83,14 @@ pub(crate) fn team_create_output(
         .to_string();
 
     // CC reads the one-team-per-leader guard from AppState
-    // (`appState.teamContext?.teamName`, :133-140). The in-memory record
-    // store is a Rust-only second source, consulted when the state has no
-    // team context — same resolution order as TeamDelete's team-name lookup.
+    // (`appState.teamContext?.teamName`, :132-140) and nowhere else; an empty
+    // name is falsy there.
     let existing_team_name = context
         .get_app_state()
         .team_context
         .as_ref()
         .map(|tc| tc.team_name.clone())
-        .or_else(|| {
-            TEAM_TOOL_STATE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|existing| existing.team_name.clone())
-        });
+        .filter(|name| !name.is_empty());
     if let Some(existing_team_name) = existing_team_name {
         return Err(format!(
             "Already leading team \"{}\". A leader can only manage one team at a time. Use TeamDelete to end the current team before creating a new one.",

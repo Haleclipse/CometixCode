@@ -58,27 +58,19 @@ pub(crate) fn team_delete_output(
     use crate::utils::swarm::team_helpers::{TEAM_TOOL_STATE, cleanup_team_directories};
 
     // CC reads the team name from AppState (`appState.teamContext?.teamName`,
-    // :72-74); the in-memory record store is the Rust carrier behind it.
+    // :72-74) and nowhere else, and acts on it only when truthy (`:76`): an
+    // empty name would resolve to the teams root and remove every team.
     let team_name = context
         .get_app_state()
         .team_context
         .as_ref()
         .map(|tc| tc.team_name.clone())
-        .or_else(|| {
-            TEAM_TOOL_STATE
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|team| team.team_name.clone())
-        });
+        .filter(|name| !name.is_empty());
 
     if let Some(team_name) = team_name.as_deref() {
         // CC re-reads the team file from disk to count active members
         // (:78-99) — teammate processes update `isActive` there, so the
-        // on-disk record is authoritative, not the leader's memory. The
-        // memory-first helper would hand back the leader's stale copy; only
-        // `read_team_file` (CC `readTeamFile`) sees a teammate's
-        // `isActive=false`.
+        // on-disk record is authoritative, not the leader's memory.
         if let Some(team) = crate::utils::swarm::team_helpers::read_team_file(team_name) {
             if let Some(active_members) = active_non_lead_members(&team) {
                 return Ok(TeamDeleteOutput {
@@ -100,6 +92,8 @@ pub(crate) fn team_delete_output(
         crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
         // CC `clearLeaderTeamName()` runs inside the teamName branch (:109).
         crate::utils::tasks::clear_leader_team_name();
+        // The inbox poller still projects teamContext from this record, so it
+        // goes with the team.
         TEAM_TOOL_STATE.lock().unwrap().take();
     }
 
@@ -251,6 +245,23 @@ mod tests {
         assert!(schema.description.contains("TeamDelete"));
     }
 
+    /// The leader's context once TeamCreate recorded the team in its app
+    /// state (CC `TeamCreateTool.ts:196`), which TeamDelete reads (`:74`).
+    fn leading(team_name: &str) -> crate::tool::ToolUseContext {
+        let state = crate::state::app_state_store::AppState {
+            team_context: Some(std::sync::Arc::new(
+                crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+                    team_name: team_name.to_string(),
+                    lead_agent_id: format!("team-lead@{team_name}"),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        crate::tool::ToolUseContext::default()
+            .with_app_store(crate::state::store::AppStore::new(state, None))
+    }
+
     #[test]
     fn team_delete_unregisters_session_cleanup_after_successful_cleanup() {
         let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
@@ -269,7 +280,7 @@ mod tests {
         crate::utils::swarm::team_helpers::write_team_record(record);
         crate::utils::swarm::team_helpers::register_team_for_session_cleanup("Alpha");
 
-        let output = super::team_delete_output(&crate::tool::ToolUseContext::default()).unwrap();
+        let output = super::team_delete_output(&leading("Alpha")).unwrap();
 
         assert!(output.success);
         assert!(crate::bootstrap::state::get_session_created_teams().is_empty());
@@ -334,7 +345,7 @@ mod tests {
         on_disk["members"][1]["isActive"] = serde_json::json!(true);
         std::fs::write(&path, on_disk.to_string()).unwrap();
 
-        let blocked = super::team_delete_output(&crate::tool::ToolUseContext::default()).unwrap();
+        let blocked = super::team_delete_output(&leading("alpha")).unwrap();
         assert!(!blocked.success);
         assert!(
             blocked
@@ -352,7 +363,7 @@ mod tests {
             state.as_mut().unwrap().members[1].is_active = Some(true);
         }
 
-        let allowed = super::team_delete_output(&crate::tool::ToolUseContext::default()).unwrap();
+        let allowed = super::team_delete_output(&leading("alpha")).unwrap();
         assert!(allowed.success);
 
         crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();

@@ -253,21 +253,6 @@ fn read_team_file_unlocked(team_name: &str) -> Option<TeamRecord> {
     Some(record)
 }
 
-/// Maps to: CC `TeamCreateTool.ts:66` `!readTeamFile(providedName)` — a pure
-/// disk existence probe. The memory-OR here is the same invented carrier
-/// shortcut as [`memory_first_team_record`] (equivalent in production where a
-/// memory record implies an on-disk file; divergent under DRY_RUN tests) —
-/// same migration ledger: converge on the disk read when TeamCreate's batch
-/// revisits it.
-pub(crate) fn team_record_exists(team_name: &str) -> bool {
-    TEAM_TOOL_STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|record| record.team_name == team_name)
-        || get_team_file_path_buf(team_name).exists()
-}
-
 /// Maps to: CC `teamHelpers.ts:166-182` `writeTeamFile`/`writeTeamFileAsync`
 /// — the file at `teamName`'s path and nothing else. Unlike
 /// [`TeamFileLock::write_record`], it leaves `TEAM_TOOL_STATE` (this port's
@@ -292,46 +277,6 @@ fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
 /// Maps to: CC `AppState.teamContext` as populated by `TeamCreateTool`.
 pub(crate) fn current_team_record() -> Option<TeamRecord> {
     TEAM_TOOL_STATE.lock().unwrap().clone()
-}
-
-/// Invented memory-first read with NO CC counterpart — the name says so on
-/// purpose. `TEAM_TOOL_STATE` (this port's carrier for CC
-/// `appState.teamContext`) wins on a name hit; a miss falls back to disk
-/// without filling it: a teammate process asks here for a peer's color, and
-/// filling the carrier would make it hold the team as if it led it (the inbox
-/// poller then projects a leader's teamContext from it). Disk-authoritative
-/// reads (teammate processes flip `isActive` on disk) must never come through
-/// here.
-///
-/// Migration ledger (consumers whose CC call sites use the pure disk
-/// `readTeamFile`/`readTeamFileAsync`) — CLOSED:
-/// - SendMessage broadcast/shutdown (#97)
-/// - `spawn_multi_agent`'s three write chains (#104 cut 2)
-/// - every `teamHelpers.ts` mutate chain in this file plus
-///   `permission_sync.rs#get_leader_name` (#104 K6). CC `teamHelpers.ts`
-///   contains zero `appState`/`teamContext` reads: every mutator is
-///   `readTeamFile → modify → writeTeamFile`
-///   (`teamHelpers.ts:200/236/260/289/330/362/419/599/645`, plus the async
-///   pair at `:459`/`:481`), and `permissionSync.ts:657` is
-///   `readTeamFileAsync`.
-///
-/// The only remaining caller — and the only one that legitimately stays
-/// memory-first — is SendMessage's `teammate_color_by_name`
-/// (`send_message_tool/mod.rs:276`), whose CC counterpart `findTeammateColor`
-/// (`SendMessageTool.ts:133-147`) reads `appState.teamContext.teammates`, not
-/// a team file. Do not add new callers without the same evidence.
-pub(crate) fn memory_first_team_record(team_name: &str) -> Option<TeamRecord> {
-    if let Some(record) = TEAM_TOOL_STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|record| record.team_name == team_name)
-        .cloned()
-    {
-        return Some(record);
-    }
-
-    read_team_file(team_name)
 }
 
 /// Maps to: CC `teamHelpers.ts#writeTeamFile` / `writeTeamFileAsync`, plus
@@ -936,15 +881,6 @@ pub(crate) fn cleanup_team_directories(team_name: &str) {
     }
 }
 
-/// Maps to: CC AppState `teamContext.teamName` lookup in `resolveTeamName`.
-pub(crate) fn current_team_name() -> Option<String> {
-    TEAM_TOOL_STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|record| record.team_name.clone())
-}
-
 #[cfg(test)]
 pub(crate) static TEST_TEAM_HELPERS_LOCK: std::sync::LazyLock<TestStateLock> =
     std::sync::LazyLock::new(TestStateLock::new);
@@ -1096,7 +1032,7 @@ mod tests {
         assert_eq!(value["members"][1]["tmuxPaneId"], "%2");
         assert_eq!(value["members"][1]["planModeRequired"], true);
 
-        let read = super::memory_first_team_record("Review Team").expect("read team file");
+        let read = super::read_team_file("Review Team").expect("read team file");
         assert_eq!(read.members.len(), 2);
         assert_eq!(read.members[1].backend_type.as_deref(), Some("tmux"));
         assert_eq!(read.team_file_path, path.display().to_string());

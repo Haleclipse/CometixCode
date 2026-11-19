@@ -13174,11 +13174,14 @@ rl.on('line', line => {
             serde_json::json!({"team_name": "reviewers", "description": "Review code"}),
             PermissionMode::Default,
         );
+        // One session: TeamDelete reads the team TeamCreate recorded in the
+        // app state (CC `TeamCreateTool.ts:196`, `TeamDeleteTool.ts:74`).
+        let context = crate::tool::ToolUseContext::default();
         let created = LocalToolExecutor
             .result_after_permission(
                 &create_request,
                 PermissionPromptChoice::AllowOnce,
-                &crate::tool::ToolUseContext::default(),
+                &context,
                 None,
                 None,
             )
@@ -13214,7 +13217,7 @@ rl.on('line', line => {
             .result_after_permission(
                 &delete_request,
                 PermissionPromptChoice::AllowOnce,
-                &crate::tool::ToolUseContext::default(),
+                &context,
                 None,
                 None,
             )
