@@ -2872,7 +2872,7 @@ mod tests {
         get_pending_lsp_diagnostic_count, register_pending_lsp_diagnostic,
         reset_all_lsp_diagnostic_state,
     };
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
 
     /// The main thread after a `cd dir`: user input (and its `@`-mentions) is
     /// processed there (CC `processUserInput`), where `getCwd()` is the cwd
@@ -3524,22 +3524,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn nested_live_iteration_accepts_insertion_during_source_await() {
         // At-mention reads resolve against the project dir.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
-        let cwd = std::env::current_dir().unwrap();
-        let root = cwd.join(format!(
-            ".cometix-nested-race-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let rules = root.join(".claude/rules");
-        let joined_target = root.join("src/main.rs");
-        std::fs::create_dir_all(&rules).unwrap();
-        std::fs::create_dir_all(joined_target.parent().unwrap()).unwrap();
-        std::fs::write(&joined_target, "fn main() {}\n").unwrap();
-        std::fs::write(
-            rules.join("joined.md"),
-            "---\npaths: src/**/*.rs\n---\njoined instruction",
-        )
-        .unwrap();
+        let project = TempProjectDir::with_files(&[
+            ("Cargo.toml", ""),
+            ("nested/src/main.rs", "fn main() {}\n"),
+            (
+                "nested/.claude/rules/joined.md",
+                "---\npaths: src/**/*.rs\n---\njoined instruction",
+            ),
+        ]);
+        let cwd = project.path().to_path_buf();
+        let joined_target = cwd.join("nested/src/main.rs");
         // The main thread's cwd is the pinned project directory.
         let mut context = ToolUseContext::default();
         let triggers = context
@@ -3566,7 +3560,6 @@ mod tests {
             )
         }));
         assert!(triggers.is_empty());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test(flavor = "current_thread")]

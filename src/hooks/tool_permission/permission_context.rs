@@ -469,7 +469,11 @@ mod tests {
     #[test]
     fn persist_permissions_matches_official_live_projection_after_caught_disk_failure() {
         let _environment = TEST_ENV_LOCK.lock().unwrap();
-        let _guard = TestEnvironmentGuard::isolated_no_write();
+        let guard = TestEnvironmentGuard::isolated_no_write();
+        // Absolute, so a guard that failed to move the process cwd can never
+        // point the removal below at this repository's `.claude`.
+        let claude_dir = guard.temporary.join(".claude");
+        let local_settings = claude_dir.join("settings.local.json");
 
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
@@ -531,8 +535,7 @@ mod tests {
                 .is_some_and(|rules| rules.contains(&persisted_rule))
         );
         let settings: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(".claude/settings.local.json").unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&local_settings).unwrap()).unwrap();
         assert_eq!(
             settings["permissions"]["allow"],
             serde_json::json!(["Bash(cargo check)"])
@@ -543,8 +546,8 @@ mod tests {
             "persistPermissions updates the live permission context directly without reloading AppState.settings",
         );
 
-        std::fs::remove_dir_all(".claude").unwrap();
-        std::fs::create_dir_all(".claude/settings.local.json").unwrap();
+        std::fs::remove_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&local_settings).unwrap();
         let failed_rule = PermissionRuleValue::new("Bash", Some("cargo clippy".to_string()));
         let disk_failure = PermissionUpdate::AddRules {
             destination: PermissionUpdateDestination::LocalSettings,
@@ -563,7 +566,7 @@ mod tests {
                 .get(&PermissionRuleSource::LocalSettings)
                 .is_some_and(|rules| rules.contains(&failed_rule))
         );
-        assert!(std::path::Path::new(".claude/settings.local.json").is_dir());
+        assert!(local_settings.is_dir());
     }
 
     /// CC `PermissionContext.ts:142-145`: the updates are applied to the

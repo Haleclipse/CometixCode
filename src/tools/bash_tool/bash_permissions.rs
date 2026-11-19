@@ -2520,7 +2520,7 @@ mod tests {
     use crate::types::permissions::{
         PermissionBehavior, PermissionRuleSource, PermissionRuleValue, PermissionUpdateDestination,
     };
-    use crate::utils::test_env::PinnedProjectDir;
+    use crate::utils::test_env::TempProjectDir;
 
     /// The DEVIATION(SECURITY) in `filter_rules_by_contents_matching_input`
     /// for a `#` inside `$'…'`: `\'` there does not end the quote, so bash
@@ -3108,7 +3108,7 @@ mod tests {
     #[test]
     fn bash_tool_check_permission_runs_path_sed_mode_and_read_only_layers() {
         // The path layer resolves against the project dir.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let project = TempProjectDir::with_files(&[]);
         let default_context = ToolPermissionContext::default();
         assert!(matches!(
             bash_tool_check_permission(
@@ -3116,7 +3116,7 @@ mod tests {
                 &default_context,
                 false,
                 None,
-                &std::env::current_dir().unwrap()
+                project.path()
             ),
             PermissionResult::Allow { decision_reason: Some(PermissionDecisionReason::Other { ref reason }), .. }
                 if reason == "Read-only command is allowed"
@@ -3127,7 +3127,7 @@ mod tests {
                 &default_context,
                 false,
                 None,
-                &std::env::current_dir().unwrap()
+                project.path()
             ),
             PermissionResult::Ask { ref message, .. }
                 if message == "sed command requires approval (contains potentially dangerous operations)"
@@ -3142,7 +3142,7 @@ mod tests {
                 &accept,
                 false,
                 None,
-                &std::env::current_dir().unwrap()
+                project.path()
             ),
             PermissionResult::Allow {
                 decision_reason: Some(PermissionDecisionReason::Mode { .. }),

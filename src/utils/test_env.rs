@@ -218,9 +218,11 @@ impl IsolatedProjectSettings {
 }
 
 /// The inverse pin: the harness defaults `ORIGINAL_CWD` to the isolated
-/// workdir (justfile `COMETIX_TEST_PROJECT_DIR`), so a test whose fixtures
-/// live under THIS repository must now say so explicitly instead of
-/// inheriting the process cwd by accident.
+/// workdir (justfile `COMETIX_TEST_PROJECT_DIR`), so a test that needs its
+/// own project directory says so explicitly instead of inheriting the process
+/// cwd by accident. A test whose fixtures are project-relative files takes a
+/// [`TempProjectDir`]; pinning this repository would read its
+/// `.claude/settings.json` and `CLAUDE.md` files and run git against it.
 ///
 /// It moves `bootstrap::state`'s original cwd, cwd and project root to one
 /// value and restores all three on drop. CC's test reset
@@ -247,12 +249,6 @@ impl PinnedProjectDir {
         state::set_project_root(dir);
         previous
     }
-
-    /// Pin to the repository root — for tests that build fixtures from
-    /// real in-repo paths.
-    pub fn at_manifest_root() -> Self {
-        Self::at(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
-    }
 }
 
 impl Drop for PinnedProjectDir {
@@ -261,6 +257,66 @@ impl Drop for PinnedProjectDir {
         state::set_original_cwd(&self.original_cwd);
         state::set_cwd_state(&self.cwd);
         state::set_project_root(&self.project_root);
+    }
+}
+
+/// A throwaway project directory under the system temp directory — outside
+/// this repository, and on macOS and Linux outside the home directory, so no
+/// git repository or host `CLAUDE.md` sits above it — pinned as the project
+/// dir for the guard's lifetime and removed on drop. Windows' default
+/// `%TEMP%` is under the user profile (`docs/WINDOWS_TEST_CHECKLIST.md` W17).
+///
+/// The path is resolved the way Node's `realpathSync` resolves it: macOS
+/// hands out `/var/...` temp paths that are symlinks into `/private/var`, and
+/// `std::fs::canonicalize` would add the `\\?\` prefix on Windows that the
+/// write safety check rejects as a suspicious path.
+pub struct TempProjectDir {
+    path: std::path::PathBuf,
+    pin: Option<PinnedProjectDir>,
+}
+
+impl TempProjectDir {
+    /// Creates the directory holding `files`, each a project-relative path
+    /// and its contents, and pins it.
+    pub fn with_files(files: &[(&str, &str)]) -> Self {
+        // Node's `os.tmpdir()`: an empty `TMPDIR` falls back to `/tmp`, where
+        // `std::env::temp_dir()` would hand back an empty, cwd-relative path.
+        let path = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-temp-project-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        let path = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&path)
+            .unwrap();
+        assert!(
+            path.is_absolute()
+                && !path.starts_with(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))),
+            "a temp project must lie outside this repository: {}",
+            path.display()
+        );
+        for (relative, contents) in files {
+            let file = path.join(relative);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, contents).unwrap();
+        }
+        let pin = PinnedProjectDir::at(&path);
+        Self {
+            path,
+            pin: Some(pin),
+        }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempProjectDir {
+    fn drop(&mut self) {
+        // Unpin first, so the project dir never names a removed directory.
+        drop(self.pin.take());
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -320,7 +376,7 @@ impl IsolatedModelOptions {
     }
 
     pub fn new(settings: serde_json::Value) -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::utils::node_os::tmpdir().join(format!(
             "cometix-model-options-{}",
             uuid::Uuid::new_v4().simple()
         ));

@@ -1718,7 +1718,7 @@ fn is_session_plan_file_for_session_with_settings(
 mod tests {
     use super::*;
     use crate::types::permissions::PermissionRuleValue;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
 
     fn session_deny(tool: &str, pattern: &str) -> ToolPermissionContext {
         let mut context = ToolPermissionContext::default();
@@ -2728,7 +2728,7 @@ mod tests {
     #[test]
     fn matcher_uses_ignore_negation_double_star_and_source_precedence() {
         // Matcher roots resolve against the project dir.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let _project_dir = TempProjectDir::with_files(&[("src/main.rs", "")]);
         let cwd = crate::bootstrap::state::get_original_cwd();
         let mut context = ToolPermissionContext::default();
         context.always_deny_rules.insert(

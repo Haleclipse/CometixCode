@@ -1787,7 +1787,7 @@ mod tests {
     use super::*;
     use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
     use crate::utils::powershell::parser::CommandNameType;
-    use crate::utils::test_env::PinnedProjectDir;
+    use crate::utils::test_env::{PinnedProjectDir, TempProjectDir};
 
     fn command(
         name: &str,
@@ -1849,7 +1849,7 @@ mod tests {
     #[test]
     fn writes_inside_the_working_directory_pass_in_accept_edits() {
         // "Inside the working directory" is judged against the project dir.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let _project_dir = TempProjectDir::with_files(&[("target/.keep", "")]);
         let context = ToolPermissionContext {
             mode: PermissionMode::AcceptEdits,
             ..ToolPermissionContext::default()
@@ -1900,8 +1900,8 @@ mod tests {
     fn deny_rules_win_over_asks_from_earlier_statements() {
         // CC resolves `Cargo.toml` (`pathValidation.ts:1574`) and matches the
         // rootless rule (`filesystem.ts:993`) against one `getCwd()`; the
-        // fixture pins it to the repository root.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        // fixture pins it to a project holding that file.
+        let _project_dir = TempProjectDir::with_files(&[("Cargo.toml", "")]);
         let mut context = ToolPermissionContext::default();
         context.always_deny_rules.insert(
             PermissionRuleSource::Session,

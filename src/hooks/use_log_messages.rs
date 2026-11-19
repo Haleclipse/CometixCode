@@ -226,10 +226,8 @@ mod tests {
         use futures::StreamExt;
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let fixture = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!("rewind-hook-{}", uuid::Uuid::new_v4()));
+        let fixture = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-rewind-hook-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&fixture).unwrap();
         let session_id = uuid::Uuid::new_v4().to_string();
         let previous_id = crate::bootstrap::state::get_session_id();

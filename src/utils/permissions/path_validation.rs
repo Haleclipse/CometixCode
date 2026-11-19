@@ -501,7 +501,9 @@ mod tests {
     }
 
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        EnvVarGuard, HOME_VAR, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir,
+    };
 
     fn ctx() -> ToolPermissionContext {
         ToolPermissionContext::default()
@@ -579,8 +581,9 @@ mod tests {
     #[test]
     fn path_allowed_honors_deny_rules_before_working_directory() {
         // CC callers hand `validatePath` the `getCwd()` that the rootless rule
-        // is then matched from (`filesystem.ts:993`); the fixture is in-repo.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        // is then matched from (`filesystem.ts:993`); the fixture is a
+        // project holding that file.
+        let _project_dir = TempProjectDir::with_files(&[("Cargo.toml", "")]);
         let cwd = crate::utils::cwd::get_cwd();
         let mut context = ToolPermissionContext::default();
         context.always_deny_rules.insert(
@@ -607,8 +610,11 @@ mod tests {
     #[test]
     fn accept_edits_allows_safe_working_directory_writes_but_not_claude_config() {
         // "Working directory" is judged against the project dir.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
-        let cwd = std::env::current_dir().unwrap();
+        let project = TempProjectDir::with_files(&[
+            ("src/main.rs", ""),
+            (".claude/settings.json", "{}"),
+        ]);
+        let cwd = project.path();
         let mut context = ToolPermissionContext {
             mode: PermissionMode::AcceptEdits,
             ..ToolPermissionContext::default()

@@ -11392,7 +11392,7 @@ mod tests {
     use crate::types::message::UserContent;
     use crate::utils::test_env::{
         CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedModelOptions, IsolatedProjectSettings,
-        PinnedProjectDir, TEST_ENV_LOCK, TestEnvLock, in_child_process,
+        PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir, TestEnvLock, in_child_process,
     };
     use crate::utils::{conversation, conversation_recovery, theme};
     use futures::{StreamExt, stream};
@@ -26037,9 +26037,8 @@ mod tests {
         let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
         let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
-        // The fixture encodes the process cwd; the lookup reads the project
-        // dir — pin them to the same root.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        // The fixture and the lookup both key on the project dir.
+        let _project_dir = TempProjectDir::with_files(&[]);
         let config_home =
             std::env::temp_dir().join(format!("cometix-repl-resume-id-{}", Uuid::new_v4()));
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
@@ -26107,7 +26106,7 @@ mod tests {
         let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
         let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let _project_dir = TempProjectDir::with_files(&[]);
         let config_home =
             std::env::temp_dir().join(format!("cometix-repl-resume-title-{}", Uuid::new_v4()));
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
@@ -26181,7 +26180,7 @@ mod tests {
         let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
         let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let _project_dir = TempProjectDir::with_files(&[]);
         let config_home = std::env::temp_dir().join(format!(
             "cometix-repl-resume-title-ambiguous-{}",
             Uuid::new_v4()
@@ -26287,7 +26286,7 @@ mod tests {
         let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
         let _runtime = runtime.enter();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
-        let _project_dir = PinnedProjectDir::at_manifest_root();
+        let _project_dir = TempProjectDir::with_files(&[]);
         let config_home =
             std::env::temp_dir().join(format!("cometix-repl-resume-missing-{}", Uuid::new_v4()));
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
@@ -26700,7 +26699,7 @@ mod tests {
             return;
         }
         let _guard = env_lock().lock().unwrap();
-        let _project = PinnedProjectDir::at_manifest_root();
+        let _project = TempProjectDir::with_files(&[]);
         crate::utils::process_runtime::initialize_test_process_runtime();
         // The empty session resumes onto an empty conversation, as CC's
         // `loadFullLog` + `REPL.resume` do; it is the "(session)" row.

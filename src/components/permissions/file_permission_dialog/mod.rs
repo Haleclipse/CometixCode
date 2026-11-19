@@ -568,7 +568,7 @@ mod tests {
     use crate::types::permissions::{
         PermissionBehavior, PermissionMode, PermissionUpdateDestination,
     };
-    use crate::utils::test_env::PinnedProjectDir;
+    use crate::utils::test_env::{PinnedProjectDir, TempProjectDir};
     use crate::utils::theme;
     use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
@@ -597,10 +597,12 @@ mod tests {
 
     #[test]
     fn file_permission_options_match_official_read_write_and_claude_folder_labels() {
-        // Fixtures are real in-repo paths; the project dir must agree.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
-        let cwd = std::env::current_dir().unwrap();
-        let inside = cwd.join("src/main.rs");
+        // Fixtures are paths inside the pinned project.
+        let project = TempProjectDir::with_files(&[
+            ("src/main.rs", ""),
+            (".claude/settings.json", "{}"),
+        ]);
+        let inside = project.path().join("src/main.rs");
         let options =
             get_file_permission_options(&inside.display().to_string(), FileOperationType::Write);
         assert_eq!(options[0].label, "Yes");
@@ -673,9 +675,9 @@ mod tests {
 
     #[test]
     fn file_permission_suggestions_match_official_session_updates() {
-        // Fixtures are real in-repo paths; the project dir must agree.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
-        let cwd_file = std::env::current_dir().unwrap().join("src/main.rs");
+        // Fixtures are paths inside the pinned project.
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let cwd_file = project.path().join("src/main.rs");
         let updates = generate_file_permission_suggestions(
             &cwd_file.display().to_string(),
             FileOperationType::Write,
@@ -878,9 +880,9 @@ mod tests {
 
     #[test]
     fn file_permission_dialog_renders_official_shell_and_footer() {
-        // Fixtures are real in-repo paths; the project dir must agree.
-        let _project_dir = PinnedProjectDir::at_manifest_root();
-        let path = std::env::current_dir().unwrap().join("src/main.rs");
+        // Fixtures are paths inside the pinned project.
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let path = project.path().join("src/main.rs");
         let text = render_dialog(path.display().to_string(), FileOperationType::Write);
         assert!(text.contains("Edit file"), "canvas=\n{text}");
         assert!(
