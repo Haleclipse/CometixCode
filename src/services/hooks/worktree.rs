@@ -71,6 +71,15 @@ pub async fn execute_worktree_create_hook(
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         match &hook.hook {
+            // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
+            // function hook, which joins `failedOutputs` (`:4948-4950`).
+            crate::schemas::hooks::RegisteredHook::Function(_) => {
+                super::exec::log_function_hook_outside_repl(HookEvent::WorktreeCreate);
+                failed_outputs.push(format!(
+                    "function: {}",
+                    super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT
+                ));
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 // CC hooks.ts:3116-3123 — WorktreeCreate callbacks yield the
@@ -180,6 +189,10 @@ pub async fn execute_worktree_remove_hook(
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         match &hook.hook {
+            // CC hooks.ts:3172-3186.
+            crate::schemas::hooks::RegisteredHook::Function(_) => {
+                super::exec::log_function_hook_outside_repl(HookEvent::WorktreeRemove);
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let _ = super::exec::exec_callback_hook(callback, &input_str, None).await;
             }

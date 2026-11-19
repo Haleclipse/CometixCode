@@ -1567,9 +1567,10 @@ async fn resolve_headless_ask_async(
 /// `allow_managed_hooks_only` gate (CC `:1515` + `:1541`), as in
 /// `tool_execution.rs#load_tool_hooks_config_and_env`,
 /// `run_agent.rs#subagent_hook_config_and_env`, `process_user_input/mod.rs` and
-/// `cli/print.rs#execute_permission_request_hooks_for_sdk`. Session FUNCTION
-/// hooks stay out: `merge_session_hooks_into_config` flattens command hooks
-/// only, and this port has no `FunctionHookMatcher` executor yet.
+/// `cli/print.rs#execute_permission_request_hooks_for_sdk`. The merge brings
+/// the session function hooks too; PermissionRequest passes no `messages`, so
+/// one would report `Messages not provided for function hook`
+/// (`hooks.ts:2165-2179`), as in CC.
 async fn resolve_headless_ask_owned(
     input: serde_json::Value,
     mut request: PermissionRequest,

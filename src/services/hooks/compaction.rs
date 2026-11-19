@@ -9,6 +9,7 @@ use std::time::Duration;
 const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
 
 async fn execute_compact_hooks_in_parallel(
+    event: HookEvent,
     matched: &[MatchedHook],
     input: &str,
     base_env: &[(String, String)],
@@ -18,6 +19,20 @@ async fn execute_compact_hooks_in_parallel(
         async move {
             // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
             match &hook.hook {
+                // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
+                // function hook: `succeeded: false` with an internal-error output.
+                crate::schemas::hooks::RegisteredHook::Function(_) => {
+                    super::exec::log_function_hook_outside_repl(event);
+                    (
+                        "function".to_string(),
+                        super::CommandExecResult {
+                            stdout: super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT.to_string(),
+                            stderr: String::new(),
+                            status: 1,
+                            aborted: false,
+                        },
+                    )
+                }
                 crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                     let json = super::exec::exec_callback_hook(callback, input, None).await;
                     // CC hooks.ts:3122-3133 — a resolved callback succeeds and
@@ -95,8 +110,14 @@ pub async fn execute_pre_compact_hooks(
 
     let mut successful_outputs = Vec::new();
     let mut display_messages = Vec::new();
-    for (command, result) in
-        execute_compact_hooks_in_parallel(&matched, &input_str, &base_env, abort_controller).await
+    for (command, result) in execute_compact_hooks_in_parallel(
+        HookEvent::PreCompact,
+        &matched,
+        &input_str,
+        &base_env,
+        abort_controller,
+    )
+    .await
     {
         let succeeded = result.status == 0 && !result.aborted;
         let output = format!("{}{}", result.stdout, result.stderr)
@@ -157,8 +178,14 @@ pub async fn execute_post_compact_hooks(
     let base_env = Vec::new();
     let mut display_messages = Vec::new();
 
-    for (command, result) in
-        execute_compact_hooks_in_parallel(&matched, &input_str, &base_env, abort_controller).await
+    for (command, result) in execute_compact_hooks_in_parallel(
+        HookEvent::PostCompact,
+        &matched,
+        &input_str,
+        &base_env,
+        abort_controller,
+    )
+    .await
     {
         let succeeded = result.status == 0 && !result.aborted;
         let output = format!("{}{}", result.stdout, result.stderr)

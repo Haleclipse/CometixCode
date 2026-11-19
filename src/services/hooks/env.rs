@@ -168,6 +168,17 @@ pub async fn execute_hooks_outside_repl_with_config(
     for (hook_index, matched_hook) in matched.iter().enumerate() {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         let result = match &matched_hook.hook {
+            // CC hooks.ts:3172-3186.
+            crate::schemas::hooks::RegisteredHook::Function(_) => {
+                super::exec::log_function_hook_outside_repl(event);
+                HookOutsideReplResult {
+                    command: "function".to_string(),
+                    succeeded: false,
+                    output: super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT.to_string(),
+                    blocked: false,
+                    ..Default::default()
+                }
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &json_input, None).await;
                 // CC hooks.ts:3122-3133 — callbacks succeed, surface

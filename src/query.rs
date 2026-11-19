@@ -133,6 +133,11 @@ impl QueryParams {
     ///
     /// Options (`mainLoopModel`, tools, thinking, …) must already live on the
     /// seed — callers write them before [`crate::query::spawn_query`].
+    ///
+    /// The seed's `agent_id` is kept as it is. A pane teammate's main thread
+    /// has none, as CC's REPL context sets no `agentId` (`REPL.tsx` reads it
+    /// only to resume a background agent, `:4771`); its teammate identity is
+    /// `teammate::get_agent_id()`, which the readers that need it call.
     pub fn tool_use_context(
         &self,
         messages: Vec<Message>,
@@ -141,9 +146,6 @@ impl QueryParams {
         let mut context = self.tool_use_context.clone();
         context.messages = messages;
         context.query_tracking = query_tracking;
-        if context.agent_id.is_none() {
-            context.agent_id = crate::utils::teammate::get_agent_id();
-        }
         context
     }
 }
@@ -5633,8 +5635,12 @@ mod tests {
         );
     }
 
+    /// A pane teammate's main thread carries no `agentId`, as CC's REPL
+    /// context sets none (`REPL.tsx:3154` `getToolUseContext`): its hooks
+    /// key on the session id and it stops with Stop (`hooks.ts:2003`,
+    /// `:3653-3655`).
     #[test]
-    fn query_params_tool_use_context_inherits_dynamic_pane_teammate_agent_id() {
+    fn query_params_tool_use_context_leaves_a_pane_teammate_main_thread_without_agent_id() {
         let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
             .lock()
             .unwrap();
@@ -5667,9 +5673,20 @@ mod tests {
             tool_use_context: crate::tool::ToolUseContext::default(),
         };
 
-        let context = params.tool_use_context(Vec::new(), None);
+        assert_eq!(
+            crate::utils::teammate::get_agent_id().as_deref(),
+            Some("reviewer@alpha"),
+            "the process is a pane teammate"
+        );
 
-        assert_eq!(context.agent_id.as_deref(), Some("reviewer@alpha"));
+        let context = params.tool_use_context(Vec::new(), None);
+        assert_eq!(context.agent_id, None);
+
+        // A seed that carries an id (a subagent, a fork) keeps it.
+        let mut params = params;
+        params.tool_use_context.agent_id = Some("agent-seed".to_string());
+        let context = params.tool_use_context(Vec::new(), None);
+        assert_eq!(context.agent_id.as_deref(), Some("agent-seed"));
         crate::utils::teammate::clear_dynamic_team_context();
     }
 

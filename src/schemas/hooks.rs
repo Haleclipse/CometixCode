@@ -199,12 +199,13 @@ impl PartialEq for HookCallback {
 }
 
 /// Maps to: CC `utils/hooks.ts:356` — the union the execution chain consumes
-/// (`HookCommand | HookCallback`; the `FunctionHook` arm is session-storage
-/// internal and has no Rust counterpart yet).
+/// (`HookCommand | HookCallback | FunctionHook`). Function hooks only come from
+/// session storage (`hooks.ts:1553-1562`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RegisteredHook {
     Command(HookCommand),
     Callback(HookCallback),
+    Function(crate::utils::hooks::session_hooks::FunctionHook),
 }
 
 impl RegisteredHook {
@@ -213,6 +214,10 @@ impl RegisteredHook {
         match self {
             RegisteredHook::Command(command) => command.timeout,
             RegisteredHook::Callback(callback) => callback.timeout.map(|seconds| seconds as f64),
+            // A function hook's timeout is in milliseconds (`hooks.ts:4757`).
+            RegisteredHook::Function(function) => {
+                function.timeout.map(|millis| millis as f64 / 1000.0)
+            }
         }
     }
 }

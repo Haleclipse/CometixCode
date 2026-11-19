@@ -1101,6 +1101,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1743,6 +1744,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert_key_set(
@@ -1950,6 +1952,7 @@ mod tests {
             None,
             None,
             Some("agent-1"),
+            None,
             Some("general-purpose"),
         )
         .await;
@@ -2036,6 +2039,7 @@ mod tests {
                 None,
                 None,
                 Some("a1"),
+                None,
                 Some("explorer"),
             )
             .await;
@@ -2084,6 +2088,7 @@ mod tests {
                 false,
                 Some("done"),
                 capture.base_env(),
+                None,
                 None,
                 None,
                 None,

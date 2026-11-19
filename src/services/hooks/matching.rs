@@ -188,6 +188,9 @@ pub fn get_matching_hooks(
                 hook_dedup_key(&entry, &payload)
             }
             RegisteredHook::Callback(_) => format!("\0callback\0{index}"),
+            // "Function hooks don't need deduplication - each callback is
+            // unique" (`:1797`).
+            RegisteredHook::Function(_) => format!("\0function\0{index}"),
         };
         unique.insert(key, entry);
     }
@@ -199,8 +202,9 @@ pub fn get_matching_hooks(
                 .condition
                 .clone()
                 .filter(|condition| !condition.is_empty()),
-            // `if` is a command-hook field; callbacks always run.
-            RegisteredHook::Callback(_) => None,
+            // `if` is a command-hook field; callback and function hooks
+            // always run (`:1823-1831`).
+            RegisteredHook::Callback(_) | RegisteredHook::Function(_) => None,
         }
     };
     let has_if_condition = matched

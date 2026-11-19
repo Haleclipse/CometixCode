@@ -8,9 +8,10 @@
 //! Turn-stop enforcement ("You MUST call the StructuredOutput tool…") is CC's
 //! Stop function hook (hookHelpers.ts:70-83, registered at
 //! QueryEngine.ts:330-333): the Rust registration lives in
-//! utils/hooks/hook_helpers.rs, and until the function-hook engine's Stop
-//! evaluation is wired, the query_engine.rs nudge loop is the booked L1
-//! stand-in (see the note at its `structured_required` retry block).
+//! utils/hooks/hook_helpers.rs and Stop runs function hooks, but QueryEngine
+//! does not register it yet, so the query_engine.rs nudge loop is the booked
+//! L1 stand-in (see the note at its `structured_required` retry block). The
+//! two must not both run: registering it there removes the stand-in.
 
 /// Maps to CC `SYNTHETIC_OUTPUT_TOOL_NAME`.
 pub const SYNTHETIC_OUTPUT_TOOL_NAME: &str = "StructuredOutput";

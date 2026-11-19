@@ -257,7 +257,7 @@ mod tests {
             ),
             user_tool_result("toolu_structured", false),
         ];
-        assert!((stop[0].hooks[0].callback)(messages).await);
+        assert!((stop[0].hooks[0].callback)(messages.into()).await);
         super::super::session_hooks::clear_all_session_hooks();
     }
     #[test]

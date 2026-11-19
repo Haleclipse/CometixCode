@@ -1923,12 +1923,12 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // on an API error) and the messages hold no successful
         // StructuredOutput call, the hook blocks, and `stopHooks.ts:257-263`
         // yields its feedback as a meta user message the query goes on from
-        // (`query.ts:1282-1305`). The Rust registration exists
-        // (`hook_helpers::register_structured_output_enforcement`) but no
-        // function hook is evaluated yet (separate batch), so the engine adds
-        // that message and runs the query again, handling it as any user
-        // message the query yields: a turn, recorded, sent, and checked
-        // against the limits.
+        // (`query.ts:1282-1305`). Function hooks now run on Stop
+        // (`lifecycle::execute_stop_hooks`), but this engine does not register
+        // `hook_helpers::register_structured_output_enforcement` yet (pending
+        // its own batch), so it adds that message and runs the query again,
+        // handling it as any user message the query yields: a turn, recorded,
+        // sent, and checked against the limits.
         //
         // CC sets no bound on these stops. The stand-in stops at the retry
         // limit and ends as that limit does (Rust-only); a limit of zero or

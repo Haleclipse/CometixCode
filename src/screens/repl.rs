@@ -778,6 +778,17 @@ fn build_repl_process_user_input_context(
     context
 }
 
+/// The team and name `onQuery` marks active (`REPL.tsx:3865-3868`): with
+/// swarms on, a truthy `getTeamName()` and `getAgentName()`.
+fn teammate_marked_active_at_turn_start() -> Option<(String, String)> {
+    if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+        return None;
+    }
+    let team_name = crate::utils::teammate::get_team_name(None).filter(|name| !name.is_empty())?;
+    let agent_name = crate::utils::teammate::get_agent_name().filter(|name| !name.is_empty())?;
+    Some((team_name, agent_name))
+}
+
 /// A query `onQuery` started whose events the pump still reads. CC reads
 /// each `onQuery` call's generator to its end (`for await … onQueryEvent`,
 /// `REPL.tsx:3757-3767`) under that call's own `thisGeneration` (`:3877`),
@@ -804,6 +815,22 @@ fn try_start_query(
     new_messages: &[RenderableMessage],
 ) -> Option<u64> {
     use crate::utils::messages::UserMessageCarrier;
+    // `REPL.tsx:3864-3872`: "If this is a teammate, mark them as active when
+    // starting a turn" — ahead of the guard, and "Fire and forget - turn
+    // starts immediately, write happens in background".
+    if let Some((team_name, agent_name)) = teammate_marked_active_at_turn_start() {
+        let mark_active = move || {
+            crate::utils::swarm::team_helpers::set_member_active(&team_name, &agent_name, true);
+        };
+        match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            Some(runtime) => {
+                runtime.spawn_blocking(mark_active);
+            }
+            None => {
+                std::thread::spawn(mark_active);
+            }
+        }
+    }
     let generation = query_guard.try_start();
     if generation.is_some() {
         reset_timing_refs();
@@ -9895,6 +9922,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         swarm_socket_name: Some(crate::utils::swarm::constants::get_swarm_socket_name()),
         ..Default::default()
     };
+
+    // Maps to: CC `REPL.tsx:1191-1195` — `useSwarmInitialization(setAppState,
+    // initialMessages, {enabled: !isRemoteSession})`. No remote session is
+    // built in this port, so it is always enabled.
+    crate::hooks::use_swarm_initialization::use_swarm_initialization(
+        &mut hooks,
+        props.initial_messages.as_ref(),
+        true,
+    );
 
     // Maps to: CC `REPL.tsx:1197-1221` — `useMergedTools(combinedInitialTools,
     // mcp.tools, toolPermissionContext)` narrowed by the `resolveAgentTools`
@@ -24924,6 +24960,42 @@ mod tests {
         assert_eq!(message_count, Some(2));
         assert_eq!(budget_limit, None);
         assert!(!base.is_meta);
+    }
+
+    /// CC `onQuery` (`REPL.tsx:3864-3872`): a teammate — one whose team and
+    /// name are both truthy — marks itself active as a turn starts; a session
+    /// that is no teammate writes nothing.
+    #[test]
+    fn a_teammate_marks_itself_active_at_turn_start_like_official() {
+        use crate::utils::teammate::{DynamicTeamContext, set_dynamic_team_context};
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _swarms =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let context = |team_name: &str| DynamicTeamContext {
+            agent_id: "reviewer@alpha".to_string(),
+            agent_name: "reviewer".to_string(),
+            team_name: team_name.to_string(),
+            color: None,
+            plan_mode_required: false,
+            parent_session_id: None,
+        };
+
+        crate::utils::teammate::clear_dynamic_team_context();
+        assert_eq!(teammate_marked_active_at_turn_start(), None);
+
+        set_dynamic_team_context(Some(context("alpha")));
+        assert_eq!(
+            teammate_marked_active_at_turn_start(),
+            Some(("alpha".to_string(), "reviewer".to_string()))
+        );
+
+        set_dynamic_team_context(Some(context("")));
+        assert_eq!(teammate_marked_active_at_turn_start(), None);
+
+        crate::utils::teammate::clear_dynamic_team_context();
     }
 
     /// CC `onQuery` (`REPL.tsx:3878-3893`): a refused turn queues each

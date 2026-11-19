@@ -288,6 +288,12 @@ pub async fn handle_stop_hooks_with_config(
             }) as futures::future::BoxFuture<'static, bool>
         })
     };
+    // `[...messagesForQuery, ...assistantMessages]` (`stopHooks.ts:187`), the
+    // one array every function hook receives. Moved out of `params`, which
+    // needs only its context from here on, so the history is not copied.
+    let mut messages = params.messages_for_query;
+    messages.extend(params.assistant_messages.into_iter().map(Message::Assistant));
+    let messages: std::sync::Arc<[Message]> = messages.into();
     let results = crate::services::hooks::lifecycle::execute_stop_hooks(
         config,
         Some(permission_mode.as_str()),
@@ -299,6 +305,7 @@ pub async fn handle_stop_hooks_with_config(
         Some(&abort_controller),
         Some(&*progress_sink),
         params.tool_use_context.agent_id.as_deref(),
+        Some(&messages),
         params.tool_use_context.agent_type.as_deref(),
     )
     .await;
@@ -339,7 +346,7 @@ async fn yield_message(
 ///
 /// Seam: the port's executor hands the batch over once it has settled, so
 /// CC's abort check after every yield (`:283-294`) can only run once, after
-/// the last one — and only if there was one, as in CC. An abort while a hook
+/// the last one — and only if a hook yielded one, as in CC. An abort while a hook
 /// runs still drops the blocking errors, yields the interruption and skips
 /// the summary; the hooks that settled before it are all delivered, as in
 /// CC, and so is everything the aborted hook yielded (CC stops after its
@@ -366,7 +373,13 @@ async fn yield_stop_hook_results(
     let mut has_output = false;
     let mut hook_errors = Vec::new();
     let mut hook_infos: Vec<StopHookInfo> = Vec::new();
-    let yielded_anything = !announced.is_empty() || !results.is_empty();
+    // CC's abort checks after the progress messages run before any hook has
+    // started, a window the executor closes itself: it returns before
+    // announcing when the signal is already aborted (`hooks.ts:2015-2017`).
+    // So only a value a settled hook yielded can carry the check that sees an
+    // abort during the run. A cancelled function hook yields none
+    // (`:4810-4819`), and CC goes on to the summary.
+    let yielded_after_run = !results.is_empty();
 
     // `:204-216`: track toolUseID from progress messages and count hooks.
     for progress in announced {
@@ -382,7 +395,7 @@ async fn yield_stop_hook_results(
             stop_hook_tool_use_id = tool_use_id.clone();
             hook_count += 1;
             // `promptText` is a prompt hook's; the lifecycle executor runs
-            // command and callback hooks.
+            // command, callback and function hooks.
             if !command.is_empty() {
                 hook_infos.push(StopHookInfo {
                     command: Some(command.clone()),
@@ -517,7 +530,7 @@ async fn yield_stop_hook_results(
     // the point: feeding them back would continue exactly the turn the user
     // just interrupted; `preventContinuation` makes query return
     // `stop_hook_prevented` instead.
-    if yielded_anything && tool_use_context.abort_controller.is_aborted() {
+    if yielded_after_run && tool_use_context.abort_controller.is_aborted() {
         yield_message(
             event_tx,
             Message::User(crate::utils::messages::create_user_interruption_message(
@@ -860,6 +873,195 @@ mod tests {
         assert_eq!(summary.tool_use_id.as_deref(), Some(started_id.as_str()));
         assert_eq!(summary.hook_label, None);
         assert_eq!(summary.total_duration_ms, None);
+    }
+
+    /// CC `stopHooks.ts:187`: a function hook gets `[...messagesForQuery,
+    /// ...assistantMessages]`, in that order. One that returns false is fed
+    /// back as meta feedback (`:257-263`), and the summary counts it under
+    /// `'function'` with its error message (`:204-216`, `:297-307`).
+    #[tokio::test]
+    async fn a_function_hook_gets_the_turn_and_its_block_is_fed_back() {
+        let seen: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<[Message]>>>> =
+            Default::default();
+        let callback: crate::utils::hooks::session_hooks::FunctionHookCallback = {
+            let seen = seen.clone();
+            std::sync::Arc::new(move |messages| {
+                *seen.lock().unwrap() = Some(messages);
+                Box::pin(async { false })
+            })
+        };
+        let config = RegisteredHooks::from([(
+            "Stop".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: Some(String::new()),
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Function(
+                    crate::utils::hooks::session_hooks::FunctionHook {
+                        id: Some("function-hook-test".to_string()),
+                        timeout: Some(10_000),
+                        callback,
+                        error_message: "Call the tool now.".to_string(),
+                        status_message: None,
+                    },
+                )],
+                ..Default::default()
+            }],
+        )]);
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let mut params = stop_hook_params_for_tests();
+        params.messages_for_query = vec![Message::User(
+            crate::utils::messages::create_user_message_with_meta("earlier".to_string(), false),
+        )];
+        let expected = params
+            .messages_for_query
+            .iter()
+            .cloned()
+            .chain(params.assistant_messages.iter().cloned().map(Message::Assistant))
+            .collect::<Vec<_>>();
+        params.event_tx = Some(event_tx.into());
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(expected.as_slice()));
+        assert!(!result.prevent_continuation);
+        assert_eq!(result.blocking_errors.len(), 1);
+        assert_eq!(
+            meta_text(&result.blocking_errors[0]),
+            Some("Stop hook feedback:\nCall the tool now.")
+        );
+        let events = drain(&event_rx);
+        let summary = summary(&yielded(&events)).expect("hooks ran");
+        assert_eq!(summary.hook_count, 1);
+        assert_eq!(
+            summary
+                .hook_infos
+                .iter()
+                .map(|info| info.command.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("function")]
+        );
+        assert_eq!(summary.hook_errors, ["Call the tool now."]);
+    }
+
+    /// The whole path a pane teammate's turn end takes (`teammateInit.ts:98`,
+    /// `stopHooks.ts:180-189`, `hooks.ts:2003`, `:3653-3655`): the idle hook
+    /// registered under the session id is found from the main thread's
+    /// context — built by `QueryParams` from an id-less seed — and runs as a
+    /// Stop hook, marking the teammate idle and telling its lead.
+    // Multi-threaded: merging the hook table loads plugins on a
+    // process-lifetime runtime (`runtime_handle_for_detached_work`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pane_teammate_turn_end_runs_its_idle_hook_as_stop() {
+        use crate::utils::swarm::team_helpers::{
+            TEST_TEAM_HELPERS_LOCK, clear_team_tool_state_for_test, get_team_file_path,
+            read_team_file,
+        };
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-stop-hooks-pane-teammate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        clear_team_tool_state_for_test();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let team = serde_json::json!({
+            "name": "alpha",
+            "createdAt": 1,
+            "leadAgentId": "team-lead@alpha",
+            "members": [
+                {"agentId": "team-lead@alpha", "name": "team-lead", "joinedAt": 1, "tmuxPaneId": "", "cwd": "/tmp"},
+                {"agentId": "reviewer@alpha", "name": "reviewer", "joinedAt": 1, "tmuxPaneId": "%1", "cwd": "/tmp", "isActive": true}
+            ]
+        });
+        let team_path = std::path::PathBuf::from(get_team_file_path("alpha"));
+        std::fs::create_dir_all(team_path.parent().unwrap()).unwrap();
+        std::fs::write(&team_path, team.to_string()).unwrap();
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "reviewer@alpha".to_string(),
+                agent_name: "reviewer".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: None,
+            },
+        ));
+        crate::utils::swarm::teammate_init::initialize_teammate_hooks(
+            &crate::state::store::AppStore::new(Default::default(), None),
+            &crate::bootstrap::state::get_session_id(),
+            "alpha",
+            "reviewer@alpha",
+            "reviewer",
+        );
+
+        let query_params = crate::query::QueryParams {
+            turn_id: "t1".into(),
+            input: "hi".into(),
+            messages: Vec::new(),
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: Default::default(),
+            system_context: Default::default(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            fallback_model: None,
+            max_output_tokens_override: None,
+            skip_cache_write: false,
+            tool_use_context: ToolUseContext::default(),
+        };
+        let mut params = stop_hook_params_for_tests();
+        // The context the query loop hands its Stop hooks (`query.rs`
+        // `handle_stop_hooks` call site).
+        params.tool_use_context = super::super::loop_local_tool_use_context(
+            &query_params,
+            Vec::new(),
+            None,
+            &crate::tool::AbortController::default(),
+        );
+        let (event_tx, event_rx) = async_channel::unbounded();
+        params.event_tx = Some(event_tx.into());
+        let config = stop_hooks_config(&params.tool_use_context);
+
+        let result = handle_stop_hooks_with_config(params, &config, Vec::new())
+            .await
+            .unwrap();
+
+        assert_eq!(result, StopHookResult::default());
+        let started = drain(&event_rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                QueryEvent::StopHookProgress(super::super::StopHookProgressEvent::Started {
+                    hook_event,
+                    command,
+                    ..
+                }) => Some((hook_event, command)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The merged table also carries whatever the settings chain holds, so
+        // only the idle hook and the event are pinned.
+        assert!(started.contains(&("Stop".to_string(), "function".to_string())));
+        assert!(started.iter().all(|(event, _)| event == "Stop"));
+        let team = read_team_file("alpha").unwrap();
+        assert_eq!(team.members[1].is_active, Some(false));
+        let inbox = crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"));
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].from, "reviewer");
+
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A yield that finds the consumer gone ends the run with `Err`, which
@@ -1458,7 +1660,8 @@ mod tests {
                             crate::schemas::hooks::RegisteredHook::Command(command) => {
                                 Some(command.command.clone())
                             }
-                            crate::schemas::hooks::RegisteredHook::Callback(_) => None,
+                            crate::schemas::hooks::RegisteredHook::Callback(_)
+                            | crate::schemas::hooks::RegisteredHook::Function(_) => None,
                         })
                         .collect()
                 })

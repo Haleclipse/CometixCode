@@ -188,6 +188,16 @@ pub(super) async fn execute_hooks(
         pending.push(async move {
             // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
             let mut result = match &hook.hook {
+                // CC hooks.ts:2165-2179 — no tool-event builder passes
+                // `messages`.
+                crate::schemas::hooks::RegisteredHook::Function(function) => {
+                    super::exec::function_hook_without_messages(
+                        function,
+                        &super::lifecycle::hook_name(event, Some(tool_name)),
+                        tool_use_id,
+                        event,
+                    )
+                }
                 crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                     let start = Instant::now();
                     let json = super::exec::exec_callback_hook(

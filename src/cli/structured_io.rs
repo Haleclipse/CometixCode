@@ -794,9 +794,10 @@ pub(super) async fn request_sdk_tool_permission(
 /// `run_agent.rs#subagent_hook_config_and_env` and
 /// `process_user_input/mod.rs` already close with the shared
 /// `session_hooks::merge_session_hooks_into_config`, including its
-/// `allow_managed_hooks_only` gate (CC `:1515` + `:1541`). Function hooks stay
-/// out: `merge_session_hooks_into_config` flattens command hooks only, and this
-/// port has no `FunctionHookMatcher` executor yet.
+/// `allow_managed_hooks_only` gate (CC `:1515` + `:1541`). The merge brings
+/// the session function hooks too; PermissionRequest passes no `messages`, so
+/// one would report `Messages not provided for function hook`
+/// (`hooks.ts:2165-2179`), as in CC.
 async fn execute_permission_request_hooks_for_sdk(
     request: &crate::types::permissions::PermissionRequest,
     abort: &crate::tool::AbortController,

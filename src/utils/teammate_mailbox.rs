@@ -43,11 +43,16 @@ pub struct TeammateMessageInput {
 static MAILBOXES: LazyLock<Mutex<HashMap<(String, String), Vec<TeammateMessage>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Maps to: CC `teammateMailbox.ts:57` `teamName || getTeamName() || 'default'`
+/// — JS truthiness, and `getTeamName()` is the caller's own team (in-process
+/// teammate context, then the CLI's dynamic team context), never the team a
+/// leader happens to hold.
 fn default_team_name(team_name: Option<&str>) -> String {
     team_name
-        .filter(|team| !team.trim().is_empty())
+        .filter(|team| !team.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(crate::utils::swarm::team_helpers::current_team_name)
+        .or_else(|| crate::utils::teammate::get_team_name(None))
+        .filter(|team| !team.is_empty())
         .unwrap_or_else(|| "default".to_string())
 }
 

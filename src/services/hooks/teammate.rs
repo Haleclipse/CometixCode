@@ -57,10 +57,24 @@ pub async fn execute_teammate_idle_hooks(
         .build()
         .to_string();
 
+    // `executeHooks({hookInput, toolUseID: randomUUID(), …})` (`:3723-3728`)
+    // with no matchQuery.
+    let hook_event = HookEvent::TeammateIdle;
+    let hook_name = super::lifecycle::hook_name(hook_event, None);
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         let result = match &hook.hook {
+            // CC hooks.ts:2165-2179 — this builder passes no `messages`.
+            crate::schemas::hooks::RegisteredHook::Function(function) => {
+                super::exec::function_hook_without_messages(
+                    function,
+                    &hook_name,
+                    &tool_use_id,
+                    hook_event,
+                )
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 process_hook_json_output(&json, "callback")
@@ -122,10 +136,24 @@ pub async fn execute_subagent_start_hooks(
         .build()
         .to_string();
 
+    // `executeHooks({hookInput, toolUseID: randomUUID(), matchQuery:
+    // agentType, …})` (`:3945-3951`).
+    let hook_event = HookEvent::SubagentStart;
+    let hook_name = super::lifecycle::hook_name(hook_event, Some(agent_type));
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         let result = match &hook.hook {
+            // CC hooks.ts:2165-2179 — this builder passes no `messages`.
+            crate::schemas::hooks::RegisteredHook::Function(function) => {
+                super::exec::function_hook_without_messages(
+                    function,
+                    &hook_name,
+                    &tool_use_id,
+                    hook_event,
+                )
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 process_hook_json_output(&json, "callback")

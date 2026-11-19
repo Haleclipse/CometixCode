@@ -101,10 +101,21 @@ async fn execute_task_event(
     }
 
     let input_str = input.to_string();
+    // CC `toolUseID: randomUUID()` for the batch (`:3768`, `:3812`).
+    let tool_use_id = uuid::Uuid::new_v4().to_string();
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         let result = match &hook.hook {
+            // CC hooks.ts:2165-2179 — neither builder passes `messages`.
+            crate::schemas::hooks::RegisteredHook::Function(function) => {
+                super::exec::function_hook_without_messages(
+                    function,
+                    &super::lifecycle::hook_name(event, None),
+                    &tool_use_id,
+                    event,
+                )
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 process_hook_json_output(&json, "callback")

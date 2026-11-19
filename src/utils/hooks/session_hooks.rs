@@ -13,8 +13,15 @@ use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Maps to: CC `FunctionHookCallback`.
-pub type FunctionHookCallback = Arc<dyn Fn(Vec<Message>) -> BoxFuture<'static, bool> + Send + Sync>;
+/// Maps to: CC `FunctionHookCallback` — `(messages, signal) => boolean |
+/// Promise<boolean>`. The messages are one shared array, as CC hands every
+/// function hook the same `[...messagesForQuery, ...assistantMessages]`. The
+/// `signal` argument is not carried: neither CC callback reads it
+/// (`teammateInit.ts:103` names it `_signal`, `hookHelpers.ts:79` takes
+/// `messages` only), and the executor cancels by dropping the future instead
+/// (`services/hooks/exec.rs#execute_function_hook`).
+pub type FunctionHookCallback =
+    Arc<dyn Fn(Arc<[Message]>) -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// Maps to: CC `FunctionHook`.
 #[derive(Clone)]
@@ -36,6 +43,17 @@ impl std::fmt::Debug for FunctionHook {
             .field("error_message", &self.error_message)
             .field("status_message", &self.status_message)
             .finish_non_exhaustive()
+    }
+}
+
+/// Function hooks are told apart by id, as `removeFunctionHook` does; the
+/// callback cannot be compared.
+impl PartialEq for FunctionHook {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.timeout == other.timeout
+            && self.error_message == other.error_message
+            && self.status_message == other.status_message
     }
 }
 
@@ -163,12 +181,15 @@ pub fn add_function_hook(
     options: Option<FunctionHookOptions>,
 ) -> String {
     let options = options.unwrap_or_default();
+    // `sessionHooks.ts:105,109`: `options?.id || …`, `options?.timeout ||
+    // 5000` — an empty id or a zero timeout takes the default too.
     let id = options
         .id
+        .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("function-hook-{}", uuid::Uuid::new_v4()));
     let hook = FunctionHook {
         id: Some(id.clone()),
-        timeout: Some(options.timeout.unwrap_or(5_000)),
+        timeout: Some(options.timeout.filter(|timeout| *timeout != 0).unwrap_or(5_000)),
         callback,
         error_message: error_message.into(),
         status_message: options.status_message,
@@ -342,7 +363,8 @@ pub fn get_session_hooks(session_id: &str, event: Option<HookEvent>) -> HooksCon
     to_hooks_config(get_session_hook_matchers(session_id, event))
 }
 
-/// Maps to the session-hook merge step inside CC `utils/hooks.ts#getMatchingHooks`.
+/// Maps to the session-hook merge step inside CC `utils/hooks.ts#getHooksConfig`
+/// (`:1541-1563`): the session hooks, then the session function hooks.
 pub fn merge_session_hooks_into_config(
     config: &mut crate::schemas::hooks::RegisteredHooks,
     session_id: &str,
@@ -352,6 +374,24 @@ pub fn merge_session_hooks_into_config(
             entries
                 .iter()
                 .map(crate::schemas::hooks::RegisteredHookMatcher::from_config_entry),
+        );
+    }
+
+    // `:1552-1562`: "Merge session function hooks separately (can't be
+    // persisted to HookMatcher format)".
+    for (event, matchers) in get_session_function_hooks(session_id, None) {
+        config.entry(event.as_str().to_string()).or_default().extend(
+            matchers
+                .into_iter()
+                .map(|matcher| crate::schemas::hooks::RegisteredHookMatcher {
+                    matcher: Some(matcher.matcher),
+                    hooks: matcher
+                        .hooks
+                        .into_iter()
+                        .map(crate::schemas::hooks::RegisteredHook::Function)
+                        .collect(),
+                    ..Default::default()
+                }),
         );
     }
 }
@@ -564,7 +604,54 @@ mod tests {
         assert_eq!(stop.len(), 1);
         assert_eq!(stop[0].matcher, "Bash");
         assert_eq!(stop[0].hooks[0].id.as_deref(), Some("fn-2"));
-        assert!(!(stop[0].hooks[0].callback)(Vec::new()).await);
+        assert!(!(stop[0].hooks[0].callback)(Arc::from(Vec::new())).await);
+        clear_all_session_hooks();
+    }
+
+    /// Maps to: CC `utils/hooks.ts:1541-1563`: the hook table takes the
+    /// session hooks, then the session function hooks, both for the session
+    /// being asked about only.
+    #[test]
+    fn merged_config_carries_function_hooks_after_command_hooks() {
+        use crate::schemas::hooks::RegisteredHook;
+
+        clear_all_session_hooks();
+        add_session_hook("s-merge", HookEvent::Stop, "", hook("echo stop"));
+        add_function_hook(
+            "s-merge",
+            HookEvent::Stop,
+            "",
+            callback(true),
+            "idle",
+            Some(FunctionHookOptions {
+                id: Some("fn-merge".to_string()),
+                ..Default::default()
+            }),
+        );
+        add_function_hook(
+            "someone-else",
+            HookEvent::Stop,
+            "",
+            callback(true),
+            "other",
+            None,
+        );
+
+        let mut config = crate::schemas::hooks::RegisteredHooks::new();
+        merge_session_hooks_into_config(&mut config, "s-merge");
+
+        let stop = &config["Stop"];
+        assert_eq!(stop.len(), 2);
+        assert!(matches!(
+            stop[0].hooks.as_slice(),
+            [RegisteredHook::Command(command)] if command.command == "echo stop"
+        ));
+        assert_eq!(stop[1].matcher.as_deref(), Some(""));
+        assert!(matches!(
+            stop[1].hooks.as_slice(),
+            [RegisteredHook::Function(function)]
+                if function.id.as_deref() == Some("fn-merge") && function.timeout == Some(5_000)
+        ));
         clear_all_session_hooks();
     }
 }

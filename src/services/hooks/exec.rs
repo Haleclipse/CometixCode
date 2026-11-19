@@ -74,6 +74,136 @@ pub async fn exec_callback_hook(
     serde_json::from_value(value).unwrap_or_default()
 }
 
+/// Maps to: CC `executeFunctionHook` (`utils/hooks.ts:4740-4838`).
+///
+/// The hook's timeout and the caller's signal are raced here, as
+/// `exec_command_hook` races them, instead of through
+/// `createCombinedAbortSignal` (not ported). A Rust callback returns `bool`
+/// and cannot reject, so CC's `catch` arm for a throwing callback
+/// (`:4806-4837`, past the cancellation check) has nothing to catch.
+///
+/// Drop point (PORTING.md A6): when the timeout or the signal wins, the
+/// callback's future is dropped, so a callback still waiting is cancelled at
+/// its next await. CC only rejects the outer promise there (`:4774-4787`) and
+/// the callback's own promise runs on. The two agree only for callbacks that
+/// finish on their first poll, which every registrant's does
+/// (`hook_helpers.rs`, `utils/swarm/teammate_init.rs`) — their bodies hold no
+/// await. A callback that does await must be safe to cancel, or move its work
+/// onto a detached task first.
+pub async fn execute_function_hook(
+    hook: &crate::utils::hooks::session_hooks::FunctionHook,
+    messages: &std::sync::Arc<[crate::types::message::Message]>,
+    timeout_ms: u64,
+    abort: Option<&crate::tool::AbortController>,
+) -> super::HookResult {
+    use super::{HookBlockingError, HookOutcome, HookResult};
+    use crate::schemas::hooks::RegisteredHook;
+
+    let registered = || Some(RegisteredHook::Function(hook.clone()));
+    let cancelled = || HookResult {
+        outcome: HookOutcome::Cancelled,
+        hook: registered(),
+        ..Default::default()
+    };
+
+    // `:4757`.
+    let callback_timeout_ms = hook.timeout.unwrap_or(timeout_ms);
+
+    // `:4763-4770`: "Check if already aborted".
+    if abort.is_some_and(crate::tool::AbortController::is_aborted) {
+        return cancelled();
+    }
+
+    let aborted = async {
+        let Some(abort) = abort else {
+            return std::future::pending::<()>().await;
+        };
+        let (abort_tx, abort_rx) = futures::channel::oneshot::channel::<()>();
+        let abort_tx = std::sync::Mutex::new(Some(abort_tx));
+        // Dropped once this resolves: CC's `cleanup()` removing the listener.
+        // A signal that aborted before the listener went in drops the sender,
+        // which resolves the receiver all the same.
+        let _listener = abort.add_abort_listener(move |_| {
+            if let Some(abort_tx) = abort_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = abort_tx.send(());
+            }
+        });
+        let _ = abort_rx.await;
+    };
+    let timed_out = futures_timer::Delay::new(Duration::from_millis(callback_timeout_ms));
+    let stopped = async {
+        futures::future::select(std::pin::pin!(aborted), std::pin::pin!(timed_out)).await;
+    };
+
+    // `:4772-4787`: the callback against the combined signal; a timeout or
+    // abort rejects with "Function hook cancelled", which `:4810-4819` turns
+    // into `cancelled`.
+    let callback = (hook.callback)(std::sync::Arc::clone(messages));
+    match futures::future::select(callback, std::pin::pin!(stopped)).await {
+        // `:4792-4797`.
+        futures::future::Either::Left((true, _)) => HookResult {
+            outcome: HookOutcome::Success,
+            hook: registered(),
+            ..Default::default()
+        },
+        // `:4798-4805`.
+        futures::future::Either::Left((false, _)) => HookResult {
+            blocking_error: Some(HookBlockingError {
+                blocking_error: hook.error_message.clone(),
+                command: "function".to_string(),
+            }),
+            outcome: HookOutcome::Blocking,
+            hook: registered(),
+            ..Default::default()
+        },
+        futures::future::Either::Right(_) => cancelled(),
+    }
+}
+
+/// Maps to: CC `utils/hooks.ts:2165-2179` — a function hook reached
+/// `executeHooks` without the `messages` it needs.
+pub fn function_hook_without_messages(
+    hook: &crate::utils::hooks::session_hooks::FunctionHook,
+    hook_name: &str,
+    tool_use_id: &str,
+    hook_event: super::HookEvent,
+) -> super::HookResult {
+    super::HookResult {
+        hook: Some(crate::schemas::hooks::RegisteredHook::Function(hook.clone())),
+        message: Some(crate::types::message::AttachmentMessage::new(
+            crate::utils::attachments::Attachment::HookErrorDuringExecution {
+                content: "Messages not provided for function hook".to_string(),
+                hook_name: hook_name.to_string(),
+                tool_use_id: tool_use_id.to_string(),
+                hook_event: hook_event.as_str().to_string(),
+                command: None,
+                duration_ms: None,
+            },
+        )),
+        outcome: super::HookOutcome::NonBlockingError,
+        ..Default::default()
+    }
+}
+
+/// Maps to: CC `utils/hooks.ts:3172-3186` — the `output` of the result
+/// `executeHooksOutsideREPL` reports for a function hook, with
+/// `command: 'function'` and `succeeded: false`.
+pub const FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT: &str =
+    "Internal error: function hook executed outside REPL context";
+
+/// Maps to: CC `utils/hooks.ts:3174-3178` — the `logError` that goes with
+/// [`FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT`].
+pub fn log_function_hook_outside_repl(hook_event: super::HookEvent) {
+    crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+        "Function hook reached executeHooksOutsideREPL for {}. Function hooks should only be used in REPL context (Stop hooks).",
+        hook_event.as_str()
+    )));
+}
+
 pub async fn exec_command_hook(
     command: &str,
     json_input: &str,

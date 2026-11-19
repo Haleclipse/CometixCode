@@ -85,6 +85,16 @@ pub async fn execute_user_prompt_submit_hooks(
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         let result = match &hook.hook {
+            // CC hooks.ts:2165-2179 — `executeUserPromptSubmitHooks` passes no
+            // `messages`.
+            crate::schemas::hooks::RegisteredHook::Function(function) => {
+                super::exec::function_hook_without_messages(
+                    function,
+                    "UserPromptSubmit",
+                    &tool_use_id,
+                    HookEvent::UserPromptSubmit,
+                )
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 process_hook_json_output(&json, "callback")

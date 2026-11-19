@@ -11,5 +11,6 @@ pub mod permission_sync;
 pub mod spawn_in_process;
 pub mod spawn_utils;
 pub mod team_helpers;
+pub mod teammate_init;
 pub mod teammate_layout_manager;
 pub mod teammate_model;

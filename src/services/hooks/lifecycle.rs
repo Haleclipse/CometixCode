@@ -108,6 +108,9 @@ struct EventExecution<'a> {
     /// not a claim that CC is silent there; Stop is the one lifecycle event
     /// with a live consumer (the REPL spinner).
     progress: Option<&'a HookProgressSink>,
+    /// CC `messages?: Message[]`, which only `executeStopHooks` passes
+    /// (`:3694`); a function hook needs it (`:2165-2179`).
+    messages: Option<&'a std::sync::Arc<[crate::types::message::Message]>>,
 }
 
 /// The `...createBaseHookInput(...)` spread every lifecycle builder opens with.
@@ -176,6 +179,7 @@ pub async fn execute_session_start_hooks(
             },
             abort,
             progress: None,
+            messages: None,
         },
     )
     .await
@@ -209,6 +213,7 @@ pub async fn execute_setup_hooks(
             },
             abort,
             progress: None,
+            messages: None,
         },
     )
     .await
@@ -242,6 +247,7 @@ pub async fn execute_stop_hooks(
     abort: Option<&crate::tool::AbortController>,
     progress: Option<&HookProgressSink>,
     subagent_id: Option<&str>,
+    messages: Option<&std::sync::Arc<[crate::types::message::Message]>>,
     agent_type: Option<&str>,
 ) -> Vec<AggregatedHookResult> {
     // CC hooks.ts:3653,3670-3685: a subagent stops with SubagentStop, never Stop.
@@ -300,6 +306,7 @@ pub async fn execute_stop_hooks(
             },
             abort,
             progress,
+            messages,
         },
     )
     .await
@@ -343,6 +350,7 @@ pub async fn execute_stop_failure_hooks(
             // `executeHooksOutsideREPL` sees `signal: undefined` here.
             abort: None,
             progress: None,
+            messages: None,
         },
     )
     .await
@@ -378,6 +386,7 @@ pub async fn execute_notification_hooks(
             // (`hooks.ts:3570-3577`) has no signal parameter either.
             abort: None,
             progress: None,
+            messages: None,
         },
     )
     .await;
@@ -421,6 +430,22 @@ pub async fn execute_session_end_hooks(
     let outcomes = futures::future::join_all(matched.iter().map(|hook| async move {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         match &hook.hook {
+            // `:3172-3186`, then the failure line `:4127-4134` writes for it.
+            crate::schemas::hooks::RegisteredHook::Function(_) => {
+                super::exec::log_function_hook_outside_repl(HookEvent::SessionEnd);
+                (
+                    HookResult {
+                        outcome: HookOutcome::NonBlockingError,
+                        command: Some("function".to_string()),
+                        stderr: Some(super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT.to_string()),
+                        ..Default::default()
+                    },
+                    Some(format!(
+                        "SessionEnd hook [function] failed: {}\n",
+                        super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT
+                    )),
+                )
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 // SessionEnd reaches CC's `executeHooksOutsideREPL` (`:4119`),
                 // which mints a fresh `randomUUID()` per callback hook
@@ -513,6 +538,7 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         executor,
         abort,
         progress,
+        messages,
     } = execution;
 
     // Maps to: CC `hooks.ts:1978-1999` / `:3016-3036`. SessionStart, Setup,
@@ -570,6 +596,40 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
         let mut result = match &hook.hook {
+            crate::schemas::hooks::RegisteredHook::Function(function) => match executor {
+                // `:2165-2191`.
+                Executor::InRepl {
+                    tool_use_id,
+                    hook_name,
+                } => match messages {
+                    None => super::exec::function_hook_without_messages(
+                        function,
+                        hook_name,
+                        tool_use_id,
+                        event,
+                    ),
+                    Some(messages) => {
+                        super::exec::execute_function_hook(
+                            function,
+                            messages,
+                            TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+                            abort,
+                        )
+                        .await
+                    }
+                },
+                // `:3172-3186`: `{command: 'function', succeeded: false,
+                // output: …}`.
+                Executor::OutsideRepl => {
+                    super::exec::log_function_hook_outside_repl(event);
+                    HookResult {
+                        outcome: HookOutcome::NonBlockingError,
+                        command: Some("function".to_string()),
+                        stderr: Some(super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT.to_string()),
+                        ..Default::default()
+                    }
+                }
+            },
             crate::schemas::hooks::RegisteredHook::Callback(callback) => match executor {
                 Executor::InRepl { tool_use_id, .. } => {
                     let json = super::exec::exec_callback_hook(
@@ -655,9 +715,16 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         result.hook_source = hook.hook_source.clone();
         // No early stop on a blocking or stopping result: CC starts every
         // matched hook at once (`:2143`) and yields every result.
+        //
+        // The REPL counts a hook done when its attachment arrives
+        // (`REPL.tsx:5517-5528`). A function hook yields one only when it
+        // could not run (`:2165-2179`): its success, block and cancellation
+        // carry none (`:4792-4819`).
+        let counted_done = !matches!(hook.hook, crate::schemas::hooks::RegisteredHook::Function(_))
+            || result.message.is_some();
         results.push(result);
 
-        if let Some(progress) = progress {
+        if let Some(progress) = progress.filter(|_| counted_done) {
             let delivered = progress(HookProgress::Completed {
                 tool_use_id: batch_tool_use_id.clone(),
                 hook_event: event.as_str().to_string(),
@@ -846,16 +913,16 @@ async fn execute_hooks(
 
 /// CC `executeHooks`'s `hookName` (`hooks.ts:1987`): the event, followed by
 /// the builder's matchQuery after a colon when that is truthy.
-fn hook_name(event: HookEvent, match_query: Option<&str>) -> String {
+pub(super) fn hook_name(event: HookEvent, match_query: Option<&str>) -> String {
     match match_query.filter(|query| !query.is_empty()) {
         Some(query) => format!("{}:{query}", event.as_str()),
         None => event.as_str().to_string(),
     }
 }
 
-/// Maps to: CC `getHookDisplayText` (`utils/hooks/hooksSettings.ts:68-90`)
-/// over the two registered hook arms: a truthy `statusMessage`, else the
-/// command; `'callback'` for a callback.
+/// Maps to: CC `getHookDisplayText` (`utils/hooks/hooksSettings.ts:68-90`):
+/// a truthy `statusMessage`, else the command; `'callback'` for a callback,
+/// `'function'` for a function hook.
 fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) -> String {
     match hook {
         crate::schemas::hooks::RegisteredHook::Command(command) => command
@@ -864,6 +931,12 @@ fn hook_display_text(hook: &crate::schemas::hooks::RegisteredHook) -> String {
             .filter(|status| !status.is_empty())
             .unwrap_or_else(|| command.command.clone()),
         crate::schemas::hooks::RegisteredHook::Callback(_) => "callback".to_string(),
+        // `hooksSettings.ts:72-74`, `:87-88`.
+        crate::schemas::hooks::RegisteredHook::Function(function) => function
+            .status_message
+            .clone()
+            .filter(|status| !status.is_empty())
+            .unwrap_or_else(|| "function".to_string()),
     }
 }
 
@@ -1101,8 +1174,12 @@ fn in_repl_callback_hook_result(
 fn hook_progress_text(hook: &crate::schemas::hooks::RegisteredHook) -> (String, Option<String>) {
     let status_message = match hook {
         crate::schemas::hooks::RegisteredHook::Command(command) => command.status.clone(),
-        // `statusMessage` is a command-hook field.
+        // `'statusMessage' in hook && hook.statusMessage != null` (`:2106-2109`):
+        // a callback hook has none.
         crate::schemas::hooks::RegisteredHook::Callback(_) => None,
+        crate::schemas::hooks::RegisteredHook::Function(function) => {
+            function.status_message.clone()
+        }
     };
     (hook_display_text(hook), status_message)
 }
@@ -1150,6 +1227,7 @@ mod tests {
             None,
             None,
             Some("hook-agent-test"),
+            None,
             Some("verifier"),
         )
         .await;
@@ -1197,6 +1275,7 @@ mod tests {
                 executor: Executor::OutsideRepl,
                 abort: None,
                 progress: None,
+                messages: None,
             },
         )
         .await;
@@ -1731,6 +1810,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         execute_session_start_hooks(&config, "resume", None, None, None, Vec::new(), None).await;
@@ -1781,6 +1861,7 @@ mod tests {
             false,
             None,
             Vec::new(),
+            None,
             None,
             None,
             None,
@@ -1864,6 +1945,7 @@ mod tests {
                 Some(&abort),
                 None,
                 None,
+                None,
                 None
             )
             .await
@@ -1915,6 +1997,7 @@ mod tests {
                         executor: Executor::OutsideRepl,
                         abort: Some(&abort),
                         progress: None,
+                        messages: None,
                     },
                 )
                 .await
@@ -1984,6 +2067,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -2035,6 +2119,7 @@ mod tests {
             Vec::new(),
             None,
             Some(&sink),
+            None,
             None,
             None,
         )
@@ -2117,5 +2202,322 @@ mod tests {
             session_end_failure("e", &exec(1, "", false), &ParsedHookOutput::Empty),
             None
         );
+    }
+
+    fn function_hook_config(
+        event: HookEvent,
+        timeout_ms: u64,
+        callback: crate::utils::hooks::session_hooks::FunctionHookCallback,
+    ) -> RegisteredHooks {
+        RegisteredHooks::from([(
+            event.as_str().to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: Some(String::new()),
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Function(
+                    crate::utils::hooks::session_hooks::FunctionHook {
+                        id: Some("function-hook-test".to_string()),
+                        timeout: Some(timeout_ms),
+                        callback,
+                        error_message: "Call the tool now.".to_string(),
+                        status_message: None,
+                    },
+                )],
+                ..Default::default()
+            }],
+        )])
+    }
+
+    fn user_message(text: &str) -> crate::types::message::Message {
+        crate::types::message::Message::User(
+            crate::utils::messages::create_user_message_with_meta(text.to_string(), false),
+        )
+    }
+
+    /// Maps to: CC `hooks.ts:2165-2191` and `executeFunctionHook`
+    /// (`:4740-4793`): the Stop builder hands the hook its messages, a passing
+    /// hook yields nothing, and its progress names it `'function'`
+    /// (`hooksSettings.ts:87-88`).
+    #[tokio::test]
+    async fn stop_function_hook_gets_the_messages_and_a_pass_yields_nothing() {
+        let _trust = SessionTrustGuard::accepted();
+        let seen: std::sync::Arc<
+            std::sync::Mutex<Option<std::sync::Arc<[crate::types::message::Message]>>>,
+        > = Default::default();
+        let config = function_hook_config(HookEvent::Stop, 10_000, {
+            let seen = seen.clone();
+            std::sync::Arc::new(move |messages| {
+                *seen.lock().unwrap() = Some(messages);
+                Box::pin(async { true })
+            })
+        });
+        let progress: std::sync::Arc<std::sync::Mutex<Vec<HookProgress>>> = Default::default();
+        let sink = {
+            let progress = progress.clone();
+            move |event: HookProgress| {
+                let progress = progress.clone();
+                Box::pin(async move {
+                    progress.lock().unwrap().push(event);
+                    true
+                }) as futures::future::BoxFuture<'static, bool>
+            }
+        };
+        let messages: std::sync::Arc<[crate::types::message::Message]> =
+            vec![user_message("one"), user_message("two")].into();
+
+        let results = execute_stop_hooks(
+            &config,
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Some(&sink),
+            None,
+            Some(&messages),
+            None,
+        )
+        .await;
+
+        assert!(results.is_empty(), "a passing function hook yields nothing");
+        let seen = seen.lock().unwrap().clone().expect("the hook ran");
+        assert!(
+            std::sync::Arc::ptr_eq(&seen, &messages),
+            "every function hook gets the one shared array"
+        );
+        // Announced as `'function'`, and not counted done: the REPL counts an
+        // attachment, which a passing function hook does not yield
+        // (`REPL.tsx:5517-5528`).
+        assert!(matches!(
+            progress.lock().unwrap().as_slice(),
+            [
+                HookProgress::Started { command, status_message: None, .. },
+                HookProgress::Finished { .. },
+            ] if command == "function"
+        ));
+    }
+
+    /// Maps to: CC `executeFunctionHook` (`:4798-4805`): a hook that returns
+    /// false blocks with its error message, attributed to `'function'`.
+    #[tokio::test]
+    async fn stop_function_hook_returning_false_blocks_with_its_error_message() {
+        let _trust = SessionTrustGuard::accepted();
+        let config = function_hook_config(
+            HookEvent::Stop,
+            10_000,
+            std::sync::Arc::new(|_| Box::pin(async { false })),
+        );
+        let messages: std::sync::Arc<[crate::types::message::Message]> =
+            vec![user_message("one")].into();
+
+        let results = execute_stop_hooks(
+            &config,
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(&messages),
+            None,
+        )
+        .await;
+
+        let blocking = results
+            .iter()
+            .filter_map(|result| result.blocking_error.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            blocking,
+            vec![&HookBlockingError {
+                blocking_error: "Call the tool now.".to_string(),
+                command: "function".to_string(),
+            }]
+        );
+    }
+
+    fn function_hook(
+        timeout_ms: u64,
+        status_message: Option<&str>,
+        callback: crate::utils::hooks::session_hooks::FunctionHookCallback,
+    ) -> crate::utils::hooks::session_hooks::FunctionHook {
+        crate::utils::hooks::session_hooks::FunctionHook {
+            id: Some("function-hook-test".to_string()),
+            timeout: Some(timeout_ms),
+            callback,
+            error_message: "Call the tool now.".to_string(),
+            status_message: status_message.map(str::to_string),
+        }
+    }
+
+    /// Maps to: CC `executeFunctionHook` (`:4757-4819`): true succeeds, false
+    /// blocks, and the hook's own timeout or an abort while it runs cancels it
+    /// — each result naming the hook.
+    #[tokio::test]
+    async fn execute_function_hook_outcomes_follow_the_callback_and_the_signal() {
+        use crate::services::hooks::exec::execute_function_hook;
+        let messages: std::sync::Arc<[crate::types::message::Message]> =
+            vec![user_message("one")].into();
+        let hour = 3_600_000;
+
+        let passed = function_hook(hour, None, std::sync::Arc::new(|_| Box::pin(async { true })));
+        let result = execute_function_hook(&passed, &messages, hour, None).await;
+        assert_eq!(result.outcome, HookOutcome::Success);
+        assert!(matches!(result.hook, Some(crate::schemas::hooks::RegisteredHook::Function(_))));
+
+        let failed = function_hook(hour, None, std::sync::Arc::new(|_| Box::pin(async { false })));
+        let result = execute_function_hook(&failed, &messages, hour, None).await;
+        assert_eq!(result.outcome, HookOutcome::Blocking);
+
+        let never = function_hook(
+            1,
+            None,
+            std::sync::Arc::new(|_| Box::pin(futures::future::pending::<bool>())),
+        );
+        let result = execute_function_hook(&never, &messages, hour, None).await;
+        assert_eq!(result.outcome, HookOutcome::Cancelled);
+        assert!(result.blocking_error.is_none());
+
+        // Aborted once the executor is listening: only the listener can end
+        // this run, the timeout being an hour away.
+        let abort = crate::tool::AbortController::default();
+        let aborting = function_hook(hour, None, {
+            let abort = abort.clone();
+            std::sync::Arc::new(move |_| {
+                let abort = abort.clone();
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    abort.abort();
+                    futures::future::pending::<bool>().await
+                })
+            })
+        });
+        let result = execute_function_hook(&aborting, &messages, hour, Some(&abort)).await;
+        assert_eq!(result.outcome, HookOutcome::Cancelled);
+
+        // `:4763-4770`: an already-aborted signal never calls the hook.
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watched = function_hook(hour, None, {
+            let called = called.clone();
+            std::sync::Arc::new(move |_| {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { true })
+            })
+        });
+        let result = execute_function_hook(&watched, &messages, hour, Some(&abort)).await;
+        assert_eq!(result.outcome, HookOutcome::Cancelled);
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Maps to: CC `hooks.ts:1797` ("Function hooks don't need deduplication")
+    /// and `:2103-2109` with `hooksSettings.ts:72-74`: two identical function
+    /// hooks both run, and a status message names the hook in its progress.
+    #[tokio::test]
+    async fn stop_function_hooks_are_not_deduplicated_and_announce_their_status() {
+        let _trust = SessionTrustGuard::accepted();
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback: crate::utils::hooks::session_hooks::FunctionHookCallback = {
+            let runs = runs.clone();
+            std::sync::Arc::new(move |_| {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { true })
+            })
+        };
+        let hook = function_hook(10_000, Some("Notifying the lead"), callback);
+        let config = RegisteredHooks::from([(
+            HookEvent::Stop.as_str().to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: Some(String::new()),
+                hooks: vec![
+                    crate::schemas::hooks::RegisteredHook::Function(hook.clone()),
+                    crate::schemas::hooks::RegisteredHook::Function(hook),
+                ],
+                ..Default::default()
+            }],
+        )]);
+        let progress: std::sync::Arc<std::sync::Mutex<Vec<HookProgress>>> = Default::default();
+        let sink = {
+            let progress = progress.clone();
+            move |event: HookProgress| {
+                let progress = progress.clone();
+                Box::pin(async move {
+                    progress.lock().unwrap().push(event);
+                    true
+                }) as futures::future::BoxFuture<'static, bool>
+            }
+        };
+        let messages: std::sync::Arc<[crate::types::message::Message]> =
+            vec![user_message("one")].into();
+
+        execute_stop_hooks(
+            &config,
+            Some("default"),
+            false,
+            None,
+            Vec::new(),
+            None,
+            Some(&sink),
+            None,
+            Some(&messages),
+            None,
+        )
+        .await;
+
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let started = progress
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                HookProgress::Started {
+                    command,
+                    status_message,
+                    total,
+                    ..
+                } => Some((command.clone(), status_message.clone(), *total)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let announced = (
+            "Notifying the lead".to_string(),
+            Some("Notifying the lead".to_string()),
+            2,
+        );
+        assert_eq!(started, vec![announced.clone(), announced]);
+    }
+
+    /// Maps to: CC `hooks.ts:2165-2179`: only `executeStopHooks` passes
+    /// `messages`, so a function hook on any other in-REPL event reports a
+    /// non-blocking error instead of running.
+    #[tokio::test]
+    async fn function_hook_without_messages_reports_instead_of_running() {
+        let _trust = SessionTrustGuard::accepted();
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = function_hook_config(HookEvent::SessionStart, 10_000, {
+            let called = called.clone();
+            std::sync::Arc::new(move |_| {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { true })
+            })
+        });
+
+        let results =
+            execute_session_start_hooks(&config, "startup", None, None, None, Vec::new(), None)
+                .await;
+
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(
+            results.as_slice(),
+            [AggregatedHookResult {
+                message: Some(message),
+                ..
+            }] if matches!(
+                &message.attachment,
+                Attachment::HookErrorDuringExecution { content, hook_name, hook_event, .. }
+                    if content == "Messages not provided for function hook"
+                        && hook_name == "SessionStart:startup"
+                        && hook_event == "SessionStart"
+            )
+        ));
     }
 }

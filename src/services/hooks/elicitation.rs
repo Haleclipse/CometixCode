@@ -113,11 +113,18 @@ pub async fn execute_elicitation_hooks(
     )
     .to_string();
 
+    let hook_event = HookEvent::Elicitation;
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve by calling back into the
         // SDK consumer; command hooks spawn (executeHookCallback vs command).
         let result = match &hook.hook {
+            // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
+            // function hook; its non-JSON output parses to nothing here.
+            crate::schemas::hooks::RegisteredHook::Function(_) => {
+                super::exec::log_function_hook_outside_repl(hook_event);
+                HookResult::default()
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 process_hook_json_output(&json, "callback")
@@ -180,11 +187,18 @@ pub async fn execute_elicitation_result_hooks(
     )
     .to_string();
 
+    let hook_event = HookEvent::ElicitationResult;
     let mut results = Vec::new();
     for hook in &matched {
         // CC hooks.ts:2147 — callback hooks resolve by calling back into the
         // SDK consumer; command hooks spawn (executeHookCallback vs command).
         let result = match &hook.hook {
+            // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
+            // function hook; its non-JSON output parses to nothing here.
+            crate::schemas::hooks::RegisteredHook::Function(_) => {
+                super::exec::log_function_hook_outside_repl(hook_event);
+                HookResult::default()
+            }
             crate::schemas::hooks::RegisteredHook::Callback(callback) => {
                 let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
                 process_hook_json_output(&json, "callback")

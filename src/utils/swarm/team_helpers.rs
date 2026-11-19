@@ -190,7 +190,16 @@ pub(crate) fn team_record_exists(team_name: &str) -> bool {
 }
 
 fn write_team_record_to_disk(record: &TeamRecord) -> Result<(), String> {
-    let path = get_team_file_path_buf(&record.team_name);
+    write_team_file(&record.team_name, record)
+}
+
+/// Maps to: CC `teamHelpers.ts:175-182` `writeTeamFileAsync` — the file at
+/// `teamName`'s path and nothing else. Unlike [`write_team_record`], it leaves
+/// `TEAM_TOOL_STATE` (this port's carrier for the leader's `teamContext`)
+/// alone, so a teammate process writing its own status does not come to hold
+/// the team as if it led it.
+fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
+    let path = get_team_file_path_buf(team_name);
     let dir = path
         .parent()
         .ok_or_else(|| format!("Invalid team file path: {}", path.display()))?;
@@ -524,8 +533,15 @@ pub(crate) fn set_multiple_member_modes(team_name: &str, updates: &[(&str, &str)
 /// radius. (CC's version is `async` only because it sits on the fs/promises
 /// pair — the read-modify-write is still un-serialized there, so the sync Rust
 /// shape is equivalent, not weaker.)
+///
+/// Its callers are a teammate's own turn start and Stop hook
+/// (`REPL.tsx:3864-3872`, `teammateInit.ts:105`), so the write is the file
+/// alone ([`write_team_file`]): the teammate's process holds no team.
 pub(crate) fn set_member_active(team_name: &str, member_name: &str, is_active: bool) -> bool {
     let Some(mut record) = read_team_file(team_name) else {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Cannot set member active: team {team_name} not found"
+        ));
         return false;
     };
     let Some(member) = record
@@ -533,13 +549,27 @@ pub(crate) fn set_member_active(team_name: &str, member_name: &str, is_active: b
         .iter_mut()
         .find(|member| member.name == member_name)
     else {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Cannot set member active: member {member_name} not found in team {team_name}"
+        ));
         return false;
     };
+    // Only write if the value is actually changing.
     if member.is_active == Some(is_active) {
         return true;
     }
     member.is_active = Some(is_active);
-    write_team_record(record);
+    if maybe_skip_disk_io_in_tests() {
+        return true;
+    }
+    if let Err(error) = write_team_file(team_name, &record) {
+        crate::utils::debug::log_for_debugging(&error);
+        return false;
+    }
+    crate::utils::debug::log_for_debugging(&format!(
+        "[TeammateTool] Set member {member_name} in team {team_name} to {}",
+        if is_active { "active" } else { "idle" }
+    ));
     true
 }
 

@@ -2791,10 +2791,12 @@ fn get_lsp_diagnostic_attachments(
     // `attachments.ts:770` `const isMainThread = !toolUseContext.agentId`. This
     // port stands in with the query source (CC's `startsWith('agent:')` shape)
     // and excludes it without draining the pending registry. The two are not
-    // interchangeable: `ToolUseContext.agent_id` is also set for in-process
-    // teammates (`QueryParams::tool_use_context` from `teammate::get_agent_id()`), whose
-    // query source is not an agent source — swapping the operand here would
-    // change which turns lose LSP diagnostics, so it is a separate ruling.
+    // interchangeable: forked queries carry an id from
+    // `create_subagent_context` (or set their own, as the hook agent does)
+    // under a source that is not an agent source — hook agent, speculation,
+    // side question, prompt suggestion, compact — so swapping the operand
+    // here would change which turns lose LSP diagnostics; it is a separate
+    // ruling.
     if query_source.is_agent() {
         return Vec::new();
     }
