@@ -815,43 +815,39 @@ pub fn kill_in_process_teammate(task_id: &str, store: &AppStore) -> bool {
 /// `hasRunningTeammates` flips false and the spinner stops. CC writes only
 /// `status: 'completed'` + `endTime` (no `notified`) for every task with
 /// `isInProcessTeammateTask(task) && task.identity.agentId === teammateId`,
-/// inside the same setAppState that removes the teammate from teamContext.
-/// Rust wiring note: the poll core works on by-value copies of the AppState
-/// bags, so the task half runs here against `store` — the poller's
-/// `setAppState` — before the poll's write-back. The write does not evict:
-/// the un-notified task stays in the map exactly like CC's
-/// completed-but-not-notified task.
-pub fn complete_in_process_teammate_tasks_for_agent(agent_id: &str, store: &AppStore) -> usize {
-    store.set_state(|prev| {
-        // CC :753-758 — `{...prev.tasks}` entries with
-        // `isInProcessTeammateTask(task) && task.identity.agentId === teammateId`.
-        let matching = prev
-            .tasks
-            .iter()
-            .filter_map(|(task_id, task)| {
-                is_in_process_teammate_task(task)
-                    .filter(|task| task.identity.agent_id == agent_id)
-                    .map(|task| (task_id.clone(), task.clone()))
-            })
-            .collect::<Vec<_>>();
-        if matching.is_empty() {
-            return UpdateDecision::Same(0);
-        }
-        let completed = matching.len();
-        let mut next = (**prev).clone();
-        let tasks = Arc::make_mut(&mut next.tasks);
-        for (task_id, mut task) in matching {
-            // CC :759-763 — unconditional overwrite to 'completed' + endTime
-            // (no terminal guard on this write point).
-            task.status = "completed".to_string();
-            task.end_time_ms = Some(now_ms());
-            tasks.insert(task_id, Arc::new(TaskState::InProcessTeammate(task)));
-        }
-        UpdateDecision::Replace {
-            next: Arc::new(next),
-            result: completed,
-        }
-    })
+/// inside the same setAppState that removes the teammate from teamContext —
+/// so this writes the state that updater builds
+/// (`use_inbox_poller::apply_teammate_termination`), and runs only when that
+/// updater does. The write does not evict: the un-notified task stays in the
+/// map exactly like CC's completed-but-not-notified task.
+pub fn complete_in_process_teammate_tasks_for_agent(
+    state: &mut crate::state::app_state_store::AppState,
+    agent_id: &str,
+) -> usize {
+    // CC :753-758 — `{...prev.tasks}` entries with
+    // `isInProcessTeammateTask(task) && task.identity.agentId === teammateId`.
+    let matching = state
+        .tasks
+        .iter()
+        .filter_map(|(task_id, task)| {
+            is_in_process_teammate_task(task)
+                .filter(|task| task.identity.agent_id == agent_id)
+                .map(|task| (task_id.clone(), task.clone()))
+        })
+        .collect::<Vec<_>>();
+    if matching.is_empty() {
+        return 0;
+    }
+    let completed = matching.len();
+    let tasks = Arc::make_mut(&mut state.tasks);
+    for (task_id, mut task) in matching {
+        // CC :759-763 — unconditional overwrite to 'completed' + endTime
+        // (no terminal guard on this write point).
+        task.status = "completed".to_string();
+        task.end_time_ms = Some(now_ms());
+        tasks.insert(task_id, Arc::new(TaskState::InProcessTeammate(task)));
+    }
+    completed
 }
 
 /// The teammate task `task_id` in `store`, for tests that drive a write and
@@ -1017,7 +1013,14 @@ mod tests {
         crate::utils::task::framework::remove_task(&evicted_task, &store);
         assert!(!store.get().tasks.contains_key(&evicted_task));
 
-        let completed = complete_in_process_teammate_tasks_for_agent("carol@team", &store);
+        let completed = store.set_state(|prev| {
+            let mut next = (**prev).clone();
+            let completed = complete_in_process_teammate_tasks_for_agent(&mut next, "carol@team");
+            UpdateDecision::Replace {
+                next: Arc::new(next),
+                result: completed,
+            }
+        });
         assert_eq!(completed, 1, "only the AppState-present entry is rewritten");
         assert!(!store.get().tasks.contains_key(&evicted_task));
         let live = get_in_process_teammate_task(&live_task, &store).unwrap();

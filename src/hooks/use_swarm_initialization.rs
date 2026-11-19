@@ -33,8 +33,8 @@ pub fn use_swarm_initialization(
             }
             // `:66-78`: fresh spawn or standalone session. The team context
             // itself belongs to the initial state (CC `main.tsx:4155-4162`
-            // `computeInitialTeamContext`, not ported), so only the hooks are
-            // set up here.
+            // `computeInitialTeamContext`, `utils/swarm/reconnection.rs`), so
+            // only the hooks are set up here.
             let Some(context) = crate::utils::teammate::get_dynamic_team_context() else {
                 return;
             };

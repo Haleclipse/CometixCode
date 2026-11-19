@@ -272,9 +272,10 @@ fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
         .map_err(|err| format!("Failed to write team file {}: {err}", path.display()))
 }
 
-/// Read the leader's current in-memory team record for AppState-style
-/// consumers such as the inbox poller.
-/// Maps to: CC `AppState.teamContext` as populated by `TeamCreateTool`.
+/// The leader's in-memory team record, for tests that check what a write left
+/// there. No production code reads it: the team context is
+/// `AppState.team_context` (CC `AppState.teamContext`).
+#[cfg(test)]
 pub(crate) fn current_team_record() -> Option<TeamRecord> {
     TEAM_TOOL_STATE.lock().unwrap().clone()
 }

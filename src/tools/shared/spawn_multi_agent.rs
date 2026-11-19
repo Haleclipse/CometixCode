@@ -662,12 +662,9 @@ struct TrackTeammateInAppState {
 /// `setAppState(prev => ({ ...prev, teamContext: { … } }))` every handler runs
 /// right after spawning.
 ///
-/// This write is synchronous with the tool result in CC. Cometix previously had
-/// no writer at all and relied on `use_inbox_poller.rs#current_team_context_from_team_record`
-/// rebuilding the projection from the team FILE on the next REPL poll tick —
-/// which is stale between the spawn and that tick, never runs at all in
-/// headless (no poll loop), and cannot recover `tmuxSessionName` for pane
-/// teammates because the team file does not persist it.
+/// This write is synchronous with the tool result in CC, and it is the only
+/// way a spawned teammate enters `AppState.team_context` — nothing rebuilds the
+/// context from the team file.
 fn track_teammate_in_app_state(
     context: &crate::tool::ToolUseContext,
     params: TrackTeammateInAppState,
@@ -710,7 +707,6 @@ fn track_teammate_in_app_state(
                     cwd: Some(params.cwd.clone()),
                     worktree_path: None,
                     spawned_at: Some(spawned_at),
-                    backend_type: None,
                 },
             );
         }
@@ -726,7 +722,6 @@ fn track_teammate_in_app_state(
                 cwd: Some(params.cwd.clone()),
                 worktree_path: None,
                 spawned_at: Some(spawned_at),
-                backend_type: None,
             },
         );
 
@@ -744,8 +739,8 @@ fn track_teammate_in_app_state(
             // (`:455-471`): teamName, teamFilePath, leadAgentId, teammates.
             // Everything else is whatever the spread carried — ABSENT when
             // there was no prior teamContext. Defaulting these to leader values
-            // would be an invention; `useInboxPoller.ts`'s own projection is
-            // what fills them for a leader session.
+            // would be an invention: a leader's teamContext carries none of
+            // them (TeamCreate writes the same four keys, `:194-212`).
             self_agent_id: previous
                 .as_ref()
                 .and_then(|context| context.self_agent_id.clone()),
@@ -1972,11 +1967,8 @@ mod tests {
     /// write both go through the tool context's `setAppState`, which an async
     /// subagent's context makes a no-op (`createSubagentContext` without
     /// `shareSetAppState`). The teammate still joins the team file, a disk
-    /// write, but never reaches AppState.
-    ///
-    /// Not covered: the team record write also refreshes `TEAM_TOOL_STATE`,
-    /// this port's process-wide stand-in for `teamContext` the inbox poller
-    /// projects from, and that write is not fenced.
+    /// write, but never reaches AppState — nothing rebuilds the leader's
+    /// `teamContext` from the team file.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_teammate_spawned_behind_the_writable_fence_never_reaches_app_state() {
         let _backend_lock = crate::utils::swarm::backends::registry::TEST_BACKEND_REGISTRY_LOCK

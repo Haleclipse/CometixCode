@@ -8689,8 +8689,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         app_snapshot.pending_sandbox_request.as_deref().cloned(),
                         poller_local,
                     );
-                let mut team_context =
-                    crate::hooks::use_inbox_poller::current_team_context_from_team_record();
+                // CC reads `getAppState().teamContext` once per poll
+                // (`useInboxPoller.ts:143`); the tick's own `teamContext` write
+                // is the shutdown-approval updater the write-back below runs on
+                // `prev` (`apply_teammate_termination`), so this copy is read-only.
+                let mut team_context = app_snapshot.team_context.as_deref().cloned();
                 let mut permission_context =
                     (*permission_store.get().tool_permission_context).clone();
 
@@ -8712,7 +8715,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         focused_input_dialog: focused_input_dialog.clone(),
                         idle_submit_accepted,
                     },
-                    &app_store_for_inbox,
                 );
 
                 // CC writes these with bare `setAppState` (`useInboxPoller.ts:171`,
@@ -8742,6 +8744,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
 
                 let submitted = delivered.or(outcome.submitted);
+                let terminations = std::mem::take(&mut state.poller.pending_terminations);
                 // Single source: AppState bags (CC inbox / workerSandbox /
                 // pendingSandbox / teamContext).
                 // P3 §3a: the poller ticks continuously — an unchanged tick
@@ -8757,11 +8760,20 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &state.inbox,
                         &prev.inbox,
                     );
+                    // CC `useInboxPoller.ts:744-745`: an updater whose teammate
+                    // `prev` no longer has returns `prev`.
+                    let terminating = terminations.iter().any(|termination| {
+                        prev.team_context.as_ref().is_some_and(|team_context| {
+                            team_context
+                                .teammates
+                                .contains_key(&termination.teammate_id)
+                        })
+                    });
                     // P4 identity: this loop rebuilds the bags every tick, so
                     // the unchanged-tick guard MUST compare by value — after
                     // the Arc migration `Arc::ptr_eq` against a rebuilt value
                     // would always be false and re-trigger the render storm.
-                    if prev.team_context.as_deref() == team_context.as_ref()
+                    if !terminating
                         && *prev.inbox == inbox
                         && *prev.worker_sandbox_permissions == state.worker_sandbox_permissions
                         && prev.pending_sandbox_request.as_deref()
@@ -8776,9 +8788,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // `(**prev).clone()` baseline already carries prev's Arcs
                     // for the rest.
                     let mut next = (**prev).clone();
-                    if prev.team_context.as_deref() != team_context.as_ref() {
-                        next.team_context = team_context.clone().map(Arc::new);
-                    }
                     if *prev.inbox != inbox {
                         next.inbox = Arc::new(inbox);
                     }
@@ -8791,6 +8800,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     {
                         next.pending_sandbox_request =
                             state.pending_sandbox_request.clone().map(Arc::new);
+                    }
+                    for termination in &terminations {
+                        crate::hooks::use_inbox_poller::apply_teammate_termination(
+                            &mut next,
+                            termination,
+                        );
                     }
                     crate::state::store::UpdateDecision::Replace {
                         next: Arc::new(next),
@@ -9895,14 +9910,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             .is_some_and(|context| !context.teammates.is_empty()),
         inside_tmux: Some(crate::utils::swarm::backends::detection::is_inside_tmux_sync()),
         in_process_mode: crate::utils::swarm::backends::registry::is_in_process_enabled(),
-        native_panes: inbox_team_context.as_ref().is_some_and(|context| {
-            context.teammates.values().any(|teammate| {
-                teammate
-                    .backend_type
-                    .as_deref()
-                    .is_some_and(|backend| backend.eq_ignore_ascii_case("iterm2"))
-            })
-        }),
+        // CC `useSwarmBanner.ts:80`: `getCachedDetectionResult()?.isNative ?? false`.
+        native_panes: crate::utils::swarm::backends::registry::get_cached_detection_result()
+            .is_some_and(|result| result.is_native),
         standalone_name: crate::state::app_state::use_app_state(&mut hooks, |state| {
             state
                 .standalone_agent_context

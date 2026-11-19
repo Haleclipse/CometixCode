@@ -153,8 +153,14 @@ pub fn get_tmux_install_instructions() -> &'static str {
 /// the backend object; Rust builds a backend from its type where it is used
 /// (as `getBackendByType` does), so this is the type.
 pub fn get_cached_backend() -> Option<PaneBackendType> {
+    get_cached_detection_result().map(|result| result.backend_type)
+}
+
+/// Maps to: CC `registry.ts:317-319` `getCachedDetectionResult()`: the last
+/// successful detection, if detection has run (CC caches only the success).
+pub fn get_cached_detection_result() -> Option<BackendDetectionResult> {
     match BACKEND_REGISTRY.lock().unwrap().cached_detection.as_ref() {
-        Some(Ok(result)) => Some(result.backend_type),
+        Some(Ok(result)) => Some(*result),
         _ => None,
     }
 }

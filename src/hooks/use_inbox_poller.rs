@@ -46,7 +46,6 @@ pub struct InboxPollerTeammateInfo {
     pub cwd: Option<String>,
     pub worktree_path: Option<String>,
     pub spawned_at: Option<u64>,
-    pub backend_type: Option<String>,
 }
 
 /// Maps to: CC `AppState.teamContext` consumed by `useInboxPoller.ts`.
@@ -159,6 +158,9 @@ pub struct InboxPollerState {
     /// permission requests in `useInboxPoller.ts`.
     pub permission_queue: Vec<ToolUseConfirm>,
     pub pending_pane_kills: Vec<PaneKillRequest>,
+    /// The shutdown-approval updaters this tick owes `AppState`
+    /// ([`apply_teammate_termination`]), run by the poll's write-back.
+    pub pending_terminations: Vec<TeammateTermination>,
     /// Maps to `isInProcessTeammate()` guard.  In-process teammates use
     /// `waitForNextPromptOrShutdown` in `utils/swarm/inProcessRunner.ts`, not
     /// this file-backed inbox poller.
@@ -170,9 +172,64 @@ impl Default for InboxPollerState {
         Self {
             permission_queue: Vec::new(),
             pending_pane_kills: Vec::new(),
+            pending_terminations: Vec::new(),
             is_in_process_teammate: false,
         }
     }
+}
+
+/// Maps to: CC `useInboxPoller.ts:743-790` — what the shutdown-approval
+/// `setAppState(prev => …)` closes over: the teammate found in the tick's
+/// `teamContext` and the notice `unassignTeammateTasks` built for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeammateTermination {
+    pub teammate_id: String,
+    pub notification_message: String,
+}
+
+/// Maps to: CC `useInboxPoller.ts:743-790`, the shutdown-approval updater,
+/// applied to the state the poll's write-back builds from `prev`: when `prev`
+/// has no teammates or no longer has this one (`:744-745`), nothing — not the
+/// task, not the notice; otherwise the teammate leaves `teamContext`, its
+/// in-process tasks are marked completed (`:749-765`), and the leader's inbox
+/// gets the `teammate_terminated` notice (`:774-788`). Returns whether it
+/// applied.
+pub fn apply_teammate_termination(
+    state: &mut crate::state::app_state_store::AppState,
+    termination: &TeammateTermination,
+) -> bool {
+    let Some(team_context) = state.team_context.as_mut() else {
+        return false;
+    };
+    if !team_context
+        .teammates
+        .contains_key(&termination.teammate_id)
+    {
+        return false;
+    }
+    std::sync::Arc::make_mut(team_context)
+        .teammates
+        .remove(&termination.teammate_id);
+    crate::tasks::in_process_teammate_task::complete_in_process_teammate_tasks_for_agent(
+        state,
+        &termination.teammate_id,
+    );
+    std::sync::Arc::make_mut(&mut state.inbox)
+        .messages
+        .push(InboxQueuedMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            from: "system".to_string(),
+            text: serde_json::json!({
+                "type": "teammate_terminated",
+                "message": termination.notification_message,
+            })
+            .to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            status: InboxMessageStatus::Pending,
+            color: None,
+            summary: None,
+        });
+    true
 }
 
 /// Working set for one poll / deliver cycle.
@@ -208,105 +265,6 @@ impl InboxPollMutable {
 /// kept for call-site comments; prefer [`InboxPollMutable`]).
 #[doc(hidden)]
 pub type InboxPollerAppFields = InboxPollMutable;
-
-/// Build the inbox-poller `teamContext` projection from the official-style
-/// team file record maintained by TeamCreate/spawnMultiAgent.
-/// Maps to: CC `AppState.teamContext` consumed by `useInboxPoller.ts`.
-pub fn current_team_context_from_team_record() -> Option<InboxPollerTeamContext> {
-    if let Some(record) = crate::utils::swarm::team_helpers::current_team_record() {
-        let teammates: BTreeMap<String, InboxPollerTeammateInfo> = record
-            .members
-            .iter()
-            .map(|member| {
-                // Maps to: CC `TeamCreateTool.ts` / `spawnMultiAgent.ts`
-                // `setAppState(... teamContext.teammates[id].color = assignTeammateColor(id))`.
-                // Official team files do not require `color`, so this AppState
-                // projection synthesizes the same stable in-memory color when
-                // the persisted member record lacks one.
-                let color = member.color.clone().or_else(|| {
-                    Some(
-                        crate::utils::swarm::teammate_layout_manager::assign_teammate_color(
-                            &member.agent_id,
-                        )
-                        .official_name()
-                        .to_string(),
-                    )
-                });
-                (
-                    member.agent_id.clone(),
-                    InboxPollerTeammateInfo {
-                        name: member.name.clone(),
-                        agent_type: member.agent_type.clone(),
-                        color,
-                        tmux_session_name: teammate_session_name_from_member(member),
-                        tmux_pane_id: (!member.tmux_pane_id.is_empty())
-                            .then(|| member.tmux_pane_id.clone()),
-                        cwd: (!member.cwd.is_empty()).then(|| member.cwd.clone()),
-                        worktree_path: member.worktree_path.clone(),
-                        spawned_at: Some(member.joined_at_ms),
-                        backend_type: member.backend_type.clone(),
-                    },
-                )
-            })
-            .collect();
-        let self_agent_color = teammates
-            .get(&record.lead_agent_id)
-            .and_then(|lead| lead.color.clone());
-        return Some(InboxPollerTeamContext {
-            team_name: record.team_name,
-            team_file_path: record.team_file_path,
-            lead_agent_id: record.lead_agent_id.clone(),
-            self_agent_id: Some(record.lead_agent_id),
-            self_agent_name: Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
-            is_leader: Some(true),
-            self_agent_color,
-            teammates,
-        });
-    }
-
-    let dynamic = crate::utils::teammate::get_dynamic_team_context()?;
-    let mut teammates = BTreeMap::new();
-    teammates.insert(
-        dynamic.agent_id.clone(),
-        InboxPollerTeammateInfo {
-            name: dynamic.agent_name.clone(),
-            agent_type: None,
-            color: dynamic.color.clone(),
-            tmux_session_name: None,
-            tmux_pane_id: None,
-            cwd: None,
-            worktree_path: None,
-            spawned_at: None,
-            backend_type: None,
-        },
-    );
-    Some(InboxPollerTeamContext {
-        team_name: dynamic.team_name,
-        team_file_path: String::new(),
-        lead_agent_id: String::new(),
-        self_agent_id: Some(dynamic.agent_id),
-        self_agent_name: Some(dynamic.agent_name),
-        is_leader: Some(false),
-        self_agent_color: dynamic.color,
-        teammates,
-    })
-}
-
-fn teammate_session_name_from_member(
-    member: &crate::utils::swarm::team_helpers::TeamMemberRecord,
-) -> Option<String> {
-    // Maps to CC `AppState.teamContext.teammates[id].tmuxSessionName` values
-    // assigned in TeamCreateTool.ts/spawnMultiAgent.ts. The official team file
-    // does not persist tmuxSessionName, so projection restores deterministic
-    // values for leader/in-process teammates and leaves pane sessions absent.
-    if member.tmux_pane_id.is_empty() {
-        return Some(String::new());
-    }
-    if member.backend_type.as_deref() == Some("in-process") {
-        return Some("in-process".to_string());
-    }
-    None
-}
 
 /// Maps to: CC `useInboxPoller.ts#getAgentNameToPoll`.
 pub fn get_agent_name_to_poll(
@@ -476,7 +434,6 @@ pub fn poll_inbox_once(
     team_context: &mut Option<InboxPollerTeamContext>,
     permission_context: &mut ToolPermissionContext,
     config: &InboxPollerConfig,
-    store: &crate::state::store::AppStore,
 ) -> InboxPollOutcome {
     if !config.enabled {
         return InboxPollOutcome::default();
@@ -544,7 +501,6 @@ pub fn poll_inbox_once(
         &groups.shutdown_approvals,
         is_team_lead,
         &mut groups.regular_messages,
-        store,
     );
 
     let mut outcome = InboxPollOutcome {
@@ -1067,7 +1023,6 @@ fn handle_shutdown_approvals(
     messages: &[TeammateMessage],
     is_team_lead: bool,
     regular_messages: &mut Vec<TeammateMessage>,
-    store: &crate::state::store::AppStore,
 ) {
     if !is_team_lead {
         return;
@@ -1082,81 +1037,74 @@ fn handle_shutdown_approvals(
             .get("from")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty());
-        if let (Some(teammate_name), Some(team_context)) = (teammate_name, team_context.as_mut()) {
-            if let Some((teammate_id, teammate)) = team_context
-                .teammates
-                .iter()
-                .find(|(_, teammate)| teammate.name == teammate_name)
-                .map(|(id, teammate)| (id.clone(), teammate.clone()))
-            {
-                let pane_id = parsed
-                    .get("paneId")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| teammate.tmux_pane_id.clone());
-                let backend_type = parsed
-                    .get("backendType")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| teammate.backend_type.clone());
-                if let Some(pane_id) = pane_id {
-                    state.poller.pending_pane_kills.push(PaneKillRequest {
-                        agent_id: teammate_id.clone(),
-                        pane_id,
-                        backend_type,
-                        team_name: team_context.team_name.clone(),
-                    });
-                }
-                team_context.teammates.remove(&teammate_id);
-                // CC `useInboxPoller.ts:724-741`: off the team file by id or
-                // name, then the teammate's unfinished tasks unassigned and
-                // the leader's notice naming them.
-                let team_name = team_context.team_name.clone();
-                let notification_message = if team_name.is_empty() {
-                    format!("{teammate_name} has shut down.")
-                } else {
-                    crate::utils::swarm::team_helpers::remove_teammate_from_team_file(
-                        &team_name,
-                        Some(&teammate_id),
-                        Some(teammate_name),
-                    );
-                    crate::utils::tasks::unassign_teammate_tasks(
-                        &team_name,
-                        &teammate_id,
-                        teammate_name,
-                        crate::utils::tasks::TeammateExitReason::Shutdown,
-                    )
-                    .notification_message
-                };
-                // Maps to: CC useInboxPoller.ts:749-765 — inside the same
-                // setAppState that drops the teammate from teamContext, mark
-                // the teammate's in-process task completed so
-                // hasRunningTeammates flips false and the spinner stops.
-                // Wiring deviation (recorded): the Rust poll core works on
-                // by-value copies, so the tasks half writes `store` (the
-                // poller's `setAppState`) directly instead of riding this
-                // poll's write-back transaction.
-                crate::tasks::in_process_teammate_task::complete_in_process_teammate_tasks_for_agent(
-                    &teammate_id,
-                    store,
+        let teammate_id = teammate_name.and_then(|name| {
+            team_context.as_ref()?.teammates.iter().find_map(|(id, teammate)| {
+                (teammate.name == name).then(|| id.clone())
+            })
+        });
+        // CC `:689-713`: the pane is killed from the approval alone — both
+        // `paneId` and `backendType` present — before and whether or not the
+        // teammate is found in `teamContext` (a teammate a subagent spawned
+        // never is).
+        let pane_id = parsed
+            .get("paneId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let backend_type = parsed
+            .get("backendType")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        if let (Some(pane_id), Some(backend_type)) = (pane_id, backend_type) {
+            state.poller.pending_pane_kills.push(PaneKillRequest {
+                agent_id: teammate_id
+                    .clone()
+                    .or_else(|| teammate_name.map(ToOwned::to_owned))
+                    .unwrap_or_default(),
+                pane_id: pane_id.to_string(),
+                backend_type: Some(backend_type.to_string()),
+                team_name: team_context
+                    .as_ref()
+                    .map(|context| context.team_name.clone())
+                    .unwrap_or_default(),
+            });
+        }
+        if let (Some(teammate_name), Some(teammate_id), Some(team_context)) =
+            (teammate_name, teammate_id, team_context.as_mut())
+        {
+            // The tick's own copy, so a later message this tick no longer
+            // finds the teammate.
+            team_context.teammates.remove(&teammate_id);
+            // CC `useInboxPoller.ts:724-741`: off the team file by id or
+            // name, then the teammate's unfinished tasks unassigned and the
+            // leader's notice naming them.
+            let team_name = team_context.team_name.clone();
+            let notification_message = if team_name.is_empty() {
+                format!("{teammate_name} has shut down.")
+            } else {
+                crate::utils::swarm::team_helpers::remove_teammate_from_team_file(
+                    &team_name,
+                    Some(&teammate_id),
+                    Some(teammate_name),
                 );
-                state.inbox.messages.push(InboxQueuedMessage {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    from: "system".to_string(),
-                    text: serde_json::json!({
-                        "type": "teammate_terminated",
-                        "message": notification_message,
-                    })
-                    .to_string(),
-                    timestamp: chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    status: InboxMessageStatus::Pending,
-                    color: None,
-                    summary: None,
+                crate::utils::tasks::unassign_teammate_tasks(
+                    &team_name,
+                    &teammate_id,
+                    teammate_name,
+                    crate::utils::tasks::TeammateExitReason::Shutdown,
+                )
+                .notification_message
+            };
+            // CC `:743-790`: one `setAppState(prev => …)` drops the teammate,
+            // completes its in-process task and queues the notice — all on
+            // `prev`, all skipped if `prev` no longer has the teammate. The
+            // poll's write-back runs it (`apply_teammate_termination`).
+            state
+                .poller
+                .pending_terminations
+                .push(TeammateTermination {
+                    teammate_id,
+                    notification_message,
                 });
-            }
         }
         regular_messages.push(message.clone());
     }
@@ -1169,10 +1117,6 @@ mod tests {
         DynamicTeamContext, clear_dynamic_team_context, set_dynamic_team_context,
     };
 
-    fn test_store() -> crate::state::store::AppStore {
-        crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None)
-    }
-
     fn base_team_context() -> InboxPollerTeamContext {
         let mut teammates = BTreeMap::new();
         teammates.insert(
@@ -1183,14 +1127,15 @@ mod tests {
                 ..InboxPollerTeammateInfo::default()
             },
         );
+        // CC `TeamCreateTool.ts:194-212`: four keys, no `self*` / `isLeader`.
         InboxPollerTeamContext {
             team_name: "alpha".to_string(),
             team_file_path: "/tmp/alpha/config.json".to_string(),
             lead_agent_id: "team-lead@alpha".to_string(),
-            self_agent_id: Some("team-lead@alpha".to_string()),
-            self_agent_name: Some(TEAM_LEAD_NAME.to_string()),
-            is_leader: Some(true),
-            self_agent_color: Some("cyan".to_string()),
+            self_agent_id: None,
+            self_agent_name: None,
+            is_leader: None,
+            self_agent_color: None,
             teammates,
         }
     }
@@ -1214,83 +1159,92 @@ mod tests {
         .unwrap();
     }
 
+    /// Maps to: CC `useInboxPoller.ts:743-790` — the shutdown-approval updater
+    /// works on `prev`: it drops the teammate (a teammate a spawn registered
+    /// after the tick read stays), completes the teammate's in-process task
+    /// and queues the notice; when `prev` no longer has the teammate — the
+    /// TeamsDialog or `killInProcessTeammate` got there first, or TeamDelete
+    /// cleared the team — it does none of the three.
     #[test]
-    fn current_team_context_from_team_record_projects_official_team_file_shape() {
-        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
-            .lock()
-            .unwrap();
-        *crate::utils::swarm::team_helpers::TEAM_TOOL_STATE
-            .lock()
-            .unwrap() = None;
-        crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
-        let record = crate::utils::swarm::team_helpers::create_team_record(
-            "alpha".to_string(),
-            Some("review team".to_string()),
-            Some("lead".to_string()),
-            Some("sonnet".to_string()),
-            "/tmp/project".to_string(),
+    fn a_teammate_termination_applies_to_prev_or_not_at_all() {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
         );
-        let lead_agent_id = record.lead_agent_id.clone();
-        crate::utils::swarm::team_helpers::write_team_record(record);
+        let task_id = "task-worker".to_string();
+        crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
+            crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
+                task_id: task_id.clone(),
+                identity: crate::tasks::in_process_teammate_task::TeammateIdentity {
+                    agent_id: "worker@alpha".to_string(),
+                    agent_name: "worker".to_string(),
+                    team_name: "alpha".to_string(),
+                    color: None,
+                    plan_mode_required: false,
+                    parent_session_id: "session-parent".to_string(),
+                },
+                description: "worker teammate".to_string(),
+                prompt: "help".to_string(),
+                selected_agent: None,
+                model: None,
+                permission_mode: PermissionMode::Default,
+                tool_use_id: None,
+                abort_controller: crate::tool::AbortController::default(),
+                unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
+            },
+            &store,
+        );
+        let mut team_context = base_team_context();
+        for (id, name) in [("worker@alpha", "worker"), ("reviewer@alpha", "reviewer")] {
+            team_context.teammates.insert(
+                id.to_string(),
+                InboxPollerTeammateInfo {
+                    name: name.to_string(),
+                    ..InboxPollerTeammateInfo::default()
+                },
+            );
+        }
+        let mut prev = (*store.get()).clone();
+        prev.team_context = Some(std::sync::Arc::new(team_context));
+        let termination = TeammateTermination {
+            teammate_id: "worker@alpha".to_string(),
+            notification_message: "worker has shut down.".to_string(),
+        };
+        let task_status = |state: &crate::state::app_state_store::AppState| {
+            crate::tasks::in_process_teammate_task::is_in_process_teammate_task(
+                state.tasks.get(&task_id).unwrap(),
+            )
+            .unwrap()
+            .status
+            .clone()
+        };
 
-        let context = current_team_context_from_team_record().expect("team context");
-        assert_eq!(context.team_name, "alpha");
-        assert_eq!(context.lead_agent_id, lead_agent_id);
+        let mut next = prev.clone();
+        assert!(apply_teammate_termination(&mut next, &termination));
+        let teammates = &next.team_context.as_ref().unwrap().teammates;
+        assert!(!teammates.contains_key("worker@alpha"));
+        assert!(teammates.contains_key("reviewer@alpha"));
+        assert_eq!(task_status(&next), "completed");
+        let notice: Value = serde_json::from_str(&next.inbox.messages.last().unwrap().text).unwrap();
         assert_eq!(
-            context.self_agent_id.as_deref(),
-            Some(lead_agent_id.as_str())
+            notice,
+            serde_json::json!({"type": "teammate_terminated", "message": "worker has shut down."})
         );
-        assert_eq!(context.self_agent_name.as_deref(), Some(TEAM_LEAD_NAME));
-        assert_eq!(context.is_leader, Some(true));
-        assert_eq!(context.self_agent_color.as_deref(), Some("red"));
-        let lead = context
-            .teammates
-            .get(&lead_agent_id)
-            .expect("lead teammate");
-        assert_eq!(lead.name, TEAM_LEAD_NAME);
-        assert_eq!(lead.agent_type.as_deref(), Some("lead"));
-        assert_eq!(lead.tmux_session_name.as_deref(), Some(""));
-        assert_eq!(lead.cwd.as_deref(), Some("/tmp/project"));
-        assert!(lead.spawned_at.is_some());
-        assert_eq!(lead.color.as_deref(), Some("red"));
 
-        *crate::utils::swarm::team_helpers::TEAM_TOOL_STATE
-            .lock()
-            .unwrap() = None;
-        crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
-    }
-
-    #[test]
-    fn current_team_context_falls_back_to_dynamic_teammate_context() {
-        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
-            .lock()
-            .unwrap();
-        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        *crate::utils::swarm::team_helpers::TEAM_TOOL_STATE
-            .lock()
-            .unwrap() = None;
-        clear_dynamic_team_context();
-        set_dynamic_team_context(Some(DynamicTeamContext {
-            agent_id: "reviewer@alpha".to_string(),
-            agent_name: "reviewer".to_string(),
-            team_name: "alpha".to_string(),
-            color: Some("green".to_string()),
-            plan_mode_required: false,
-            parent_session_id: None,
-        }));
-
-        let context = current_team_context_from_team_record().expect("dynamic team context");
-        assert_eq!(context.team_name, "alpha");
-        assert_eq!(
-            context
-                .teammates
-                .get("reviewer@alpha")
-                .map(|teammate| (teammate.name.as_str(), teammate.color.as_deref())),
-            Some(("reviewer", Some("green")))
-        );
-        clear_dynamic_team_context();
+        // Already gone from `prev`, or the team cleared: nothing at all.
+        for mut gone in [next.clone(), {
+            let mut cleared = prev.clone();
+            cleared.team_context = None;
+            cleared
+        }] {
+            let before = gone.clone();
+            assert!(!apply_teammate_termination(&mut gone, &termination));
+            assert_eq!(gone.inbox, before.inbox);
+            assert_eq!(gone.team_context, before.team_context);
+            assert_eq!(task_status(&gone), task_status(&before));
+        }
     }
 
     #[test]
@@ -1354,7 +1308,6 @@ mod tests {
                 is_loading: true,
                 ..InboxPollerConfig::default()
             },
-            &test_store(),
         );
         assert_eq!(outcome.unread_count, 1);
         assert_eq!(outcome.queued_count, 1);
@@ -1418,7 +1371,6 @@ mod tests {
                 idle_submit_accepted: false,
                 ..InboxPollerConfig::default()
             },
-            &test_store(),
         );
         assert_eq!(outcome.permission_request_count, 1);
         assert!(outcome.submitted.is_none());
@@ -1463,7 +1415,6 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
-            &test_store(),
         );
         assert_eq!(outcome.permission_request_count, 1);
         assert!(outcome.marked_read);
@@ -1576,7 +1527,6 @@ mod tests {
                 name: "reviewer".to_string(),
                 color: Some("green".to_string()),
                 tmux_pane_id: Some("%42".to_string()),
-                backend_type: Some("tmux".to_string()),
                 ..InboxPollerTeammateInfo::default()
             },
         );
@@ -1593,7 +1543,6 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
-            &test_store(),
         );
         assert_eq!(outcome.shutdown_approval_count, 1);
         assert!(
@@ -1624,18 +1573,16 @@ mod tests {
             !members.iter().any(|id| id.starts_with("reviewer")),
             "{members:?}"
         );
-        // CC `:734-787`: the task goes back unowned, and the leader's notice
-        // names it.
+        // CC `:734-787`: the task goes back unowned, and the updater the
+        // write-back runs carries the leader's notice naming it.
         let task = crate::utils::tasks::get_task("alpha", "1").unwrap();
         assert_eq!((task.status.as_str(), task.owner), ("pending", None));
-        let notice: Value =
-            serde_json::from_str(&state.inbox.messages.last().unwrap().text).unwrap();
         assert_eq!(
-            notice,
-            serde_json::json!({
-                "type": "teammate_terminated",
-                "message": "reviewer has shut down. 1 task(s) were unassigned: #1 \"Review the diff\". Use TaskList to check availability and TaskUpdate with owner to reassign them to idle teammates.",
-            })
+            state.poller.pending_terminations,
+            vec![TeammateTermination {
+                teammate_id: "reviewer@alpha".to_string(),
+                notification_message: "reviewer has shut down. 1 task(s) were unassigned: #1 \"Review the diff\". Use TaskList to check availability and TaskUpdate with owner to reassign them to idle teammates.".to_string(),
+            }]
         );
         crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
@@ -1670,7 +1617,6 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
-            &test_store(),
         );
         assert_eq!(outcome.plan_approval_request_count, 1);
         assert!(outcome.submitted.as_deref().is_some_and(|formatted| {
@@ -1738,7 +1684,6 @@ mod tests {
             &mut team_context,
             &mut permission_context,
             &InboxPollerConfig::default(),
-            &test_store(),
         );
         assert_eq!(outcome.mode_set_request_count, 1);
         assert_eq!(outcome.team_permission_update_count, 1);

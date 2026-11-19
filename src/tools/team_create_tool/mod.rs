@@ -167,7 +167,6 @@ pub(crate) fn team_create_output(
                 cwd: Some(cwd),
                 worktree_path: None,
                 spawned_at: Some(spawned_at),
-                backend_type: None,
             },
         );
         let team_context = crate::hooks::use_inbox_poller::InboxPollerTeamContext {

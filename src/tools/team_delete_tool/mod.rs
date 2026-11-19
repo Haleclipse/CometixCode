@@ -92,8 +92,8 @@ pub(crate) fn team_delete_output(
         crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
         // CC `clearLeaderTeamName()` runs inside the teamName branch (:109).
         crate::utils::tasks::clear_leader_team_name();
-        // The inbox poller still projects teamContext from this record, so it
-        // goes with the team.
+        // No reader is left on this record; it goes with the team until the
+        // carrier itself does.
         TEAM_TOOL_STATE.lock().unwrap().take();
     }
 
