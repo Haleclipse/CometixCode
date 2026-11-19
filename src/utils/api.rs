@@ -433,17 +433,121 @@ pub fn split_sys_prompt_prefix(
     result
 }
 
-/// Maps to: CC `utils/api.ts#normalizeToolInput:566-580`, ExitPlanMode branch.
-/// Tool name and agent ID are the fields this source branch consumes. Other
-/// tool-specific source branches retain their existing ToolCall adapters.
+/// Maps to: CC `utils/api.ts:565-679#normalizeToolInput`, run on every
+/// `tool_use` block as it comes back from the API (`normalizeContentFromAPI`,
+/// `messages.ts:2698-2713`), so the stored message, the transcript and the
+/// execution all see the corrected input. The ExitPlanMode, Bash and
+/// TaskOutput branches live here; the FileEdit and FileWrite branches are
+/// applied by their ToolCall adapters at execution (`normalize_input`).
 pub fn normalize_tool_input(
     tool_name: &str,
     input: &serde_json::Value,
     agent_id: Option<&str>,
 ) -> serde_json::Value {
-    if tool_name != crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME {
-        return input.clone();
+    match tool_name {
+        crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME => {
+            normalize_exit_plan_mode_input(input, agent_id)
+        }
+        crate::tools::bash_tool::tool_name::BASH_TOOL_NAME => normalize_bash_input(input),
+        crate::tools::task_output_tool::constants::TASK_OUTPUT_TOOL_NAME => {
+            normalize_task_output_input(input)
+        }
+        _ => input.clone(),
     }
+}
+
+/// Maps to: CC `api.ts:581-621`, the Bash branch. `BashTool.inputSchema.parse`
+/// runs first ("Validated upstream, won't throw" — it does throw on an input
+/// the schema rejects, and `messages.ts:2708-2711` catches it, logs, and keeps
+/// the input as it came). Then the command loses the first `cd <cwd> && `
+/// wherever it stands (a string `replace`, not anchored; also in POSIX form
+/// on Windows) and every `\\;` becomes `\;`, the escape `find -exec` needs
+/// once. That rewrite is not idempotent (`\\\;` → `\\;` → `\;`), so this
+/// stays the input's one pass, as `normalizeContentFromAPI` is in CC. The
+/// rebuilt input carries only the schema's fields that are set, in CC's key
+/// order. The simple-echo `logEvent` is analytics, which this port does not
+/// emit.
+fn normalize_bash_input(input: &serde_json::Value) -> serde_json::Value {
+    let parsed = match crate::utils::zod::safe_parse(crate::tools::bash_tool::input_schema(), input)
+    {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+                "Error normalizing tool input: {}",
+                error.message()
+            )));
+            return input.clone();
+        }
+    };
+    let command = parsed
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let cwd = crate::utils::cwd::get_cwd().display().to_string();
+    let mut normalized_command =
+        crate::utils::string_utils::js_replace(command, &format!("cd {cwd} && "), "");
+    if crate::utils::platform::get_platform() == crate::utils::platform::Platform::Windows {
+        normalized_command = crate::utils::string_utils::js_replace(
+            &normalized_command,
+            &format!(
+                "cd {} && ",
+                crate::utils::windows_paths::windows_path_to_posix_path(&cwd)
+            ),
+            "",
+        );
+    }
+    // `/\\\\;/g` → `'\\;'`: a doubled backslash before `;` becomes one.
+    normalized_command =
+        crate::utils::string_utils::js_replace_all(&normalized_command, "\\\\;", "\\;");
+
+    let mut normalized = serde_json::Map::new();
+    normalized.insert(
+        "command".to_string(),
+        serde_json::Value::String(normalized_command),
+    );
+    for key in [
+        "description",
+        "timeout",
+        "run_in_background",
+        "dangerouslyDisableSandbox",
+    ] {
+        if let Some(value) = parsed.get(key) {
+            normalized.insert(key.to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(normalized)
+}
+
+/// Maps to: CC `api.ts:661-677`, the TaskOutput branch: the legacy
+/// AgentOutputTool / BashOutputTool parameter names are mapped onto the
+/// current three — `task_id ?? agentId ?? bash_id`, `timeout ??
+/// wait_up_to * 1000` when `wait_up_to` is a number — with the schema's
+/// defaults, and nothing else is kept. `??` passes over `null` as over a
+/// missing key.
+fn normalize_task_output_input(input: &serde_json::Value) -> serde_json::Value {
+    let field = |key: &str| input.get(key).filter(|value| !value.is_null()).cloned();
+    let task_id = field("task_id")
+        .or_else(|| field("agentId"))
+        .or_else(|| field("bash_id"));
+    let timeout = field("timeout").or_else(|| {
+        input
+            .get("wait_up_to")
+            .and_then(serde_json::Value::as_f64)
+            .map(|seconds| crate::utils::zod::js_number_to_json(seconds * 1000.0))
+    });
+    serde_json::json!({
+        "task_id": task_id.unwrap_or_else(|| serde_json::Value::String(String::new())),
+        "block": field("block").unwrap_or(serde_json::Value::Bool(true)),
+        "timeout": timeout.unwrap_or_else(|| serde_json::json!(30000)),
+    })
+}
+
+/// Maps to: CC `api.ts:571-580`, the ExitPlanMode branch: the plan and its
+/// file path ride the input for hooks and the SDK.
+fn normalize_exit_plan_mode_input(
+    input: &serde_json::Value,
+    agent_id: Option<&str>,
+) -> serde_json::Value {
     let plan = crate::utils::plans::get_plan(agent_id);
     let path = crate::utils::plans::get_plan_file_path(agent_id);
     // CC `api.ts:578` `void persistFileSnapshotIfRemote()` keeps the caller's
@@ -498,6 +602,112 @@ pub fn normalize_tool_input_for_api(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// Maps to: CC `api.ts:581-621`: the Bash input as it comes back from
+    /// the API is parsed (a string timeout becomes a number), loses one
+    /// leading `cd <cwd> && `, has every `\\;` cut to `\;`, and is rebuilt
+    /// with only the set fields in CC's order; an input the schema rejects
+    /// stays as it came (`messages.ts:2708-2711`).
+    #[test]
+    fn bash_input_is_normalized_as_it_comes_back_from_the_api() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        // `run_in_background` is in the schema unless background tasks are
+        // off (`BashTool.tsx:378-385`).
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let cwd = crate::utils::cwd::get_cwd().display().to_string();
+        let normalized = normalize_tool_input(
+            "Bash",
+            &serde_json::json!({
+                "timeout": "5000",
+                "command": format!("cd {cwd} && find . -name '*.rs' -exec wc -l {{}} \\\\; && cd {cwd} && ls"),
+            }),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&normalized).unwrap(),
+            serde_json::to_string(&serde_json::json!({
+                "command": format!("find . -name '*.rs' -exec wc -l {{}} \\; && cd {cwd} && ls"),
+                "timeout": 5000,
+            }))
+            .unwrap()
+        );
+
+        let with_description = normalize_tool_input(
+            "Bash",
+            &serde_json::json!({"description": "list", "command": "ls"}),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&with_description).unwrap(),
+            r#"{"command":"ls","description":"list"}"#
+        );
+
+        // CC's key order is not alphabetical: `run_in_background` comes
+        // before `dangerouslyDisableSandbox` (`api.ts:610-619`).
+        assert_eq!(
+            serde_json::to_string(&normalize_tool_input(
+                "Bash",
+                &serde_json::json!({
+                    "dangerouslyDisableSandbox": true,
+                    "run_in_background": true,
+                    "command": "ls",
+                }),
+                None,
+            ))
+            .unwrap(),
+            r#"{"command":"ls","run_in_background":true,"dangerouslyDisableSandbox":true}"#
+        );
+
+        // Node, on `api.ts:595` verbatim: one backslash stays, three lose one.
+        assert_eq!(
+            normalize_tool_input(
+                "Bash",
+                &serde_json::json!({"command": "find . -exec ls {} \\; && echo \\\\\\;"}),
+                None
+            )["command"],
+            "find . -exec ls {} \\; && echo \\\\;"
+        );
+
+        let rejected = serde_json::json!({"command": format!("cd {cwd} && ls"), "made_up": 1});
+        assert_eq!(normalize_tool_input("Bash", &rejected, None), rejected);
+    }
+
+    /// Maps to: CC `api.ts:661-677`: a TaskOutput call with the legacy
+    /// AgentOutputTool / BashOutputTool names becomes the three current
+    /// fields, defaults filled, everything else dropped; `null` counts as
+    /// missing for `??`.
+    #[test]
+    fn task_output_legacy_input_is_mapped_onto_the_current_fields() {
+        assert_eq!(
+            normalize_tool_input(
+                "TaskOutput",
+                &serde_json::json!({"bash_id": "shell-1", "wait_up_to": 5}),
+                None
+            ),
+            serde_json::json!({"task_id": "shell-1", "block": true, "timeout": 5000})
+        );
+        assert_eq!(
+            normalize_tool_input(
+                "TaskOutput",
+                &serde_json::json!({"task_id": null, "agentId": "a-1", "block": false, "extra": 1}),
+                None
+            ),
+            serde_json::json!({"task_id": "a-1", "block": false, "timeout": 30000})
+        );
+        assert_eq!(
+            normalize_tool_input("TaskOutput", &serde_json::json!({}), None),
+            serde_json::json!({"task_id": "", "block": true, "timeout": 30000})
+        );
+        // `wait_up_to` counts only as a number.
+        assert_eq!(
+            normalize_tool_input(
+                "TaskOutput",
+                &serde_json::json!({"task_id": "t", "wait_up_to": "5"}),
+                None
+            )["timeout"],
+            serde_json::json!(30000)
+        );
+    }
 
     #[test]
     fn normalize_tool_input_for_api_matches_official_bun_exit_plan_oracle() {

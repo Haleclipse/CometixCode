@@ -859,6 +859,9 @@ pub fn check_can_use_tool(
     )
 }
 
+/// The context-free permission check (standalone helpers and tests). With no
+/// `ToolUseContext` there is no abort to read, so as a pane teammate an ask
+/// forwarded to the leader waits until the leader answers.
 pub fn can_use_tool_or_queue_permission(
     tool_use: &ToolUsePermissionRequest,
     context: &ToolPermissionContext,
@@ -903,17 +906,16 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
         .map(|context| context.abort_controller.clone());
     let result = can_use_tool(params);
     // An already-resolved cancellation never enters interactiveHandler/queue.
-    if abort_controller.is_some_and(|controller| controller.is_aborted()) {
+    if abort_controller
+        .as_ref()
+        .is_some_and(|controller| controller.is_aborted())
+    {
         return result;
     }
     if let CanUseToolResult::Ask(mut request) = result.clone() {
         crate::hooks::tool_permission::handlers::interactive_handler::fill_tool_description(
             &mut request,
         );
-        let wait_timeout = crate::utils::process_env::var("COMETIX_SWARM_PERMISSION_WAIT_MS")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(std::time::Duration::from_millis)
-            .unwrap_or_else(|| std::time::Duration::from_millis(30_000));
         if let Some(decision) =
             crate::hooks::tool_permission::handlers::swarm_worker_handler::try_resolve_swarm_worker_ask(
                 &request.tool_name,
@@ -922,8 +924,13 @@ pub fn can_use_tool_or_queue_permission_for_params_with_store(
                 &request.input,
                 &[],
                 app_store,
-                wait_timeout,
-                || false,
+                // `swarmWorkerHandler.ts:135-145`: with no deadline, the
+                // asker's abort is what ends a wait the leader never answers.
+                || {
+                    abort_controller
+                        .as_ref()
+                        .is_some_and(|controller| controller.is_aborted())
+                },
             )
         {
             return match decision.behavior {
@@ -1084,10 +1091,6 @@ async fn ask_through_the_repl_dialog(
         return cancel_and_abort_decision(&request.tool_name, context, None, true, Vec::new());
     }
     // `:222-236` `handleSwarmWorkerPermission`.
-    let wait_timeout = crate::utils::process_env::var("COMETIX_SWARM_PERMISSION_WAIT_MS")
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(std::time::Duration::from_millis)
-        .unwrap_or_else(|| std::time::Duration::from_millis(30_000));
     if let Some(decision) =
         crate::hooks::tool_permission::handlers::swarm_worker_handler::try_resolve_swarm_worker_ask(
             &request.tool_name,
@@ -1098,24 +1101,11 @@ async fn ask_through_the_repl_dialog(
             // `swarmWorkerHandler.ts:62`, `:126` `ctx.toolUseContext.setAppState`:
             // the asker's handle, a no-op for an async subagent.
             Some(&context.app_store),
-            wait_timeout,
             // `swarmWorkerHandler.ts:135-145`: the worker's abort settles it.
             || context.abort_controller.is_aborted(),
         )
     {
-        return match decision.behavior {
-            PermissionBehavior::Allow => PermissionDecision::Allow {
-                updated_input: decision.updated_input,
-                user_modified: Some(false),
-                decision_reason: None,
-                tool_use_id: None,
-                accept_feedback: None,
-                content_blocks: Vec::new(),
-            },
-            PermissionBehavior::Deny | PermissionBehavior::Ask => CanUseToolResult::Deny(request)
-                .into_decision()
-                .expect("a deny is a decision"),
-        };
+        return swarm_worker_answer_decision(&request.tool_name, decision, context);
     }
     // `:306-326` `handleInteractivePermission`: the row, raced by the channel
     // relay and — unless they already ran — the PermissionRequest hooks.
@@ -1128,6 +1118,42 @@ async fn ask_through_the_repl_dialog(
         await_automated_checks_before_dialog,
     )
     .await
+}
+
+/// The decision a pane teammate's wait on its leader resolves `canUseTool`
+/// with (`swarmWorkerHandler.ts:84-145`): the leader's allow; on the asker's
+/// abort, `cancelAndAbort(undefined, true)` (`:135-145`); on the leader's
+/// reject, `cancelAndAbort(feedback, undefined, contentBlocks)` (`:109-118`) —
+/// the reject copy with the leader's reason, and the turn aborted when no
+/// reason came on the main thread (`PermissionContext.ts:154-173`). The relay
+/// carries no content blocks yet.
+fn swarm_worker_answer_decision(
+    tool_name: &str,
+    decision: crate::types::permissions::PromptDecision,
+    context: &crate::tool::ToolUseContext,
+) -> PermissionDecision {
+    match decision.behavior {
+        PermissionBehavior::Allow => PermissionDecision::Allow {
+            updated_input: decision.updated_input,
+            user_modified: Some(false),
+            decision_reason: None,
+            tool_use_id: None,
+            accept_feedback: None,
+            content_blocks: Vec::new(),
+        },
+        PermissionBehavior::Deny | PermissionBehavior::Ask
+            if context.abort_controller.is_aborted() =>
+        {
+            cancel_and_abort_decision(tool_name, context, None, true, Vec::new())
+        }
+        PermissionBehavior::Deny | PermissionBehavior::Ask => cancel_and_abort_decision(
+            tool_name,
+            context,
+            Some(decision.transcript.as_str()),
+            false,
+            Vec::new(),
+        ),
+    }
 }
 
 /// Maps to: CC `PermissionContext.ts:286-317` `handleUserAllow` and the
@@ -1393,6 +1419,157 @@ mod tests {
             input_summary: "cargo test --quiet".to_string(),
             input: serde_json::json!({ "command": "cargo test --quiet" }),
         }
+    }
+
+    /// Maps to: CC `swarmWorkerHandler.ts:84-145` with `cancelAndAbort`
+    /// (`PermissionContext.ts:154-173`): the leader's allow carries its input;
+    /// the asker's abort and the leader's reject are the reject copy — the
+    /// leader's reason appended when it gave one — and a reject with no reason
+    /// on the main thread aborts the turn as an abort does.
+    #[test]
+    fn a_pane_teammate_settles_its_leaders_answer_as_cc_does() {
+        use crate::types::permissions::{PermissionPromptChoice, PromptDecision};
+        let answer = |behavior, transcript: &str| PromptDecision {
+            behavior,
+            choice: PermissionPromptChoice::Deny,
+            updates: Vec::new(),
+            transcript: transcript.to_string(),
+            updated_input: Some(serde_json::json!({"command": "ls"})),
+        };
+        let message = |decision: &PermissionDecision| match decision {
+            PermissionDecision::Ask { message, .. } => message.clone(),
+            other => panic!("expected the reject ask, got {other:?}"),
+        };
+
+        let context = crate::tool::ToolUseContext::default();
+        assert!(matches!(
+            swarm_worker_answer_decision("Bash", answer(PermissionBehavior::Allow, ""), &context),
+            PermissionDecision::Allow { updated_input: Some(input), .. }
+                if input == serde_json::json!({"command": "ls"})
+        ));
+
+        let with_reason = swarm_worker_answer_decision(
+            "Bash",
+            answer(PermissionBehavior::Deny, "use git status instead"),
+            &context,
+        );
+        assert_eq!(
+            message(&with_reason),
+            format!(
+                "{}use git status instead",
+                crate::utils::messages::REJECT_MESSAGE_WITH_REASON_PREFIX
+            )
+        );
+        assert!(!context.abort_controller.is_aborted(), "a reason keeps the turn");
+
+        let no_reason =
+            swarm_worker_answer_decision("Bash", answer(PermissionBehavior::Deny, ""), &context);
+        assert_eq!(message(&no_reason), crate::utils::messages::REJECT_MESSAGE);
+        assert!(context.abort_controller.is_aborted(), "no reason aborts the turn");
+
+        let aborted = crate::tool::ToolUseContext::default();
+        aborted.abort_controller.abort();
+        let on_abort = swarm_worker_answer_decision(
+            "Bash",
+            answer(PermissionBehavior::Deny, "Cancelled while waiting for team lead approval"),
+            &aborted,
+        );
+        assert_eq!(message(&on_abort), crate::utils::messages::REJECT_MESSAGE);
+    }
+
+    /// Maps to: CC `swarmWorkerHandler.ts:67-147`: a pane teammate's ask goes
+    /// to its leader's mailbox and the teammate waits with no deadline — the
+    /// leader's answer or the asker's abort (`:135-145`) ends it. The abort
+    /// here comes once the request has reached the leader's inbox; a wait
+    /// that ignored the asker's abort would never return.
+    #[test]
+    fn a_pane_teammate_waits_on_its_leader_until_the_asker_aborts() {
+        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-worker-wait-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        let team = crate::utils::swarm::team_helpers::create_team_record(
+            "alpha".to_string(),
+            None,
+            Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        crate::utils::swarm::team_helpers::write_team_record_result(team).unwrap();
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "writer@alpha".to_string(),
+                agent_name: "writer".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: None,
+            },
+        ));
+
+        let context = crate::tool::ToolUseContext::default();
+        let abort = context.abort_controller.clone();
+        // Set once the call under test returns, so an ask that never reached
+        // the leader fails the assertions below instead of hanging here.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leader_done = done.clone();
+        let leader = std::thread::spawn(move || {
+            // Waits on the event, not on time: the request in the inbox.
+            loop {
+                if crate::utils::teammate_mailbox::read_mailbox(
+                    crate::utils::swarm::constants::TEAM_LEAD_NAME,
+                    Some("alpha"),
+                )
+                .iter()
+                .any(|message| message.text.contains("permission_request"))
+                {
+                    abort.abort();
+                    return true;
+                }
+                if leader_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let tool_use = queued_bash();
+        let mut queue = Vec::new();
+        let result = can_use_tool_or_queue_permission_for_params_with_store(
+            CanUseToolParams::from_tool_use_context(
+                &context,
+                None,
+                &tool_use,
+                &tool_use.tool_use_id,
+                None,
+                None,
+            ),
+            &mut queue,
+            Some(&context.app_store),
+        );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(leader.join().unwrap(), "the ask reached the leader's inbox");
+
+        assert!(matches!(result, CanUseToolResult::Deny(_)), "{result:?}");
+        assert!(queue.is_empty(), "the worker's ask goes to its leader, not a dialog");
+
+        crate::utils::teammate::clear_dynamic_team_context();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

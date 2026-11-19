@@ -146,7 +146,14 @@ pub fn apply_pending_worker_request_from_outcome(
 }
 
 /// Maps to: CC `handleSwarmWorkerPermission` send + `setAppState(pendingWorkerRequest)`
-/// + `registerPermissionCallback` wait (Cometix: sync until timeout/abort).
+/// + `registerPermissionCallback` wait.
+///
+/// The wait has no deadline, as `swarmWorkerHandler.ts:67-147` has none: it
+/// ends on the leader's answer or on abort (`:135-145`). It polls
+/// synchronously, so it holds the asking tool's own worker thread (each tool
+/// runs on its own thread and runtime) — that tool is waiting on this answer
+/// anyway — and `is_aborted` is how an interrupt still ends it. A caller with
+/// no abort to read (no `ToolUseContext`) waits until the leader answers.
 ///
 /// Returns `Some(decision)` when swarm handling resolved the ask; `None` means
 /// fall through to local interactive handling (CC `return null`).
@@ -157,7 +164,6 @@ pub fn try_resolve_swarm_worker_ask(
     input: &serde_json::Value,
     suggestions: &[PermissionUpdate],
     app_store: Option<&crate::tool::AppStoreRef>,
-    wait_timeout: std::time::Duration,
     mut is_aborted: impl FnMut() -> bool,
 ) -> Option<PromptDecision> {
     if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
@@ -269,7 +275,6 @@ pub fn try_resolve_swarm_worker_ask(
                 );
             }
 
-            let start = std::time::Instant::now();
             let poll_ms = 50u64;
             let decision = loop {
                 if is_aborted() {
@@ -313,21 +318,6 @@ pub fn try_resolve_swarm_worker_ask(
                     {
                         break decision;
                     }
-                }
-                if start.elapsed() >= wait_timeout {
-                    crate::hooks::use_swarm_permission_poller::unregister_permission_callback(
-                        &request_id,
-                    );
-                    if let Some(store) = app_store {
-                        clear_pending_worker_request(store);
-                    }
-                    break PromptDecision {
-                        behavior: crate::types::permissions::PermissionBehavior::Deny,
-                        choice: crate::types::permissions::PermissionPromptChoice::Deny,
-                        updates: Vec::new(),
-                        transcript: "Timed out waiting for team lead approval".to_string(),
-                        updated_input: None,
-                    };
                 }
                 std::thread::sleep(std::time::Duration::from_millis(poll_ms));
             };

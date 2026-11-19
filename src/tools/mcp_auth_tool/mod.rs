@@ -115,6 +115,23 @@ impl McpAuthTool {
         &self.server_name
     }
 
+    /// Maps to: CC `tools/McpAuthTool/McpAuthTool.ts:82-84`
+    /// `createMcpAuthTool(...).checkPermissions` — starting a server's OAuth
+    /// flow needs no approval: `{ behavior: 'allow', updatedInput: input }`.
+    pub fn check_permissions(
+        &self,
+        input: &serde_json::Value,
+    ) -> crate::utils::permissions::permission_result::PermissionResult {
+        crate::utils::permissions::permission_result::PermissionResult::Allow {
+            updated_input: Some(input.clone()),
+            user_modified: None,
+            decision_reason: None,
+            tool_use_id: None,
+            accept_feedback: None,
+            content_blocks: Vec::new(),
+        }
+    }
+
     /// Maps to: CC `tools/McpAuthTool/McpAuthTool.ts:85-206`
     /// `createMcpAuthTool(...).call`.
     pub async fn call(&self, context: &crate::tool::ToolUseContext) -> McpAuthOutput {
@@ -318,9 +335,8 @@ impl McpAuthTool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn create_mcp_auth_tool_keeps_official_descriptor_copy() {
-        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+    fn http_config() -> crate::services::mcp::types::ScopedMcpServerConfig {
+        crate::services::mcp::types::ScopedMcpServerConfig {
             name: None,
             scope: crate::services::mcp::types::ConfigScope::Local,
             transport: crate::services::mcp::types::Transport::Http,
@@ -336,7 +352,56 @@ mod tests {
             auth_token: None,
             id: None,
             plugin_source: None,
+        }
+    }
+
+    /// Maps to: CC `McpAuthTool.ts:82-84` reached through
+    /// `permissions.ts:1215-1216`: the auth tool in the pool allows itself
+    /// with its parsed input (`z.object({})` strips a stray key), so starting
+    /// a server's OAuth asks no one; a connected server's own tool keeps
+    /// `MCPTool`'s passthrough and asks (`MCPTool.ts:56-61`).
+    #[test]
+    fn the_auth_tool_in_the_pool_needs_no_approval() {
+        let auth = create_mcp_auth_tool("linear", &http_config()).tool();
+        let mut context = crate::tool::ToolUseContext::default();
+        context.tools = vec![auth.clone()];
+        let decide = |context: &crate::tool::ToolUseContext, name: &str| {
+            crate::utils::permissions::permissions::has_permissions_to_use_tool_with_context(
+                crate::utils::permissions::permissions::HasPermissionsToUseToolParams {
+                    tool_use_id: "toolu_auth",
+                    tool_name: name,
+                    mcp_info: auth.mcp_info.as_ref(),
+                    input_summary: "",
+                    input: &serde_json::json!({"made_up": true}),
+                    context: &crate::tool::ToolPermissionContext::default(),
+                    messages: &[],
+                    app_store: None,
+                    local_denial_tracking: None,
+                    abort_signal: None,
+                },
+                Some(context),
+            )
         };
+        let crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Allow {
+            updated_input,
+            ..
+        } = decide(&context, &auth.name)
+        else {
+            panic!("the auth tool allows itself");
+        };
+        assert_eq!(updated_input, Some(serde_json::json!({})));
+
+        // The same name with no auth tool in the pool is an MCP tool CC asks for.
+        context.tools.clear();
+        assert!(matches!(
+            decide(&context, &auth.name),
+            crate::utils::permissions::permissions::HasPermissionsToUseToolResult::Ask(_)
+        ));
+    }
+
+    #[test]
+    fn create_mcp_auth_tool_keeps_official_descriptor_copy() {
+        let config = http_config();
         let tool = create_mcp_auth_tool("linear", &config);
         let descriptor = tool.tool();
         assert_eq!(descriptor.name, "mcp__linear__authenticate");

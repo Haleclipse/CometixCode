@@ -1288,6 +1288,31 @@ fn has_permissions_to_use_tool_inner<'a>(
         // the same mode and whole-tool rule checks below still run.
     }
 
+    // CC `permissions.ts:1215-1216` runs the INSTANCE's `checkPermissions`.
+    // Every name the registry cannot resolve is one of CC's dynamic MCP tools,
+    // whose `checkPermissions` is `MCPTool`'s passthrough (`MCPTool.ts:56-61`)
+    // — the tail below — but one: the stand-in an unauthenticated server gets
+    // (`createMcpAuthTool`), which allows itself (`McpAuthTool.ts:82-84`). Its
+    // instance is in the context's pool.
+    if let Some(auth_permission) =
+        mcp_auth_tool_permission(tool_use_context, params.tool_name, params.input)
+    {
+        let result = match auth_permission {
+            Ok(result) => result,
+            Err(error) => {
+                log_tool_permission_parse_error(&error);
+                PermissionResult::Passthrough {
+                    message: request.message.clone(),
+                    decision_reason: None,
+                    suggestions: Vec::new(),
+                    blocked_path: None,
+                    pending_classifier_check: None,
+                }
+            }
+        };
+        return process_tool_permission_result(params, result);
+    }
+
     // Reached only by names the registry cannot resolve (dynamic `mcp__*` tools,
     // unknown/legacy names) and by registry tools whose input failed the schema
     // check. Both are CC's passthrough seed (permissions.ts:1210-1213), so this
@@ -1335,6 +1360,38 @@ fn parse_tool_permission_input(
 ) -> Result<serde_json::Value, crate::utils::zod::ZodError> {
     let normalized_input = tool_call.normalize_input(input);
     crate::utils::zod::safe_parse(tool_call.input_schema(), &normalized_input)
+}
+
+/// The MCP auth tool the context's pool holds under `tool_name`, judged as
+/// CC's tool object is at `permissions.ts:606` and `:1215`:
+/// `inputSchema.parse(input)` (`McpAuthTool.ts:23`, `z.object({})`), then its
+/// `checkPermissions` (`:82-84`), which ignores the context. `None` when the
+/// pool holds no auth tool by that name; `Err` is the parse throw.
+fn mcp_auth_tool_permission(
+    tool_use_context: Option<&crate::tool::ToolUseContext>,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> Option<
+    Result<
+        crate::utils::permissions::permission_result::PermissionResult,
+        crate::utils::zod::ZodError,
+    >,
+> {
+    let Some(crate::types::tools::McpToolConnection::Authenticate { server_name, config }) =
+        tool_use_context
+            .and_then(|context| crate::types::tools::find_tool_by_name(&context.tools, tool_name))
+            .and_then(|definition| definition.mcp_connection.as_ref())
+    else {
+        return None;
+    };
+    Some(
+        crate::utils::zod::safe_parse(crate::tools::mcp_auth_tool::input_schema(), input).map(
+            |parsed_input| {
+                crate::tools::mcp_auth_tool::create_mcp_auth_tool(server_name, config)
+                    .check_permissions(&parsed_input)
+            },
+        ),
+    )
 }
 
 /// Maps to: CC `logError(e)` in the `catch` of `permissions.ts:1119-1127` and
@@ -1925,80 +1982,88 @@ fn auto_mode_pre_classifier_fast_path(
     if params.tool_name != crate::tools::agent_tool::constants::AGENT_TOOL_NAME
         && params.tool_name != "REPL"
     {
-        // CC always holds a `Tool` here. A name the registry cannot resolve
-        // (dynamic `mcp__*`, unknown/legacy) has no `checkPermissions` to re-run,
-        // which is the same outcome as CC's `catch` at `:650-655`: fall through
-        // to the allowlist and then the classifier.
-        if let Some(tool_call) =
+        // CC always holds a `Tool` here. A name neither the registry nor the
+        // pool's MCP auth tool resolves (a dynamic `mcp__*` tool, whose
+        // `checkPermissions` is `MCPTool`'s passthrough; an unknown/legacy
+        // name) gets no allow from re-running it, the same outcome as CC's
+        // `catch` at `:650-655`: fall through to the allowlist and then the
+        // classifier.
+        let accept_edits_result = if let Some(tool_call) =
             crate::services::tools::tool_execution::find_tool_call(params.tool_name)
         {
             // CC `:606` `tool.inputSchema.parse(input)`; a throw is caught at
             // `:650-655` and falls through to the classifier, unlogged.
-            if let Ok(parsed_input) = parse_tool_permission_input(tool_call, params.input) {
-                // CC `:607-619` spreads the context and overrides ONLY
-                // `getAppState`, so the overlay is local to this one call and is
-                // never written back.
-                let fallback_context;
-                let base_context = if let Some(context) = tool_use_context {
-                    context
-                } else {
-                    fallback_context = crate::tool::ToolUseContext::with_permission_context(
-                        params.context.clone(),
-                    );
-                    &fallback_context
-                };
-                let mut overlay_context = base_context.clone();
-                overlay_context.wrap_get_app_state(|state| {
-                    let mut permission = (*state.tool_permission_context).clone();
-                    permission.mode = PermissionMode::AcceptEdits;
-                    state.tool_permission_context = std::sync::Arc::new(permission);
-                });
-                let accept_edits_result =
-                    tool_call.check_permissions(&parsed_input, &overlay_context);
-                if let crate::utils::permissions::permission_result::PermissionResult::Allow {
-                    updated_input,
-                    ..
-                } = accept_edits_result
-                {
-                    // CC `:621-622` recordSuccess + persistDenialState.
-                    let new_denial_state =
-                        crate::utils::permissions::denial_tracking::record_success(denial_state);
-                    persist_denial_tracking(
-                        params.app_store,
-                        params.local_denial_tracking.as_ref(),
-                        new_denial_state,
-                    );
-                    // CC `:623-625`.
-                    tracing::debug!(
-                        tool = params.tool_name,
-                        "Skipping auto mode classifier for {}: would be allowed in acceptEdits mode",
-                        params.tool_name
-                    );
-                    // SEAM (analytics unported): CC `:626-640`
-                    // logEvent('tengu_auto_mode_decision', { fastPath: 'acceptEdits' }).
-                    //
-                    // CC `:641-648` returns
-                    // `{behavior:'allow', updatedInput: acceptEditsResult.updatedInput ?? input,
-                    //   decisionReason:{type:'mode', mode:'auto'}}`. The
-                    // `?? input` fallback is identity here (an absent
-                    // updatedInput means "execute the request input", which is
-                    // what None already does downstream). The `mode` reason
-                    // rides along even though its only CC consumer maps it to
-                    // the same `'config'` an absent reason yields
-                    // (`toolExecution.ts:236-244`).
-                    return AutoModePreClassifier::Decided(HasPermissionsToUseToolResult::Allow {
-                        updated_input: Some(updated_input.unwrap_or_else(|| params.input.clone())),
-                        user_modified: None,
-                        decision_reason: Some(PermissionDecisionReason::Mode {
-                            mode: PermissionMode::Auto,
-                        }),
-                        // CC's literal (`:641-648`) sets no further allow fields.
-                        tool_use_id: None,
-                        accept_feedback: None,
-                        content_blocks: Vec::new(),
+            parse_tool_permission_input(tool_call, params.input)
+                .ok()
+                .map(|parsed_input| {
+                    // CC `:607-619` spreads the context and overrides ONLY
+                    // `getAppState`, so the overlay is local to this one call
+                    // and is never written back.
+                    let fallback_context;
+                    let base_context = if let Some(context) = tool_use_context {
+                        context
+                    } else {
+                        fallback_context = crate::tool::ToolUseContext::with_permission_context(
+                            params.context.clone(),
+                        );
+                        &fallback_context
+                    };
+                    let mut overlay_context = base_context.clone();
+                    overlay_context.wrap_get_app_state(|state| {
+                        let mut permission = (*state.tool_permission_context).clone();
+                        permission.mode = PermissionMode::AcceptEdits;
+                        state.tool_permission_context = std::sync::Arc::new(permission);
                     });
-                }
-            }
+                    tool_call.check_permissions(&parsed_input, &overlay_context)
+                })
+        } else {
+            // The MCP auth tool's `checkPermissions` ignores the context, so
+            // the overlay changes nothing: it allows (`McpAuthTool.ts:82-84`).
+            mcp_auth_tool_permission(tool_use_context, params.tool_name, params.input)
+                .and_then(Result::ok)
+        };
+        if let Some(crate::utils::permissions::permission_result::PermissionResult::Allow {
+            updated_input,
+            ..
+        }) = accept_edits_result
+        {
+            // CC `:621-622` recordSuccess + persistDenialState.
+            let new_denial_state =
+                crate::utils::permissions::denial_tracking::record_success(denial_state);
+            persist_denial_tracking(
+                params.app_store,
+                params.local_denial_tracking.as_ref(),
+                new_denial_state,
+            );
+            // CC `:623-625`.
+            tracing::debug!(
+                tool = params.tool_name,
+                "Skipping auto mode classifier for {}: would be allowed in acceptEdits mode",
+                params.tool_name
+            );
+            // SEAM (analytics unported): CC `:626-640`
+            // logEvent('tengu_auto_mode_decision', { fastPath: 'acceptEdits' }).
+            //
+            // CC `:641-648` returns
+            // `{behavior:'allow', updatedInput: acceptEditsResult.updatedInput ?? input,
+            //   decisionReason:{type:'mode', mode:'auto'}}`. The
+            // `?? input` fallback is identity here (an absent
+            // updatedInput means "execute the request input", which is
+            // what None already does downstream). The `mode` reason
+            // rides along even though its only CC consumer maps it to
+            // the same `'config'` an absent reason yields
+            // (`toolExecution.ts:236-244`).
+            return AutoModePreClassifier::Decided(HasPermissionsToUseToolResult::Allow {
+                updated_input: Some(updated_input.unwrap_or_else(|| params.input.clone())),
+                user_modified: None,
+                decision_reason: Some(PermissionDecisionReason::Mode {
+                    mode: PermissionMode::Auto,
+                }),
+                // CC's literal (`:641-648`) sets no further allow fields.
+                tool_use_id: None,
+                accept_feedback: None,
+                content_blocks: Vec::new(),
+            });
         }
     }
 
