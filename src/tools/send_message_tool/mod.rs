@@ -2027,32 +2027,22 @@ mod tests {
                 "approve": "false"
             }
         });
-        assert!(
-            crate::services::tools::tool_execution::validate_tool_input_against_schema(
-                &schema.name,
-                &raw,
-                &schema.input_schema,
-            )
-            .is_err()
+        // The model sees a boolean, but `semanticBoolean` accepts the string
+        // at the parse (`toolExecution.ts:615`), and `approve` stays required.
+        let carrier = super::input_schema();
+        assert_eq!(
+            crate::utils::zod::safe_parse(carrier, &raw).unwrap()["message"]["approve"],
+            serde_json::json!(false)
         );
         let parsed = crate::tool::ToolCall::normalize_input(&super::SendMessageTool, &raw);
         assert_eq!(parsed["message"]["approve"], serde_json::json!(false));
         assert!(
-            crate::services::tools::tool_execution::validate_tool_input_against_schema(
-                &schema.name,
-                &parsed,
-                &schema.input_schema,
-            )
-            .is_ok()
-        );
-        assert!(
-            crate::services::tools::tool_execution::validate_tool_input_against_schema(
-                &schema.name,
+            crate::utils::zod::safe_parse(
+                carrier,
                 &serde_json::json!({
                     "to": "lead",
                     "message": {"type": "shutdown_response", "request_id": "req-1"}
                 }),
-                &schema.input_schema,
             )
             .is_err()
         );

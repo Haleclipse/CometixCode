@@ -173,20 +173,19 @@ impl StreamingToolExecutor {
         let is_concurrency_safe = if tool_definition.is_mcp {
             block.input.is_object() && tool_definition.mcp_annotations.read_only_hint
         } else {
-            let parsed_input = find_tool_call(&tool_definition.name)
-                .map(|tool| tool.normalize_input_with_context(&block.input, &self.tool_use_context))
-                .unwrap_or_else(|| block.input.clone());
-            crate::services::tools::tool_execution::validate_tool_input_against_schema(
-                &tool_definition.name,
-                &parsed_input,
-                &tool_definition.input_schema,
-            )
-            .is_ok()
-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    find_tool_call(&tool_definition.name)
-                        .is_some_and(|tool| tool.is_concurrency_safe(&parsed_input))
-                }))
-                .unwrap_or(false)
+            let tool = find_tool_call(&tool_definition.name);
+            let schema =
+                crate::services::tools::tool_execution::tool_input_schema(&tool_definition);
+            tool.zip(schema).is_some_and(|(tool, schema)| {
+                let normalized =
+                    tool.normalize_input_with_context(&block.input, &self.tool_use_context);
+                crate::utils::zod::safe_parse(schema, &normalized).is_ok_and(|parsed_input| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tool.is_concurrency_safe(&parsed_input)
+                    }))
+                    .unwrap_or(false)
+                })
+            })
         };
         self.tools.push(TrackedTool {
             id: block.id.0.clone(),

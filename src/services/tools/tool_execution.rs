@@ -621,16 +621,20 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
             let mut parsed_input = find_tool_call(&tool.name)
                 .map(|tool_call| tool_call.normalize_input_with_context(&tool_use.input, context))
                 .unwrap_or_else(|| tool_use.input.clone());
-            match tool.input_zod_schema.as_ref().map_or_else(
-                || validate_tool_input_for_execution(&tool.name, &parsed_input, &tool.input_schema),
-                |schema| carrier_parsed_input(&tool.name, schema.0, &parsed_input).map(Some),
-            ) {
+            match parse_tool_input_for_execution(tool, &parsed_input) {
                 Err(error) => {
                     let formatted =
                         match build_schema_not_sent_hint(tool, &context.messages, &context.tools) {
                             Some(hint) => format!("{}{hint}", error.formatted),
                             None => error.formatted,
                         };
+                    // CC `:635-637`; `slice(0, 200)` counts UTF-16 units, this
+                    // counts chars so the cut never splits a codepoint.
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "{} tool input error: {}",
+                        tool.name,
+                        formatted.chars().take(200).collect::<String>()
+                    ));
                     let message = input_validation_error_result(tool_use, &formatted, &error.raw);
                     let mut tool_result =
                         transcript_tool_result_to_model_message(&message, &tool.name);
@@ -645,10 +649,9 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
                     };
                 }
                 // CC `toolExecution.ts:761` `processedInput = parsedInput.data`
-                // — the parse result (unknown fields stripped) replaces the
-                // input for permission, validation, and execution.
-                Ok(Some(data)) => parsed_input = data,
-                Ok(None) => {}
+                // — the parse result (unknown fields stripped, defaults filled)
+                // replaces the input for permission, validation, and execution.
+                Ok(data) => parsed_input = data,
             }
             call_input = Some(parsed_input.clone());
             if let Some(tool_call) = find_tool_call(&tool.name) {
@@ -666,11 +669,19 @@ fn run_tool_use_permission_gate_for_request_with_assistant(
                     crate::tool::ValidationResult::Error {
                         message: validation_message,
                         error_code,
-                    } => Some(semantic_input_validation_error_result(
-                        tool_use,
-                        &validation_message,
-                        error_code,
-                    )),
+                    } => {
+                        // CC `:687-689`.
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "{} tool validation error: {}",
+                            tool.name,
+                            validation_message.chars().take(200).collect::<String>()
+                        ));
+                        Some(semantic_input_validation_error_result(
+                            tool_use,
+                            &validation_message,
+                            error_code,
+                        ))
+                    }
                     crate::tool::ValidationResult::Fatal {
                         message: validation_message,
                     } => Some(fatal_input_validation_error_result(
@@ -1276,10 +1287,10 @@ fn permission_input_summary(tool_name: &str, input: &serde_json::Value) -> Strin
     }
 }
 
-/// Maps to the zod `tool.inputSchema.safeParse(input)` gate at the start of
-/// CC `services/tools/toolExecution.ts#checkPermissionsAndCallTool`. Rust tool
-/// metadata already stores API JSON schema; this validates the subset used by
-/// Cometix built-ins before permission prompts or tool execution.
+/// A request carrying only its display summary (`{"summary": …}` equal to
+/// `input_summary`) — a legacy sender with no structured input to parse, so
+/// the `tool.inputSchema.safeParse(input)` gate at the start of CC
+/// `toolExecution.ts#checkPermissionsAndCallTool` is skipped for it.
 fn is_legacy_summary_only_tool_input(tool_use: &ToolUsePermissionRequest) -> bool {
     tool_use.input.as_object().is_some_and(|object| {
         object.len() == 1
@@ -1313,106 +1324,63 @@ fn carrier_parsed_input(
     }
 }
 
-/// Maps to: CC `toolExecution.ts:615` `tool.inputSchema.safeParse(input)`.
+/// Maps to: CC `Tool.inputSchema` as the definition in hand resolves it: the
+/// instance's own override (the hook StructuredOutput tool,
+/// `hookHelpers.ts:40-43`), else an MCP tool's — every MCP tool spreads
+/// `MCPTool` (`services/mcp/client.ts:1770`), whose schema is
+/// `z.object({}).passthrough()` (`MCPTool.ts:14`); the server's JSON Schema
+/// is only what the model sees — else the registered behavior's.
 ///
-/// `Ok(Some(data))` is `parsedInput.data` for a carrier tool whose downstream
-/// input MUST be the parse result (CC `:761` `processedInput = parsedInput.data`)
-/// — Agent's plain `z.object` ACCEPTS and STRIPS unknown fields, which the
-/// JSON-Schema projection (`additionalProperties: false` on both object kinds,
-/// zod/v4 oracle) cannot express: validating against it rejects what CC strips.
-/// `Ok(None)` means the caller keeps its existing input: the Read/Glob/Grep
-/// carriers validate here but their data flow was aligned per-tool (Read's
-/// path-preservation contract at the call site), and the JSON-Schema fallback
-/// has no parse result at all.
-fn validate_tool_input_for_execution(
-    tool_name: &str,
-    input: &serde_json::Value,
-    schema: &serde_json::Value,
-) -> Result<Option<serde_json::Value>, ToolInputSchemaValidationError> {
-    if tool_name == crate::tools::file_read_tool::prompt::FILE_READ_TOOL_NAME {
-        return carrier_parsed_input("Read", crate::tools::file_read_tool::input_schema(), input)
-            .map(|_| None);
+/// `None` only for a definition no registered behavior answers.
+pub(crate) fn tool_input_schema(
+    tool: &crate::types::tools::Tool,
+) -> Option<&'static crate::utils::zod::Schema> {
+    if let Some(schema) = tool.input_zod_schema.as_ref() {
+        return Some(schema.0);
     }
-    if tool_name == crate::tools::glob_tool::prompt::GLOB_TOOL_NAME {
-        // Carrier path (PORTING.md `Zod v4 runtime carrier`, clause 1): the
-        // tool's one schema drives validation, and the model-facing copy comes
-        // from the ported `formatZodValidationError` rather than a hand-written
-        // per-tool formatter.
-        return carrier_parsed_input("Glob", crate::tools::glob_tool::input_schema(), input)
-            .map(|_| None);
+    if tool.is_mcp {
+        return Some(crate::tools::mcp_tool::input_schema());
     }
-    if tool_name == crate::tools::grep_tool::prompt::GREP_TOOL_NAME {
-        return carrier_parsed_input("Grep", crate::tools::grep_tool::input_schema(), input)
-            .map(|_| None);
-    }
-    // `name`'s `superRefine` (`validateWorktreeSlug`) is invisible to the
-    // projection, so the JSON Schema check below would pass a bad slug on to
-    // the permission parse, which rejects it and prompts; CC rejects it here.
-    if tool_name == crate::tools::enter_worktree_tool::prompt::ENTER_WORKTREE_TOOL_NAME {
-        return carrier_parsed_input(
-            tool_name,
-            crate::tools::enter_worktree_tool::input_schema(),
-            input,
-        )
-        .map(|_| None);
-    }
-    if tool_name == crate::tools::agent_tool::constants::AGENT_TOOL_NAME {
-        return carrier_parsed_input("Agent", crate::tools::agent_tool::input_schema(), input)
-            .map(Some);
-    }
-    // `z.string().url()` rejects what `new URL` rejects and rewrites `url` to
-    // its `href`; permissions and the call read that value.
-    if tool_name == crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME {
-        return carrier_parsed_input(
-            tool_name,
-            crate::tools::web_fetch_tool::input_schema(),
-            input,
-        )
-        .map(Some);
-    }
-    validate_tool_input_against_schema(tool_name, input, schema)
-        .map(|()| None)
-        .map_err(|error| ToolInputSchemaValidationError {
-            formatted: error.clone(),
-            raw: error,
-        })
+    find_tool_call(&tool.name).map(crate::tool::ToolCall::input_schema)
 }
 
+/// Maps to: CC `toolExecution.ts:615` `tool.inputSchema.safeParse(input)`.
+///
+/// `Ok` is `parsedInput.data`, and the caller's input becomes it (CC `:761`
+/// `processedInput = parsedInput.data`): validation, hooks, permissions and
+/// the call all see the parse result — a plain `z.object`'s unknown keys
+/// stripped, `.default()`s filled, preprocessors and WebFetch's `url` → `href`
+/// applied, refinements (EnterWorktree's slug check) enforced. The JSON Schema
+/// the model sees can express none of that; it carries
+/// `additionalProperties: false` for both object kinds (zod/v4 oracle), so
+/// validating against it rejects what CC strips. It remains only for a
+/// definition no registered behavior answers.
+fn parse_tool_input_for_execution(
+    tool: &crate::types::tools::Tool,
+    input: &serde_json::Value,
+) -> Result<serde_json::Value, ToolInputSchemaValidationError> {
+    match tool_input_schema(tool) {
+        Some(schema) => carrier_parsed_input(&tool.name, schema, input),
+        None => validate_tool_input_against_schema(&tool.name, input, &tool.input_schema)
+            .map(|()| input.clone())
+            .map_err(|error| ToolInputSchemaValidationError {
+                formatted: error.clone(),
+                raw: error,
+            }),
+    }
+}
+
+/// A lightweight check of a JSON Schema subset: `type: object`, `required`,
+/// `additionalProperties: false` and per-property types. No CC counterpart —
+/// CC parses every tool input with its zod `inputSchema` — so it serves only
+/// a definition no registered behavior answers
+/// ([`parse_tool_input_for_execution`]) and the Read row gate in
+/// `assistant_tool_use_message.rs`.
 pub(crate) fn validate_tool_input_against_schema(
     tool_name: &str,
     input: &serde_json::Value,
     schema: &serde_json::Value,
 ) -> Result<(), String> {
-    // Maps to CC `createSyntheticOutputTool`: Ajv compiles the caller schema
-    // and validates every StructuredOutput invocation. The shared lightweight
-    // validator below remains for static built-in schemas so their established
-    // field-specific error copy does not change.
-    if tool_name == crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME {
-        let validator = jsonschema::draft7::new(schema)
-            .map_err(|error| format!("invalid StructuredOutput schema: {error}"))?;
-        // Maps to CC `SyntheticOutputTool.ts:145-151`: each error is
-        // `${instancePath || 'root'}: ${message}`, joined with `, `.
-        let errors = validator
-            .iter_errors(input)
-            .map(|error| {
-                let instance_path = error.instance_path().to_string();
-                let instance_path = if instance_path.is_empty() {
-                    "root".to_string()
-                } else {
-                    instance_path
-                };
-                format!("{instance_path}: {error}")
-            })
-            .collect::<Vec<_>>();
-        if errors.is_empty() {
-            return Ok(());
-        }
-        return Err(format!(
-            "Output does not match required schema: {}",
-            errors.join(", ")
-        ));
-    }
-
     if schema.get("type").and_then(|value| value.as_str()) == Some("object") && !input.is_object() {
         return Err(format!("{tool_name} input must be an object"));
     }
@@ -1807,23 +1775,7 @@ fn revalidate_glob_grep_hook_input(
         return HookInputRevalidation::Accepted(updated_input.clone());
     }
     let normalized = tool.normalize_input_with_context(updated_input, context);
-    let schema = context
-        .tools
-        .iter()
-        .find(|definition| {
-            crate::types::tools::tool_matches_name(definition, tool.name())
-                || crate::types::tools::tool_matches_name(definition, &request.tool_name)
-        })
-        .cloned()
-        .or_else(|| {
-            crate::tools::get_tools(&context.get_app_state().tool_permission_context)
-                .into_iter()
-                .find(|definition| crate::types::tools::tool_matches_name(definition, tool.name()))
-        });
-    if schema.is_some_and(|definition| {
-        validate_tool_input_for_execution(tool.name(), &normalized, &definition.input_schema)
-            .is_err()
-    }) {
+    if crate::utils::zod::safe_parse(tool.input_schema(), &normalized).is_err() {
         return HookInputRevalidation::Passthrough;
     }
     let observable = tool.backfill_observable_input(&normalized, context);
@@ -4739,23 +4691,33 @@ mod tests {
     /// them (`additionalProperties: false` on both object kinds), which is the
     /// divergence #144 closes: Agent must be a native carrier whose parse
     /// RESULT replaces the downstream input.
+    /// A definition carrying only a registered tool's name, as the execution
+    /// parse resolves the schema from the behavior, not from the definition.
+    fn registered_definition(name: &str) -> crate::types::tools::Tool {
+        crate::types::tools::Tool {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn agent_carrier_strips_unknown_fields_instead_of_rejecting() {
-        let parsed = validate_tool_input_for_execution(
-            crate::tools::agent_tool::constants::AGENT_TOOL_NAME,
+        let parsed = parse_tool_input_for_execution(
+            &crate::types::tools::Tool {
+                // The definition's JSON Schema must not decide the outcome —
+                // hand it the projection that WOULD reject.
+                input_schema: crate::utils::zod_to_json_schema::zod_to_json_schema(
+                    crate::tools::agent_tool::input_schema(),
+                ),
+                ..registered_definition(crate::tools::agent_tool::constants::AGENT_TOOL_NAME)
+            },
             &serde_json::json!({
                 "description": "run tests",
                 "prompt": "run the suite",
                 "made_up_field": true,
             }),
-            // The JSON-Schema argument must not decide the outcome for a
-            // carrier tool — hand the projection that WOULD reject.
-            &crate::utils::zod_to_json_schema::zod_to_json_schema(
-                crate::tools::agent_tool::input_schema(),
-            ),
         )
-        .expect("a plain z.object accepts unknown fields")
-        .expect("the carrier returns parsedInput.data");
+        .expect("a plain z.object accepts unknown fields");
         assert_eq!(parsed.get("made_up_field"), None, "unknown field stripped");
         assert_eq!(
             parsed.get("description"),
@@ -4768,10 +4730,9 @@ mod tests {
 
         // Stripping is not leniency: required fields are still enforced.
         assert!(
-            validate_tool_input_for_execution(
-                crate::tools::agent_tool::constants::AGENT_TOOL_NAME,
+            parse_tool_input_for_execution(
+                &registered_definition(crate::tools::agent_tool::constants::AGENT_TOOL_NAME),
                 &serde_json::json!({"description": "no prompt"}),
-                &serde_json::Value::Null,
             )
             .is_err(),
             "a missing required `prompt` still fails the parse"
@@ -4784,29 +4745,25 @@ mod tests {
     /// permission check and the call. What `new URL` rejects fails the parse.
     #[test]
     fn web_fetch_carrier_hands_on_the_parsed_href() {
-        let tool_name = crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME;
-        let parsed = validate_tool_input_for_execution(
-            tool_name,
+        let definition =
+            registered_definition(crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME);
+        let parsed = parse_tool_input_for_execution(
+            &definition,
             &serde_json::json!({"url": "https://evil.com\\@docs.python.org/", "prompt": "p"}),
-            &serde_json::Value::Null,
         )
-        .expect("a WHATWG URL parses")
-        .expect("the carrier returns parsedInput.data");
+        .expect("a WHATWG URL parses");
         assert_eq!(parsed["url"], "https://evil.com/@docs.python.org/");
         assert_eq!(
-            validate_tool_input_for_execution(
-                tool_name,
+            parse_tool_input_for_execution(
+                &definition,
                 &serde_json::json!({"url": "HTTPS://Example.COM", "prompt": "p"}),
-                &serde_json::Value::Null,
             )
-            .unwrap()
             .unwrap()["url"],
             "https://example.com"
         );
-        let error = validate_tool_input_for_execution(
-            tool_name,
+        let error = parse_tool_input_for_execution(
+            &definition,
             &serde_json::json!({"url": "https://[::1", "prompt": "p"}),
-            &serde_json::Value::Null,
         )
         .expect_err("new URL throws");
         assert!(error.raw.contains("Invalid URL"), "{}", error.raw);
@@ -4819,28 +4776,78 @@ mod tests {
     /// reached the permission parse, which rejected it and prompted.
     #[test]
     fn enter_worktree_rejects_a_bad_slug_before_permissions() {
-        let tool_name = crate::tools::enter_worktree_tool::prompt::ENTER_WORKTREE_TOOL_NAME;
         let definition = crate::tools::enter_worktree_tool::enter_worktree_tool_schema();
         for bad in ["fix login bug", "../escape"] {
             let message = crate::utils::worktree::validate_worktree_slug(bad)
                 .expect_err("CC's validator refuses it");
-            let error = validate_tool_input_for_execution(
-                tool_name,
-                &serde_json::json!({ "name": bad }),
-                &definition.input_schema,
-            )
-            .expect_err("the superRefine fails the parse");
+            let error =
+                parse_tool_input_for_execution(&definition, &serde_json::json!({ "name": bad }))
+                    .expect_err("the superRefine fails the parse");
             let issues: serde_json::Value = serde_json::from_str(&error.raw).unwrap();
             assert_eq!(issues[0]["code"], "custom", "{}", error.raw);
             assert_eq!(issues[0]["message"], message.as_str(), "{}", error.raw);
         }
         assert_eq!(
-            validate_tool_input_for_execution(
-                tool_name,
-                &serde_json::json!({ "name": "fix-login" }),
-                &definition.input_schema,
+            parse_tool_input_for_execution(&definition, &serde_json::json!({ "name": "fix-login" })),
+            Ok(serde_json::json!({ "name": "fix-login" }))
+        );
+    }
+
+    /// CC `toolExecution.ts:615` + `:761`: every tool's input is
+    /// `tool.inputSchema.safeParse(input).data` from here on. A plain
+    /// `z.object` strips a stray key (ToolSearch), a `z.strictObject` refuses
+    /// it with zod's own issue (Glob), `.default()`s fill in (ToolSearch's
+    /// `max_results`), and an MCP tool parses with `MCPTool`'s
+    /// `z.object({}).passthrough()` (`MCPTool.ts:14`, spread at
+    /// `services/mcp/client.ts:1770`) — any object, whatever the server's own
+    /// JSON Schema requires; the server judges its arguments.
+    #[test]
+    fn every_tool_input_becomes_its_input_schema_parse_result() {
+        assert_eq!(
+            parse_tool_input_for_execution(
+                &registered_definition(
+                    crate::tools::tool_search_tool::prompt::TOOL_SEARCH_TOOL_NAME
+                ),
+                &serde_json::json!({"query": "select:Read", "made_up": true}),
             ),
-            Ok(None)
+            Ok(serde_json::json!({"query": "select:Read", "max_results": 5}))
+        );
+
+        let error = parse_tool_input_for_execution(
+            &registered_definition(crate::tools::glob_tool::prompt::GLOB_TOOL_NAME),
+            &serde_json::json!({"pattern": "*.rs", "made_up": true}),
+        )
+        .expect_err("a strict object refuses an unknown key");
+        let issues: serde_json::Value = serde_json::from_str(&error.raw).unwrap();
+        assert_eq!(issues[0]["code"], "unrecognized_keys", "{}", error.raw);
+
+        let mcp = crate::types::tools::Tool {
+            name: "mcp__server__lookup".to_string(),
+            is_mcp: true,
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+                "additionalProperties": false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_tool_input_for_execution(&mcp, &serde_json::json!({"other": 1})),
+            Ok(serde_json::json!({"other": 1}))
+        );
+        assert!(parse_tool_input_for_execution(&mcp, &serde_json::json!("not an object")).is_err());
+
+        // An unprefixed MCP tool that shares a builtin's name is still an MCP
+        // tool: `MCPTool`'s passthrough, not Glob's strict object.
+        let shadowing = crate::types::tools::Tool {
+            name: crate::tools::glob_tool::prompt::GLOB_TOOL_NAME.to_string(),
+            is_mcp: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_tool_input_for_execution(&shadowing, &serde_json::json!({"made_up": true})),
+            Ok(serde_json::json!({"made_up": true}))
         );
     }
 
@@ -6947,7 +6954,14 @@ mod tests {
                 assert_eq!(result.tool_use_id.0, "toolu_invalid_bash");
                 assert!(result.is_error);
                 assert!(result.content.contains("InputValidationError"));
-                assert!(result.content.contains("missing required field `command`"));
+                // CC `toolErrors.ts:66-131` `formatZodValidationError` copy.
+                assert!(
+                    result
+                        .content
+                        .contains("Bash failed due to the following issue:\nThe required parameter `command` is missing"),
+                    "{}",
+                    result.content
+                );
             }
             other => panic!("unexpected user content: {other:?}"),
         }
@@ -7105,41 +7119,26 @@ mod tests {
         );
     }
 
+    /// CC `SyntheticOutputTool.ts:11`: a `--json-schema` StructuredOutput
+    /// instance parses at `toolExecution.ts:615` with the base
+    /// `z.object({}).passthrough()` — any object passes, and the caller's
+    /// schema is enforced by the instance's `call()` (`:139-152`,
+    /// `synthetic_output_tool::validate_structured_output`), not here.
     #[test]
-    fn structured_output_uses_full_draft7_runtime_validation() {
-        let schema = serde_json::json!({
-            "type": "object",
-            "definitions": {
-                "positiveCount": {"type": "integer", "minimum": 1}
-            },
-            "properties": {
-                "kind": {"enum": ["counted"]},
-                "count": {"$ref": "#/definitions/positiveCount"}
-            },
-            "required": ["kind", "count"],
-            "dependencies": {"kind": ["count"]},
-            "additionalProperties": false
-        });
-        assert!(
-            validate_tool_input_against_schema(
-                crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
-                &serde_json::json!({"kind": "counted", "count": 2}),
-                &schema,
-            )
-            .is_ok()
-        );
-        let error = validate_tool_input_against_schema(
-            crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME,
-            &serde_json::json!({"kind": "counted", "count": 0}),
-            &schema,
+    fn structured_output_execution_parse_leaves_the_caller_schema_to_call() {
+        let instance = crate::tools::synthetic_output_tool::create_synthetic_output_tool(
+            serde_json::json!({
+                "type": "object",
+                "properties": {"count": {"type": "integer", "minimum": 1}},
+                "required": ["count"],
+            }),
         )
-        .unwrap_err();
-        // CC `SyntheticOutputTool.ts:145-151`.
-        assert!(
-            error.starts_with("Output does not match required schema: "),
-            "unexpected StructuredOutput validation error: {error}"
+        .unwrap();
+        assert_eq!(
+            parse_tool_input_for_execution(&instance, &serde_json::json!({"count": 0})),
+            Ok(serde_json::json!({"count": 0}))
         );
-        assert!(error.contains("/count: "));
+        assert!(parse_tool_input_for_execution(&instance, &serde_json::json!([1])).is_err());
     }
 
     /// CC `toolExecution.ts:1272-1279`: a tool result carrying
@@ -7203,8 +7202,17 @@ mod tests {
                     "unexpected AskUserQuestion validation content: {}",
                     result.content
                 );
+                // `too_small` has no `formatZodValidationError` category, so
+                // the copy is zod's own issues dump (`toolErrors.ts:100`,
+                // kept when `:127-129` finds no parts).
                 assert!(result.content.contains("questions"));
-                assert!(result.content.contains("at least 1"));
+                assert!(
+                    result
+                        .content
+                        .contains("Too small: expected array to have >=1 items"),
+                    "{}",
+                    result.content
+                );
             }
             other => panic!("unexpected user content: {other:?}"),
         }

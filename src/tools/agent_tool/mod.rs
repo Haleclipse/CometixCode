@@ -2977,10 +2977,10 @@ mod tests {
     /// `streaming_tool_executor.rs:638` all go through `run_tool_use`.
     #[test]
     fn execution_gate_rejects_bad_isolation_before_the_tool_runs() {
-        use crate::services::tools::tool_execution::validate_tool_input_against_schema;
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
-        let tool = agent_tool_schema();
+        // The gate is `toolExecution.ts:615`'s `tool.inputSchema.safeParse`.
+        let schema = crate::tool::ToolCall::input_schema(&AgentTool);
 
         for bad in ["bogus", "", "remote"] {
             let input = serde_json::json!({
@@ -2989,7 +2989,7 @@ mod tests {
                 "isolation": bad,
             });
             assert!(
-                validate_tool_input_against_schema(&tool.name, &input, &tool.input_schema).is_err(),
+                crate::utils::zod::safe_parse(schema, &input).is_err(),
                 "isolation {bad:?} must be rejected by the schema gate"
             );
         }
@@ -2999,7 +2999,7 @@ mod tests {
             "prompt": "check it",
             "isolation": "worktree",
         });
-        assert!(validate_tool_input_against_schema(&tool.name, &legal, &tool.input_schema).is_ok());
+        assert!(crate::utils::zod::safe_parse(schema, &legal).is_ok());
     }
 
     #[test]

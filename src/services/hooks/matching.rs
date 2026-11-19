@@ -84,18 +84,14 @@ fn prepare_if_condition_matcher(
 
     let normalized_tool_name =
         crate::utils::permissions::permission_rule_parser::normalize_legacy_tool_name(tool_name);
+    // `:1404-1408`: `tool.inputSchema.safeParse(tool_input)`, and the matcher
+    // is prepared from `input.data` — the parse result, not the JSON Schema
+    // the model sees, which would reject the keys a plain `z.object` strips.
     let pattern_matcher = tool_input.and_then(|tool_input| {
         let tool = crate::services::tools::tool_execution::find_tool_call(tool_name)?;
-        let decision_input = tool_input.clone();
-        let normalized_input = tool.normalize_input(&decision_input);
-        let definitions = crate::tools::get_all_base_tools();
-        let definition = crate::types::tools::find_tool_by_name(&definitions, tool_name)
-            .or_else(|| crate::types::tools::find_tool_by_name(&definitions, tool.name()))?;
-        let validator = jsonschema::draft7::new(&definition.input_schema).ok()?;
-        if !validator.is_valid(&normalized_input) {
-            return None;
-        }
-        tool.prepare_permission_matcher(&normalized_input)
+        let normalized_input = tool.normalize_input(tool_input);
+        let parsed_input = crate::utils::zod::safe_parse(tool.input_schema(), &normalized_input).ok()?;
+        tool.prepare_permission_matcher(&parsed_input)
     });
 
     Some(Box::new(move |if_condition| {

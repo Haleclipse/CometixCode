@@ -489,9 +489,9 @@ pub(crate) fn assistant_tool_use_tag(
 /// tool-object registry at the render boundary, so the lookup is this name
 /// dispatch — the same seam and the same shape as
 /// `user_tool_reject_message.rs#migrated_input_schema` (CC
-/// `UserToolRejectMessage.tsx:40-43`) and
-/// `tool_execution.rs#validate_tool_input_for_execution` (CC
-/// `toolExecution.ts:615-676`).
+/// `UserToolRejectMessage.tsx:40-43`). The execution parse
+/// (`tool_execution.rs#tool_input_schema`, CC `toolExecution.ts:615-676`)
+/// resolves the same schemas through `ToolCall::input_schema`.
 ///
 /// The keys are the LOWERCASED CC wire names plus CC's aliases, and nothing
 /// else. FOUR tools declare aliases in CC 2.1.88 — an `ast-grep scan` over
@@ -537,7 +537,7 @@ pub(crate) fn assistant_tool_use_tag(
 /// keeps the row on failure — only the summary and tag drop out. The
 /// populations differ enough for that to be unobservable: `collapse_read_search`
 /// records only Read/Grep/Glob uses whose result was a Success, so their inputs
-/// already passed `validate_tool_input_for_execution`.
+/// already passed `parse_tool_input_for_execution`.
 fn assistant_tool_use_input_schema(tool_name: &str) -> Option<&'static crate::utils::zod::Schema> {
     match tool_name.to_ascii_lowercase().as_str() {
         "read" => Some(crate::tools::file_read_tool::input_schema()),

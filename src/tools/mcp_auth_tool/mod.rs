@@ -31,6 +31,14 @@ fn get_config_url(config: &crate::services::mcp::types::ScopedMcpServerConfig) -
     config.url.as_deref()
 }
 
+/// Maps to: CC `tools/McpAuthTool/McpAuthTool.ts:23` `inputSchema` — a plain
+/// `z.object({})`, so a stray key is stripped. The tool spreads no `MCPTool`,
+/// so this, not `MCPTool`'s passthrough, is what its parses run.
+pub fn input_schema() -> &'static crate::utils::zod::Schema {
+    static SCHEMA: std::sync::OnceLock<crate::utils::zod::Schema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| crate::utils::zod::object(Vec::new()))
+}
+
 /// Maps to: CC `tools/McpAuthTool/McpAuthTool.ts:49-215` `createMcpAuthTool`.
 pub fn create_mcp_auth_tool(
     server_name: &str,
@@ -59,11 +67,9 @@ pub fn create_mcp_auth_tool(
                 "authenticate",
             ),
             description: description.clone(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false,
-            }),
+            // No `inputJSONSchema`: the API gets `zodToJsonSchema(inputSchema)`.
+            input_schema: crate::utils::zod_to_json_schema::zod_to_json_schema(input_schema()),
+            input_zod_schema: Some(crate::types::tools::InputSchema(input_schema())),
             is_mcp: true,
             mcp_info: Some(crate::types::tools::McpToolInfo {
                 server_name: server_name.to_string(),
@@ -334,6 +340,18 @@ mod tests {
         let tool = create_mcp_auth_tool("linear", &config);
         let descriptor = tool.tool();
         assert_eq!(descriptor.name, "mcp__linear__authenticate");
+        // `McpAuthTool.ts:23`: its own `z.object({})`, not `MCPTool`'s
+        // passthrough — a stray key is stripped wherever the input is parsed.
+        let schema = crate::services::tools::tool_execution::tool_input_schema(&descriptor)
+            .expect("the instance carries its schema");
+        assert_eq!(
+            crate::utils::zod::safe_parse(schema, &serde_json::json!({"made_up": true})),
+            Ok(serde_json::json!({}))
+        );
+        assert_eq!(
+            descriptor.input_schema,
+            crate::utils::zod_to_json_schema::zod_to_json_schema(input_schema())
+        );
         assert!(descriptor.is_mcp);
         assert!(
             descriptor

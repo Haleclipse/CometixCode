@@ -6,7 +6,7 @@
 
 use super::tool_execution::{
     MessageUpdateLazy, ToolContextModifier, ToolExecutionUpdate, find_tool_call, run_tool_use,
-    run_tool_use_permission_gate, validate_tool_input_against_schema,
+    run_tool_use_permission_gate, tool_input_schema,
 };
 use crate::tool::{InterruptBehavior, ToolUseContext};
 use crate::types::message::RenderableMessage;
@@ -219,16 +219,18 @@ fn is_concurrency_safe_tool_use_in_context(
     if definition.is_mcp {
         return tool_use.input.is_object() && definition.mcp_annotations.read_only_hint;
     }
-    let parsed_input = find_tool_call(&definition.name)
-        .map(|tool| tool.normalize_input_with_context(&tool_use.input, context))
-        .unwrap_or_else(|| tool_use.input.clone());
-    if validate_tool_input_against_schema(&definition.name, &parsed_input, &definition.input_schema)
-        .is_err()
-    {
+    let (Some(tool), Some(schema)) = (find_tool_call(&definition.name), tool_input_schema(definition))
+    else {
         return false;
-    }
+    };
+    // `isConcurrencySafe(parsedInput.data)`: the parse result, so a stray key
+    // a plain `z.object` strips does not turn a read into a serial batch.
+    let normalized = tool.normalize_input_with_context(&tool_use.input, context);
+    let Ok(parsed_input) = crate::utils::zod::safe_parse(schema, &normalized) else {
+        return false;
+    };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        find_tool_call(&definition.name).is_some_and(|tool| tool.is_concurrency_safe(&parsed_input))
+        tool.is_concurrency_safe(&parsed_input)
     }))
     .unwrap_or(false)
 }
@@ -623,6 +625,35 @@ mod tests {
         assert_eq!(batches[0].blocks[0].id.0, "toolu_invalid_read_partition");
         assert!(batches[1].is_concurrency_safe);
         assert_eq!(batches[1].blocks[0].id.0, "toolu_grep_after_invalid");
+    }
+
+    /// CC `toolOrchestration.ts:97-106` decides on `isConcurrencySafe(
+    /// parsedInput.data)`: ListMcpResourcesTool is a plain `z.object`
+    /// (`ListMcpResourcesTool.ts:15-16`), so a stray key is stripped and the
+    /// read still batches with Grep. Validating the JSON Schema the model sees
+    /// rejected the key and made it serial.
+    #[test]
+    fn partition_tool_calls_decides_on_the_parse_result() {
+        let mcp_list = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_mcp_list_extra".to_string()),
+            name: "ListMcpResourcesTool".to_string(),
+            input: serde_json::json!({ "made_up": true }),
+        };
+        let grep = ToolUseBlock {
+            id: crate::types::ids::ToolUseId("toolu_grep_after_extra".to_string()),
+            name: "Grep".to_string(),
+            input: serde_json::json!({ "pattern": "fn main" }),
+        };
+        let mut active_tools = crate::tools::get_tools(&ToolPermissionContext::default());
+        active_tools.push(crate::tools::list_mcp_resources_tool::list_mcp_resources_tool_schema());
+        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
+            .with_tools(active_tools);
+
+        let batches = partition_tool_calls(&[mcp_list, grep], &context);
+
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].is_concurrency_safe);
+        assert_eq!(batches[0].blocks.len(), 2);
     }
 
     #[test]

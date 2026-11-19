@@ -1,9 +1,10 @@
 //! Synthetic structured-output tool for non-interactive/SDK sessions.
 //!
 //! Maps to: CC `tools/SyntheticOutputTool/SyntheticOutputTool.ts`. The caller
-//! supplies the JSON Schema as the active `Tool.input_schema`; the shared tool
-//! execution validator enforces it before this behavior returns the captured
-//! JSON value.
+//! supplies the JSON Schema as the active `Tool.input_schema`; `call` enforces
+//! it, as the instance `createSyntheticOutputTool` builds does
+//! (`:139-152`), before returning the captured JSON value. The execution
+//! parse only asks for an object (`z.object({}).passthrough()`).
 //!
 //! Turn-stop enforcement ("You MUST call the StructuredOutput tool…") is CC's
 //! Stop function hook (hookHelpers.ts:70-83, registered at
@@ -26,8 +27,9 @@ pub struct SyntheticOutput {
 
 /// Maps to: CC `SyntheticOutputTool.ts:11` — the tool object's zod-facing
 /// `inputSchema` is the static `z.object({}).passthrough()`; the caller's
-/// JSON Schema (`create_synthetic_output_tool`) governs execution validation
-/// separately. The render layer's safeParse gate reads this one.
+/// JSON Schema (`create_synthetic_output_tool`) is enforced by `call`
+/// ([`validate_structured_output`]). The render layer's safeParse gate reads
+/// this one.
 pub fn input_schema() -> &'static crate::utils::zod::Schema {
     static SCHEMA: std::sync::OnceLock<crate::utils::zod::Schema> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| crate::utils::zod::passthrough_object(Vec::new()))
@@ -39,7 +41,9 @@ pub fn is_synthetic_output_tool_enabled(is_non_interactive_session: bool) -> boo
 }
 
 /// Maps to CC `createSyntheticOutputTool(jsonSchema)` after AJV schema
-/// validation. Runtime value validation is owned by the shared executor.
+/// validation. Runtime value validation is `call`'s
+/// ([`validate_structured_output`]), as the instance's `call()` compiles and
+/// runs the schema in CC (`:139-152`).
 ///
 /// CC memoizes results in a WeakMap keyed by schema object identity
 /// (SyntheticOutputTool.ts:105-124, an Ajv-JIT cost optimization for
@@ -76,6 +80,37 @@ pub(crate) fn validate_json_schema_definition(schema: &serde_json::Value) -> Res
     jsonschema::draft7::meta::validate(schema).map_err(|error| error.to_string())?;
     jsonschema::draft7::new(schema).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Maps to: CC `SyntheticOutputTool.ts:139-152` — the `call()` of the
+/// instance `createSyntheticOutputTool` builds runs the compiled caller schema
+/// over the input and throws `Output does not match required schema: …`, each
+/// Ajv error as `${instancePath || 'root'}: ${message}` joined with `, `.
+pub(crate) fn validate_structured_output(
+    schema: &serde_json::Value,
+    input: &serde_json::Value,
+) -> Result<(), String> {
+    let validator = jsonschema::draft7::new(schema)
+        .map_err(|error| format!("invalid StructuredOutput schema: {error}"))?;
+    let errors = validator
+        .iter_errors(input)
+        .map(|error| {
+            let instance_path = error.instance_path().to_string();
+            let instance_path = if instance_path.is_empty() {
+                "root".to_string()
+            } else {
+                instance_path
+            };
+            format!("{instance_path}: {error}")
+        })
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Output does not match required schema: {}",
+        errors.join(", ")
+    ))
 }
 
 pub(crate) struct SyntheticOutputTool;
@@ -139,12 +174,33 @@ impl crate::tool::ToolCall for SyntheticOutputTool {
         &'a self,
         args: &'a serde_json::Value,
         _request: &'a crate::types::permissions::PermissionRequest,
-        _context: &'a crate::tool::ToolUseContext,
+        context: &'a crate::tool::ToolUseContext,
         _can_use_tool: Option<crate::tool::CanUseToolFn<'a>>,
         _parent_message: Option<&'a crate::types::message::AssistantMessage>,
         _on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
+            // The instance in the pool decides which `call()` runs: the one
+            // `createSyntheticOutputTool` builds validates against its caller
+            // schema; the hook instance (`hookHelpers.ts:40-43`) keeps the
+            // base `call()`, its own `inputSchema` already enforced by the
+            // execution parse.
+            let caller_schema = crate::types::tools::find_tool_by_name(&context.tools, SYNTHETIC_OUTPUT_TOOL_NAME)
+                .filter(|tool| tool.input_zod_schema.is_none())
+                .map(|tool| &tool.input_schema);
+            if let Some(Err(error)) =
+                caller_schema.map(|schema| validate_structured_output(schema, args))
+            {
+                // CC throws; the catch makes `formatError(error)` — the
+                // message — the error result's content (`toolExecution.ts:1691`).
+                return crate::tool::ToolResult {
+                    data: crate::tool::ToolOutput::Composed {
+                        content: error,
+                        status: crate::types::message::ToolResultStatus::Error,
+                    },
+                    new_messages: Vec::new(),
+                };
+            }
             crate::tool::ToolResult {
                 data: crate::tool::ToolOutput::SyntheticOutput(SyntheticOutput {
                     data: "Structured output provided successfully".to_string(),
@@ -185,15 +241,13 @@ impl crate::tool::ToolCall for SyntheticOutputTool {
             crate::tool::ToolOutput::SyntheticOutput(output) => {
                 Some(serde_json::Value::String(output.data.clone()))
             }
+            // The thrown schema mismatch: CC's catch records `Error: ${content}`
+            // (`toolExecution.ts:1726`).
             crate::tool::ToolOutput::Composed {
                 content,
                 status: crate::types::message::ToolResultStatus::Error,
                 ..
-            } => {
-                let message = crate::utils::messages::extract_tag(content, "tool_use_error")
-                    .unwrap_or_else(|| content.clone());
-                Some(serde_json::Value::String(message))
-            }
+            } => Some(serde_json::Value::String(format!("Error: {content}"))),
             _ => None,
         }
     }
@@ -273,5 +327,74 @@ mod tests {
             panic!("expected structured output");
         };
         assert_eq!(output.structured_output, args);
+    }
+
+    async fn call_with_pool(
+        pool: Vec<crate::types::tools::Tool>,
+        args: serde_json::Value,
+    ) -> crate::tool::ToolResult {
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-structured".to_string(),
+            "toolu-structured".to_string(),
+            super::SYNTHETIC_OUTPUT_TOOL_NAME.to_string(),
+            args.to_string(),
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+        let mut context = crate::tool::ToolUseContext::default();
+        context.tools = pool;
+        super::SyntheticOutputTool
+            .call(&args, &request, &context, None, None, None)
+            .await
+    }
+
+    /// Maps to: CC `SyntheticOutputTool.ts:139-152` — the instance
+    /// `createSyntheticOutputTool` builds runs the caller's schema in `call()`
+    /// and throws on a mismatch; the catch makes the message the error
+    /// result's content and records `Error: ${content}` (`toolExecution.ts:1691`,
+    /// `:1726`). The execution parse only asks for an object, so this is the
+    /// one place a `--json-schema` mismatch is caught.
+    #[tokio::test]
+    async fn a_created_instance_refuses_output_that_misses_the_caller_schema() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "definitions": {"positiveCount": {"type": "integer", "minimum": 1}},
+            "properties": {
+                "kind": {"enum": ["counted"]},
+                "count": {"$ref": "#/definitions/positiveCount"}
+            },
+            "required": ["kind", "count"],
+            "dependencies": {"kind": ["count"]},
+            "additionalProperties": false
+        });
+        let pool = vec![super::create_synthetic_output_tool(schema).unwrap()];
+
+        let result =
+            call_with_pool(pool.clone(), serde_json::json!({"kind": "counted", "count": 0})).await;
+        let crate::tool::ToolOutput::Composed { content, status } = &result.data else {
+            panic!("a mismatch is a thrown call error");
+        };
+        assert_eq!(*status, crate::types::message::ToolResultStatus::Error);
+        assert!(
+            content.starts_with("Output does not match required schema: ") && content.contains("/count: "),
+            "{content}"
+        );
+        assert_eq!(
+            super::SyntheticOutputTool.tool_use_result(&result.data),
+            Some(serde_json::Value::String(format!("Error: {content}")))
+        );
+
+        let result = call_with_pool(pool, serde_json::json!({"kind": "counted", "count": 2})).await;
+        assert!(matches!(result.data, crate::tool::ToolOutput::SyntheticOutput(_)));
+    }
+
+    /// Maps to: CC `hookHelpers.ts:40-43` — the hook instance spreads the base
+    /// tool, so its `call()` is the base one with no Ajv; its own zod
+    /// `inputSchema` was already enforced by the execution parse.
+    #[tokio::test]
+    async fn the_hook_instance_keeps_the_base_call() {
+        let pool = vec![crate::utils::hooks::hook_helpers::create_structured_output_tool()];
+        let result = call_with_pool(pool, serde_json::json!({"anything": 1})).await;
+        assert!(matches!(result.data, crate::tool::ToolOutput::SyntheticOutput(_)));
     }
 }
