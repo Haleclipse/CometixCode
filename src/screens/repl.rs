@@ -14815,6 +14815,9 @@ mod tests {
         // start, so the fetch ends in `ensureConnectedClient`'s error.
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = env_lock().lock().unwrap();
+        // The first query extracts a session title (`REPL.tsx:3585-3621`);
+        // keep it from calling the model here.
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
         crate::utils::message_queue_manager::clear_command_queue();
         let server = "cometix_absent_mcp";
         let mut initial = crate::state::app_state_store::AppState::default();
@@ -20369,6 +20372,22 @@ mod tests {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _lock = env_lock().lock().unwrap();
+        // Accepting a complete speculation that carries a pipelined suggestion
+        // starts speculating on that suggestion (`speculation.ts:929-956`), a
+        // forked query to the model; with `speculationEnabled` off the start
+        // returns at once (`:409`), and accepting never reads the setting.
+        // The override is this thread's, where the current-thread runtime
+        // runs the spawned start.
+        struct ConfigRestore;
+        impl Drop for ConfigRestore {
+            fn drop(&mut self) {
+                crate::utils::config::set_test_global_config(None);
+            }
+        }
+        let _config = ConfigRestore;
+        let mut config = crate::utils::config::load_global_config();
+        config.speculation_enabled = Some(false);
+        crate::utils::config::set_test_global_config(Some(config));
         let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
         let app = element!(ReplCompletedSpeculationHarness).into_any();
         // Enter goes out once the seeded suggestion is on screen. After the
@@ -21211,6 +21230,9 @@ mod tests {
     fn every_turn_runs_on_the_repls_read_cache_and_clear_empties_it() {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().unwrap();
+        // The first query extracts a session title (`REPL.tsx:3585-3621`);
+        // keep it from calling the model here.
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
         let _settings = IsolatedProjectSettings::pin();
         crate::utils::message_queue_manager::clear_command_queue();
         let (first, first_events, _first_commands) = held_query_handle("first-query");
@@ -23298,6 +23320,9 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
+        // The first query extracts a session title (`REPL.tsx:3585-3621`);
+        // keep it from calling the model here.
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,

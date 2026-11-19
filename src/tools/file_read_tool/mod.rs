@@ -2313,6 +2313,12 @@ mod tests {
 
     #[tokio::test]
     async fn max_token_failure_has_typed_identity_and_commits_no_success_effects() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Over the estimate, CC asks the API for the exact count
+        // (`countTokensWithAPI`); its failure falls back to the estimate.
+        let api = crate::utils::test_env::FailingApi::start();
         let dir = std::env::temp_dir().join(format!(
             "cometix-read-max-token-{}",
             uuid::Uuid::new_v4().simple()
@@ -2335,6 +2341,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_max_token_exceeded());
+        assert!(
+            api.requests()
+                .iter()
+                .any(|request| request.contains("/v1/messages/count_tokens")),
+            "the rejection asked the API for the exact count first: {:?}",
+            api.requests()
+        );
         assert!(
             error
                 .downcast_ref::<MaxFileReadTokenExceededError>()

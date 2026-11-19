@@ -12184,6 +12184,9 @@ rl.on('line', line => {
         let _bedrock = EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
         let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
+        // Over the estimate, CC asks the API for the exact count
+        // (`countTokensWithAPI`); its failure falls back to the estimate.
+        let api = crate::utils::test_env::FailingApi::start();
         let path = std::env::temp_dir().join(format!(
             "cometix-read-listener-token-{}.txt",
             uuid::Uuid::new_v4()
@@ -12236,6 +12239,13 @@ rl.on('line', line => {
         );
         assert!(notifications.lock().unwrap().is_empty());
         assert!(rejected.new_context.read_file_state.is_empty());
+        assert!(
+            api.requests()
+                .iter()
+                .any(|request| request.contains("/v1/messages/count_tokens")),
+            "the rejection asked the API for the exact count first: {:?}",
+            api.requests()
+        );
 
         let mut accepted_context = ToolUseContext::default();
         accepted_context.file_reading_limits = Some(crate::tool::FileReadingLimitsOverride {

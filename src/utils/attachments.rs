@@ -3413,6 +3413,9 @@ mod tests {
             .join("\n");
         std::fs::write(&path, content).unwrap();
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // Over the estimate, CC asks the API for the exact count
+        // (`countTokensWithAPI`); its failure falls back to the estimate.
+        let api = crate::utils::test_env::FailingApi::start();
         let _cwd = main_thread_cd(&root);
         let mut context = ToolUseContext::default();
 
@@ -3422,6 +3425,13 @@ mod tests {
             panic!("expected file attachment")
         };
         assert_eq!(attachment.attachment.to_wire()["truncated"], true);
+        assert!(
+            api.requests()
+                .iter()
+                .any(|request| request.contains("/v1/messages/count_tokens")),
+            "the fallback asked the API for the exact count first: {:?}",
+            api.requests()
+        );
         let state = context
             .read_file_state
             .snapshot()

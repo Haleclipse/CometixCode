@@ -437,6 +437,119 @@ impl Drop for IsolatedModelOptions {
     }
 }
 
+/// A local Anthropic API that answers every request with a 403
+/// `permission_error`, reached through `ANTHROPIC_BASE_URL` while the guard
+/// lives — for tests whose subject is what happens when an API request fails
+/// (CC `countTokensWithAPI` falling back to the estimate). The recipes fence
+/// the network off (justfile `unhost`), so without it such a test fails the
+/// request on the fence instead, a connection error that the client retries.
+/// A side request a test is not about is better not sent at all: the REPL
+/// tests turn the session title off with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`.
+///
+/// A 403 is retried neither by the SDK nor by `withRetry`, except under
+/// `CLAUDE_CODE_REMOTE` (`withRetry.ts:712-717`), and unlike a 401 it starts no
+/// OAuth token refresh. Requests carry a `content-length` body; chunked
+/// bodies are not read. Hold [`TEST_ENV_LOCK`] while it lives.
+pub struct FailingApi {
+    address: std::net::SocketAddr,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+    _base_url: EnvVarGuard,
+}
+
+impl FailingApi {
+    pub fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server = {
+            let requests = std::sync::Arc::clone(&requests);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let requests = std::sync::Arc::clone(&requests);
+                    std::thread::spawn(move || Self::answer(stream, &requests));
+                }
+            })
+        };
+        Self {
+            address,
+            requests,
+            stop,
+            server: Some(server),
+            _base_url: EnvVarGuard::set("ANTHROPIC_BASE_URL", format!("http://{address}")),
+        }
+    }
+
+    /// The request lines (`POST /v1/messages/count_tokens?beta=true HTTP/1.1`)
+    /// answered so far.
+    pub fn requests(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reads one request whole (headers, then a `content-length` body) and
+    /// answers it, closing the connection.
+    fn answer(mut stream: std::net::TcpStream, requests: &std::sync::Mutex<Vec<String>>) {
+        use std::io::{Read as _, Write as _};
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let request_line = head.lines().next().unwrap_or_default().to_string();
+        let headers = head.to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while request.len() < header_end + length {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request_line);
+        let body = r#"{"type":"error","error":{"type":"permission_error","message":"test API: every request fails"}}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+}
+
+impl Drop for FailingApi {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wakes the accept loop so it sees the stop.
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
 mod tests {
     use super::*;
 
