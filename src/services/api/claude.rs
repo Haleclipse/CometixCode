@@ -3122,7 +3122,6 @@ impl ActiveClaudeStreamBlock {
                 ));
                 None
             }
-            _ => None,
         }
     }
 }

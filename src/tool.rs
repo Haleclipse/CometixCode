@@ -1335,6 +1335,7 @@ impl SharedFileStateCache {
         FileReadSourceTurn::run(|| self.with_cache_in_source_turn(|cache| cache.clear()));
     }
 
+    #[cfg(test)]
     pub(crate) fn replace(&self, entries: Vec<ReadFileStateEntry>) {
         FileReadSourceTurn::run(|| self.with_cache_in_source_turn(|cache| cache.replace(entries)));
     }
@@ -1343,10 +1344,12 @@ impl SharedFileStateCache {
         FileReadSourceTurn::run(|| self.with_cache_in_source_turn(|cache| cache.keys()))
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         FileReadSourceTurn::run(|| self.with_cache_in_source_turn(|cache| cache.len()))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         FileReadSourceTurn::run(|| self.with_cache_in_source_turn(|cache| cache.is_empty()))
     }
@@ -1426,6 +1429,7 @@ impl SharedOrderedTriggerSet {
         FileReadSourceTurn::run(|| self.with_set_in_source_turn(|set| set.contains(value)))
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         FileReadSourceTurn::run(|| self.with_set_in_source_turn(|set| set.len()))
     }

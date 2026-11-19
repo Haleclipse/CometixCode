@@ -826,18 +826,6 @@ fn snap_to_grapheme_boundary(text: &str, cursor: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn prev_boundary(text: &str, cursor: usize) -> usize {
-    let cursor = clamp_byte_offset(text, cursor);
-    if cursor == 0 {
-        return 0;
-    }
-    grapheme_boundaries(text)
-        .into_iter()
-        .take_while(|boundary| *boundary < cursor)
-        .last()
-        .unwrap_or(0)
-}
-
 fn next_boundary(text: &str, cursor: usize) -> usize {
     let cursor = clamp_byte_offset(text, cursor);
     if cursor >= text.len() {
