@@ -128,8 +128,11 @@ pub fn initialize_teammate_hooks(
                 let _ = set_member_active(&team_name, &agent_name, false);
 
                 // `:109-118`: the write completes before the hook returns.
-                // CC passes no team name, so the inbox resolves through the
-                // teammate's own team as `getInboxPath` does.
+                // CC passes no team name, so the inbox resolves as
+                // `getInboxPath` does (`teammateMailbox.ts:57`, `teamName ||
+                // getTeamName() || 'default'`): the teammate's own team for a
+                // spawned teammate, `default` for a resumed session, which has
+                // no dynamic team context.
                 let notification = create_idle_notification(
                     &agent_name,
                     Some("available"),

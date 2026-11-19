@@ -1,8 +1,9 @@
 //! Swarm reconnection: a teammate's team context at session start.
 //!
-//! Maps to: CC `utils/swarm/reconnection.ts`. Only `computeInitialTeamContext`
-//! is ported; `initializeTeammateContextFromSession` (`:75-119`, the resumed
-//! session branch of `useSwarmInitialization`) is not.
+//! Maps to: CC `utils/swarm/reconnection.ts` — `computeInitialTeamContext`
+//! for a fresh spawn (the initial AppState) and
+//! `initializeTeammateContextFromSession` for a resumed teammate session
+//! (`useSwarmInitialization`'s resumed branch).
 
 use std::collections::BTreeMap;
 
@@ -57,6 +58,56 @@ pub fn compute_initial_team_context() -> Option<InboxPollerTeamContext> {
         self_agent_color: None,
         teammates: BTreeMap::new(),
     })
+}
+
+/// Maps to: CC `reconnection.ts:75-119` `initializeTeammateContextFromSession`
+/// — a resumed session whose first message carries `teamName`/`agentName`
+/// gets its team context from the team file: the lead's id, itself by name
+/// (its id when the file still lists it), not the leader, no teammates.
+pub fn initialize_teammate_context_from_session(
+    store: &crate::state::store::AppStore,
+    team_name: &str,
+    agent_name: &str,
+) {
+    // `:81-90`.
+    let Some(team_file) = crate::utils::swarm::team_helpers::read_team_file(team_name) else {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+            "[initializeTeammateContextFromSession] Could not read team file for {team_name} (agent: {agent_name})"
+        )));
+        return;
+    };
+
+    // `:92-99`.
+    let member = team_file
+        .members
+        .iter()
+        .find(|member| member.name == agent_name);
+    if member.is_none() {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[Reconnection] Member {agent_name} not found in team {team_name} - may have been removed"
+        ));
+    }
+    let agent_id = member.map(|member| member.agent_id.clone());
+
+    // `:101-114`.
+    let team_context = InboxPollerTeamContext {
+        team_name: team_name.to_string(),
+        team_file_path: crate::utils::swarm::team_helpers::get_team_file_path(team_name),
+        lead_agent_id: team_file.lead_agent_id,
+        self_agent_id: agent_id,
+        self_agent_name: Some(agent_name.to_string()),
+        is_leader: Some(false),
+        self_agent_color: None,
+        teammates: BTreeMap::new(),
+    };
+    store.replace_with(|state| {
+        state.team_context = Some(std::sync::Arc::new(team_context));
+    });
+
+    // `:116-118`.
+    crate::utils::debug::log_for_debugging(&format!(
+        "[Reconnection] Initialized agent context from session for {agent_name} in team {team_name}"
+    ));
 }
 
 #[cfg(test)]
@@ -127,6 +178,56 @@ mod tests {
         );
 
         clear_dynamic_team_context();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Maps to: CC `reconnection.ts:75-119`: a resumed session's context
+    /// comes from its team file — none when the file is gone (`:81-90`
+    /// returns), and no self id when the member has left it (`:92-99`, the
+    /// context is still set).
+    #[test]
+    fn a_resumed_session_takes_its_team_context_from_the_team_file() {
+        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-reconnection-resume-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+
+        initialize_teammate_context_from_session(&store, "alpha", "reviewer");
+        assert_eq!(store.get().team_context, None, "no team file");
+
+        let team = crate::utils::swarm::team_helpers::create_team_record(
+            "alpha".to_string(),
+            None,
+            Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        crate::utils::swarm::team_helpers::write_team_record_result(team).unwrap();
+        initialize_teammate_context_from_session(&store, "alpha", "reviewer");
+        assert_eq!(
+            store.get().team_context.as_deref(),
+            Some(&InboxPollerTeamContext {
+                team_name: "alpha".to_string(),
+                team_file_path: crate::utils::swarm::team_helpers::get_team_file_path("alpha"),
+                lead_agent_id: "team-lead@alpha".to_string(),
+                self_agent_id: None,
+                self_agent_name: Some("reviewer".to_string()),
+                is_leader: Some(false),
+                self_agent_color: None,
+                teammates: BTreeMap::new(),
+            })
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

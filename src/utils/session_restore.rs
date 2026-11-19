@@ -126,6 +126,13 @@ pub struct ProcessedResume {
     pub restored_agent_def: Option<Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>>,
     pub agent_definitions: Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
     pub resume_restore_stores: Arc<ResumeRestoreStores>,
+    /// CC `initialMessages[0].teamName` / `.agentName` — the transcript
+    /// stamp (`sessionStorage.ts:1043-1044`) the loaded first message still
+    /// carries (`removeExtraFields` keeps it), which
+    /// `useSwarmInitialization.ts:40-48` reads to tell a resumed teammate
+    /// session. Rust's typed `Message` has no stamp fields, so it rides here
+    /// from the first transcript entry.
+    pub first_message_team_info: crate::utils::session_storage::TeamInfo,
     restored_agent_type: Option<String>,
     restored_file_history: Option<Arc<crate::utils::file_history::FileHistoryState>>,
 }
@@ -289,6 +296,25 @@ pub fn exit_restored_worktree() -> Result<(), String> {
     Ok(())
 }
 
+/// The `teamName` / `agentName` stamp on the first loaded message — CC
+/// `useSwarmInitialization.ts:40-48` reads `initialMessages[0].teamName` /
+/// `.agentName` (`'teamName' in firstMessage ? … : undefined`). `entries` are
+/// the deserialized messages as transcript JSON, the same order and the same
+/// first message as the typed ones.
+fn first_message_team_info(entries: &[Value]) -> crate::utils::session_storage::TeamInfo {
+    let first = entries.first();
+    let field = |key: &str| {
+        first
+            .and_then(|entry| entry.get(key))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    crate::utils::session_storage::TeamInfo {
+        team_name: field("teamName"),
+        agent_name: field("agentName"),
+    }
+}
+
 /// Maps to: CC `utils/sessionRestore.ts:409-545`
 /// `processResumedConversation` for the non-fork interactive path.
 ///
@@ -448,6 +474,8 @@ impl ProcessedResume {
             );
         }
 
+        let first_message_team_info = first_message_team_info(&result.entries);
+
         ProcessedResume {
             messages: result.messages,
             renderable_messages: result.renderable_messages,
@@ -464,6 +492,7 @@ impl ProcessedResume {
             restored_agent_def,
             agent_definitions,
             resume_restore_stores,
+            first_message_team_info,
             restored_agent_type,
             restored_file_history,
         }
@@ -613,6 +642,35 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
+
+    /// CC `useSwarmInitialization.ts:40-48`: the pair comes off the FIRST
+    /// message only, each field on its own; a later message's stamp, or a
+    /// non-string value, is no name.
+    #[test]
+    fn the_resumed_team_stamp_is_read_off_the_first_message() {
+        let info = first_message_team_info(&[
+            json!({"type": "user", "teamName": "alpha", "agentName": "reviewer"}),
+            json!({"type": "assistant", "teamName": "beta", "agentName": "writer"}),
+        ]);
+        assert_eq!(info.team_name.as_deref(), Some("alpha"));
+        assert_eq!(info.agent_name.as_deref(), Some("reviewer"));
+
+        let leader = first_message_team_info(&[
+            json!({"type": "user", "teamName": "alpha"}),
+            json!({"type": "user", "teamName": "alpha", "agentName": "reviewer"}),
+        ]);
+        assert_eq!(leader.team_name.as_deref(), Some("alpha"));
+        assert_eq!(leader.agent_name, None);
+
+        assert_eq!(
+            first_message_team_info(&[json!({"teamName": 1, "agentName": null})]),
+            crate::utils::session_storage::TeamInfo::default()
+        );
+        assert_eq!(
+            first_message_team_info(&[]),
+            crate::utils::session_storage::TeamInfo::default()
+        );
+    }
 
     /// CC `sessionRestore.ts:343-353`, `:392-399`: each side chdirs, writes
     /// the cwd state through `setCwd`, then `setOriginalCwd(getCwd())`; the
@@ -1044,6 +1102,8 @@ mod tests {
             "parentUuid":null,
             "timestamp":"2026-07-12T00:00:00Z",
             "sessionId":session_id,
+            "teamName":"alpha",
+            "agentName":"reviewer",
             "message":{"role":"user","content":"resume and adopt"}
         });
         std::fs::write(&path, format!("{entry}\n")).unwrap();
@@ -1062,12 +1122,22 @@ mod tests {
             None,
         )
         .unwrap();
-        process_resumed_conversation(
+        let processed = process_resumed_conversation(
             loaded,
             None,
             Arc::new(crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default()),
         )
         .unwrap();
+        // The first message's team stamp reaches the REPL's props, where
+        // `useSwarmInitialization` reads `initialMessages[0]`.
+        let stamp = crate::utils::session_storage::TeamInfo {
+            team_name: Some("alpha".to_string()),
+            agent_name: Some("reviewer".to_string()),
+        };
+        assert_eq!(processed.first_message_team_info, stamp);
+        let mut props = crate::screens::repl::ReplProps::default();
+        props.apply_processed_resume(&processed);
+        assert_eq!(props.first_message_team_info, stamp);
         assert_eq!(crate::bootstrap::state::get_session_id(), session_id);
         assert_eq!(
             crate::bootstrap::state::get_session_project_dir().as_deref(),

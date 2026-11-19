@@ -117,6 +117,10 @@ pub struct ReplProps {
     pub disable_slash_commands: bool,
     /// Maps to: CC `Props.initialMessages`.
     pub initial_messages: Option<Arc<Vec<Message>>>,
+    /// CC `initialMessages[0].teamName` / `.agentName`, the transcript stamp
+    /// a resumed first message carries; see
+    /// `ProcessedResume::first_message_team_info`.
+    pub first_message_team_info: crate::utils::session_storage::TeamInfo,
     /// Maps to: CC `Props.pendingHookMessages` (`REPL.tsx:865`): a fresh
     /// session's SessionStart('startup') hooks, still running at mount.
     pub pending_hook_messages:
@@ -159,6 +163,7 @@ impl Default for ReplProps {
             debug: false,
             disable_slash_commands: false,
             initial_messages: None,
+            first_message_team_info: crate::utils::session_storage::TeamInfo::default(),
             pending_hook_messages: None,
             initial_renderable_messages: None,
             initial_file_history_snapshots: None,
@@ -182,6 +187,7 @@ impl ReplProps {
         processed: &crate::utils::session_restore::ProcessedResume,
     ) {
         self.initial_messages = Some(processed.messages.clone());
+        self.first_message_team_info = processed.first_message_team_info.clone();
         self.initial_renderable_messages = Some(processed.renderable_messages.clone());
         self.initial_file_history_snapshots = processed.file_history_snapshots.clone();
         self.initial_content_replacements = processed.content_replacements.clone();
@@ -200,6 +206,7 @@ impl ReplProps {
                 debug: self.debug,
                 disable_slash_commands: self.disable_slash_commands,
                 initial_messages: self.initial_messages,
+                first_message_team_info: self.first_message_team_info,
                 pending_hook_messages: self.pending_hook_messages,
                 initial_renderable_messages: self.initial_renderable_messages,
                 initial_file_history_snapshots: self.initial_file_history_snapshots,
@@ -9936,6 +9943,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     crate::hooks::use_swarm_initialization::use_swarm_initialization(
         &mut hooks,
         props.initial_messages.as_ref(),
+        &props.first_message_team_info,
         true,
     );
 
