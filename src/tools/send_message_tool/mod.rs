@@ -800,6 +800,10 @@ pub(crate) fn send_message_output_json(output: &SendMessageOutput) -> serde_json
 pub(crate) struct SendMessageTool;
 
 impl crate::tool::ToolCall for SendMessageTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "SendMessage"
     }

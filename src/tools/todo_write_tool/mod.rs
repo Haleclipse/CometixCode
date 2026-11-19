@@ -166,6 +166,10 @@ fn todo_write_tool_result_content(output: &TodoWriteOutput) -> String {
 pub(crate) struct TodoWriteTool;
 
 impl crate::tool::ToolCall for TodoWriteTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TodoWrite"
     }

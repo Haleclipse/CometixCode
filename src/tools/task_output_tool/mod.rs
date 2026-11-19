@@ -338,6 +338,10 @@ fn task_output_error_result(error: String) -> crate::tool::ToolResult {
 pub(crate) struct TaskOutputTool;
 
 impl crate::tool::ToolCall for TaskOutputTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TaskOutput"
     }

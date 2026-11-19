@@ -1093,6 +1093,10 @@ pub(crate) fn bash_output(
 pub(crate) struct BashTool;
 
 impl crate::tool::ToolCall for BashTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "Bash"
     }

@@ -1345,6 +1345,17 @@ fn validate_tool_input_for_execution(
         return carrier_parsed_input("Grep", crate::tools::grep_tool::input_schema(), input)
             .map(|_| None);
     }
+    // `name`'s `superRefine` (`validateWorktreeSlug`) is invisible to the
+    // projection, so the JSON Schema check below would pass a bad slug on to
+    // the permission parse, which rejects it and prompts; CC rejects it here.
+    if tool_name == crate::tools::enter_worktree_tool::prompt::ENTER_WORKTREE_TOOL_NAME {
+        return carrier_parsed_input(
+            tool_name,
+            crate::tools::enter_worktree_tool::input_schema(),
+            input,
+        )
+        .map(|_| None);
+    }
     if tool_name == crate::tools::agent_tool::constants::AGENT_TOOL_NAME {
         return carrier_parsed_input("Agent", crate::tools::agent_tool::input_schema(), input)
             .map(Some);
@@ -4062,6 +4073,78 @@ mod tests {
     };
     use std::collections::HashMap;
 
+    /// What a tool's `inputSchema.parse` does with a key outside its shape is
+    /// decided by the root object kind — `z.strictObject` rejects it,
+    /// `z.object` strips it, `.passthrough()` keeps it — and the JSON Schema
+    /// the model sees cannot tell the first two apart (both project to
+    /// `additionalProperties: false`). This pins each registered tool's
+    /// `input_schema()` root to its CC `inputSchema` definition, so a parse
+    /// that decides permissions (`permissions.ts:1215`) treats extra keys as
+    /// CC does. Every registered tool must be classified.
+    ///
+    /// It also pins the wiring: where a definition is sent, it is the
+    /// projection of the same schema (`zodToJsonSchema(tool.inputSchema)`,
+    /// `api.ts:160`). StructuredOutput's definition carries the caller's JSON
+    /// Schema (CC `inputJSONSchema`) instead.
+    #[test]
+    fn every_registered_tool_parses_with_its_cc_input_schema_kind() {
+        #[derive(Debug, PartialEq)]
+        enum Kind {
+            Strict,
+            Strip,
+            Passthrough,
+        }
+        fn root_kind(schema: &crate::utils::zod::Schema) -> Option<Kind> {
+            use crate::utils::zod::Schema;
+            match schema {
+                Schema::StrictObject(_) => Some(Kind::Strict),
+                Schema::Object(_) => Some(Kind::Strip),
+                Schema::PassthroughObject(_) => Some(Kind::Passthrough),
+                Schema::Describe(inner, _)
+                | Schema::Preprocess(_, inner)
+                | Schema::Refine(_, _, inner)
+                | Schema::SuperRefine(_, inner)
+                | Schema::Check(_, inner) => root_kind(inner),
+                _ => None,
+            }
+        }
+        // `tools/*/` `inputSchema` roots in CC 2.1.88.
+        let expected = |name: &str| match name {
+            "Bash" | "PowerShell" | "Read" | "Write" | "Edit" | "NotebookEdit" | "Glob"
+            | "Grep" | "WebFetch" | "WebSearch" | "LSP" | "Config" | "TodoWrite"
+            | "TaskOutput" | "TaskStop" | "TaskCreate" | "TaskGet" | "TaskUpdate"
+            | "TaskList" | "TeamCreate" | "TeamDelete" | "CronCreate" | "CronDelete"
+            | "CronList" | "RemoteTrigger" | "SendUserMessage" | "EnterPlanMode"
+            | "EnterWorktree" | "ExitWorktree" | "AskUserQuestion" => Some(Kind::Strict),
+            "Agent" | "SendMessage" | "Skill" | "ToolSearch" | "ListMcpResourcesTool"
+            | "ReadMcpResourceTool" => Some(Kind::Strip),
+            // ExitPlanMode is `z.strictObject({...}).passthrough()`.
+            "ExitPlanMode" | "mcp" | "StructuredOutput" => Some(Kind::Passthrough),
+            _ => None,
+        };
+        let definitions = crate::tools::get_all_base_tools();
+        for tool_call in TOOL_CALL_REGISTRY {
+            let name = tool_call.name();
+            if matches!(name, "ParentMessageProbe" | CWD_PROBE_TOOL_NAME) {
+                continue;
+            }
+            let Some(kind) = expected(name) else {
+                panic!("{name} is not classified against its CC inputSchema");
+            };
+            assert_eq!(root_kind(tool_call.input_schema()), Some(kind), "{name}");
+            if name == crate::tools::synthetic_output_tool::SYNTHETIC_OUTPUT_TOOL_NAME {
+                continue;
+            }
+            if let Some(definition) = crate::types::tools::find_tool_by_name(&definitions, name) {
+                assert_eq!(
+                    crate::utils::zod_to_json_schema::zod_to_json_schema(tool_call.input_schema()),
+                    definition.input_schema,
+                    "{name}"
+                );
+            }
+        }
+    }
+
     /// Parse a settings-shaped hooks fixture and fold it into the
     /// execution-facing `RegisteredHooks` table.
     fn registered_from_value(
@@ -4727,6 +4810,38 @@ mod tests {
         )
         .expect_err("new URL throws");
         assert!(error.raw.contains("Invalid URL"), "{}", error.raw);
+    }
+
+    /// CC `EnterWorktreeTool.ts:23-39`: `name`'s `superRefine` runs
+    /// `validateWorktreeSlug`, so `toolExecution.ts:615`'s `safeParse` turns a
+    /// bad slug into an InputValidationError before hooks or permissions. The
+    /// JSON Schema projection carries no slug rule; checked there, the bad name
+    /// reached the permission parse, which rejected it and prompted.
+    #[test]
+    fn enter_worktree_rejects_a_bad_slug_before_permissions() {
+        let tool_name = crate::tools::enter_worktree_tool::prompt::ENTER_WORKTREE_TOOL_NAME;
+        let definition = crate::tools::enter_worktree_tool::enter_worktree_tool_schema();
+        for bad in ["fix login bug", "../escape"] {
+            let message = crate::utils::worktree::validate_worktree_slug(bad)
+                .expect_err("CC's validator refuses it");
+            let error = validate_tool_input_for_execution(
+                tool_name,
+                &serde_json::json!({ "name": bad }),
+                &definition.input_schema,
+            )
+            .expect_err("the superRefine fails the parse");
+            let issues: serde_json::Value = serde_json::from_str(&error.raw).unwrap();
+            assert_eq!(issues[0]["code"], "custom", "{}", error.raw);
+            assert_eq!(issues[0]["message"], message.as_str(), "{}", error.raw);
+        }
+        assert_eq!(
+            validate_tool_input_for_execution(
+                tool_name,
+                &serde_json::json!({ "name": "fix-login" }),
+                &definition.input_schema,
+            ),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -10040,10 +10155,21 @@ pub struct LocalToolExecutionMessageResult {
 #[cfg(test)]
 struct ParentMessageProbeTool;
 
+/// The probes take any input, as `z.object({}).passthrough()` does.
+#[cfg(test)]
+fn probe_input_schema() -> &'static crate::utils::zod::Schema {
+    static SCHEMA: std::sync::OnceLock<crate::utils::zod::Schema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| crate::utils::zod::passthrough_object(Vec::new()))
+}
+
 #[cfg(test)]
 impl crate::tool::ToolCall for ParentMessageProbeTool {
     fn name(&self) -> &'static str {
         "ParentMessageProbe"
+    }
+
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        probe_input_schema()
     }
 
     // Test-only probe; the trait member is required (CC Tool.ts:518).
@@ -10210,6 +10336,10 @@ pub(crate) fn cwd_probe_agent_tool() -> crate::types::tools::Tool {
 impl crate::tool::ToolCall for CwdProbeTool {
     fn name(&self) -> &'static str {
         CWD_PROBE_TOOL_NAME
+    }
+
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        probe_input_schema()
     }
 
     fn aliases(&self) -> &'static [&'static str] {

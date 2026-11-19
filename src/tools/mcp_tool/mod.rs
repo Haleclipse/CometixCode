@@ -74,6 +74,10 @@ pub fn mcp_tool_check_permissions(
 const MCP_TOOL_PERMISSION_MESSAGE: &str = "MCPTool requires permission.";
 
 impl crate::tool::ToolCall for McpTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         prompt::MCP_TOOL_NAME
     }

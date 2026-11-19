@@ -349,6 +349,10 @@ pub(crate) fn exit_plan_mode_call(
 pub(crate) struct ExitPlanModeTool;
 
 impl crate::tool::ToolCall for ExitPlanModeTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "ExitPlanMode"
     }

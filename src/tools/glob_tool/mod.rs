@@ -146,6 +146,10 @@ fn glob_output_with_context(
 pub(crate) struct GlobTool;
 
 impl crate::tool::ToolCall for GlobTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "Glob"
     }

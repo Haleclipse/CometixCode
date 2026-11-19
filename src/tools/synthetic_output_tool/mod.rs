@@ -81,6 +81,10 @@ pub(crate) fn validate_json_schema_definition(schema: &serde_json::Value) -> Res
 pub(crate) struct SyntheticOutputTool;
 
 impl crate::tool::ToolCall for SyntheticOutputTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         SYNTHETIC_OUTPUT_TOOL_NAME
     }

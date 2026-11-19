@@ -92,6 +92,10 @@ pub(crate) fn enter_plan_mode_call(
 pub(crate) struct EnterPlanModeTool;
 
 impl crate::tool::ToolCall for EnterPlanModeTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "EnterPlanMode"
     }

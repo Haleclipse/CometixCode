@@ -108,6 +108,10 @@ fn task_stop_error_result(error: String) -> crate::tool::ToolResult {
 pub(crate) struct TaskStopTool;
 
 impl crate::tool::ToolCall for TaskStopTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TaskStop"
     }

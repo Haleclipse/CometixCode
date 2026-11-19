@@ -2293,6 +2293,22 @@ pub trait ToolCall: Sync {
         &[]
     }
 
+    /// Maps to: CC `Tool.inputSchema` (Tool.ts:394) — the zod schema every
+    /// `tool.inputSchema.parse(input)` runs before `tool.checkPermissions`
+    /// (`permissions.ts:606`, `:1119`, `:1215`). Required, as CC's field is:
+    /// a plain `z.object` strips unknown keys there, which the JSON Schema
+    /// projection the model sees (`additionalProperties: false`) cannot
+    /// express.
+    ///
+    /// CC also lets one instance override it: the hook StructuredOutput tool
+    /// (`hookHelpers.ts:40-43`), carried as
+    /// `types::tools::Tool::input_zod_schema`. Only the execution parse and
+    /// the rule-only recheck hold that instance; the primary and acceptEdits
+    /// permission sites have the name alone and parse with this registry
+    /// schema, which for StructuredOutput is the passthrough object — the
+    /// override has already been enforced by the execution parse there.
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema;
+
     /// Maps to: CC `Tool.ts:378-394`, where behavior methods receive
     /// `z.infer<Input>` from the Tool's `inputSchema`. Rust stores API JSON
     /// Schema separately, so this L1 adapter carries only the schema's parsed

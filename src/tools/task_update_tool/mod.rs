@@ -444,6 +444,10 @@ fn task_update_view(output: &TaskUpdateOutput) -> ui::TaskUpdateResultView {
 pub(crate) struct TaskUpdateTool;
 
 impl crate::tool::ToolCall for TaskUpdateTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TaskUpdate"
     }

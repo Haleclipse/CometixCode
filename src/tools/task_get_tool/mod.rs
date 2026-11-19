@@ -99,6 +99,10 @@ fn task_get_view(task: &TaskGetTaskOutput) -> ui::TaskGetView {
 pub(crate) struct TaskGetTool;
 
 impl crate::tool::ToolCall for TaskGetTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TaskGet"
     }

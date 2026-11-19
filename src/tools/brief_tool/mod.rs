@@ -211,6 +211,10 @@ async fn resolve_attachments(
 pub(crate) struct BriefTool;
 
 impl crate::tool::ToolCall for BriefTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "SendUserMessage"
     }

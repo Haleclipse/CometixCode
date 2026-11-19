@@ -256,6 +256,10 @@ fn mcp_resource_error_result(error: String) -> crate::tool::ToolResult {
 pub(crate) struct ReadMcpResourceTool;
 
 impl crate::tool::ToolCall for ReadMcpResourceTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "ReadMcpResourceTool"
     }

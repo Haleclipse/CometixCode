@@ -397,6 +397,10 @@ pub(crate) fn tool_search_matches(
 pub(crate) struct ToolSearchTool;
 
 impl crate::tool::ToolCall for ToolSearchTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "ToolSearch"
     }

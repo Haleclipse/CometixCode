@@ -204,6 +204,10 @@ pub(crate) fn team_create_output_json(output: &TeamCreateOutput) -> serde_json::
 pub(crate) struct TeamCreateTool;
 
 impl crate::tool::ToolCall for TeamCreateTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TeamCreate"
     }

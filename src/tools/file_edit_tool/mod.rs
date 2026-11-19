@@ -387,6 +387,10 @@ fn parsed_input_to_edits(input: &FileEditInput) -> [FileEdit; 1] {
 pub(crate) struct FileEditTool;
 
 impl crate::tool::ToolCall for FileEditTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         FILE_EDIT_TOOL_NAME
     }

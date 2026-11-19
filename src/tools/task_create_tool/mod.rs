@@ -164,6 +164,10 @@ async fn run_task_created_hooks_with_config(
 pub(crate) struct TaskCreateTool;
 
 impl crate::tool::ToolCall for TaskCreateTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TaskCreate"
     }

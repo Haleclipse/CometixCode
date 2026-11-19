@@ -662,6 +662,10 @@ fn grep_output_with_context(
 pub(crate) struct GrepTool;
 
 impl crate::tool::ToolCall for GrepTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "Grep"
     }

@@ -547,6 +547,10 @@ fn write_config_setting_value(
 pub(crate) struct ConfigTool;
 
 impl crate::tool::ToolCall for ConfigTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "Config"
     }

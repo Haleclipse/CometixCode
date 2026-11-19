@@ -408,6 +408,10 @@ async fn execute_forked_skill(
 }
 
 impl crate::tool::ToolCall for SkillTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "Skill"
     }

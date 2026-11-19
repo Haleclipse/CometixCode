@@ -363,6 +363,10 @@ fn cron_error_result(error: String) -> crate::tool::ToolResult {
 pub(crate) struct CronCreateTool;
 
 impl crate::tool::ToolCall for CronCreateTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        cron_create_input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "CronCreate"
     }
@@ -505,6 +509,10 @@ impl crate::tool::ToolCall for CronCreateTool {
 pub(crate) struct CronDeleteTool;
 
 impl crate::tool::ToolCall for CronDeleteTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        cron_delete_input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "CronDelete"
     }
@@ -633,6 +641,10 @@ impl crate::tool::ToolCall for CronDeleteTool {
 pub(crate) struct CronListTool;
 
 impl crate::tool::ToolCall for CronListTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        cron_list_input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "CronList"
     }

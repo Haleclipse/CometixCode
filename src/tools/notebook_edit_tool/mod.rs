@@ -867,6 +867,10 @@ fn format_ecmascript_number(value: f64) -> String {
 pub(crate) struct NotebookEditTool;
 
 impl crate::tool::ToolCall for NotebookEditTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "NotebookEdit"
     }

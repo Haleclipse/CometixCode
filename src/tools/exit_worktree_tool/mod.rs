@@ -318,6 +318,10 @@ fn restore_session_to_original_cwd(
 pub(crate) struct ExitWorktreeTool;
 
 impl crate::tool::ToolCall for ExitWorktreeTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "ExitWorktree"
     }

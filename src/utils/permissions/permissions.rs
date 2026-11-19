@@ -800,11 +800,17 @@ pub async fn check_rule_based_permissions(
         }
     }
     let implementation = crate::services::tools::tool_execution::find_tool_call(&tool.name)?;
-    let parsed = if let Some(schema) = tool.input_zod_schema.as_ref() {
-        crate::utils::zod::safe_parse(schema.0, input).ok()
-    } else {
-        parse_tool_permission_input(implementation, &tool.name, input)
-    }?;
+    let parsed = match tool.input_zod_schema.as_ref() {
+        Some(schema) => crate::utils::zod::safe_parse(schema.0, input),
+        None => parse_tool_permission_input(implementation, input),
+    };
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            log_tool_permission_parse_error(&error);
+            return None;
+        }
+    };
     let result = implementation.check_permissions(&parsed, context);
     if matches!(&result, PermissionResult::Deny { .. })
         || matches!(&result, PermissionResult::Ask { decision_reason, .. }
@@ -1160,24 +1166,26 @@ fn has_permissions_to_use_tool_inner<'a>(
         // CC `:1210-1222`: `checkPermissions` gets `tool.inputSchema.parse(input)`,
         // and Bash's allows hand that parsed input back as `updatedInput`. A
         // parse failure (an unknown key, a field the coercions cannot read)
-        // leaves the passthrough seed.
+        // is logged and leaves the passthrough seed.
         let result = match parse_tool_permission_input(
             &crate::tools::bash_tool::BashTool,
-            params.tool_name,
             params.input,
         ) {
-            Some(parsed_input) => crate::tool::ToolCall::check_permissions(
+            Ok(parsed_input) => crate::tool::ToolCall::check_permissions(
                 &crate::tools::bash_tool::BashTool,
                 &parsed_input,
                 tool_context,
             ),
-            None => PermissionResult::Passthrough {
-                message: request.message.clone(),
-                decision_reason: None,
-                suggestions: Vec::new(),
-                blocked_path: None,
-                pending_classifier_check: None,
-            },
+            Err(error) => {
+                log_tool_permission_parse_error(&error);
+                PermissionResult::Passthrough {
+                    message: request.message.clone(),
+                    decision_reason: None,
+                    suggestions: Vec::new(),
+                    blocked_path: None,
+                    pending_classifier_check: None,
+                }
+            }
         };
         return process_tool_permission_result(params, result);
     }
@@ -1216,8 +1224,9 @@ fn has_permissions_to_use_tool_inner<'a>(
     if let Some(tool_call) =
         crate::services::tools::tool_execution::find_tool_call(params.tool_name)
     {
-        let permission_input =
-            parse_tool_permission_input(tool_call, params.tool_name, params.input);
+        let permission_input = parse_tool_permission_input(tool_call, params.input)
+            .inspect_err(log_tool_permission_parse_error)
+            .ok();
         if let Some(permission_input) = permission_input {
             let fallback_context;
             let tool_context = if let Some(context) = tool_use_context {
@@ -1302,64 +1311,41 @@ fn has_permissions_to_use_tool_inner<'a>(
 }
 
 /// Maps to: CC `tool.inputSchema.parse(input)` — the zod parse CC performs
-/// immediately before every `tool.checkPermissions(...)` call. CC has two such
-/// call sites (`permissions.ts:1215-1216` for the primary decision and
-/// `:606-607` for the acceptEdits fast-path overlay), both reading the schema
-/// off the same `Tool` object, so this port keeps one owner for the projection
-/// rather than transcribing the normalize/validate block twice.
+/// immediately before every `tool.checkPermissions(...)` call. CC has three
+/// such call sites (`permissions.ts:1215-1216` for the primary decision,
+/// `:1119-1120` for the rule-only recheck and `:606-607` for the acceptEdits
+/// fast-path overlay), all reading the schema off the same `Tool` object, so
+/// this port keeps one owner for the parse rather than transcribing it thrice.
 ///
-/// `None` is CC's `parse` throw, which the caller turns into "the tool's own
-/// decision does not run": the primary site leaves `toolPermissionResult` at the
-/// passthrough seed, and the acceptEdits site falls through to the classifier
-/// via CC's `catch` at `:650-655`.
+/// The parse result is what `checkPermissions` receives: a plain `z.object`
+/// strips unknown keys, so the keys `backfillObservableInput` adds to the
+/// observable clone (SendMessage's `type`/`recipient`/`content`,
+/// `SendMessageTool.ts:543-575`) never reach the tool's decision. Validating
+/// against the JSON Schema the model sees instead would reject them — the
+/// projection carries `additionalProperties: false` for both object kinds
+/// (zod/v4 oracle) — and turn the tool's `allow` into a prompt.
+///
+/// `Err` is CC's `parse` throw, which the caller turns into "the tool's own
+/// decision does not run": the primary and rule-only sites `logError(e)` and
+/// keep their passthrough seed, the acceptEdits site falls through to the
+/// classifier silently via its `catch` at `:650-655`.
 fn parse_tool_permission_input(
     tool_call: &'static dyn crate::tool::ToolCall,
-    tool_name: &str,
     input: &serde_json::Value,
-) -> Option<serde_json::Value> {
-    let decision_input = input.clone();
-    let normalized_input = tool_call.normalize_input(&decision_input);
-    // Native Zod carrier (#144): CC's `tool.inputSchema.parse(input)` returns
-    // the PARSE RESULT — Agent's plain `z.object` accepts and STRIPS unknown
-    // fields. The JSON-Schema fallback below cannot reproduce that: the
-    // projection carries `additionalProperties: false` for both object kinds
-    // (zod/v4 oracle), so validating against it rejects what CC strips.
-    if tool_call.name() == crate::tools::agent_tool::constants::AGENT_TOOL_NAME {
-        return crate::utils::zod::safe_parse(
-            crate::tools::agent_tool::input_schema(),
-            &normalized_input,
-        )
-        .ok();
-    }
-    // WebFetch's `z.string().url()` rewrites `url` to its `href`.
-    if tool_call.name() == crate::tools::web_fetch_tool::prompt::WEB_FETCH_TOOL_NAME {
-        return crate::utils::zod::safe_parse(
-            crate::tools::web_fetch_tool::input_schema(),
-            &normalized_input,
-        )
-        .ok();
-    }
-    let definitions = crate::tools::get_all_base_tools();
-    match crate::types::tools::find_tool_by_name(&definitions, tool_name)
-        .or_else(|| crate::types::tools::find_tool_by_name(&definitions, tool_call.name()))
-    {
-        // Validation failure is CC's `tool.inputSchema.parse(input)` throw.
-        Some(definition) => jsonschema::draft7::new(&definition.input_schema)
-            .ok()
-            .and_then(|validator| {
-                validator
-                    .is_valid(&normalized_input)
-                    .then_some(normalized_input)
-            }),
-        // No schema row is NOT a parse failure. CC reads the schema off the
-        // Tool object itself, so `tool.checkPermissions` always runs
-        // (permissions.ts:1215-1216). Cometix keeps schemas in the
-        // gate-filtered `get_all_base_tools()` table instead, so a registered
-        // behavior can have no row — always for StructuredOutput and `mcp`,
-        // and for every feature-gated tool while its gate is off. Suppressing
-        // the tool's own decision there is a Cometix representation gap.
-        None => Some(normalized_input),
-    }
+) -> Result<serde_json::Value, crate::utils::zod::ZodError> {
+    let normalized_input = tool_call.normalize_input(input);
+    crate::utils::zod::safe_parse(tool_call.input_schema(), &normalized_input)
+}
+
+/// Maps to: CC `logError(e)` in the `catch` of `permissions.ts:1119-1127` and
+/// `:1215-1223`, for the zod throw of `tool.inputSchema.parse(input)`.
+fn log_tool_permission_parse_error(error: &crate::utils::zod::ZodError) {
+    let mut result = crate::utils::log::LogError::new(error.message());
+    result.name = "ZodError".into();
+    result.stack = result
+        .stack
+        .map(|stack| stack.replacen("Error:", "ZodError:", 1));
+    crate::utils::log::log_error(result);
 }
 
 /// Maps to: CC `permissions.ts:1170-1181` (step 1a deny) and `:1184-1203`
@@ -1947,10 +1933,8 @@ fn auto_mode_pre_classifier_fast_path(
             crate::services::tools::tool_execution::find_tool_call(params.tool_name)
         {
             // CC `:606` `tool.inputSchema.parse(input)`; a throw is caught at
-            // `:650-655` and falls through to the classifier.
-            if let Some(parsed_input) =
-                parse_tool_permission_input(tool_call, params.tool_name, params.input)
-            {
+            // `:650-655` and falls through to the classifier, unlogged.
+            if let Ok(parsed_input) = parse_tool_permission_input(tool_call, params.input) {
                 // CC `:607-619` spreads the context and overrides ONLY
                 // `getAppState`, so the overlay is local to this one call and is
                 // never written back.
@@ -8507,15 +8491,14 @@ mod tests {
 
     /// Permission-side half of #144: CC parses with `tool.inputSchema.parse`
     /// immediately before `tool.checkPermissions` (`permissions.ts:1215-1216`),
-    /// and Agent's plain `z.object` STRIPS unknown fields there. The
-    /// JSON-Schema fallback would return `None` for the same input
+    /// and Agent's plain `z.object` STRIPS unknown fields there. The JSON
+    /// Schema the model sees would reject the same input
     /// (`additionalProperties: false`), suppressing the tool's own decision.
     #[test]
     fn agent_permission_parse_strips_unknown_fields_instead_of_failing() {
         static AGENT: crate::tools::agent_tool::AgentTool = crate::tools::agent_tool::AgentTool;
         let parsed = parse_tool_permission_input(
             &AGENT,
-            "Agent",
             &serde_json::json!({
                 "description": "run tests",
                 "prompt": "run the suite",
@@ -8530,13 +8513,89 @@ mod tests {
         );
 
         // A missing required field is still CC's `parse` throw.
+        assert!(
+            parse_tool_permission_input(&AGENT, &serde_json::json!({"description": "no prompt"}))
+                .is_err()
+        );
+    }
+
+    /// Maps to: CC `toolExecution.ts:783-792` hands `canUseTool` the
+    /// backfilled observable clone, and SendMessage's backfill adds `type`,
+    /// `recipient` and `content` (`SendMessageTool.ts:543-575`). Its plain
+    /// `z.object` strips them at `permissions.ts:1215`, so the tool's own
+    /// `allow` (`:585-602`) stands and no one is asked — not the user, and
+    /// not a pane teammate's leader. Rejecting them as unknown fields turned
+    /// every SendMessage into a prompt.
+    #[test]
+    fn send_message_backfilled_input_is_allowed_as_its_check_permissions_says() {
+        let context = crate::tool::ToolUseContext::default();
+        for raw in [
+            serde_json::json!({"to": "team-lead", "summary": "ready", "message": "ready"}),
+            serde_json::json!({"to": "*", "summary": "all", "message": "hello all"}),
+            serde_json::json!({
+                "to": "worker",
+                "message": {"type": "shutdown_response", "request_id": "r-1", "approve": true}
+            }),
+        ] {
+            let observable = crate::tool::ToolCall::backfill_observable_input(
+                &crate::tools::send_message_tool::SendMessageTool,
+                &raw,
+                &context,
+            );
+            assert_ne!(observable, raw, "the backfill adds keys outside the schema");
+            let result = has_permissions_to_use_tool_with_context(
+                HasPermissionsToUseToolParams {
+                    tool_use_id: "toolu_send",
+                    tool_name: "SendMessage",
+                    mcp_info: None,
+                    input_summary: "",
+                    input: &observable,
+                    context: &ToolPermissionContext::default(),
+                    messages: &[],
+                    app_store: None,
+                    local_denial_tracking: None,
+                    abort_signal: None,
+                },
+                Some(&context),
+            );
+            let HasPermissionsToUseToolResult::Allow { updated_input, .. } = result else {
+                panic!("SendMessage is allowed for {raw}, got {result:?}");
+            };
+            // `checkPermissions` returns `updatedInput: input`, the parse result.
+            assert_eq!(updated_input, Some(raw));
+        }
+    }
+
+    /// Maps to: CC `Tool.ts:757-769` `TOOL_DEFAULTS.checkPermissions` returns
+    /// `{ behavior: 'allow', updatedInput: input }`, where `input` is the
+    /// `permissions.ts:1215` parse result — ToolSearch's `max_results`
+    /// `.default(5)` filled in, its plain `z.object` stripping a stray key —
+    /// and that allow's `updatedInput` is what runs (`toolExecution.ts:1129-1131`).
+    #[test]
+    fn a_default_allow_hands_back_the_parse_result() {
+        let context = crate::tool::ToolUseContext::default();
+        let input = serde_json::json!({"query": "select:Read", "made_up": true});
+        let result = has_permissions_to_use_tool_with_context(
+            HasPermissionsToUseToolParams {
+                tool_use_id: "toolu_search",
+                tool_name: crate::tools::tool_search_tool::prompt::TOOL_SEARCH_TOOL_NAME,
+                mcp_info: None,
+                input_summary: "",
+                input: &input,
+                context: &ToolPermissionContext::default(),
+                messages: &[],
+                app_store: None,
+                local_denial_tracking: None,
+                abort_signal: None,
+            },
+            Some(&context),
+        );
+        let HasPermissionsToUseToolResult::Allow { updated_input, .. } = result else {
+            panic!("ToolSearch is allowed, got {result:?}");
+        };
         assert_eq!(
-            parse_tool_permission_input(
-                &AGENT,
-                "Agent",
-                &serde_json::json!({"description": "no prompt"}),
-            ),
-            None
+            updated_input,
+            Some(serde_json::json!({"query": "select:Read", "max_results": 5}))
         );
     }
 

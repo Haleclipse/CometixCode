@@ -102,6 +102,10 @@ pub(crate) fn remote_trigger_output(input: &serde_json::Value) -> Result<Output,
 pub(crate) struct RemoteTriggerTool;
 
 impl crate::tool::ToolCall for RemoteTriggerTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "RemoteTrigger"
     }

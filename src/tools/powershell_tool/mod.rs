@@ -644,6 +644,10 @@ fn strip_leading_blank_lines(mut text: String) -> String {
 pub(crate) struct PowerShellTool;
 
 impl crate::tool::ToolCall for PowerShellTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "PowerShell"
     }

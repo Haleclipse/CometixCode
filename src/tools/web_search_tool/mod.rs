@@ -462,6 +462,10 @@ async fn query_web_search_model_with_streaming(
 pub(crate) struct WebSearchTool;
 
 impl crate::tool::ToolCall for WebSearchTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "WebSearch"
     }

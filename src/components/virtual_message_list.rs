@@ -421,6 +421,12 @@ mod tests {
             "SearchTextTool"
         }
 
+        fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+            static SCHEMA: std::sync::OnceLock<crate::utils::zod::Schema> =
+                std::sync::OnceLock::new();
+            SCHEMA.get_or_init(|| crate::utils::zod::passthrough_object(Vec::new()))
+        }
+
         // Test-only fixture; the trait member is required (CC Tool.ts:518).
         fn prompt(
             &self,

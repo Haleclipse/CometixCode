@@ -315,6 +315,10 @@ fn ask_user_question_model_content(output: &Output) -> String {
 pub(crate) struct AskUserQuestionTool;
 
 impl crate::tool::ToolCall for AskUserQuestionTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "AskUserQuestion"
     }

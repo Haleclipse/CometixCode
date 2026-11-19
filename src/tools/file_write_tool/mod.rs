@@ -258,6 +258,10 @@ fn remote_git_diff_enabled() -> bool {
 }
 
 impl ToolCall for FileWriteTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         prompt::FILE_WRITE_TOOL_NAME
     }

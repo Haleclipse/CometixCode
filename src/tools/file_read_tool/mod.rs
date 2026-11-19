@@ -1510,6 +1510,10 @@ impl FileReadTool {
 }
 
 impl crate::tool::ToolCall for FileReadTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         prompt::FILE_READ_TOOL_NAME
     }

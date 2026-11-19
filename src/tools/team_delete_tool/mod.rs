@@ -133,6 +133,10 @@ pub(crate) fn team_delete_output_json(output: &TeamDeleteOutput) -> serde_json::
 pub(crate) struct TeamDeleteTool;
 
 impl crate::tool::ToolCall for TeamDeleteTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TeamDelete"
     }

@@ -291,6 +291,10 @@ fn lsp_error_output(error_input: &schemas::LspToolInput, error: impl std::fmt::D
 pub(crate) struct LspTool;
 
 impl crate::tool::ToolCall for LspTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "LSP"
     }

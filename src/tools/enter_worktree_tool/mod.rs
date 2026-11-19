@@ -133,6 +133,10 @@ pub(crate) async fn enter_worktree_output(input: &serde_json::Value) -> Result<O
 pub(crate) struct EnterWorktreeTool;
 
 impl crate::tool::ToolCall for EnterWorktreeTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "EnterWorktree"
     }

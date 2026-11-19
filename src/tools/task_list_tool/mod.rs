@@ -94,6 +94,10 @@ fn task_list_view(task: &TaskListTaskOutput) -> ui::TaskListItemView {
 pub(crate) struct TaskListTool;
 
 impl crate::tool::ToolCall for TaskListTool {
+    fn input_schema(&self) -> &'static crate::utils::zod::Schema {
+        input_schema()
+    }
+
     fn name(&self) -> &'static str {
         "TaskList"
     }
