@@ -954,8 +954,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pane_teammate_turn_end_runs_its_idle_hook_as_stop() {
         use crate::utils::swarm::team_helpers::{
-            TEST_TEAM_HELPERS_LOCK, clear_team_tool_state_for_test, get_team_file_path,
-            read_team_file,
+            TEST_TEAM_HELPERS_LOCK, get_team_file_path, read_team_file,
         };
         use crate::utils::test_env::EnvVarGuard;
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
@@ -971,7 +970,6 @@ mod tests {
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        clear_team_tool_state_for_test();
         crate::utils::hooks::session_hooks::clear_all_session_hooks();
         let team = serde_json::json!({
             "name": "alpha",

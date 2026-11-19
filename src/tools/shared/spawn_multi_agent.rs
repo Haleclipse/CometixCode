@@ -623,7 +623,7 @@ pub async fn handle_spawn_in_process(
             is_active: None,
             mode: None,
         });
-        team_file.write_record(&team_name, team_record)
+        team_file.write_file(&team_name, &team_record)
     })?;
 
     Ok(SpawnOutput {
@@ -1061,7 +1061,7 @@ pub async fn handle_spawn_pane(
             is_active: None,
             mode: None,
         });
-        team_file.write_record(&team_name, team_record)
+        team_file.write_file(&team_name, &team_record)
     })?;
 
     // CC `:513-521` — the teammate's inbox poller picks this up as its first
@@ -1245,7 +1245,7 @@ pub async fn handle_spawn_separate_window(
             is_active: None,
             mode: None,
         });
-        team_file.write_record(&team_name, team_record)
+        team_file.write_file(&team_name, &team_record)
     })?;
 
     crate::utils::teammate_mailbox::write_to_mailbox(
@@ -1385,9 +1385,9 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    /// Seeds the team in memory AND on disk — the spawn read-modify-write
-    /// chain now goes through `read_team_file` (CC readTeamFileAsync), so the
-    /// returned guards must stay alive for the test body.
+    /// Seeds the team file — the spawn read-modify-write chain goes through
+    /// `read_team_file` (CC readTeamFileAsync), so the returned guards must
+    /// stay alive for the test body.
     fn reset_team(name: &str) -> (EnvVarGuard, EnvVarGuard, EnvVarGuard) {
         let root = std::env::temp_dir().join(format!(
             "cometix-spawn-multi-agent-{}",
@@ -1396,7 +1396,6 @@ mod tests {
         let config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
         let write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
         let record = crate::utils::swarm::team_helpers::create_team_record(
             name.to_string(),

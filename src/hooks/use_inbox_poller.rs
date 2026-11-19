@@ -1466,7 +1466,6 @@ mod tests {
         let _write_guard = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
         clear_dynamic_team_context();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         // CC `:727-730` removes by id or by name: both reviewers go, the
         // writer stays.
         let mut team = crate::utils::swarm::team_helpers::create_team_record(
@@ -1584,7 +1583,6 @@ mod tests {
                 notification_message: "reviewer has shut down. 1 task(s) were unassigned: #1 \"Review the diff\". Use TaskList to check availability and TaskUpdate with owner to reassign them to idle teammates.".to_string(),
             }]
         );
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 

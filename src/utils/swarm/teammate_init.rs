@@ -184,7 +184,7 @@ mod tests {
     use crate::utils::hooks::session_hooks::{clear_all_session_hooks, get_session_function_hooks};
     use crate::utils::swarm::team_helpers::{
         TEST_TEAM_HELPERS_LOCK, TeamAllowedPathRecord, TeamMemberRecord, TeamRecord,
-        clear_team_tool_state_for_test, current_team_record, get_team_file_path,
+        get_team_file_path,
     };
     use crate::utils::teammate::{
         DynamicTeamContext, TEST_TEAMMATE_CONTEXT_LOCK, clear_dynamic_team_context,
@@ -215,7 +215,6 @@ mod tests {
             EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1"),
             EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
         ];
-        clear_team_tool_state_for_test();
         clear_all_session_hooks();
         DiskScratch {
             root,
@@ -394,10 +393,10 @@ mod tests {
 
         let team = read_team_file("alpha").unwrap();
         assert_eq!(team.members[1].is_active, Some(false));
-        assert!(
-            current_team_record().is_none(),
-            "the teammate's process does not come to hold the team"
-        );
+        // CC `teammateInit.ts:98-128`: the hook writes the team file and the
+        // leader's inbox, never `teamContext` — the teammate does not come to
+        // hold the team.
+        assert!(store.get().team_context.is_none());
         let inbox = crate::utils::teammate_mailbox::read_mailbox("boss", Some("alpha"));
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].from, "reviewer");

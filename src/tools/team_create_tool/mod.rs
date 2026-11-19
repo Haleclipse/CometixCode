@@ -367,7 +367,6 @@ mod tests {
             .unwrap();
         let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         let root = unique_config_dir("unique");
@@ -400,7 +399,6 @@ mod tests {
         assert!(output.lead_agent_id.starts_with("team-lead@"));
         assert!(std::path::Path::new(&output.team_file_path).exists());
         assert!(crate::bootstrap::state::get_session_created_teams().contains(&output.team_name));
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         let _ = std::fs::remove_dir_all(root);
@@ -415,7 +413,6 @@ mod tests {
             .unwrap();
         let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         let root = unique_config_dir("appstate");
@@ -451,7 +448,6 @@ mod tests {
         assert!(lead.color.is_some());
         assert!(lead.spawned_at.is_some());
 
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
@@ -459,15 +455,14 @@ mod tests {
     }
 
     /// CC `TeamCreateTool.ts:133-140` reads the one-team-per-leader guard
-    /// from `appState.teamContext?.teamName` — AppState decides even when the
-    /// in-memory record store is empty.
+    /// from `appState.teamContext?.teamName` — AppState decides, with no team
+    /// file anywhere.
     #[test]
     fn team_create_rejects_when_app_state_already_has_a_team() {
         let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
             .lock()
             .unwrap();
         let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
 
         let mut initial = crate::state::app_state_store::AppState::default();
         initial.team_context = Some(std::sync::Arc::new(
@@ -488,8 +483,52 @@ mod tests {
         let error = super::team_create_output(&serde_json::json!({"team_name": "gamma"}), &context)
             .unwrap_err();
         assert!(error.contains("Already leading team \"existing\""));
+    }
 
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
+    /// The same guard from the other side: it is each context's own
+    /// `appState.teamContext` (`TeamCreateTool.ts:133-140`), so a team one
+    /// context leads does not stop a fresh context from creating its own —
+    /// there is no process-wide team state to trip on.
+    #[test]
+    fn team_create_in_a_fresh_context_is_not_blocked_by_another_contexts_team() {
+        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::bootstrap::state::clear_session_created_teams();
+        crate::utils::tasks::clear_leader_team_name();
+        let root = unique_config_dir("fresh-context");
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+
+        let first = crate::tool::ToolUseContext::default().with_app_store(
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            ),
+        );
+        super::team_create_output(&serde_json::json!({"team_name": "alpha"}), &first).unwrap();
+        assert!(
+            super::team_create_output(&serde_json::json!({"team_name": "beta"}), &first)
+                .unwrap_err()
+                .contains("Already leading team \"alpha\"")
+        );
+
+        let second = crate::tool::ToolUseContext::default().with_app_store(
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            ),
+        );
+        let output =
+            super::team_create_output(&serde_json::json!({"team_name": "beta"}), &second).unwrap();
+        assert_eq!(output.team_name, "beta");
+
+        crate::bootstrap::state::clear_session_created_teams();
+        crate::utils::tasks::clear_leader_team_name();
+        crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -499,7 +538,6 @@ mod tests {
             .unwrap();
         let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         let root = unique_config_dir("tasks");
@@ -542,7 +580,6 @@ mod tests {
         assert!(!stale_dir.join("4.json").exists());
         assert!(stale_dir.join(".highwatermark").exists());
         assert!(crate::bootstrap::state::get_session_created_teams().contains(&output.team_name));
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         let _ = std::fs::remove_dir_all(root);

@@ -125,7 +125,6 @@ mod tests {
         ));
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
 
         assert!(get_teammate_statuses("smoke").is_empty(), "no team file");
 
@@ -143,8 +142,6 @@ mod tests {
         ]);
         team.hidden_pane_ids = Some(vec!["%2".to_string()]);
         crate::utils::swarm::team_helpers::write_team_record_result(team).unwrap();
-        // The file on disk, not the in-memory copy the write also keeps.
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
 
         let statuses = get_teammate_statuses("smoke");
         assert_eq!(
@@ -178,7 +175,6 @@ mod tests {
         assert_eq!(statuses[0].mode.as_deref(), Some("plan"));
         assert_eq!(statuses[0].prompt.as_deref(), Some("alpha's prompt"));
 
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 }

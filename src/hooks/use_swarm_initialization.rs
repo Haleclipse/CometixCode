@@ -65,7 +65,7 @@ mod tests {
     use crate::utils::hooks::session_hooks::{clear_all_session_hooks, get_session_function_hooks};
     use crate::utils::swarm::team_helpers::{
         TEST_TEAM_HELPERS_LOCK, TeamAllowedPathRecord, TeamMemberRecord, TeamRecord,
-        clear_team_tool_state_for_test, get_team_file_path,
+        get_team_file_path,
     };
     use crate::utils::teammate::{
         DynamicTeamContext, TEST_TEAMMATE_CONTEXT_LOCK, clear_dynamic_team_context,
@@ -132,7 +132,6 @@ mod tests {
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
         let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
-        clear_team_tool_state_for_test();
         clear_all_session_hooks();
         let record = TeamRecord {
             team_name: "alpha".to_string(),

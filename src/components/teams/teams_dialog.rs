@@ -940,7 +940,6 @@ mod tests {
             EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1"),
             EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
         ];
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
         let mut team = crate::utils::swarm::team_helpers::create_team_record(
             "alpha".to_string(),
@@ -1025,7 +1024,6 @@ mod tests {
 
     impl Drop for TeamFixture {
         fn drop(&mut self) {
-            crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
@@ -1168,7 +1166,6 @@ mod tests {
 
             // CC `:100-109` reads the file every second, where other processes
             // write: the writer going idle on disk alone reaches the list.
-            crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
             let path = crate::utils::swarm::team_helpers::get_team_file_path("alpha");
             let mut file: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

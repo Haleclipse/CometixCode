@@ -84,10 +84,11 @@ mod tests {
     /// that is no teammate or whose team file is gone.
     #[test]
     fn a_pane_teammate_starts_with_its_own_team_context() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        // The order the other holders take them: team lock, then env lock.
         let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
             .lock()
             .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _teammate_lock = TEST_TEAMMATE_CONTEXT_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "cometix-reconnection-{}",
@@ -110,7 +111,6 @@ mod tests {
             "/tmp".to_string(),
         );
         crate::utils::swarm::team_helpers::write_team_record_result(team).unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
 
         assert_eq!(
             compute_initial_team_context(),

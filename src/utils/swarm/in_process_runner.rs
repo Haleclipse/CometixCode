@@ -1692,7 +1692,6 @@ mod tests {
         let config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
         let write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         let record = crate::utils::swarm::team_helpers::create_team_record(
             "alpha".to_string(),
             None,

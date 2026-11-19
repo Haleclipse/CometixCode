@@ -35,7 +35,6 @@ pub struct TeamDeleteOutput {
     pub(crate) team_name: Option<String>,
 }
 
-/// Clear the in-memory team record.
 /// Maps to: CC `tools/TeamDeleteTool/TeamDeleteTool.ts` `call` (:71), which
 /// cleans team dirs via `utils/swarm/teamHelpers.ts`.
 /// Maps to: CC `TeamDeleteTool.ts` active non-lead member guard.
@@ -55,7 +54,7 @@ fn active_non_lead_members(
 pub(crate) fn team_delete_output(
     context: &crate::tool::ToolUseContext,
 ) -> Result<TeamDeleteOutput, String> {
-    use crate::utils::swarm::team_helpers::{TEAM_TOOL_STATE, cleanup_team_directories};
+    use crate::utils::swarm::team_helpers::cleanup_team_directories;
 
     // CC reads the team name from AppState (`appState.teamContext?.teamName`,
     // :72-74) and nowhere else, and acts on it only when truthy (`:76`): an
@@ -69,8 +68,7 @@ pub(crate) fn team_delete_output(
 
     if let Some(team_name) = team_name.as_deref() {
         // CC re-reads the team file from disk to count active members
-        // (:78-99) — teammate processes update `isActive` there, so the
-        // on-disk record is authoritative, not the leader's memory.
+        // (:78-99) — teammate processes update `isActive` there.
         if let Some(team) = crate::utils::swarm::team_helpers::read_team_file(team_name) {
             if let Some(active_members) = active_non_lead_members(&team) {
                 return Ok(TeamDeleteOutput {
@@ -92,9 +90,6 @@ pub(crate) fn team_delete_output(
         crate::utils::swarm::teammate_layout_manager::clear_teammate_colors();
         // CC `clearLeaderTeamName()` runs inside the teamName branch (:109).
         crate::utils::tasks::clear_leader_team_name();
-        // No reader is left on this record; it goes with the team until the
-        // carrier itself does.
-        TEAM_TOOL_STATE.lock().unwrap().take();
     }
 
     // CC clears teamContext and the inbox unconditionally (:118-124), even
@@ -272,38 +267,27 @@ mod tests {
             .lock()
             .unwrap();
         let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
-        let record = crate::utils::swarm::team_helpers::create_team_record(
-            "Alpha".to_string(),
-            None,
-            Some("team-lead".to_string()),
-            None,
-            "/tmp".to_string(),
-        );
-        crate::utils::swarm::team_helpers::write_team_record(record);
+        // No team file: TeamDelete reads none, so nothing blocks the cleanup.
         crate::utils::swarm::team_helpers::register_team_for_session_cleanup("Alpha");
 
         let output = super::team_delete_output(&leading("Alpha")).unwrap();
 
         assert!(output.success);
         assert!(crate::bootstrap::state::get_session_created_teams().is_empty());
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
     }
 
     /// CC `TeamDeleteTool.ts:78` calls `readTeamFile` — a pure disk read —
-    /// precisely because teammate processes flip `isActive` on disk. The
-    /// leader's in-memory record must not decide the active-member gate in
-    /// either direction.
+    /// precisely because teammate processes flip `isActive` on disk: what the
+    /// file says now decides the active-member gate, in either direction.
     #[test]
-    fn team_delete_reads_member_activity_from_disk_not_memory() {
+    fn team_delete_reads_member_activity_from_disk() {
         let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
             .lock()
             .unwrap();
         let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
         let root = std::env::temp_dir().join(format!(
@@ -342,7 +326,7 @@ mod tests {
             });
         crate::utils::swarm::team_helpers::write_team_record(record);
 
-        // Disk says active while the leader's memory says idle → blocked.
+        // Disk says active while the record written says idle → blocked.
         let path = crate::utils::swarm::team_helpers::get_team_file_path("alpha");
         let mut on_disk: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -357,22 +341,53 @@ mod tests {
                 .contains("Cannot cleanup team with 1 active member(s): researcher")
         );
 
-        // Disk says idle while the leader's memory says active → allowed.
+        // Disk says idle again → allowed.
         on_disk["members"][1]["isActive"] = serde_json::json!(false);
         std::fs::write(&path, on_disk.to_string()).unwrap();
-        {
-            let mut state = crate::utils::swarm::team_helpers::TEAM_TOOL_STATE
-                .lock()
-                .unwrap();
-            state.as_mut().unwrap().members[1].is_active = Some(true);
-        }
 
         let allowed = super::team_delete_output(&leading("alpha")).unwrap();
         assert!(allowed.success);
 
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
         crate::utils::tasks::clear_leader_team_name();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `TeamDeleteTool.ts:73-75`: the team name is
+    /// `appState.teamContext?.teamName` and nothing else. A context with no
+    /// team context cleans nothing up — not a team another context leads,
+    /// whose file is on disk — and still clears its own context and inbox
+    /// (`:118-124`).
+    #[test]
+    fn team_delete_without_a_team_context_leaves_every_team_alone() {
+        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-team-delete-no-context-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let record = crate::utils::swarm::team_helpers::create_team_record(
+            "alpha".to_string(),
+            None,
+            Some("team-lead".to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        crate::utils::swarm::team_helpers::write_team_record_result(record).unwrap();
+
+        let context = crate::tool::ToolUseContext::default();
+        let output = super::team_delete_output(&context).unwrap();
+
+        assert!(output.success);
+        assert_eq!(output.message, "No team name found, nothing to clean up");
+        assert_eq!(output.team_name, None);
+        assert!(crate::utils::swarm::team_helpers::read_team_file("alpha").is_some());
+        assert!(context.get_app_state().team_context.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -1478,8 +1478,8 @@ mod tests {
         let _ = crate::utils::task::disk_output::cleanup_task_output("reviewer");
     }
 
-    /// Seeds the team both in memory AND on disk: broadcast and
-    /// shutdown-approval read the team file like CC `readTeamFileAsync`, so
+    /// Seeds the team file: broadcast and shutdown-approval read it like CC
+    /// `readTeamFileAsync`, so
     /// the returned guards (CLAUDE_CONFIG_DIR + COMETIX_TEST_TEAM_FILE_IO)
     /// must stay alive for the test body.
     fn seed_team_for_send_message(team_name: &str) -> (EnvVarGuard, EnvVarGuard, EnvVarGuard) {
@@ -1491,7 +1491,6 @@ mod tests {
         let io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
         // The mailbox write path also checks the session write gate.
         let write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        crate::utils::swarm::team_helpers::clear_team_tool_state_for_test();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
         let mut record = crate::utils::swarm::team_helpers::create_team_record(
             team_name.to_string(),

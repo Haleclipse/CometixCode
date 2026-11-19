@@ -11095,7 +11095,6 @@ mod executor_tests {
     use crate::utils::permissions::permissions::{
         mock_permission_request, mock_permission_request_with_input,
     };
-    use crate::utils::swarm::team_helpers::TEAM_TOOL_STATE;
     use crate::utils::tasks::TASK_TOOL_STORE;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
@@ -13301,7 +13300,6 @@ rl.on('line', line => {
         ));
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_root);
         let _team_io_guard = EnvVarGuard::unset("COMETIX_TEST_TEAM_FILE_IO");
-        *TEAM_TOOL_STATE.lock().unwrap() = None;
         crate::utils::tasks::clear_leader_team_name();
         TASK_TOOL_STORE.lock().unwrap().clear();
         let create_request = mock_permission_request_with_input(
@@ -13379,7 +13377,6 @@ rl.on('line', line => {
             other => panic!("unexpected TeamDelete result: {other:?}"),
         }
 
-        *TEAM_TOOL_STATE.lock().unwrap() = None;
         crate::utils::tasks::clear_leader_team_name();
         TASK_TOOL_STORE.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(config_root);

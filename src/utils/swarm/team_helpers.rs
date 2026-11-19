@@ -4,14 +4,14 @@
 //! `sanitizeAgentName`, `getTeamDir`, `getTeamFilePath`, `readTeamFile`,
 //! `writeTeamFile`, hidden-pane/member mutation helpers, and cleanup helpers).
 //! Official Claude Code persists `<teamsDir>/<sanitizeName(team)>/config.json`;
-//! Cometix keeps the same file shape for pane-backed teammates while retaining
-//! the in-memory leader cache used by the current in-process runner.
+//! Cometix keeps the same file shape, and the file is the only team state here
+//! — the leader's team context is `AppState.team_context`.
 
 #[cfg(test)]
 use crate::utils::test_env::TestStateLock;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 /// Maps to: CC `utils/swarm/teamHelpers.ts#TeamAllowedPath`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,10 +111,6 @@ pub(crate) struct TeamRecord {
     pub(crate) members: Vec<TeamMemberRecord>,
 }
 
-/// Single-team in-memory state (a leader manages at most one team).
-pub(crate) static TEAM_TOOL_STATE: LazyLock<Mutex<Option<TeamRecord>>> =
-    LazyLock::new(|| Mutex::new(None));
-
 /// CC reads and writes team files on its one thread, so a sync
 /// read-modify-write (`readTeamFile` → modify → `writeTeamFile`) completes
 /// before any other code in the process touches the file, and no sync read
@@ -152,15 +148,10 @@ impl TeamFileLock {
         read_team_file_unlocked(team_name)
     }
 
-    /// Writes `record` at `team_name`'s path and makes it the leader's
-    /// `TEAM_TOOL_STATE`, under this lock.
-    pub(crate) fn write_record(&self, team_name: &str, record: TeamRecord) -> Result<(), String> {
-        write_team_record_unlocked(team_name, record)
-    }
-
-    /// Writes `record` at `team_name`'s path and nothing else, under this
-    /// lock — CC `writeTeamFile`, for changes the leader's teamContext does
-    /// not carry.
+    /// Writes `record` at `team_name`'s path, under this lock — CC
+    /// `writeTeamFile`. The team file is all it writes: the leader's team
+    /// context is `AppState.team_context`, which each caller updates itself
+    /// where CC does.
     pub(crate) fn write_file(&self, team_name: &str, record: &TeamRecord) -> Result<(), String> {
         if maybe_skip_disk_io_in_tests() {
             return Ok(());
@@ -254,11 +245,8 @@ fn read_team_file_unlocked(team_name: &str) -> Option<TeamRecord> {
 }
 
 /// Maps to: CC `teamHelpers.ts:166-182` `writeTeamFile`/`writeTeamFileAsync`
-/// — the file at `teamName`'s path and nothing else. Unlike
-/// [`TeamFileLock::write_record`], it leaves `TEAM_TOOL_STATE` (this port's
-/// carrier for the leader's `teamContext`) alone, so a teammate process
-/// writing its own status does not come to hold the team as if it led it.
-/// Callers run in [`with_team_file`].
+/// — the file at `teamName`'s path and nothing else. Callers run in
+/// [`with_team_file`].
 fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
     let path = get_team_file_path_buf(team_name);
     let dir = path
@@ -272,18 +260,10 @@ fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
         .map_err(|err| format!("Failed to write team file {}: {err}", path.display()))
 }
 
-/// The leader's in-memory team record, for tests that check what a write left
-/// there. No production code reads it: the team context is
-/// `AppState.team_context` (CC `AppState.teamContext`).
-#[cfg(test)]
-pub(crate) fn current_team_record() -> Option<TeamRecord> {
-    TEAM_TOOL_STATE.lock().unwrap().clone()
-}
-
-/// Maps to: CC `teamHelpers.ts#writeTeamFile` / `writeTeamFileAsync`, plus
-/// the leader's `TEAM_TOOL_STATE`. Tests seed teams with it; production writes
-/// go through [`write_team_record_result`] or [`with_team_file`] around the
-/// whole read-modify-write.
+/// Maps to: CC `teamHelpers.ts#writeTeamFile` / `writeTeamFileAsync`. Tests
+/// seed teams with it; production writes go through
+/// [`write_team_record_result`] or [`with_team_file`] around the whole
+/// read-modify-write.
 #[cfg(test)]
 pub(crate) fn write_team_record(record: TeamRecord) {
     let _ = write_team_record_result(record);
@@ -293,16 +273,7 @@ pub(crate) fn write_team_record(record: TeamRecord) {
 /// errors. Runs in [`with_team_file`].
 pub(crate) fn write_team_record_result(record: TeamRecord) -> Result<(), String> {
     let team_name = record.team_name.clone();
-    with_team_file(|team_file| team_file.write_record(&team_name, record))
-}
-
-fn write_team_record_unlocked(team_name: &str, mut record: TeamRecord) -> Result<(), String> {
-    record.team_file_path = get_team_file_path(team_name);
-    if !maybe_skip_disk_io_in_tests() {
-        write_team_file(team_name, &record)?;
-    }
-    *TEAM_TOOL_STATE.lock().unwrap() = Some(record);
-    Ok(())
+    with_team_file(|team_file| team_file.write_file(&team_name, &record))
 }
 
 /// Maps to: CC `TeamCreateTool.ts` `TeamFile` construction.
@@ -365,9 +336,9 @@ pub(crate) fn create_team_record(
 /// `getDefaultTeammateModel`/`resolveTeammateModel` moved OUT of
 /// `teammate_model.rs` on 2026-08-29. Not moved with the note because the test
 /// that covers it (`unique_teammate_name_checks_existing_members_case_
-/// insensitively`) is built on four private test helpers of this module
-/// (`TEST_TEAM_HELPERS_LOCK`, `team_disk_guards`, `create_team_record`,
-/// `clear_team_tool_state_for_test`), so the move is a teamHelpers.ts
+/// insensitively`) is built on three private test helpers of this module
+/// (`TEST_TEAM_HELPERS_LOCK`, `team_disk_guards`, `create_team_record`), so
+/// the move is a teamHelpers.ts
 /// file-alignment batch, not a two-file edit. Ledger: MODULE_MAP rows
 /// `tools/shared/spawnMultiAgent.ts` and `utils/swarm/teamHelpers.ts`.
 pub(crate) fn generate_unique_teammate_name(base_name: &str, team_name: Option<&str>) -> String {
@@ -405,7 +376,7 @@ pub(crate) fn add_hidden_pane_id(team_name: &str, pane_id: &str) -> bool {
         let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
         if !hidden.iter().any(|value| value == pane_id) {
             hidden.push(pane_id.to_string());
-            if !written(team_file.write_record(team_name, record)) {
+            if !written(team_file.write_file(team_name, &record)) {
                 return false;
             }
             crate::utils::debug::log_for_debugging(&format!(
@@ -427,7 +398,7 @@ pub(crate) fn remove_hidden_pane_id(team_name: &str, pane_id: &str) -> bool {
         let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
         if let Some(index) = hidden.iter().position(|value| value == pane_id) {
             hidden.remove(index);
-            if !written(team_file.write_record(team_name, record)) {
+            if !written(team_file.write_file(team_name, &record)) {
                 return false;
             }
             crate::utils::debug::log_for_debugging(&format!(
@@ -473,7 +444,7 @@ pub(crate) fn remove_member_from_team(team_name: &str, tmux_pane_id: &str) -> bo
                 hidden.remove(hidden_index);
             }
         }
-        if !written(team_file.write_record(team_name, record)) {
+        if !written(team_file.write_file(team_name, &record)) {
             return false;
         }
         crate::utils::debug::log_for_debugging(&format!(
@@ -520,7 +491,7 @@ pub(crate) fn remove_teammate_from_team_file(
             ));
             return false;
         }
-        if !written(team_file.write_record(team_name, record)) {
+        if !written(team_file.write_file(team_name, &record)) {
             return false;
         }
         crate::utils::debug::log_for_debugging(&format!(
@@ -546,7 +517,7 @@ pub(crate) fn remove_member_by_agent_id(team_name: &str, agent_id: &str) -> bool
             return false;
         };
         record.members.remove(member_index);
-        if !written(team_file.write_record(team_name, record)) {
+        if !written(team_file.write_file(team_name, &record)) {
             return false;
         }
         crate::utils::debug::log_for_debugging(&format!(
@@ -559,10 +530,8 @@ pub(crate) fn remove_member_by_agent_id(team_name: &str, agent_id: &str) -> bool
 /// Maps to: CC `teamHelpers.ts:357-389` `setMemberMode` —
 /// `readTeamFile` (`:362`) → modify → `writeTeamFile` (`:384`).
 ///
-/// The write is the file alone: the leader's teamContext carries no mode (no
-/// reader of `TEAM_TOOL_STATE` reads one), and a teammate calls this on its
-/// own process for a `mode_set_request` (`useInboxPoller.ts:594`), which must
-/// not come to hold the team.
+/// The write is the file alone, as every team file write is; a teammate calls
+/// this on its own process for a `mode_set_request` (`useInboxPoller.ts:594`).
 pub(crate) fn set_member_mode(team_name: &str, member_name: &str, mode: &str) -> bool {
     with_team_file(|team_file| {
         let Some(mut record) = team_file.read(team_name) else {
@@ -887,11 +856,6 @@ pub(crate) static TEST_TEAM_HELPERS_LOCK: std::sync::LazyLock<TestStateLock> =
     std::sync::LazyLock::new(TestStateLock::new);
 
 #[cfg(test)]
-pub(crate) fn clear_team_tool_state_for_test() {
-    *TEAM_TOOL_STATE.lock().unwrap() = None;
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
@@ -913,7 +877,6 @@ mod tests {
         let root = unique_config_dir(prefix);
         let config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        super::clear_team_tool_state_for_test();
         (root, config_guard, io_guard)
     }
 
@@ -983,7 +946,6 @@ mod tests {
             "reviewer"
         );
 
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -994,7 +956,6 @@ mod tests {
         let root = unique_config_dir("team-file");
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        super::clear_team_tool_state_for_test();
 
         let mut record = super::create_team_record(
             "Review Team".to_string(),
@@ -1022,7 +983,6 @@ mod tests {
             mode: Some("default".to_string()),
         });
         super::write_team_record_result(record).expect("write team file");
-        super::clear_team_tool_state_for_test();
 
         let path = root.join("teams").join("review-team").join("config.json");
         let value: serde_json::Value =
@@ -1091,7 +1051,6 @@ mod tests {
                 .is_none_or(|hidden| hidden.is_empty())
         );
 
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1106,12 +1065,12 @@ mod tests {
     /// `writeTeamFileAsync` (`:481`), and `teamHelpers.ts` contains zero
     /// `appState`/`teamContext` reads.
     #[test]
-    fn mutators_preserve_on_disk_changes_made_after_the_in_memory_snapshot() {
+    fn mutators_keep_on_disk_changes_another_process_made() {
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let (root, _config_guard, _io_guard) = team_disk_guards("clobber");
 
-        // Leader writes the team file and caches it in TEAM_TOOL_STATE.
+        // The leader writes the team file.
         let mut record = super::create_team_record(
             "alpha".to_string(),
             None,
@@ -1121,13 +1080,9 @@ mod tests {
         );
         record.members.push(member("reviewer", "reviewer@alpha"));
         super::write_team_record_result(record).expect("seed team file");
-        assert!(super::current_team_record().is_some(), "snapshot is primed");
 
-        // A teammate process mutates the file directly — no TEAM_TOOL_STATE
-        // update, because it is a different process. Written through the file
-        // rather than through `write_team_record` on purpose: routing it
-        // through the leader's writer would refresh the very snapshot this
-        // test needs to be stale.
+        // A teammate process mutates the file directly, outside this
+        // process's lock.
         let mut on_disk = super::read_team_file("alpha").expect("seeded file");
         on_disk.members.push(member("latecomer", "latecomer@alpha"));
         on_disk.members[1].mode = Some("plan".to_string());
@@ -1136,10 +1091,6 @@ mod tests {
             serde_json::to_string_pretty(&on_disk).unwrap(),
         )
         .expect("teammate write");
-
-        // The leader's snapshot is now two changes behind.
-        let snapshot = super::current_team_record().expect("stale snapshot");
-        assert_eq!(snapshot.members.len(), 2, "snapshot predates the teammate");
 
         assert!(super::set_member_active("alpha", "reviewer", false));
 
@@ -1157,7 +1108,6 @@ mod tests {
             "teammate's mode edit must survive the mutator's write-back"
         );
 
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1192,7 +1142,6 @@ mod tests {
         let root = unique_config_dir("remove-teammate");
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        super::clear_team_tool_state_for_test();
 
         let mut record = super::create_team_record(
             "Smoke".to_string(),
@@ -1249,7 +1198,6 @@ mod tests {
             None
         ));
 
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1261,7 +1209,6 @@ mod tests {
         let root = unique_config_dir("cleanup");
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        super::clear_team_tool_state_for_test();
 
         let worktree_dir = root.join("agent-worktree");
         std::fs::create_dir_all(&worktree_dir).unwrap();
@@ -1302,7 +1249,6 @@ mod tests {
         assert!(!root.join("teams").join("team-work").exists());
         assert!(!task_dir.exists());
         assert!(!worktree_dir.exists());
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1314,7 +1260,6 @@ mod tests {
         let root = unique_config_dir("session-cleanup");
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        super::clear_team_tool_state_for_test();
         crate::bootstrap::state::clear_session_created_teams();
 
         let record = super::create_team_record(
@@ -1335,7 +1280,6 @@ mod tests {
         assert_eq!(cleaned, vec!["Alpha Team".to_string()]);
         assert!(crate::bootstrap::state::get_session_created_teams().is_empty());
         assert!(!root.join("teams").join("alpha-team").exists());
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1411,15 +1355,13 @@ mod tests {
             assert_eq!(member.mode.as_deref(), Some("acceptEdits"), "{name}");
             assert_eq!(member.is_active, Some(false), "{name}");
         }
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// CC `teamHelpers.ts:357-389`, `:415-445`: setting modes writes the file
-    /// alone, so a teammate process handling a `mode_set_request` does not
-    /// come to hold the team.
+    /// CC `teamHelpers.ts:357-389`, `:415-445`: setting one member's mode and
+    /// several members' modes each land in the team file.
     #[test]
-    fn setting_modes_writes_the_file_alone() {
+    fn setting_modes_writes_the_file() {
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let (root, _config_guard, _io_guard) = team_disk_guards("mode-file-only");
@@ -1431,7 +1373,6 @@ mod tests {
             &[("reviewer", "acceptEdits"), ("team-lead", "plan")]
         ));
 
-        assert!(super::current_team_record().is_none());
         let record = super::read_team_file("alpha").unwrap();
         assert_eq!(record.members[0].mode.as_deref(), Some("plan"));
         assert_eq!(record.members[1].mode.as_deref(), Some("acceptEdits"));
@@ -1479,7 +1420,6 @@ mod tests {
         let record = super::read_team_file("alpha").unwrap();
         assert_eq!(record.members.len(), 2);
         assert_eq!(record.members[1].mode, None);
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1510,7 +1450,6 @@ mod tests {
             .map(|member| member.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["team-lead", "second"]);
-        super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }
 }
