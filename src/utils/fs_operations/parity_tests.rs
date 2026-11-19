@@ -311,13 +311,21 @@ fn realpath_sync_matches_node_javascript_walk() {
 #[cfg(unix)]
 #[test]
 fn realpath_sync_keeps_resolving_past_a_link_to_a_fifo_or_socket() {
-    // A short root: Unix socket paths are limited to about 104 bytes.
+    // A short root: Unix socket paths are limited to about 104 bytes, which
+    // the per-run temp directory would exceed. Removed however the test ends.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let temp = Path::new("/tmp").join(format!(
         "r4b-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     std::fs::create_dir_all(temp.join("Real")).unwrap();
     let root = std::fs::canonicalize(&temp).unwrap();
+    let _cleanup = RemoveOnDrop(root.clone());
     let fifo =
         std::ffi::CString::new(root.join("Real/fifo").as_os_str().as_encoded_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
@@ -337,7 +345,6 @@ fn realpath_sync_keeps_resolving_past_a_link_to_a_fifo_or_socket() {
     );
     let error = native::realpath_sync(&root.join("fifolink/x")).unwrap_err();
     assert_eq!(crate::utils::errors::io_errno_code(&error), Some("ENOTDIR"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(windows)]

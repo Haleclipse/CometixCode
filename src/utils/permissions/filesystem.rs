@@ -2156,6 +2156,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// CC `filesystem.ts:332-334`: without `CLAUDE_CODE_TMPDIR` the base is
+    /// `/tmp` (resolved: `/private/tmp` on macOS), not `TMPDIR`. The recipes
+    /// set the variable for every test, so this branch is pinned here; the
+    /// path is only computed, nothing is created.
+    #[cfg(unix)]
+    #[test]
+    fn claude_temp_dir_defaults_to_tmp_without_the_override() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _tmp = EnvVarGuard::unset("CLAUDE_CODE_TMPDIR");
+        let resolved = std::fs::canonicalize("/tmp").unwrap();
+        assert_eq!(
+            get_claude_temp_dir().to_string_lossy(),
+            format!("{}/claude-{}/", resolved.display(), current_uid())
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn root_directory_containment_matches_official_relative_path() {
