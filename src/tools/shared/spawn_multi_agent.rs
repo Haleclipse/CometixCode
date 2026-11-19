@@ -31,7 +31,7 @@ use crate::utils::swarm::spawn_utils::{
     BuildInheritedCliFlagsOptions, build_inherited_env_vars, get_teammate_command,
 };
 use crate::utils::swarm::team_helpers::{
-    TeamMemberRecord, generate_unique_teammate_name, sanitize_agent_name, write_team_record,
+    TeamMemberRecord, generate_unique_teammate_name, sanitize_agent_name,
 };
 use crate::utils::swarm::teammate_layout_manager::{
     assign_teammate_color, create_teammate_pane_in_swarm_view, enable_pane_border_status,
@@ -473,17 +473,6 @@ pub async fn handle_spawn_in_process(
                 .to_string()
         })?;
 
-    // CC spawnMultiAgent.ts:989 (handleSpawnInProcess) `readTeamFileAsync` —
-    // a pure disk read; this is a read-modify-WRITE chain, so a memory-first
-    // read here would write a stale leader copy back over teammate on-disk
-    // updates.
-    let Some(mut team_record) = crate::utils::swarm::team_helpers::read_team_file(&team_name)
-    else {
-        return Err(format!(
-            "Team \"{team_name}\" does not exist. Call spawnTeam first to create the team."
-        ));
-    };
-
     let unique_name = generate_unique_teammate_name(&input.name, Some(&team_name));
     let sanitized_name = sanitize_agent_name(&unique_name);
     let teammate_id = format_agent_id(&sanitized_name, &team_name);
@@ -575,36 +564,9 @@ pub async fn handle_spawn_in_process(
         ));
     }
 
-    // Maps to CC `spawnMultiAgent.ts:1005` — and the two teammates-map writes
-    // at `:958`/`:980`. The in-process handler records `cwd: getCwd()`
-    // UNCONDITIONALLY; unlike the pane and separate-window handlers it never
-    // destructures `cwd` off the input at all. Reading `input.cwd` here gave
-    // the in-process backend a working directory CC's can never have.
-    let cwd = crate::bootstrap::state::get_original_cwd()
-        .display()
-        .to_string();
-    team_record.members.push(TeamMemberRecord {
-        agent_id: teammate_id.clone(),
-        name: sanitized_name.clone(),
-        agent_type: input.agent_type.clone(),
-        model: Some(model.clone()),
-        prompt: Some(input.prompt),
-        color: Some(teammate_color.clone()),
-        plan_mode_required: Some(plan_mode_required),
-        joined_at_ms: now_ms(),
-        tmux_pane_id: "in-process".to_string(),
-        cwd,
-        worktree_path: None,
-        session_id: None,
-        subscriptions: Vec::new(),
-        backend_type: Some("in-process".to_string()),
-        is_active: Some(true),
-        mode: None,
-    });
-    write_team_record(team_record);
-
     // CC `:940-986` — track the teammate in `AppState.teamContext`, auto-
-    // registering the leader when spawning without a prior spawnTeam call.
+    // registering the leader when spawning without a prior spawnTeam call;
+    // before the team file, as in CC.
     track_teammate_in_app_state(
         context,
         TrackTeammateInAppState {
@@ -615,12 +577,44 @@ pub async fn handle_spawn_in_process(
             teammate_color: teammate_color.clone(),
             tmux_session_name: "in-process".to_string(),
             tmux_pane_id: "in-process".to_string(),
-            cwd: crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string(),
+            // CC `:958`/`:980` `getCwd()`.
+            cwd: crate::utils::cwd::get_cwd().display().to_string(),
             register_leader: true,
         },
     );
+
+    // Maps to CC `spawnMultiAgent.ts:988-1009` — register the agent in the
+    // team file: read (`readTeamFileAsync`, a disk read, so teammates' on-disk
+    // changes survive), push, write. A failed write throws there (`:1009`) and
+    // fails the spawn. The in-process handler records `cwd: getCwd()`
+    // UNCONDITIONALLY (`:1005`); unlike the pane and separate-window handlers
+    // it never destructures `cwd` off the input at all.
+    crate::utils::swarm::team_helpers::with_team_file(|team_file| {
+        let Some(mut team_record) = team_file.read(&team_name) else {
+            return Err(format!(
+                "Team \"{team_name}\" does not exist. Call spawnTeam first to create the team."
+            ));
+        };
+        team_record.members.push(TeamMemberRecord {
+            agent_id: teammate_id.clone(),
+            name: sanitized_name.clone(),
+            agent_type: input.agent_type.clone(),
+            model: Some(model.clone()),
+            prompt: Some(input.prompt),
+            color: Some(teammate_color.clone()),
+            plan_mode_required: Some(plan_mode_required),
+            joined_at_ms: now_ms(),
+            tmux_pane_id: "in-process".to_string(),
+            cwd: crate::utils::cwd::get_cwd().display().to_string(),
+            worktree_path: None,
+            session_id: None,
+            subscriptions: Vec::new(),
+            backend_type: Some("in-process".to_string()),
+            is_active: None,
+            mode: None,
+        });
+        team_file.write_record(&team_name, team_record)
+    })?;
 
     Ok(SpawnOutput {
         teammate_id: teammate_id.clone(),
@@ -927,17 +921,6 @@ pub async fn handle_spawn_pane(
     // CC `:320` `const appState = getAppState()`, read here and used at `:420`.
     let permission_mode = live_permission_mode(context);
 
-    // CC spawnMultiAgent.ts:489 (handleSpawnSplitPane) `readTeamFileAsync` —
-    // a pure disk read; this is a read-modify-WRITE chain, so a memory-first
-    // read here would write a stale leader copy back over teammate on-disk
-    // updates.
-    let Some(mut team_record) = crate::utils::swarm::team_helpers::read_team_file(&team_name)
-    else {
-        return Err(format!(
-            "Team \"{team_name}\" does not exist. Call spawnTeam first to create the team."
-        ));
-    };
-
     let unique_name = generate_unique_teammate_name(&input.name, Some(&team_name));
     let sanitized_name = sanitize_agent_name(&unique_name);
     let teammate_id = format_agent_id(&sanitized_name, &team_name);
@@ -955,11 +938,7 @@ pub async fn handle_spawn_pane(
     let cwd = input
         .cwd
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string()
-        });
+        .unwrap_or_else(|| crate::utils::cwd::get_cwd().display().to_string());
 
     // CC `:379` — checked BEFORE the pane is created; it decides both the
     // socket used for `sendCommandToPane`/`killPane` and the session name.
@@ -1033,31 +1012,42 @@ pub async fn handle_spawn_pane(
         tool_use_id,
     });
 
-    team_record.members.push(TeamMemberRecord {
-        agent_id: teammate_id.clone(),
-        name: sanitized_name.clone(),
-        agent_type: input.agent_type.clone(),
-        model: Some(model.clone()),
-        prompt: Some(input.prompt.clone()),
-        color: Some(teammate_color_name.clone()),
-        plan_mode_required: Some(plan_mode_required),
-        joined_at_ms: now_ms(),
-        tmux_pane_id: pane_id.clone(),
-        cwd,
-        worktree_path: None,
-        session_id: None,
-        subscriptions: Vec::new(),
-        backend_type: Some(
-            detection
-                .backend_type
-                .as_backend_type()
-                .as_str()
-                .to_string(),
-        ),
-        is_active: Some(true),
-        mode: None,
-    });
-    write_team_record(team_record);
+    // CC `:488-509` — register the agent in the team file: read
+    // (`readTeamFileAsync`, a disk read, so teammates' on-disk changes
+    // survive), push, write. A failed write throws there (`:509`) and fails
+    // the spawn before the mailbox write.
+    crate::utils::swarm::team_helpers::with_team_file(|team_file| {
+        let Some(mut team_record) = team_file.read(&team_name) else {
+            return Err(format!(
+                "Team \"{team_name}\" does not exist. Call spawnTeam first to create the team."
+            ));
+        };
+        team_record.members.push(TeamMemberRecord {
+            agent_id: teammate_id.clone(),
+            name: sanitized_name.clone(),
+            agent_type: input.agent_type.clone(),
+            model: Some(model.clone()),
+            prompt: Some(input.prompt.clone()),
+            color: Some(teammate_color_name.clone()),
+            plan_mode_required: Some(plan_mode_required),
+            joined_at_ms: now_ms(),
+            tmux_pane_id: pane_id.clone(),
+            cwd,
+            worktree_path: None,
+            session_id: None,
+            subscriptions: Vec::new(),
+            backend_type: Some(
+                detection
+                    .backend_type
+                    .as_backend_type()
+                    .as_str()
+                    .to_string(),
+            ),
+            is_active: None,
+            mode: None,
+        });
+        team_file.write_record(&team_name, team_record)
+    })?;
 
     // CC `:513-521` — the teammate's inbox poller picks this up as its first
     // turn. Previously this lived inside `PaneBackendExecutor::spawn`.
@@ -1112,17 +1102,6 @@ pub async fn handle_spawn_separate_window(
     // CC `:560` `const appState = getAppState()`, read here and used at `:627`.
     let permission_mode = live_permission_mode(context);
 
-    // CC spawnMultiAgent.ts:703 (handleSpawnSeparateWindow)
-    // `readTeamFileAsync` — a pure disk read; this is a read-modify-WRITE
-    // chain, so a memory-first read here would write a stale leader copy back
-    // over teammate on-disk updates.
-    let Some(mut team_record) = crate::utils::swarm::team_helpers::read_team_file(&team_name)
-    else {
-        return Err(format!(
-            "Team \"{team_name}\" does not exist. Call spawnTeam first to create the team."
-        ));
-    };
-
     let unique_name = generate_unique_teammate_name(&input.name, Some(&team_name));
     let sanitized_name = sanitize_agent_name(&unique_name);
     let teammate_id = format_agent_id(&sanitized_name, &team_name);
@@ -1132,11 +1111,7 @@ pub async fn handle_spawn_separate_window(
     let cwd = input
         .cwd
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string()
-        });
+        .unwrap_or_else(|| crate::utils::cwd::get_cwd().display().to_string());
     let teammate_color = assign_teammate_color(&teammate_id);
     let teammate_color_name = teammate_color.official_name().to_string();
     // CC `:553` `resolveTeammateModel(input.model, getAppState().mainLoopModel)`.
@@ -1217,25 +1192,36 @@ pub async fn handle_spawn_separate_window(
         tool_use_id,
     });
 
-    team_record.members.push(TeamMemberRecord {
-        agent_id: teammate_id.clone(),
-        name: sanitized_name.clone(),
-        agent_type: input.agent_type.clone(),
-        model: Some(model.clone()),
-        prompt: Some(input.prompt.clone()),
-        color: Some(teammate_color_name.clone()),
-        plan_mode_required: Some(plan_mode_required),
-        joined_at_ms: now_ms(),
-        tmux_pane_id: pane_id.clone(),
-        cwd,
-        worktree_path: None,
-        session_id: None,
-        subscriptions: Vec::new(),
-        backend_type: Some("tmux".to_string()),
-        is_active: Some(true),
-        mode: None,
-    });
-    write_team_record(team_record);
+    // CC `:702-723` — register the agent in the team file: read
+    // (`readTeamFileAsync`, a disk read, so teammates' on-disk changes
+    // survive), push, write. A failed write throws there (`:723`) and fails
+    // the spawn before the mailbox write.
+    crate::utils::swarm::team_helpers::with_team_file(|team_file| {
+        let Some(mut team_record) = team_file.read(&team_name) else {
+            return Err(format!(
+                "Team \"{team_name}\" does not exist. Call spawnTeam first to create the team."
+            ));
+        };
+        team_record.members.push(TeamMemberRecord {
+            agent_id: teammate_id.clone(),
+            name: sanitized_name.clone(),
+            agent_type: input.agent_type.clone(),
+            model: Some(model.clone()),
+            prompt: Some(input.prompt.clone()),
+            color: Some(teammate_color_name.clone()),
+            plan_mode_required: Some(plan_mode_required),
+            joined_at_ms: now_ms(),
+            tmux_pane_id: pane_id.clone(),
+            cwd,
+            worktree_path: None,
+            session_id: None,
+            subscriptions: Vec::new(),
+            backend_type: Some("tmux".to_string()),
+            is_active: None,
+            mode: None,
+        });
+        team_file.write_record(&team_name, team_record)
+    })?;
 
     crate::utils::teammate_mailbox::write_to_mailbox(
         &sanitized_name,
@@ -1812,9 +1798,7 @@ mod tests {
         // is supplied on purpose and ignored on purpose.
         assert_eq!(
             member.cwd,
-            crate::bootstrap::state::get_original_cwd()
-                .display()
-                .to_string()
+            crate::utils::cwd::get_cwd().display().to_string()
         );
         assert_ne!(member.cwd, "/tmp/project");
 
@@ -1855,6 +1839,100 @@ mod tests {
         assert_eq!(teammate.tmux_session_name.as_deref(), Some("in-process"));
         assert_eq!(teammate.tmux_pane_id.as_deref(), Some("in-process"));
         assert!(teammate.color.is_some());
+
+        crate::utils::swarm::backends::registry::reset_backend_detection();
+        crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();
+    }
+
+    /// CC `spawnMultiAgent.ts:988-1009`: the team file is read right before
+    /// the new member is pushed, after the teammate is spawned and tracked —
+    /// so a member removed while the spawn ran (here by the store's first
+    /// change, as the inbox poller would on a shutdown) stays removed. The
+    /// member is written as CC writes it: `subscriptions: []`, no `isActive`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_registers_the_teammate_in_the_team_file_as_it_is_after_the_spawn() {
+        let _backend_lock = crate::utils::swarm::backends::registry::TEST_BACKEND_REGISTRY_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::swarm::backends::registry::reset_backend_detection();
+        crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();
+        crate::utils::swarm::backends::teammate_mode_snapshot::set_cli_teammate_mode_override(
+            crate::utils::swarm::backends::teammate_mode_snapshot::TeammateMode::InProcess,
+        );
+        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _guards = reset_team("alpha");
+        let mut seeded = crate::utils::swarm::team_helpers::read_team_file("alpha").unwrap();
+        let mut gone = seeded.members[0].clone();
+        gone.agent_id = "gone@alpha".to_string();
+        gone.name = "gone".to_string();
+        seeded.members.push(gone);
+        crate::utils::swarm::team_helpers::write_team_record_result(seeded).unwrap();
+
+        // Fired by the teamContext update (`:942`), the last store change
+        // before the team file is read — so the test also pins the read after
+        // it, not just after the task registration.
+        let removed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_change: crate::state::store::OnChangeFn = {
+            let removed = removed.clone();
+            std::sync::Arc::new(move |next, _| {
+                if next.team_context.is_none()
+                    || removed.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                let path = crate::utils::swarm::team_helpers::get_team_file_path("alpha");
+                let mut team: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                team["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|member| member["name"] != "gone");
+                std::fs::write(&path, team.to_string()).unwrap();
+            })
+        };
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            Some(on_change),
+        );
+        let context = crate::tool::ToolUseContext::default().with_app_store(store);
+
+        spawn_teammate(
+            SpawnTeammateConfig {
+                name: "reviewer".to_string(),
+                prompt: "review the change".to_string(),
+                team_name: Some("alpha".to_string()),
+                cwd: None,
+                use_splitpane: Some(true),
+                plan_mode_required: None,
+                model: Some("inherit".to_string()),
+                agent_type: None,
+                description: Some("review".to_string()),
+                invoking_request_id: None,
+            },
+            &context,
+            None,
+            Some("toolu_spawn"),
+        )
+        .await
+        .unwrap();
+
+        assert!(removed.load(std::sync::atomic::Ordering::SeqCst));
+        let path = crate::utils::swarm::team_helpers::get_team_file_path("alpha");
+        let team: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let names = team["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [TEAM_LEAD_NAME, "reviewer"]);
+        let reviewer = &team["members"][1];
+        assert_eq!(reviewer["subscriptions"], serde_json::json!([]));
+        assert!(reviewer.get("isActive").is_none());
 
         crate::utils::swarm::backends::registry::reset_backend_detection();
         crate::utils::swarm::backends::teammate_mode_snapshot::reset_teammate_mode_snapshot_for_test();

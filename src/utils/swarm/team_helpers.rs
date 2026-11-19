@@ -59,7 +59,9 @@ pub(crate) struct TeamMemberRecord {
     pub(crate) worktree_path: Option<String>,
     #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none", default)]
     pub(crate) session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Required in CC's `TeamFile` (`teamHelpers.ts:85`) and written as `[]`
+    /// at every spawn, so an empty list is written too.
+    #[serde(default)]
     pub(crate) subscriptions: Vec<String>,
     #[serde(
         rename = "backendType",
@@ -113,6 +115,60 @@ pub(crate) struct TeamRecord {
 pub(crate) static TEAM_TOOL_STATE: LazyLock<Mutex<Option<TeamRecord>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// CC reads and writes team files on its one thread, so a sync
+/// read-modify-write (`readTeamFile` → modify → `writeTeamFile`) completes
+/// before any other code in the process touches the file, and no sync read
+/// meets a sync write half done (PORTING.md A7). CC's async writes
+/// (`writeTeamFileAsync`: `mkdir`, then `writeFile` on the thread pool) and
+/// the spawn read-modify-writes around them can still interleave with the
+/// rest at their awaits; that only loses updates, which nothing relies on.
+///
+/// This port reaches the file from the render thread, tokio workers, query
+/// runtimes and blocking tasks. Every read, write and read-modify-write here
+/// runs inside [`with_team_file`] and completes before any other — the sync
+/// guarantee extended to the async ones too, a deliberate strengthening.
+/// Other processes are not excluded, as in CC.
+static TEAM_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The team file, held for the span of a [`with_team_file`] closure.
+pub(crate) struct TeamFileLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Runs `f` with the team file held. The closure is synchronous, so the lock
+/// is never held across an await.
+pub(crate) fn with_team_file<R>(f: impl FnOnce(&TeamFileLock) -> R) -> R {
+    let team_file = TeamFileLock {
+        _guard: TEAM_FILE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    };
+    f(&team_file)
+}
+
+impl TeamFileLock {
+    /// [`read_team_file`] under this lock.
+    pub(crate) fn read(&self, team_name: &str) -> Option<TeamRecord> {
+        read_team_file_unlocked(team_name)
+    }
+
+    /// Writes `record` at `team_name`'s path and makes it the leader's
+    /// `TEAM_TOOL_STATE`, under this lock.
+    pub(crate) fn write_record(&self, team_name: &str, record: TeamRecord) -> Result<(), String> {
+        write_team_record_unlocked(team_name, record)
+    }
+
+    /// Writes `record` at `team_name`'s path and nothing else, under this
+    /// lock — CC `writeTeamFile`, for changes the leader's teamContext does
+    /// not carry.
+    pub(crate) fn write_file(&self, team_name: &str, record: &TeamRecord) -> Result<(), String> {
+        if maybe_skip_disk_io_in_tests() {
+            return Ok(());
+        }
+        write_team_file(team_name, record)
+    }
+}
+
 fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -165,11 +221,34 @@ pub fn get_team_file_path(team_name: &str) -> String {
 /// Maps to: CC `teamHelpers.ts:130-142` `readTeamFile` — a pure
 /// `readFileSync` per call with no cache; `null` on ENOENT/parse failure.
 /// (Rust's record type is named `TeamRecord` where CC's is `TeamFile`; the
-/// function name follows the CC function.)
+/// function name follows the CC function.) Runs in [`with_team_file`].
 pub(crate) fn read_team_file(team_name: &str) -> Option<TeamRecord> {
+    with_team_file(|team_file| team_file.read(team_name))
+}
+
+fn read_team_file_unlocked(team_name: &str) -> Option<TeamRecord> {
     let path = get_team_file_path_buf(team_name);
-    let content = std::fs::read_to_string(&path).ok()?;
-    let mut record = crate::utils::json::parse_json_as::<TeamRecord>(&content).ok()?;
+    // `:132-140`: a missing file is `null` without a word; any other failure
+    // to read or parse is logged first.
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Failed to read team file for {team_name}: {error}"
+            ));
+            return None;
+        }
+    };
+    let mut record = match crate::utils::json::parse_json_as::<TeamRecord>(&content) {
+        Ok(record) => record,
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Failed to read team file for {team_name}: {error}"
+            ));
+            return None;
+        }
+    };
     record.team_file_path = path.display().to_string();
     Some(record)
 }
@@ -189,15 +268,12 @@ pub(crate) fn team_record_exists(team_name: &str) -> bool {
         || get_team_file_path_buf(team_name).exists()
 }
 
-fn write_team_record_to_disk(record: &TeamRecord) -> Result<(), String> {
-    write_team_file(&record.team_name, record)
-}
-
-/// Maps to: CC `teamHelpers.ts:175-182` `writeTeamFileAsync` — the file at
-/// `teamName`'s path and nothing else. Unlike [`write_team_record`], it leaves
-/// `TEAM_TOOL_STATE` (this port's carrier for the leader's `teamContext`)
-/// alone, so a teammate process writing its own status does not come to hold
-/// the team as if it led it.
+/// Maps to: CC `teamHelpers.ts:166-182` `writeTeamFile`/`writeTeamFileAsync`
+/// — the file at `teamName`'s path and nothing else. Unlike
+/// [`TeamFileLock::write_record`], it leaves `TEAM_TOOL_STATE` (this port's
+/// carrier for the leader's `teamContext`) alone, so a teammate process
+/// writing its own status does not come to hold the team as if it led it.
+/// Callers run in [`with_team_file`].
 fn write_team_file(team_name: &str, record: &TeamRecord) -> Result<(), String> {
     let path = get_team_file_path_buf(team_name);
     let dir = path
@@ -220,9 +296,12 @@ pub(crate) fn current_team_record() -> Option<TeamRecord> {
 
 /// Invented memory-first read with NO CC counterpart — the name says so on
 /// purpose. `TEAM_TOOL_STATE` (this port's carrier for CC
-/// `appState.teamContext`) wins on a name hit; a miss falls back to disk and
-/// backfills. Disk-authoritative reads (teammate processes flip `isActive` on
-/// disk) must never come through here.
+/// `appState.teamContext`) wins on a name hit; a miss falls back to disk
+/// without filling it: a teammate process asks here for a peer's color, and
+/// filling the carrier would make it hold the team as if it led it (the inbox
+/// poller then projects a leader's teamContext from it). Disk-authoritative
+/// reads (teammate processes flip `isActive` on disk) must never come through
+/// here.
 ///
 /// Migration ledger (consumers whose CC call sites use the pure disk
 /// `readTeamFile`/`readTeamFileAsync`) — CLOSED:
@@ -252,21 +331,29 @@ pub(crate) fn memory_first_team_record(team_name: &str) -> Option<TeamRecord> {
         return Some(record);
     }
 
-    let record = read_team_file(team_name)?;
-    *TEAM_TOOL_STATE.lock().unwrap() = Some(record.clone());
-    Some(record)
+    read_team_file(team_name)
 }
 
-/// Maps to: CC `teamHelpers.ts#writeTeamFile` / `writeTeamFileAsync`.
+/// Maps to: CC `teamHelpers.ts#writeTeamFile` / `writeTeamFileAsync`, plus
+/// the leader's `TEAM_TOOL_STATE`. Tests seed teams with it; production writes
+/// go through [`write_team_record_result`] or [`with_team_file`] around the
+/// whole read-modify-write.
+#[cfg(test)]
 pub(crate) fn write_team_record(record: TeamRecord) {
     let _ = write_team_record_result(record);
 }
 
-/// Fallible write path used by tools that need to surface official file errors.
-pub(crate) fn write_team_record_result(mut record: TeamRecord) -> Result<(), String> {
-    record.team_file_path = get_team_file_path(&record.team_name);
+/// Fallible write path used by tools that need to surface official file
+/// errors. Runs in [`with_team_file`].
+pub(crate) fn write_team_record_result(record: TeamRecord) -> Result<(), String> {
+    let team_name = record.team_name.clone();
+    with_team_file(|team_file| team_file.write_record(&team_name, record))
+}
+
+fn write_team_record_unlocked(team_name: &str, mut record: TeamRecord) -> Result<(), String> {
+    record.team_file_path = get_team_file_path(team_name);
     if !maybe_skip_disk_io_in_tests() {
-        write_team_record_to_disk(&record)?;
+        write_team_file(team_name, &record)?;
     }
     *TEAM_TOOL_STATE.lock().unwrap() = Some(record);
     Ok(())
@@ -327,7 +414,8 @@ pub(crate) fn create_team_record(
 /// `teamHelpers.ts`. `teamHelpers.ts` declares no such export (verified:
 /// `generateUniqueTeammateName` matches only spawnMultiAgent.ts:267 in
 /// `../rebuild/src`), and all three production callers are already in
-/// spawn_multi_agent.rs (`:482`, `:923`, `:1104`) — the same shape that got
+/// spawn_multi_agent.rs (`handle_spawn_in_process`, `handle_spawn_pane`,
+/// `handle_spawn_separate_window`) — the same shape that got
 /// `getDefaultTeammateModel`/`resolveTeammateModel` moved OUT of
 /// `teammate_model.rs` on 2026-08-29. Not moved with the note because the test
 /// that covers it (`unique_teammate_name_checks_existing_members_case_
@@ -364,59 +452,89 @@ pub(crate) fn generate_unique_teammate_name(base_name: &str, team_name: Option<&
 /// Maps to: CC `teamHelpers.ts:235-251` `addHiddenPaneId` —
 /// `readTeamFile` (`:236`) → modify → `writeTeamFile` (`:245`).
 pub(crate) fn add_hidden_pane_id(team_name: &str, pane_id: &str) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
-        return false;
-    };
-    let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
-    if !hidden.iter().any(|value| value == pane_id) {
-        hidden.push(pane_id.to_string());
-        write_team_record(record);
-    }
-    true
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            return false;
+        };
+        let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
+        if !hidden.iter().any(|value| value == pane_id) {
+            hidden.push(pane_id.to_string());
+            if !written(team_file.write_record(team_name, record)) {
+                return false;
+            }
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Added {pane_id} to hidden panes for team {team_name}"
+            ));
+        }
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts:259-276` `removeHiddenPaneId` —
 /// `readTeamFile` (`:260`) → modify → `writeTeamFile` (`:270`).
 pub(crate) fn remove_hidden_pane_id(team_name: &str, pane_id: &str) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
-        return false;
-    };
-    if let Some(hidden) = &mut record.hidden_pane_ids {
-        let original_len = hidden.len();
-        hidden.retain(|value| value != pane_id);
-        if hidden.len() != original_len {
-            write_team_record(record);
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            return false;
+        };
+        // `:265-267`: the first entry for that pane.
+        let hidden = record.hidden_pane_ids.get_or_insert_with(Vec::new);
+        if let Some(index) = hidden.iter().position(|value| value == pane_id) {
+            hidden.remove(index);
+            if !written(team_file.write_record(team_name, record)) {
+                return false;
+            }
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Removed {pane_id} from hidden panes for team {team_name}"
+            ));
+        }
+        true
+    })
+}
+
+/// CC's `writeTeamFile` throws when the write fails, so nothing after it runs
+/// — neither the change's log line nor its `true`. Here the failure is
+/// logged and the mutator answers false.
+fn written(result: Result<(), String>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            crate::utils::debug::log_for_debugging(&error);
+            false
         }
     }
-    true
 }
 
 /// Maps to: CC `teamHelpers.ts:285-317` `removeMemberFromTeam` —
 /// `readTeamFile` (`:289`) → modify → `writeTeamFile` (`:312`).
 pub(crate) fn remove_member_from_team(team_name: &str, tmux_pane_id: &str) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
-        return false;
-    };
-    // CC `:294-302` — the first member on that pane.
-    let Some(member_index) = record
-        .members
-        .iter()
-        .position(|member| member.tmux_pane_id == tmux_pane_id)
-    else {
-        return false;
-    };
-    record.members.remove(member_index);
-    // CC `:305-310` — and the pane's one entry in the hidden list.
-    if let Some(hidden) = &mut record.hidden_pane_ids {
-        if let Some(hidden_index) = hidden.iter().position(|value| value == tmux_pane_id) {
-            hidden.remove(hidden_index);
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            return false;
+        };
+        // CC `:294-302` — the first member on that pane.
+        let Some(member_index) = record
+            .members
+            .iter()
+            .position(|member| member.tmux_pane_id == tmux_pane_id)
+        else {
+            return false;
+        };
+        record.members.remove(member_index);
+        // CC `:305-310` — and the pane's one entry in the hidden list.
+        if let Some(hidden) = &mut record.hidden_pane_ids {
+            if let Some(hidden_index) = hidden.iter().position(|value| value == tmux_pane_id) {
+                hidden.remove(hidden_index);
+            }
         }
-    }
-    write_team_record(record);
-    crate::utils::debug::log_for_debugging(&format!(
-        "[TeammateTool] Removed member with pane {tmux_pane_id} from team {team_name}"
-    ));
-    true
+        if !written(team_file.write_record(team_name, record)) {
+            return false;
+        }
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Removed member with pane {tmux_pane_id} from team {team_name}"
+        ));
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts:188-228` `removeTeammateFromTeamFile(teamName,
@@ -437,93 +555,142 @@ pub(crate) fn remove_teammate_from_team_file(
         );
         return false;
     };
-    let Some(mut record) = read_team_file(team_name) else {
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Cannot remove teammate {identifier}: failed to read team file for \"{team_name}\""
+            ));
+            return false;
+        };
+        let original_len = record.members.len();
+        // CC `:209-213`: an empty agentId or name matches nothing (JS truthiness).
+        record.members.retain(|member| {
+            !(agent_id.is_some_and(|id| !id.is_empty() && member.agent_id == id)
+                || name.is_some_and(|name| !name.is_empty() && member.name == name))
+        });
+        if record.members.len() == original_len {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Teammate {identifier} not found in team file for \"{team_name}\""
+            ));
+            return false;
+        }
+        if !written(team_file.write_record(team_name, record)) {
+            return false;
+        }
         crate::utils::debug::log_for_debugging(&format!(
-            "[TeammateTool] Cannot remove teammate {identifier}: failed to read team file for \"{team_name}\""
+            "[TeammateTool] Removed teammate from team file: {identifier}"
         ));
-        return false;
-    };
-    let original_len = record.members.len();
-    // CC `:209-213`: an empty agentId or name matches nothing (JS truthiness).
-    record.members.retain(|member| {
-        !(agent_id.is_some_and(|id| !id.is_empty() && member.agent_id == id)
-            || name.is_some_and(|name| !name.is_empty() && member.name == name))
-    });
-    if record.members.len() == original_len {
-        crate::utils::debug::log_for_debugging(&format!(
-            "[TeammateTool] Teammate {identifier} not found in team file for \"{team_name}\""
-        ));
-        return false;
-    }
-    write_team_record(record);
-    crate::utils::debug::log_for_debugging(&format!(
-        "[TeammateTool] Removed teammate from team file: {identifier}"
-    ));
-    true
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts:326-348` `removeMemberByAgentId` —
 /// `readTeamFile` (`:330`) → modify → `writeTeamFile` (`:343`).
 pub(crate) fn remove_member_by_agent_id(team_name: &str, agent_id: &str) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
-        return false;
-    };
-    let original_len = record.members.len();
-    record.members.retain(|member| member.agent_id != agent_id);
-    if record.members.len() == original_len {
-        return false;
-    }
-    write_team_record(record);
-    true
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            return false;
+        };
+        // `:335-341`: the first member with that id.
+        let Some(member_index) = record
+            .members
+            .iter()
+            .position(|member| member.agent_id == agent_id)
+        else {
+            return false;
+        };
+        record.members.remove(member_index);
+        if !written(team_file.write_record(team_name, record)) {
+            return false;
+        }
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Removed member {agent_id} from team {team_name}"
+        ));
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts:357-389` `setMemberMode` —
 /// `readTeamFile` (`:362`) → modify → `writeTeamFile` (`:384`).
+///
+/// The write is the file alone: the leader's teamContext carries no mode (no
+/// reader of `TEAM_TOOL_STATE` reads one), and a teammate calls this on its
+/// own process for a `mode_set_request` (`useInboxPoller.ts:594`), which must
+/// not come to hold the team.
 pub(crate) fn set_member_mode(team_name: &str, member_name: &str, mode: &str) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
-        return false;
-    };
-    let Some(member) = record
-        .members
-        .iter_mut()
-        .find(|member| member.name == member_name)
-    else {
-        return false;
-    };
-    if member.mode.as_deref() == Some(mode) {
-        return true;
-    }
-    member.mode = Some(mode.to_string());
-    write_team_record(record);
-    true
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            return false;
+        };
+        // `:367-378`: the first member by that name decides whether anything
+        // changes …
+        let Some(member) = record
+            .members
+            .iter()
+            .find(|member| member.name == member_name)
+        else {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Cannot set member mode: member {member_name} not found in team {team_name}"
+            ));
+            return false;
+        };
+        // Only write if the value is actually changing.
+        if member.mode.as_deref() == Some(mode) {
+            return true;
+        }
+        // … and `:381-383` sets it on every member by that name.
+        for member in record
+            .members
+            .iter_mut()
+            .filter(|member| member.name == member_name)
+        {
+            member.mode = Some(mode.to_string());
+        }
+        if !written(team_file.write_file(team_name, &record)) {
+            return false;
+        }
+        crate::utils::debug::log_for_debugging(&format!(
+            "[TeammateTool] Set member {member_name} in team {team_name} to mode: {mode}"
+        ));
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts:415-445` `setMultipleMemberModes` —
 /// `readTeamFile` (`:419`) → modify → `writeTeamFile` (`:439`). CC's comment
 /// calls this "a single atomic operation" that "avoids race conditions when
 /// updating multiple teammates at once"; that only holds if the read is the
-/// disk read.
+/// disk read and nothing else in the process writes between. The write is the
+/// file alone, as for [`set_member_mode`].
 pub(crate) fn set_multiple_member_modes(team_name: &str, updates: &[(&str, &str)]) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
-        return false;
-    };
-    let update_map = updates
-        .iter()
-        .copied()
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut changed = false;
-    for member in &mut record.members {
-        if let Some(mode) = update_map.get(member.name.as_str()) {
-            if member.mode.as_deref() != Some(*mode) {
-                member.mode = Some((*mode).to_string());
-                changed = true;
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            return false;
+        };
+        let update_map = updates
+            .iter()
+            .copied()
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut changed = false;
+        for member in &mut record.members {
+            if let Some(mode) = update_map.get(member.name.as_str()) {
+                if member.mode.as_deref() != Some(*mode) {
+                    member.mode = Some((*mode).to_string());
+                    changed = true;
+                }
             }
         }
-    }
-    if changed {
-        write_team_record(record);
-    }
-    true
+        if changed {
+            if !written(team_file.write_file(team_name, &record)) {
+                return false;
+            }
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Set {} member modes in team {team_name}",
+                updates.len()
+            ));
+        }
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts:454-485` `setMemberActive` —
@@ -538,39 +705,37 @@ pub(crate) fn set_multiple_member_modes(team_name: &str, updates: &[(&str, &str)
 /// (`REPL.tsx:3864-3872`, `teammateInit.ts:105`), so the write is the file
 /// alone ([`write_team_file`]): the teammate's process holds no team.
 pub(crate) fn set_member_active(team_name: &str, member_name: &str, is_active: bool) -> bool {
-    let Some(mut record) = read_team_file(team_name) else {
+    with_team_file(|team_file| {
+        let Some(mut record) = team_file.read(team_name) else {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Cannot set member active: team {team_name} not found"
+            ));
+            return false;
+        };
+        let Some(member) = record
+            .members
+            .iter_mut()
+            .find(|member| member.name == member_name)
+        else {
+            crate::utils::debug::log_for_debugging(&format!(
+                "[TeammateTool] Cannot set member active: member {member_name} not found in team {team_name}"
+            ));
+            return false;
+        };
+        // Only write if the value is actually changing.
+        if member.is_active == Some(is_active) {
+            return true;
+        }
+        member.is_active = Some(is_active);
+        if !written(team_file.write_file(team_name, &record)) {
+            return false;
+        }
         crate::utils::debug::log_for_debugging(&format!(
-            "[TeammateTool] Cannot set member active: team {team_name} not found"
+            "[TeammateTool] Set member {member_name} in team {team_name} to {}",
+            if is_active { "active" } else { "idle" }
         ));
-        return false;
-    };
-    let Some(member) = record
-        .members
-        .iter_mut()
-        .find(|member| member.name == member_name)
-    else {
-        crate::utils::debug::log_for_debugging(&format!(
-            "[TeammateTool] Cannot set member active: member {member_name} not found in team {team_name}"
-        ));
-        return false;
-    };
-    // Only write if the value is actually changing.
-    if member.is_active == Some(is_active) {
-        return true;
-    }
-    member.is_active = Some(is_active);
-    if maybe_skip_disk_io_in_tests() {
-        return true;
-    }
-    if let Err(error) = write_team_file(team_name, &record) {
-        crate::utils::debug::log_for_debugging(&error);
-        return false;
-    }
-    crate::utils::debug::log_for_debugging(&format!(
-        "[TeammateTool] Set member {member_name} in team {team_name} to {}",
-        if is_active { "active" } else { "idle" }
-    ));
-    true
+        true
+    })
 }
 
 /// Maps to: CC `teamHelpers.ts#destroyWorktree`.
@@ -1233,6 +1398,181 @@ mod tests {
         assert_eq!(cleaned, vec!["Alpha Team".to_string()]);
         assert!(crate::bootstrap::state::get_session_created_teams().is_empty());
         assert!(!root.join("teams").join("alpha-team").exists());
+        super::clear_team_tool_state_for_test();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A team on disk only, as a teammate process sees it.
+    fn seed_team_file(members: Vec<super::TeamMemberRecord>) {
+        let mut record = super::create_team_record(
+            "alpha".to_string(),
+            None,
+            Some("team-lead".to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        record.members.extend(members);
+        let path = super::get_team_file_path_buf("alpha");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string_pretty(&record).unwrap()).unwrap();
+    }
+
+    /// PORTING.md A7: CC's sync read-modify-writes cannot interleave and no
+    /// read sees a write half done. Mutators on several threads at once —
+    /// each on its own member — must all land, and a reader running beside
+    /// them must always find the team.
+    #[test]
+    fn concurrent_mutators_and_reads_never_lose_an_update() {
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (root, _config_guard, _io_guard) = team_disk_guards("concurrent");
+        let names = (0..4).map(|index| format!("worker-{index}")).collect::<Vec<_>>();
+        seed_team_file(
+            names
+                .iter()
+                .map(|name| member(name, &format!("{name}@alpha")))
+                .collect(),
+        );
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(names.len() + 1));
+        let writers = names
+            .iter()
+            .cloned()
+            .map(|name| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    for round in 0..40 {
+                        let mode = if round % 2 == 0 { "plan" } else { "acceptEdits" };
+                        assert!(super::set_member_mode("alpha", &name, mode));
+                        assert!(super::set_member_active("alpha", &name, round % 2 == 0));
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let reader = {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                for _ in 0..200 {
+                    assert!(super::read_team_file("alpha").is_some());
+                }
+            })
+        };
+        for writer in writers {
+            writer.join().expect("a mutator lost its read");
+        }
+        reader.join().expect("a read saw a write half done");
+
+        let record = super::read_team_file("alpha").unwrap();
+        for name in &names {
+            let member = record
+                .members
+                .iter()
+                .find(|member| &member.name == name)
+                .unwrap();
+            assert_eq!(member.mode.as_deref(), Some("acceptEdits"), "{name}");
+            assert_eq!(member.is_active, Some(false), "{name}");
+        }
+        super::clear_team_tool_state_for_test();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `teamHelpers.ts:357-389`, `:415-445`: setting modes writes the file
+    /// alone, so a teammate process handling a `mode_set_request` does not
+    /// come to hold the team.
+    #[test]
+    fn setting_modes_writes_the_file_alone() {
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (root, _config_guard, _io_guard) = team_disk_guards("mode-file-only");
+        seed_team_file(vec![member("reviewer", "reviewer@alpha")]);
+
+        assert!(super::set_member_mode("alpha", "reviewer", "plan"));
+        assert!(super::set_multiple_member_modes(
+            "alpha",
+            &[("reviewer", "acceptEdits"), ("team-lead", "plan")]
+        ));
+
+        assert!(super::current_team_record().is_none());
+        let record = super::read_team_file("alpha").unwrap();
+        assert_eq!(record.members[0].mode.as_deref(), Some("plan"));
+        assert_eq!(record.members[1].mode.as_deref(), Some("acceptEdits"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `teamHelpers.ts:367-383`: the first member by that name decides
+    /// whether anything changes, and every member by that name gets the mode.
+    #[test]
+    fn set_member_mode_sets_every_member_by_that_name() {
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (root, _config_guard, _io_guard) = team_disk_guards("same-name-mode");
+        seed_team_file(vec![
+            member("twin", "twin-1@alpha"),
+            member("twin", "twin-2@alpha"),
+        ]);
+
+        assert!(super::set_member_mode("alpha", "twin", "plan"));
+
+        let record = super::read_team_file("alpha").unwrap();
+        assert_eq!(record.members[1].mode.as_deref(), Some("plan"));
+        assert_eq!(record.members[2].mode.as_deref(), Some("plan"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC's `writeTeamFile` throws on a failed write, so the change is not
+    /// reported as done: here the mutator answers false.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_not_reported_as_done() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (root, _config_guard, _io_guard) = team_disk_guards("failed-write");
+        seed_team_file(vec![member("reviewer", "reviewer@alpha")]);
+        let path = super::get_team_file_path_buf("alpha");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(!super::set_member_mode("alpha", "reviewer", "plan"));
+        assert!(!super::set_member_active("alpha", "reviewer", false));
+        assert!(!super::remove_member_by_agent_id("alpha", "reviewer@alpha"));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let record = super::read_team_file("alpha").unwrap();
+        assert_eq!(record.members.len(), 2);
+        assert_eq!(record.members[1].mode, None);
+        super::clear_team_tool_state_for_test();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `teamHelpers.ts:259-276`, `:326-348`: a hidden pane and a member by
+    /// id are removed at their first match only.
+    #[test]
+    fn removals_by_hidden_pane_and_agent_id_take_the_first_match() {
+        let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (root, _config_guard, _io_guard) = team_disk_guards("first-match");
+        seed_team_file(vec![
+            member("first", "twin@alpha"),
+            member("second", "twin@alpha"),
+        ]);
+        assert!(super::add_hidden_pane_id("alpha", "%1"));
+        let mut record = super::read_team_file("alpha").unwrap();
+        record.hidden_pane_ids = Some(vec!["%1".to_string(), "%1".to_string()]);
+        super::write_team_record(record);
+
+        assert!(super::remove_hidden_pane_id("alpha", "%1"));
+        assert!(super::remove_member_by_agent_id("alpha", "twin@alpha"));
+
+        let record = super::read_team_file("alpha").unwrap();
+        assert_eq!(record.hidden_pane_ids, Some(vec!["%1".to_string()]));
+        let names = record
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["team-lead", "second"]);
         super::clear_team_tool_state_for_test();
         let _ = std::fs::remove_dir_all(root);
     }

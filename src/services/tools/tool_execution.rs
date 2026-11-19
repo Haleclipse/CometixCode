@@ -14560,11 +14560,20 @@ rl.on('line', line => {
         match user_tool_result_block(&message) {
             Some(block) => {
                 assert_eq!(block.derived_status(), ToolResultStatus::Error);
+                // Each is an answer of the shared spawn boundary. With swarms
+                // off it refuses up front. With swarms on the in-process
+                // handler spawns and starts the teammate before it reads the
+                // team file (CC `spawnMultiAgent.ts:899`, `:912`, `:989`), so
+                // in this test — no process runtime to detach the runner on —
+                // starting it fails before the missing team is found.
                 assert!(
                     block.content.contains("Team \"alpha\" does not exist")
                         || block
                             .content
-                            .contains("Agent Teams is not yet available on your plan"),
+                            .contains("Agent Teams is not yet available on your plan")
+                        || block.content.contains(
+                            "In-process teammate execution requires an active async runtime"
+                        ),
                     "unexpected content: {}",
                     block.content
                 );
