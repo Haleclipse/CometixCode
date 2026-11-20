@@ -180,13 +180,66 @@ fn escape_ripgrep_glob_literal(path: &str) -> String {
     escaped
 }
 
-pub(crate) fn ripgrep_read_deny_pattern(pattern: &str, search_dir: &Path) -> String {
+/// The directory ripgrep matches a `--glob` against: the process cwd it
+/// inherits (CC spawns it without a cwd), or `PWD` when that cannot be read,
+/// as ripgrep itself falls back.
+pub(crate) fn ripgrep_glob_root() -> Option<PathBuf> {
+    crate::utils::fs_operations::get_fs_implementation()
+        .cwd()
+        .ok()
+        .or_else(|| {
+            crate::utils::process_env::var_os("PWD")
+                .as_deref()
+                .truthy()
+                .map(PathBuf::from)
+        })
+}
+
+/// Whether ripgrep sees any path under `search_dir` relative to `rg_root`:
+/// the target is the root or under it, or the root lies under the target.
+/// Byte prefixes, as ripgrep compares them.
+pub(crate) fn ripgrep_root_shares_path(search_dir: &Path, rg_root: Option<&Path>) -> bool {
+    rg_root.is_some_and(|root| {
+        let target = search_dir.as_os_str().as_encoded_bytes();
+        let root = root.as_os_str().as_encoded_bytes();
+        target.starts_with(root) || root.starts_with(target)
+    })
+}
+
+/// A Read-deny `pattern` normalized against `search_dir`, spelled the way
+/// ripgrep matches paths under that target. ripgrep strips its root
+/// (`rg_root`, see [`ripgrep_glob_root`]) from a path as a byte prefix and
+/// then one `/` (`ignore`'s `Gitignore::strip`): a target starting with the
+/// root is matched root-relative, so the pattern is rebased on what is left of
+/// the target — the case and symlink spelling the caller gave, and a sibling
+/// such as `<root>-x` that only shares the bytes; any other target is matched
+/// as given, which only a `**/`-led glob reaches.
+pub(crate) fn ripgrep_read_deny_pattern(
+    pattern: &str,
+    search_dir: &Path,
+    rg_root: Option<&Path>,
+) -> String {
     if !search_dir.is_absolute() || !pattern.contains('/') || pattern.starts_with("**/") {
         return pattern.to_string();
     }
+    let relative = pattern.trim_start_matches('/');
+    if let Some(root) = rg_root.filter(|root| root.as_os_str() != ".") {
+        if let Some(rest) = search_dir
+            .as_os_str()
+            .as_encoded_bytes()
+            .strip_prefix(root.as_os_str().as_encoded_bytes())
+        {
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            let rest = String::from_utf8_lossy(rest);
+            return if rest.is_empty() {
+                format!("/{relative}")
+            } else {
+                format!("/{}/{relative}", escape_ripgrep_glob_literal(&rest))
+            };
+        }
+    }
     let root =
         escape_ripgrep_glob_literal(search_dir.display().to_string().trim_matches(['/', '\\']));
-    let relative = pattern.trim_start_matches('/');
     if root.is_empty() {
         format!("**/{relative}")
     } else {
@@ -252,7 +305,7 @@ pub fn glob(
         ),
     );
     // DEVIATION(SECURITY): CC normalizes against the search dir only
-    // (`utils/glob.ts:110`). An explicitly targeted directory symlink is
+    // (`utils/glob.ts:86-89`). An explicitly targeted directory symlink is
     // traversed by rg even without `--follow`, so rooted deny rules are also
     // normalized against its physical destination and applied to the logical rg
     // target — approval of the symlink must not reveal denied destination files.
@@ -305,23 +358,53 @@ pub fn glob(
     if env_default_true("CLAUDE_CODE_GLOB_HIDDEN") {
         arguments.push("--hidden".to_string());
     }
-    for pattern in ignore_patterns {
-        // Keep CC's normalized root-relative exclusion. Ripgrep evaluates this
-        // spelling correctly when the target is the process cwd.
-        arguments.push("--glob".to_string());
-        arguments.push(format!("!{pattern}"));
-
-        // DEVIATION(SAFETY): for an absolute target outside process cwd,
-        // ripgrep instead matches against a target-prefixed spelling. Add the
-        // anchored equivalent as a second exclusion so a target that is the
-        // process cwd and one outside it both exclude a Read-denied file. A
-        // target in a subdirectory of the process cwd is matched by neither
-        // spelling, as in CC (docs/CLEANUP_BACKLOG.md, C2-1d).
-        let anchored = ripgrep_read_deny_pattern(&pattern, &search_dir);
-        if anchored != pattern {
-            arguments.push("--glob".to_string());
-            arguments.push(format!("!{anchored}"));
+    let rg_root = ripgrep_glob_root();
+    let read_cwd = crate::utils::cwd::get_cwd();
+    let mut exclusions = indexmap::IndexSet::new();
+    for pattern in &ignore_patterns {
+        // CC `utils/glob.ts:110-112`: the rules normalized against the search
+        // directory, pushed as they are. ripgrep reads them relative to its
+        // root, so they hold for a search directory that is that root.
+        exclusions.insert(pattern.clone());
+        // DEVIATION(SAFETY): the same rule spelled the way ripgrep matches
+        // paths under this target (`ripgrep_read_deny_pattern`) — rebased on
+        // what is left of a target under its root (a subdirectory, a symlink
+        // or case spelling, a sibling sharing its bytes), anchored at any
+        // other. CC leaks for all but a target that is the root.
+        exclusions.insert(ripgrep_read_deny_pattern(
+            pattern,
+            &search_dir,
+            rg_root.as_deref(),
+        ));
+        // DEVIATION(SAFETY): Read matches a rootless rule from the cwd
+        // (`matching_rule_for_input`, node-ignore: `secrets/**` denies only
+        // `<cwd>/secrets/…`), so it is spelled at `getCwd()` too, for a search
+        // directory above the cwd or after a Bash `cd`.
+        if !pattern.starts_with('/') {
+            exclusions.insert(ripgrep_read_deny_pattern(
+                pattern,
+                &read_cwd,
+                rg_root.as_deref(),
+            ));
         }
+    }
+    // DEVIATION(SAFETY): the rules normalized against ripgrep's root, for a
+    // target above it, whose paths under the root come out root-relative.
+    // Skipped for a target apart from the root, where a `/**`-led spelling
+    // would act unanchored and hide files Read allows.
+    if ripgrep_root_shares_path(&search_dir, rg_root.as_deref()) {
+        if let Some(root) = &rg_root {
+            exclusions.extend(
+                crate::utils::permissions::filesystem::normalize_patterns_to_path(
+                    &patterns_by_root,
+                    &root.display().to_string(),
+                ),
+            );
+        }
+    }
+    for exclusion in exclusions {
+        arguments.push("--glob".to_string());
+        arguments.push(format!("!{exclusion}"));
     }
     for exclusion in
         crate::utils::plugins::orphaned_plugin_filter::get_glob_exclusions_for_plugin_cache(Some(
@@ -426,22 +509,50 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_deny_globs_are_anchored_to_absolute_ripgrep_targets() {
+        // A target ripgrep does not see under its root: anchored as given.
+        for root in [None, Some(Path::new("/elsewhere"))] {
+            assert_eq!(
+                ripgrep_read_deny_pattern("secret/**", Path::new("/repo"), root),
+                "**/repo/secret/**"
+            );
+            assert_eq!(
+                ripgrep_read_deny_pattern("/private/**", Path::new("/repo/[literal]"), root),
+                "**/repo/\\[literal\\]/private/**"
+            );
+        }
+        // Spellings ripgrep leaves alone.
         assert_eq!(
-            ripgrep_read_deny_pattern("secret/**", Path::new("/repo")),
-            "**/repo/secret/**"
-        );
-        assert_eq!(
-            ripgrep_read_deny_pattern("/private/**", Path::new("/repo/[literal]")),
-            "**/repo/\\[literal\\]/private/**"
-        );
-        assert_eq!(
-            ripgrep_read_deny_pattern("*.pem", Path::new("/repo")),
+            ripgrep_read_deny_pattern("*.pem", Path::new("/repo"), None),
             "*.pem"
         );
         assert_eq!(
-            ripgrep_read_deny_pattern("**/secret/**", Path::new("/repo")),
+            ripgrep_read_deny_pattern("**/secret/**", Path::new("/repo"), None),
             "**/secret/**"
         );
+        // A target that starts with the root, byte for byte, is matched on
+        // what is left once the root and one `/` are stripped.
+        let root = Some(Path::new("/w/proj"));
+        assert_eq!(
+            ripgrep_read_deny_pattern("/secret/**", Path::new("/w/proj"), root),
+            "/secret/**"
+        );
+        assert_eq!(
+            ripgrep_read_deny_pattern("/secret/**", Path::new("/w/proj/sub"), root),
+            "/sub/secret/**"
+        );
+        assert_eq!(
+            ripgrep_read_deny_pattern("/secret/**", Path::new("/w/proj-x"), root),
+            "/-x/secret/**"
+        );
+        assert_eq!(
+            ripgrep_read_deny_pattern("/private/**", Path::new("/w/proj/[literal]"), root),
+            "/\\[literal\\]/private/**"
+        );
+        assert!(ripgrep_root_shares_path(Path::new("/w/proj/sub"), root));
+        assert!(ripgrep_root_shares_path(Path::new("/w"), root));
+        assert!(ripgrep_root_shares_path(Path::new("/w/proj-x"), root));
+        assert!(!ripgrep_root_shares_path(Path::new("/q"), root));
+        assert!(!ripgrep_root_shares_path(Path::new("/w/proj"), None));
     }
 
     /// Ripgrep matches a `--glob` against paths as it prints them, relative to
@@ -467,24 +578,58 @@ mod tests {
         std::fs::create_dir_all(root.join("cwd/src/utils/nested")).unwrap();
         std::fs::write(root.join("cwd/src/utils/a.rs"), "").unwrap();
         std::fs::write(root.join("cwd/src/utils/nested/b.rs"), "").unwrap();
+        std::fs::create_dir_all(root.join("cwd-x/blocked")).unwrap();
+        std::fs::write(root.join("cwd-x/blocked/secret.txt"), "").unwrap();
         {
             let _process_cwd = crate::utils::test_env::ProcessCwd::set(root.join("cwd"));
             // Spelled as the OS reports the process cwd (macOS temp paths go
             // through the `/var` symlink), or ripgrep sees a target elsewhere.
             let cwd = std::env::current_dir().unwrap();
-            let listing = ["--files", "--hidden", "--no-ignore", "--glob", "src/utils/**"];
+            let listing = [
+                "--files",
+                "--hidden",
+                "--no-ignore",
+                "--glob",
+                "src/utils/**",
+            ];
             assert_eq!(files(&listing, &cwd).len(), 2);
             let cwd_pattern = "/src/utils/**";
             let relative = format!("!{cwd_pattern}");
-            let anchored = format!("!{}", ripgrep_read_deny_pattern(cwd_pattern, &cwd));
-            let anchored_only = [&listing[..], &["--glob", &anchored]].concat();
+            let target_prefixed =
+                format!("!{}", ripgrep_read_deny_pattern(cwd_pattern, &cwd, None));
+            let target_prefixed_only = [&listing[..], &["--glob", &target_prefixed]].concat();
             assert_eq!(
-                files(&anchored_only, &cwd).len(),
+                files(&target_prefixed_only, &cwd).len(),
                 2,
-                "the anchored spelling does not reach a cwd-relative path"
+                "the target-prefixed spelling does not reach a cwd-relative path"
             );
-            let denied = [&listing[..], &["--glob", &relative, "--glob", &anchored]].concat();
+            let denied = [
+                &listing[..],
+                &["--glob", &relative, "--glob", &target_prefixed],
+            ]
+            .concat();
             assert!(files(&denied, &cwd).is_empty());
+
+            // A sibling whose name starts with the cwd's is stripped as a
+            // byte prefix: ripgrep matches `-x/blocked/…`, which only the
+            // spelling rebased on that remainder reaches.
+            let sibling = PathBuf::from(format!("{}-x", cwd.display()));
+            let listing = ["--files", "--hidden", "--no-ignore", "--glob", "**/*"];
+            assert_eq!(files(&listing, &sibling).len(), 1);
+            let sibling_pattern = "/blocked/**";
+            let target_prefixed = format!(
+                "!{}",
+                ripgrep_read_deny_pattern(sibling_pattern, &sibling, None)
+            );
+            let target_prefixed_only = [&listing[..], &["--glob", &target_prefixed]].concat();
+            assert_eq!(files(&target_prefixed_only, &sibling).len(), 1);
+            let rebased = format!(
+                "!{}",
+                ripgrep_read_deny_pattern(sibling_pattern, &sibling, Some(&cwd))
+            );
+            assert_eq!(rebased, "!/-x/blocked/**");
+            let denied = [&listing[..], &["--glob", &rebased]].concat();
+            assert!(files(&denied, &sibling).is_empty());
         }
 
         // The process cwd is elsewhere again.
@@ -495,7 +640,10 @@ mod tests {
         assert_eq!(files(&listing, &outside).len(), 1);
         let outside_pattern = "/blocked/**";
         let relative = format!("!{outside_pattern}");
-        let anchored = format!("!{}", ripgrep_read_deny_pattern(outside_pattern, &outside));
+        let anchored = format!(
+            "!{}",
+            ripgrep_read_deny_pattern(outside_pattern, &outside, None)
+        );
         let relative_only = [&listing[..], &["--glob", &relative]].concat();
         assert_eq!(
             files(&relative_only, &outside).len(),

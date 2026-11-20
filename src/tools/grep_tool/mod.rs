@@ -290,13 +290,48 @@ fn read_deny_globs(
     };
 
     let patterns_by_root = get_file_read_ignore_patterns(permission_context);
-    let mut normalized = indexmap::IndexSet::new();
-    let mut roots = indexmap::IndexSet::new();
-    roots.insert(project_cwd.display().to_string());
-    // DEVIATION(SECURITY): CC normalizes against `getCwd()` only
-    // (`GrepTool.ts:413`). Also anchor the logical and resolved traversal roots
-    // so a directory symlink cannot expose Read-denied files.
-    roots.extend(paths_to_check(
+    // CC `GrepTool.ts:423-425`: root-relative as normalized, otherwise under
+    // `**/`.
+    let spelled = |pattern: String| {
+        if pattern.starts_with('/') {
+            pattern
+        } else {
+            format!("**/{pattern}")
+        }
+    };
+    let rg_root = crate::utils::glob::ripgrep_glob_root();
+    let mut globs = indexmap::IndexSet::new();
+    // CC (`GrepTool.ts:411-427`): the rules normalized against `getCwd()`.
+    // ripgrep reads a `--glob` relative to its own root, the process cwd, so
+    // these hold while `getCwd()` is that cwd; after a Bash `cd` (CC `setCwd`,
+    // `Shell.ts:447-464`, moves only the cwd state) they are rooted wrongly,
+    // as in CC.
+    globs.extend(
+        normalize_patterns_to_path(&patterns_by_root, &project_cwd.display().to_string())
+            .into_iter()
+            .map(spelled),
+    );
+    // DEVIATION(SECURITY): the same against ripgrep's own root, for a search
+    // root above it, whose paths under that root come out root-relative.
+    // Skipped for a search root apart from it, where a `/**`-led spelling
+    // would act unanchored and hide files Read allows.
+    if crate::utils::glob::ripgrep_root_shares_path(search_root, rg_root.as_deref()) {
+        if let Some(root) = &rg_root {
+            globs.extend(
+                normalize_patterns_to_path(&patterns_by_root, &root.display().to_string())
+                    .into_iter()
+                    .map(spelled),
+            );
+        }
+    }
+    // DEVIATION(SECURITY): the rules normalized against every spelling of the
+    // search root — the given, logical and resolved traversal roots, so a
+    // directory symlink does not route around a rule written for its
+    // destination — each spelled the way ripgrep matches paths under the
+    // spelling it was given (`ripgrep_read_deny_pattern`): rebased on what is
+    // left of a search root under ripgrep's root, anchored at any other.
+    let mut search_roots = indexmap::IndexSet::new();
+    search_roots.extend(paths_to_check(
         &search_root.display().to_string(),
         project_cwd,
     ));
@@ -305,26 +340,18 @@ fn read_deny_globs(
     // the search root still meets rule roots written the on-disk way.
     if let Ok(target) = crate::utils::fs_operations::native::realpath(search_root) {
         use unicode_normalization::UnicodeNormalization as _;
-        roots.insert(target.to_string_lossy().nfc().collect::<String>());
+        search_roots.insert(target.to_string_lossy().nfc().collect::<String>());
     }
-    for root in roots {
-        normalized.extend(normalize_patterns_to_path(&patterns_by_root, &root));
+    for root in search_roots {
+        for pattern in normalize_patterns_to_path(&patterns_by_root, &root) {
+            globs.insert(crate::utils::glob::ripgrep_read_deny_pattern(
+                &spelled(pattern),
+                search_root,
+                rg_root.as_deref(),
+            ));
+        }
     }
-    normalized
-        .into_iter()
-        .map(|pattern| {
-            let pattern = if pattern.starts_with('/') {
-                pattern
-            } else {
-                format!("**/{pattern}")
-            };
-            // DEVIATION(SECURITY): CC pushes the normalized spelling verbatim
-            // (`GrepTool.ts:423`). For a search root outside the process cwd
-            // ripgrep matches a root-prefixed spelling instead, so the anchored
-            // rewrite is what actually excludes the Read-denied file.
-            crate::utils::glob::ripgrep_read_deny_pattern(&pattern, search_root)
-        })
-        .collect()
+    globs.into_iter().collect()
 }
 
 /// Maps to CC `GrepTool.ts:529-540`: start every async stat before awaiting
@@ -1071,7 +1098,11 @@ mod tests {
         );
         let variant_sub = variant.join("sub");
         let globs = read_deny_globs(&context, &root, &variant_sub);
-        let expected = crate::utils::glob::ripgrep_read_deny_pattern("/secret/**", &variant_sub);
+        let expected = crate::utils::glob::ripgrep_read_deny_pattern(
+            "/secret/**",
+            &variant_sub,
+            crate::utils::glob::ripgrep_glob_root().as_deref(),
+        );
         assert!(globs.contains(&expected), "{globs:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1396,13 +1427,16 @@ mod tests {
             PermissionResult::Ask { .. }
         ));
 
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                "Read",
-                Some("blocked/**".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("blocked/**".to_string()),
+                )],
+            );
         assert!(matches!(
             GrepTool.check_permissions(
                 &serde_json::json!({"pattern": "x", "path": "blocked"}),
@@ -1652,11 +1686,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn grep_read_deny_rules_filter_every_mode_and_symlink_traversal_roots() {
-        let root = std::env::temp_dir().join(format!(
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // Spelled as the OS reports a process cwd in it, so the second pass
+        // below sees the fixtures under ripgrep's root.
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = base.join(format!(
             "cometix-grep-deny-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let outside = std::env::temp_dir().join(format!(
+        let outside = base.join(format!(
             "cometix-grep-deny-target-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -1693,38 +1731,208 @@ mod tests {
             ],
         );
         let abort = crate::tool::AbortController::default();
-        for mode in ["files_with_matches", "content", "count"] {
-            let output = grep_output_with_context(
-                &serde_json::json!({"pattern": "needle", "output_mode": mode}),
+        // First with the process cwd apart from the fixtures, then above them,
+        // as a project sits under the process cwd: ripgrep then matches the
+        // paths root-relative, the linked one included.
+        for process_cwd in [None, Some(&base)] {
+            let _process_cwd = process_cwd.map(crate::utils::test_env::ProcessCwd::set);
+            for mode in ["files_with_matches", "content", "count"] {
+                let output = grep_output_with_context(
+                    &serde_json::json!({"pattern": "needle", "output_mode": mode}),
+                    Some(&root),
+                    &abort,
+                    &permissions,
+                )
+                .expect("denied paths are hidden, not surfaced");
+                let observed = output
+                    .content
+                    .clone()
+                    .unwrap_or_else(|| output.filenames.join("\n"));
+                assert!(observed.contains("visible.txt"), "{process_cwd:?} {mode}");
+                assert!(
+                    !observed.contains("secret"),
+                    "{process_cwd:?} {mode}: {observed}"
+                );
+                assert!(
+                    !observed.contains("rootless"),
+                    "{process_cwd:?} {mode}: {observed}"
+                );
+            }
+
+            let linked = grep_output_with_context(
+                &serde_json::json!({
+                    "pattern": "needle",
+                    "path": "linked",
+                    "output_mode": "files_with_matches"
+                }),
                 Some(&root),
                 &abort,
                 &permissions,
             )
-            .expect("denied paths are hidden, not surfaced");
-            let observed = output
-                .content
-                .clone()
-                .unwrap_or_else(|| output.filenames.join("\n"));
-            assert!(observed.contains("visible.txt"));
-            assert!(!observed.contains("secret"));
-            assert!(!observed.contains("rootless"));
+            .expect("approved symlink-root grep");
+            assert_eq!(
+                linked.filenames,
+                vec!["linked/visible.txt"],
+                "{process_cwd:?}"
+            );
         }
-
-        let linked = grep_output_with_context(
-            &serde_json::json!({
-                "pattern": "needle",
-                "path": "linked",
-                "output_mode": "files_with_matches"
-            }),
-            Some(&root),
-            &abort,
-            &permissions,
-        )
-        .expect("approved symlink-root grep");
-        assert_eq!(linked.filenames, vec!["linked/visible.txt"]);
 
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    /// The search root is the process cwd, Grep's default with no `path`, or
+    /// a directory under it. ripgrep matches a `--glob` against paths relative
+    /// to its own process cwd there, so CC's root-relative spelling of a rule
+    /// normalized against `getCwd()` (`GrepTool.ts:411-427`) is the one that
+    /// excludes; an anchored `**/<target>/…` spelling reaches only a target
+    /// apart from the cwd.
+    #[cfg(unix)]
+    #[test]
+    fn grep_read_deny_rules_hold_for_a_search_root_at_or_under_the_process_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[
+            ("visible.txt", "needle visible\n"),
+            ("secret/hidden.txt", "needle secret\n"),
+            ("sub/visible.txt", "needle sub\n"),
+            ("sub/blocked/hidden.txt", "needle blocked\n"),
+        ]);
+        let _process_cwd = crate::utils::test_env::ProcessCwd::set(project.path());
+        let cwd = std::env::current_dir().unwrap();
+        // Session rules starting with one `/` are rooted at the original cwd.
+        let mut permissions = crate::tool::ToolPermissionContext::default();
+        permissions.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![
+                crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("/secret/**".to_string()),
+                ),
+                crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("/sub/blocked/**".to_string()),
+                ),
+            ],
+        );
+        let abort = crate::tool::AbortController::default();
+        for (path, visible) in [(None, "visible.txt"), (Some("sub"), "sub/visible.txt")] {
+            for mode in ["files_with_matches", "content", "count"] {
+                let mut input = serde_json::json!({"pattern": "needle", "output_mode": mode});
+                if let Some(path) = path {
+                    input["path"] = serde_json::json!(path);
+                }
+                let output = grep_output_with_context(&input, Some(&cwd), &abort, &permissions)
+                    .expect("denied paths are hidden, not surfaced");
+                let observed = output
+                    .content
+                    .clone()
+                    .unwrap_or_else(|| output.filenames.join("\n"));
+                assert!(observed.contains(visible), "{path:?} {mode}: {observed}");
+                assert!(!observed.contains("secret"), "{path:?} {mode}: {observed}");
+                assert!(!observed.contains("blocked"), "{path:?} {mode}: {observed}");
+            }
+        }
+
+        // After a Bash `cd sub`, `getCwd()` is `sub` while ripgrep still runs
+        // in the process cwd, where CC's spelling (normalized against `sub`)
+        // misses; the one normalized against the process cwd excludes.
+        let sub = cwd.join("sub");
+        let output = grep_output_with_context(
+            &serde_json::json!({"pattern": "needle", "output_mode": "files_with_matches"}),
+            Some(&sub),
+            &abort,
+            &permissions,
+        )
+        .expect("denied paths are hidden, not surfaced");
+        let observed = output.filenames.join("\n");
+        assert!(observed.contains("visible.txt"), "{observed}");
+        assert!(!observed.contains("blocked"), "{observed}");
+
+        // A case variant of a directory under the cwd (on a case-insensitive
+        // volume): ripgrep matches the spelling it was given, case and all.
+        if project.path().join("SUB").exists() {
+            let output = grep_output_with_context(
+                &serde_json::json!({"pattern": "needle", "path": "SUB", "output_mode": "files_with_matches"}),
+                Some(&cwd),
+                &abort,
+                &permissions,
+            )
+            .expect("denied paths are hidden, not surfaced");
+            let observed = output.filenames.join("\n");
+            assert!(observed.contains("visible.txt"), "{observed}");
+            assert!(!observed.contains("blocked"), "{observed}");
+        }
+
+        // A sibling whose name starts with the cwd's: ripgrep strips the cwd
+        // as a byte prefix and matches `-x/keys/…`.
+        let sibling = std::path::PathBuf::from(format!("{}-x", cwd.display()));
+        std::fs::create_dir_all(sibling.join("keys")).unwrap();
+        std::fs::write(sibling.join("visible.txt"), "needle sibling\n").unwrap();
+        std::fs::write(sibling.join("keys/key.txt"), "needle key\n").unwrap();
+        let mut sibling_permissions = permissions.clone();
+        sibling_permissions.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Read",
+                Some(format!("/{}", sibling.join("keys/**").display())),
+            )],
+        );
+        let output = grep_output_with_context(
+            &serde_json::json!({
+                "pattern": "needle",
+                "path": sibling.display().to_string(),
+                "output_mode": "files_with_matches"
+            }),
+            Some(&cwd),
+            &abort,
+            &sibling_permissions,
+        )
+        .expect("denied paths are hidden, not surfaced");
+        let observed = output.filenames.join("\n");
+        let _ = std::fs::remove_dir_all(&sibling);
+        assert!(observed.contains("visible.txt"), "{observed}");
+        assert!(!observed.contains("key.txt"), "{observed}");
+    }
+
+    /// CC's spelling alone (`GrepTool.ts:411-427`, normalized against
+    /// `getCwd()`): with the process cwd unrelated to the project, a rule led
+    /// by `/**` normalizes to nothing against the search root and is skipped
+    /// against ripgrep's root, so only the `getCwd()` spelling — which a
+    /// `/**`-led glob matches at any depth — excludes.
+    #[cfg(unix)]
+    #[test]
+    fn grep_read_deny_rules_keep_ccs_spelling_for_the_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[
+            ("sub/visible.txt", "needle visible\n"),
+            ("sub/x/secret/hidden.txt", "needle secret\n"),
+        ]);
+        let elsewhere = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-grep-elsewhere-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let _process_cwd = crate::utils::test_env::ProcessCwd::set(&elsewhere);
+        let mut permissions = crate::tool::ToolPermissionContext::default();
+        permissions.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Read",
+                Some("/**/secret/**".to_string()),
+            )],
+        );
+        let output = grep_output_with_context(
+            &serde_json::json!({"pattern": "needle", "path": "sub", "output_mode": "files_with_matches"}),
+            Some(project.path()),
+            &crate::tool::AbortController::default(),
+            &permissions,
+        )
+        .expect("denied paths are hidden, not surfaced");
+        drop(_process_cwd);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        let observed = output.filenames.join("\n");
+        assert!(observed.contains("visible.txt"), "{observed}");
+        assert!(!observed.contains("secret"), "{observed}");
     }
 
     #[test]

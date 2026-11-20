@@ -710,13 +710,16 @@ mod tests {
 
         std::fs::create_dir_all(root.join("blocked")).unwrap();
         let denied = context.clone();
-        denied.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                "Read",
-                Some("blocked/**".to_string()),
-            )],
-        );
+        denied
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("blocked/**".to_string()),
+                )],
+            );
         assert!(matches!(
             GlobTool.check_permissions(
                 &serde_json::json!({"pattern": "*", "path": "blocked"}),
@@ -781,7 +784,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn glob_read_deny_rules_hide_matching_files_before_results_are_returned() {
-        let root = std::env::temp_dir().join(format!(
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // Spelled as the OS reports a process cwd in it, so the second pass
+        // below sees the fixtures under ripgrep's root.
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let root = base.join(format!(
             "cometix-glob-deny-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -790,7 +797,7 @@ mod tests {
         std::fs::write(root.join("visible.txt"), "visible").unwrap();
         std::fs::write(root.join("secret/hidden.txt"), "hidden").unwrap();
         std::fs::write(root.join("rootless/hidden.txt"), "hidden").unwrap();
-        let outside = std::env::temp_dir().join(format!(
+        let outside = base.join(format!(
             "cometix-glob-deny-target-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -824,51 +831,161 @@ mod tests {
             ],
         );
 
+        // First with the process cwd apart from the fixtures, then above them,
+        // as a project sits under the process cwd: ripgrep then matches the
+        // paths root-relative, the linked ones included, and a rootless rule
+        // with a `/` inside is anchored at that root.
+        for process_cwd in [None, Some(&base)] {
+            let _process_cwd = process_cwd.map(crate::utils::test_env::ProcessCwd::set);
+            let output = glob_output_with_context(
+                &serde_json::json!({"pattern": "**/*.txt"}),
+                Some(&root),
+                &crate::tool::AbortController::default(),
+                &permissions,
+                100,
+            )
+            .expect("glob succeeds");
+            assert_eq!(output.filenames, vec!["visible.txt"], "{process_cwd:?}");
+
+            let linked = glob_output_with_context(
+                &serde_json::json!({"pattern": "**/*.txt", "path": "linked"}),
+                Some(&root),
+                &crate::tool::AbortController::default(),
+                &permissions,
+                100,
+            )
+            .expect("approved symlink-root glob succeeds");
+            assert_eq!(
+                linked
+                    .filenames
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                [
+                    "linked/visible.txt".to_string(),
+                    "linked/nested/visible.txt".to_string(),
+                ]
+                .into_iter()
+                .collect(),
+                "{process_cwd:?}"
+            );
+
+            let nested = glob_output_with_context(
+                &serde_json::json!({"pattern": "**/*.txt", "path": "linked/nested"}),
+                Some(&root),
+                &crate::tool::AbortController::default(),
+                &permissions,
+                100,
+            )
+            .expect("nested symlink-component glob succeeds");
+            assert_eq!(
+                nested.filenames,
+                vec!["linked/nested/visible.txt"],
+                "{process_cwd:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    /// The search directory is the process cwd, Glob's default, or a
+    /// directory under it. ripgrep matches a `--glob` against paths relative
+    /// to its own process cwd, so for `path: "src"` neither CC's spelling
+    /// (normalized against the search directory, `utils/glob.ts:86-89`) nor the
+    /// anchored one excludes; the rules normalized against the process cwd do.
+    #[cfg(unix)]
+    #[test]
+    fn glob_read_deny_rules_hold_for_a_search_dir_at_or_under_the_process_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[
+            ("visible.txt", ""),
+            ("secret/hidden.txt", ""),
+            ("src/visible.txt", ""),
+            ("src/blocked/hidden.txt", ""),
+        ]);
+        let _process_cwd = crate::utils::test_env::ProcessCwd::set(project.path());
+        let cwd = std::env::current_dir().unwrap();
+        // Session rules starting with one `/` are rooted at the original cwd.
+        let mut permissions = crate::tool::ToolPermissionContext::default();
+        permissions.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![
+                crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("/secret/**".to_string()),
+                ),
+                crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("/src/blocked/**".to_string()),
+                ),
+            ],
+        );
+        for (path, expected) in [
+            (None, vec!["src/visible.txt", "visible.txt"]),
+            (Some("src"), vec!["src/visible.txt"]),
+        ] {
+            let mut input = serde_json::json!({"pattern": "**/*.txt"});
+            if let Some(path) = path {
+                input["path"] = serde_json::json!(path);
+            }
+            let output = glob_output_with_context(
+                &input,
+                Some(&cwd),
+                &crate::tool::AbortController::default(),
+                &permissions,
+                100,
+            )
+            .expect("glob succeeds");
+            let found = output
+                .filenames
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(found, expected.into_iter().collect(), "{path:?}");
+        }
+
+        // Read matches a rootless rule from the cwd: after a Bash `cd src`,
+        // `secrets/**` denies `src/secrets/…`, which a Glob of the parent
+        // must hide too. CC's own `!secrets/**` also hides the parent's
+        // `secrets/`, which Read allows, since ripgrep matches it from its
+        // process cwd; that over-exclusion is CC's and stays.
+        std::fs::create_dir_all(cwd.join("src/secrets")).unwrap();
+        std::fs::create_dir_all(cwd.join("secrets")).unwrap();
+        std::fs::write(cwd.join("src/secrets/key.txt"), "").unwrap();
+        std::fs::write(cwd.join("secrets/open.txt"), "").unwrap();
+        let mut rootless = crate::tool::ToolPermissionContext::default();
+        rootless.always_deny_rules.insert(
+            crate::types::permissions::PermissionRuleSource::Session,
+            vec![crate::types::permissions::PermissionRuleValue::new(
+                "Read",
+                Some("secrets/**".to_string()),
+            )],
+        );
+        crate::bootstrap::state::set_cwd_state(&cwd.join("src"));
         let output = glob_output_with_context(
-            &serde_json::json!({"pattern": "**/*.txt"}),
-            Some(&root),
+            &serde_json::json!({"pattern": "**/*.txt", "path": ".."}),
+            Some(&cwd.join("src")),
             &crate::tool::AbortController::default(),
-            &permissions,
+            &rootless,
             100,
         )
         .expect("glob succeeds");
-        assert_eq!(output.filenames, vec!["visible.txt"]);
-
-        let linked = glob_output_with_context(
-            &serde_json::json!({"pattern": "**/*.txt", "path": "linked"}),
-            Some(&root),
-            &crate::tool::AbortController::default(),
-            &permissions,
-            100,
-        )
-        .expect("approved symlink-root glob succeeds");
-        assert_eq!(
-            linked
-                .filenames
-                .iter()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            [
-                "linked/visible.txt".to_string(),
-                "linked/nested/visible.txt".to_string(),
-            ]
-            .into_iter()
-            .collect()
-        );
-        assert!(!linked.filenames.iter().any(|path| path.contains("secret")));
-
-        let nested = glob_output_with_context(
-            &serde_json::json!({"pattern": "**/*.txt", "path": "linked/nested"}),
-            Some(&root),
-            &crate::tool::AbortController::default(),
-            &permissions,
-            100,
-        )
-        .expect("nested symlink-component glob succeeds");
-        assert_eq!(nested.filenames, vec!["linked/nested/visible.txt"]);
-        assert!(!nested.filenames.iter().any(|path| path.contains("secret")));
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(outside);
+        // Paths under the cwd come back relative to it.
+        let found = output
+            .filenames
+            .iter()
+            .map(|path| cwd.join("src").join(path))
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = [
+            "visible.txt",
+            "secret/hidden.txt",
+            "src/visible.txt",
+            "src/blocked/hidden.txt",
+        ]
+        .into_iter()
+        .map(|rel| cwd.join(rel))
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(found, expected, "{:?}", output.filenames);
     }
 
     #[tokio::test]
