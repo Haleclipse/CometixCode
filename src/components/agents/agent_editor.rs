@@ -208,8 +208,6 @@ pub fn AgentEditor<'a>(
 mod tests {
     use super::*;
     use crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
 
     fn agent() -> AgentDefinition {
         let mut agent = AgentDefinition::new(
@@ -239,40 +237,29 @@ mod tests {
 
     #[test]
     fn open_action_requires_an_injected_terminal_handoff_without_spawning_in_test() {
-        let events = stream::iter(vec![KeyCode::Enter])
-            .then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(40)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            })
-            .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        AgentEditor(agent: Some(agent()))
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            let mut shown = false;
-            for _ in 0..20 {
-                if let Some(frame) = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await
-                {
-                    if frame.to_string().contains("External editor is unavailable") {
-                        shown = true;
-                        break;
-                    }
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    AgentEditor(agent: Some(agent()))
                 }
             }
-            assert!(shown);
-        });
+        }
+        .into_any();
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (100, 24),
+            crate::utils::test_render::KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Enter,
+            ))]),
+        );
+        assert!(
+            played
+                .frames
+                .iter()
+                .any(|frame| frame.to_string().contains("External editor is unavailable"))
+        );
     }
 }

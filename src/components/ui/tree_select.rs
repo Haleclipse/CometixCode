@@ -435,9 +435,12 @@ pub fn TreeSelect<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use std::sync::Mutex;
-    use std::time::Duration;
+
+    fn press(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
 
     fn nodes() -> Vec<TreeNode> {
         let mut parent = TreeNode::leaf("parent", Value::String("p".to_string()), "Parent");
@@ -493,47 +496,31 @@ mod tests {
         let selected = Arc::new(Mutex::new(Vec::<TreeNodeId>::new()));
         let focused_handler = Arc::clone(&focused);
         let selected_handler = Arc::clone(&selected);
-        let events = stream::iter(vec![
-            KeyCode::Right,
-            KeyCode::Down,
-            KeyCode::Left,
-            KeyCode::Enter,
-        ])
-        .then(|code| async move {
-            futures_timer::Delay::new(Duration::from_millis(45)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-        })
-        .chain(stream::pending());
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        TreeSelect(
-                            nodes: nodes(),
-                            visible_option_count: 5usize,
-                            on_focus: move |node: TreeNode| focused_handler.lock().expect("focus mutex").push(node.id),
-                            on_select: move |node: TreeNode| selected_handler.lock().expect("select mutex").push(node.id),
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..60 {
-                let next = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    TreeSelect(
+                        nodes: nodes(),
+                        visible_option_count: 5usize,
+                        on_focus: move |node: TreeNode| focused_handler.lock().expect("focus mutex").push(node.id),
+                        on_select: move |node: TreeNode| selected_handler.lock().expect("select mutex").push(node.id),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 24),
+            KeyBatch::each(vec![
+                press(KeyCode::Right),
+                press(KeyCode::Down),
+                press(KeyCode::Left),
+                press(KeyCode::Enter),
+            ]),
+        );
 
         let focused = focused.lock().expect("focus mutex").clone();
         assert!(focused.starts_with(&[TreeNodeId::from("parent"), TreeNodeId::from("child")]));
@@ -548,39 +535,24 @@ mod tests {
     fn numeric_action_selects_one_based_flattened_option() {
         let selected = Arc::new(Mutex::new(Vec::<TreeNodeId>::new()));
         let selected_handler = Arc::clone(&selected);
-        let selected_wait = Arc::clone(&selected);
-        let events = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(40)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Char('2')))
-        })
-        .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        TreeSelect(
-                            nodes: nodes(),
-                            on_select: move |node: TreeNode| selected_handler.lock().expect("select mutex").push(node.id),
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..20 {
-                let _ = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if !selected_wait.lock().expect("select mutex").is_empty() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    TreeSelect(
+                        nodes: nodes(),
+                        on_select: move |node: TreeNode| selected_handler.lock().expect("select mutex").push(node.id),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 24),
+            KeyBatch::each(vec![press(KeyCode::Char('2'))]),
+        );
         assert_eq!(
             *selected.lock().expect("select mutex"),
             vec![TreeNodeId::Number(2)]
@@ -591,39 +563,20 @@ mod tests {
     fn escape_action_cancels() {
         let cancelled = Arc::new(Mutex::new(0usize));
         let cancelled_handler = Arc::clone(&cancelled);
-        let cancelled_wait = Arc::clone(&cancelled);
-        let events = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(40)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc))
-        })
-        .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        TreeSelect(
-                            nodes: nodes(),
-                            on_cancel: move |_| *cancelled_handler.lock().expect("cancel mutex") += 1,
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..20 {
-                let _ = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if *cancelled_wait.lock().expect("cancel mutex") > 0 {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    TreeSelect(
+                        nodes: nodes(),
+                        on_cancel: move |_| *cancelled_handler.lock().expect("cancel mutex") += 1,
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(app, (100, 24), KeyBatch::each(vec![press(KeyCode::Esc)]));
         assert_eq!(*cancelled.lock().expect("cancel mutex"), 1);
     }
 
@@ -631,34 +584,21 @@ mod tests {
     fn disabled_tree_ignores_action_keys() {
         let selected = Arc::new(Mutex::new(0usize));
         let selected_handler = Arc::clone(&selected);
-        let events = stream::iter(vec![
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Right)),
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-        ]);
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                    TreeSelect(
-                        nodes: nodes(),
-                        is_disabled: true,
-                        on_select: move |_| *selected_handler.lock().expect("select mutex") += 1,
-                    )
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..8 {
-                let next = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                TreeSelect(
+                    nodes: nodes(),
+                    is_disabled: true,
+                    on_select: move |_| *selected_handler.lock().expect("select mutex") += 1,
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 24),
+            KeyBatch::all_at_once(vec![press(KeyCode::Right), press(KeyCode::Enter)]),
+        );
         assert_eq!(*selected.lock().expect("select mutex"), 0);
     }
 }

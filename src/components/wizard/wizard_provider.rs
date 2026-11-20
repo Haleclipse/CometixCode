@@ -94,9 +94,12 @@ mod tests {
     use crate::components::wizard::types::WizardData;
     use crate::components::wizard::use_wizard::use_wizard;
     use crate::components::wizard::wizard_dialog_layout::WizardDialogLayout;
-    use futures::{StreamExt, stream};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use std::sync::Mutex;
-    use std::time::Duration;
+
+    fn press(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
 
     #[derive(Default, Props)]
     struct TestStepProps {
@@ -192,47 +195,28 @@ mod tests {
     fn provider_action_key_completion_returns_final_data_once() {
         let completed = Arc::new(Mutex::new(Vec::<WizardData>::new()));
         let completed_for_handler = Arc::clone(&completed);
-        let completed_for_wait = Arc::clone(&completed);
-        let events = stream::iter(vec![KeyCode::Enter, KeyCode::Enter]).then(|code| async move {
-            futures_timer::Delay::new(Duration::from_millis(45)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-        });
         let mut initial_data = WizardData::new();
         initial_data.insert("name".to_string(), serde_json::json!("demo"));
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        WizardProvider(
-                            steps: test_steps(),
-                            initial_data: initial_data,
-                            on_complete: move |data| completed_for_handler.lock().expect("complete mutex").push(data),
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..30 {
-                let next = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none()
-                    || !completed_for_wait
-                        .lock()
-                        .expect("complete mutex")
-                        .is_empty()
-                {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    WizardProvider(
+                        steps: test_steps(),
+                        initial_data: initial_data,
+                        on_complete: move |data| completed_for_handler.lock().expect("complete mutex").push(data),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 24),
+            KeyBatch::each(vec![press(KeyCode::Enter), press(KeyCode::Enter)]),
+        );
         let values = completed.lock().expect("complete mutex");
         assert_eq!(values.len(), 1);
         assert_eq!(values[0]["name"], serde_json::json!("demo"));
@@ -242,42 +226,30 @@ mod tests {
     fn provider_action_key_navigation_backs_out_and_cancels() {
         let cancelled = Arc::new(Mutex::new(0usize));
         let cancelled_for_handler = Arc::clone(&cancelled);
-        let cancelled_for_wait = Arc::clone(&cancelled);
-        let events = vec![KeyCode::Enter, KeyCode::Esc, KeyCode::Esc];
-        let events = stream::iter(events).then(|code| async move {
-            futures_timer::Delay::new(Duration::from_millis(45)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-        });
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        WizardProvider(
-                            steps: test_steps(),
-                            initial_data: WizardData::new(),
-                            title: Some("Test wizard".to_string()),
-                            on_cancel: move |_| *cancelled_for_handler.lock().expect("cancel mutex") += 1,
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..40 {
-                let next = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none() || *cancelled_for_wait.lock().expect("cancel mutex") > 0 {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    WizardProvider(
+                        steps: test_steps(),
+                        initial_data: WizardData::new(),
+                        title: Some("Test wizard".to_string()),
+                        on_cancel: move |_| *cancelled_for_handler.lock().expect("cancel mutex") += 1,
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 24),
+            KeyBatch::each(vec![
+                press(KeyCode::Enter),
+                press(KeyCode::Esc),
+                press(KeyCode::Esc),
+            ]),
+        );
         assert_eq!(*cancelled.lock().expect("cancel mutex"), 1);
     }
 }

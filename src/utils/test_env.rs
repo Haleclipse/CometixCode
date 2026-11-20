@@ -124,6 +124,101 @@ impl Drop for EnvVarGuard {
 pub const CLIPBOARD_OFF_SYSTEM: &[(&str, Option<&str>)] =
     &[("SSH_CONNECTION", Some("fixture")), ("TMUX", None)];
 
+/// A `tmux` on `PATH` whose clipboard copy finishes only when the test
+/// releases it, for a test that must see something happen while a copy is
+/// still running (run it in a child with `TMUX` set). The script reads the
+/// copied text into `input`, then starts a background shell that waits on
+/// the `release` FIFO, creates `finished` and, if asked to, reports on the
+/// `done` FIFO, and the `tmux` process itself exits. So the 2 s clipboard
+/// timeout (iocraft `tmux_load_buffer`, CC `osc.ts` `timeout: 2000`), which
+/// signals only a direct child still running (`exec_file_no_throw`), never
+/// ends the wait, while the background shell holds the copy's stdout and
+/// stderr, whose end the copy waits for, so the copy still completes only
+/// after the release. The background shell records its pid while it runs;
+/// dropping the fixture kills one a failed test left waiting and removes
+/// the directory.
+#[cfg(unix)]
+pub struct HeldTmuxClipboard {
+    dir: std::path::PathBuf,
+    _path: EnvVarGuard,
+    _dir: EnvVarGuard,
+}
+
+#[cfg(unix)]
+impl HeldTmuxClipboard {
+    pub fn install(label: &str, report_done: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cometix-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifos: &[&str] = if report_done {
+            &["release", "done"]
+        } else {
+            &["release"]
+        };
+        for name in fifos {
+            let path = std::ffi::CString::new(dir.join(name).to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let done = if report_done {
+            " echo > \"$CLIPBOARD_FIXTURE_DIR/done\";"
+        } else {
+            ""
+        };
+        // `PATH` holds only this directory: everything but builtins is spelled
+        // out.
+        let script = format!(
+            "#!/bin/sh\n/bin/cat > \"$CLIPBOARD_FIXTURE_DIR/input\"\n/bin/sh -c 'echo $$ > \"$CLIPBOARD_FIXTURE_DIR/pid\"; read _ < \"$CLIPBOARD_FIXTURE_DIR/release\"; : > \"$CLIPBOARD_FIXTURE_DIR/finished\";{done} /bin/rm -f \"$CLIPBOARD_FIXTURE_DIR/pid\"' &\n"
+        );
+        let tool = dir.join("tmux");
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _path = EnvVarGuard::set("PATH", &dir);
+        let _dir = EnvVarGuard::set("CLIPBOARD_FIXTURE_DIR", &dir);
+        Self { dir, _path, _dir }
+    }
+
+    /// Lets the copy finish, waiting for the background shell to reach its
+    /// wait if it has not yet.
+    pub fn release(&self) {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.dir.join("release"))
+            .and_then(|mut fifo| fifo.write_all(b"\n"))
+            .unwrap();
+    }
+
+    /// Waits for the background shell to report the copy finished.
+    pub fn wait_done(&self) {
+        use std::io::Read as _;
+        std::fs::File::open(self.dir.join("done"))
+            .and_then(|mut fifo| fifo.read_to_end(&mut Vec::new()))
+            .unwrap();
+    }
+
+    pub fn input(&self) -> String {
+        std::fs::read_to_string(self.dir.join("input")).unwrap()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.dir.join("finished").exists()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldTmuxClipboard {
+    fn drop(&mut self) {
+        if let Some(pid) = std::fs::read_to_string(self.dir.join("pid"))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
+        {
+            // SAFETY: the pid file exists only while that shell runs.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Runs the calling test again in a child process whose real environment has
 /// `vars` set (`Some`) or removed (`None`), for code that reads the OS
 /// environment rather than the carrier: iocraft's terminal and clipboard

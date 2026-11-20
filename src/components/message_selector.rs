@@ -1692,13 +1692,50 @@ mod tests {
         );
     }
 
+    #[derive(Default, Props)]
+    struct RecordingSelectorProps {
+        messages: Arc<Vec<Message>>,
+        on_restore_message: Option<RestoreCodeCallback>,
+        on_summarize: Option<SummarizeCallback>,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    /// MessageSelector recording its pre-restore and close calls in `calls`
+    /// and drawing how often it has closed: the close follows an awaited
+    /// restore or summarize, after the key's frame.
+    #[component]
+    fn RecordingSelector(
+        props: &RecordingSelectorProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let mut closed = hooks.use_state(|| 0usize);
+        let pre = props.calls.clone();
+        let close = props.calls.clone();
+        element! {
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
+                MessageSelector(
+                    messages: props.messages.clone(),
+                    on_restore_message: props.on_restore_message.clone(),
+                    on_summarize: props.on_summarize.clone(),
+                    on_pre_restore: move |_| pre.lock().unwrap().push("pre".into()),
+                    on_close: move |_| {
+                        close.lock().unwrap().push("close".into());
+                        closed.set(closed.get() + 1);
+                    },
+                )
+                Text(content: format!("closed={}", closed.get()))
+            }
+        }
+    }
+
+    fn press(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
     #[test]
     fn restore_confirmation_matches_official_navigation_reentry_and_callbacks() {
-        use futures::StreamExt;
         let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let pre = calls.clone();
         let restore = calls.clone();
-        let close = calls.clone();
         let messages = Arc::new(vec![raw_user("u1", "restore this prompt")]);
         // CC MessageSelector.tsx:499-516 mounts the Select input option;
         // useTextInput.ts:105-106 requires the shared notification/store context.
@@ -1706,53 +1743,36 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(store)) {
-                    ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
-                        MessageSelector(
-                            messages,
-                            on_pre_restore: move |_| pre.lock().unwrap().push("pre".into()),
-                            on_restore_message: Some(Arc::new(move |uuid: String| -> futures::future::BoxFuture<'static, Result<(), String>> { restore.lock().unwrap().push(uuid); Box::pin(async { Ok(()) }) }) as RestoreCodeCallback),
-                            on_close: move |_| close.lock().unwrap().push("close".into()),
-                        )
-                    }
+        let app = element! {
+            ContextProvider(value: Context::owned(store)) {
+                ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
+                    RecordingSelector(
+                        messages,
+                        on_restore_message: Some(Arc::new(move |uuid: String| -> futures::future::BoxFuture<'static, Result<(), String>> { restore.lock().unwrap().push(uuid); Box::pin(async { Ok(()) }) }) as RestoreCodeCallback),
+                        calls: calls.clone(),
+                    )
                 }
-            };
-            // CC MessageSelector.tsx:463-516: returning to the list unmounts
-            // Select; entering again must focus Conversation. Crossing the
-            // Summarize input option must not trap arrow navigation.
-            let events = futures::stream::unfold(
-                vec![
-                    KeyCode::Up,
-                    KeyCode::Enter,
-                    KeyCode::Down,
-                    KeyCode::Down,
-                    KeyCode::Enter,
-                    KeyCode::Enter,
-                    KeyCode::Enter,
-                ]
-                .into_iter(),
-                |mut events| async move {
-                    let code = events.next()?;
-                    futures_timer::Delay::new(std::time::Duration::from_millis(60)).await;
-                    Some((
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)),
-                        events,
-                    ))
-                },
-            );
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 30),
-            ));
-            while crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
-                None
-            })
-            .await
-            .is_some()
-            {}
-        });
+            }
+        }
+        .into_any();
+        // CC MessageSelector.tsx:463-516: returning to the list unmounts
+        // Select; entering again must focus Conversation. Crossing the
+        // Summarize input option must not trap arrow navigation. The close
+        // follows the awaited restore, so the run waits for it.
+        let mut batches = crate::utils::test_render::KeyBatch::each(vec![
+            press(KeyCode::Up),
+            press(KeyCode::Enter),
+            press(KeyCode::Down),
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+            press(KeyCode::Enter),
+            press(KeyCode::Enter),
+        ]);
+        batches.push(crate::utils::test_render::KeyBatch::after(
+            "closed=1",
+            Vec::new(),
+        ));
+        crate::utils::test_render::play_keys(app, (100, 30), batches);
         assert_eq!(*calls.lock().unwrap(), vec!["pre", "u1", "close"]);
     }
 
@@ -1821,17 +1841,10 @@ mod tests {
         let mut frames = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(futures::stream::pending()).with_size(100, 30),
         ));
+        // The disk diff loads after mounting; frames until it is shown.
         let mut last = String::new();
-        while let Some(frame) = crate::utils::race(frames.next(), async {
-            futures_timer::Delay::new(std::time::Duration::from_millis(200)).await;
-            None
-        })
-        .await
-        {
-            last = frame.to_string();
-            if last.contains("1. Restore code and conversation") {
-                break;
-            }
+        while !last.contains("1. Restore code and conversation") {
+            last = frames.next().await.expect("the selector ended").to_string();
         }
         std::fs::remove_file(path).unwrap();
         // CC :141-152,463-516: await disk diff for a preselected message, then expose code restore.
@@ -1849,69 +1862,67 @@ mod tests {
 
     #[test]
     fn summarize_input_matches_official_feedback_navigation_and_enter() {
-        use futures::StreamExt;
         let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let pre = calls.clone();
         let summary = calls.clone();
-        let close = calls.clone();
-        futures::executor::block_on(async move {
-            let store = crate::state::store::AppStore::new(Default::default(), None);
-            let mut app = element! {
-                ContextProvider(value: Context::owned(store)) {
+        // The summary is held open until the test has seen its spinner.
+        let (finish, finished) = async_channel::unbounded::<()>();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        let app = element! {
+            ContextProvider(value: Context::owned(store)) {
                 ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
-                    MessageSelector(
+                    RecordingSelector(
                         messages: Arc::new(vec![raw_user("u1", "summarize this")]),
-                        on_pre_restore: move |_| pre.lock().unwrap().push("pre".into()),
                         on_summarize: Some(Arc::new(move |uuid: String, feedback: Option<String>, direction: crate::types::message::PartialCompactDirection| -> futures::future::BoxFuture<'static, Result<(), String>> {
                             summary.lock().unwrap().push(format!("{uuid}:{}:{}", direction.as_str(), feedback.unwrap_or_default()));
-                            Box::pin(async { futures_timer::Delay::new(std::time::Duration::from_millis(80)).await; Ok(()) })
+                            let finished = finished.clone();
+                            Box::pin(async move {
+                                let _ = finished.recv().await;
+                                Ok(())
+                            })
                         }) as SummarizeCallback),
-                        on_close: move |_| close.lock().unwrap().push("close".into()),
+                        calls: calls.clone(),
                     )
                 }
-                }
-            };
-            // CC MessageSelector.tsx:160-197,266-289: switching focus preserves per-option feedback.
-            let events = futures::stream::unfold(
-                vec![
-                    KeyCode::Up,
-                    KeyCode::Enter,
-                    KeyCode::Down,
-                    KeyCode::Char('k'),
-                    KeyCode::Char('e'),
-                    KeyCode::Char('e'),
-                    KeyCode::Char('p'),
-                    KeyCode::Up,
-                    KeyCode::Down,
-                    KeyCode::Enter,
-                ]
-                .into_iter(),
-                |mut events| async move {
-                    let code = events.next()?;
-                    futures_timer::Delay::new(std::time::Duration::from_millis(60)).await;
-                    Some((
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)),
-                        events,
-                    ))
-                },
-            );
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 30),
-            ));
-            let mut saw_input = false;
-            let mut saw_spinner = false;
-            while let Some(frame) = crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(300)).await;
-                None
-            })
-            .await
-            {
-                let text = frame.to_string();
-                saw_input |= text.contains("keep");
-                saw_spinner |= text.contains("Summarizing");
             }
-            assert!(saw_input && saw_spinner);
-        });
+        }
+        .into_any();
+        // CC MessageSelector.tsx:160-197,266-289: switching focus preserves
+        // per-option feedback. The summary finishes once its spinner shows,
+        // and the close follows it.
+        let mut batches = crate::utils::test_render::KeyBatch::each(vec![
+            press(KeyCode::Up),
+            press(KeyCode::Enter),
+            press(KeyCode::Down),
+            press(KeyCode::Char('k')),
+            press(KeyCode::Char('e')),
+            press(KeyCode::Char('e')),
+            press(KeyCode::Char('p')),
+            press(KeyCode::Up),
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+        ]);
+        batches.push(crate::utils::test_render::KeyBatch::until(
+            "the summary spinner, then the summary finished",
+            move |text| {
+                let spinning = text.contains("Summarizing");
+                if spinning {
+                    let _ = finish.try_send(());
+                }
+                spinning
+            },
+            Vec::new(),
+        ));
+        batches.push(crate::utils::test_render::KeyBatch::after(
+            "closed=1",
+            Vec::new(),
+        ));
+        let played = crate::utils::test_render::play_keys(app, (100, 30), batches);
+        assert!(
+            played
+                .frames
+                .iter()
+                .any(|frame| frame.to_string().contains("keep"))
+        );
         assert_eq!(*calls.lock().unwrap(), vec!["pre", "u1:from:keep", "close"]);
     }
 }

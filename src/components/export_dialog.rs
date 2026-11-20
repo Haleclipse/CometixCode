@@ -382,10 +382,9 @@ fn ExportDialogSelect<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{CLIPBOARD_OFF_SYSTEM, EnvVarGuard, in_child_process};
-    use futures::StreamExt;
+    use crate::utils::test_env::{CLIPBOARD_OFF_SYSTEM, in_child_process};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -395,6 +394,37 @@ mod tests {
         let mut event = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(character));
         event.modifiers = KeyModifiers::CONTROL;
         TerminalEvent::Key(event)
+    }
+
+    #[derive(Default, Props)]
+    struct CountingExportProps {
+        filename: String,
+        trace: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
+    }
+
+    /// The dialog recording each result in `trace` and drawing how many it
+    /// has given, below it. The dialog sits in a full-width row, as
+    /// `play_keys` mounts an app, so its layout is the one it had unwrapped.
+    #[component]
+    fn CountingExport(
+        props: &CountingExportProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let results = hooks.use_state(|| 0usize);
+        let trace = props.trace.clone().unwrap_or_default();
+        element! {
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
+                View(width: 100pct) {
+                    ExportDialog(content: "hello\n你好".to_string(), default_filename: props.filename.clone(),
+                        on_done: move |result: ExportDialogResult| {
+                            trace.lock().unwrap().push(serde_json::json!(["done", {"success":result.success,"message":result.message}]));
+                            let mut results = results;
+                            results.set(results.get() + 1);
+                        })
+                }
+                Text(content: format!("results={}", results.get()))
+            }
+        }
     }
 
     // Imported write effect is the only fixture replacement. Navigation,
@@ -407,6 +437,21 @@ mod tests {
         filename: &str,
         write_error: Option<&str>,
         runtime: KeybindingRuntime,
+    ) -> (Vec<String>, Vec<serde_json::Value>) {
+        run_dialog_until(events, width, filename, write_error, runtime, None)
+    }
+
+    /// `run_dialog` that, given `results`, waits for the dialog to have given
+    /// that many: the clipboard result follows the awaited copy on a runtime
+    /// thread and draws nothing of its own (CC `ExportDialog.tsx:44-50`
+    /// awaits it too).
+    fn run_dialog_until(
+        events: Vec<TerminalEvent>,
+        width: u16,
+        filename: &str,
+        write_error: Option<&str>,
+        runtime: KeybindingRuntime,
+        results: Option<usize>,
     ) -> (Vec<String>, Vec<serde_json::Value>) {
         crate::utils::process_runtime::initialize_test_process_runtime();
         // The dialog writes to `getCwd()`; pin it for the expected paths.
@@ -431,53 +476,48 @@ mod tests {
             }
         }));
         let done = trace.clone();
-        let frames = futures::executor::block_on(async {
-            let (sender, receiver) = async_channel::unbounded();
+        let frames = {
             let app = element! {
                 ContextProvider(value: Context::owned(crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None))) {
                     ContextProvider(value: Context::owned(runtime)) {
                         ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                             ContextProvider(value: Context::owned(fixture)) {
                                 FocusScope(handle_keys: false) {
-                                    ExportDialog(content: "hello\n你好".to_string(), default_filename: filename.to_string(),
-                                        on_done: move |result: ExportDialogResult| {
-                                            done.lock().unwrap().push(serde_json::json!(["done", {"success":result.success,"message":result.message}]));
-                                        })
+                                    CountingExport(filename: filename.to_string(), trace: Some(done))
                                 }
                             }
                         }
                     }
                 }
             };
-            let mut app = element! {
+            let app = element! {
                 ContextProvider(value: Context::owned(iocraft::Clipboard::new(std::sync::Arc::new(crate::utils::exec_file_no_throw::ExecFileClipboardBackend)))) {
                     #(app)
                 }
-            };
-            let mut output = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(receiver)
-                        .with_size(width, 20)
-                        .with_ignore_ctrl_c(true),
-                ),
-            );
-            let mut frames = Vec::new();
-            let collect = async {
-                while let Some(frame) = output.next().await {
-                    frames.push(frame.to_string());
-                }
-            };
-            let drive = async move {
-                sender.send(TerminalEvent::FocusGained).await.unwrap();
-                for event in events {
-                    futures_timer::Delay::new(Duration::from_millis(35)).await;
-                    sender.send(event).await.unwrap();
-                }
-                futures_timer::Delay::new(Duration::from_millis(120)).await;
-            };
-            crate::utils::race(collect, drive).await;
-            frames
-        });
+            }
+            .into_any();
+            // One key per frame (`play_keys` ignores Ctrl+C, as production
+            // runs). The terminal's focus arrives with the first key: a batch
+            // must hold a counted key, and the focus state is set as the
+            // event is read, before that key is dispatched.
+            let mut keys = events.into_iter();
+            let first = keys.next().expect("a key to play");
+            let mut batches = vec![KeyBatch::new(vec![TerminalEvent::FocusGained, first])];
+            batches.extend(KeyBatch::each(keys.collect()));
+            if let Some(count) = results {
+                let marker = format!("results={count}");
+                batches.push(KeyBatch::until(
+                    "the expected results",
+                    move |text| text.contains(&marker),
+                    Vec::new(),
+                ));
+            }
+            play_keys(app, (width, 20), batches)
+                .frames
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
         let events = trace.lock().unwrap().clone();
         (frames, events)
     }
@@ -585,7 +625,7 @@ mod tests {
             "frames={frames:?}"
         );
         assert_eq!(trace[0][1], "/oracle/cwd/name.txt");
-        let (_, trace) = run_dialog(
+        let (_, trace) = run_dialog_until(
             vec![
                 key(KeyCode::Char('2')),
                 key(KeyCode::Esc),
@@ -595,6 +635,7 @@ mod tests {
             "name.md",
             None,
             KeybindingRuntime::with_default_bindings(),
+            Some(1),
         );
         assert_eq!(
             trace,
@@ -702,12 +743,13 @@ mod tests {
             return;
         }
         // CC Select has no onInputModeToggle here: Tab must not advance.
-        let (_, trace) = run_dialog(
+        let (_, trace) = run_dialog_until(
             vec![key(KeyCode::Tab), key(KeyCode::Enter)],
             80,
             "name.md",
             None,
             KeybindingRuntime::with_default_bindings(),
+            Some(1),
         );
         assert_eq!(
             trace,
@@ -763,10 +805,16 @@ mod tests {
                 "frame={frame:?}"
             );
         }
-        let last = frames.last().expect("dialog rendered");
-        assert!(!last.contains("Enter filename:"), "frames={frames:?}");
+        // Back on the options after Esc (the fourth key, so `keys=4`), the
+        // pending exit still shows. The four keys must land inside the 800 ms
+        // window (`use_double_press.rs:6`, product time), as the test's
+        // premise; the check does not race the run's exit, which follows.
         assert!(
-            last.contains("Press Ctrl-C again to exit"),
+            frames.iter().any(|frame| {
+                frame.contains("keys=4 ")
+                    && !frame.contains("Enter filename:")
+                    && frame.contains("Press Ctrl-C again to exit")
+            }),
             "frames={frames:?}"
         );
         assert!(trace.is_empty(), "trace={trace:?}");
@@ -782,14 +830,26 @@ mod tests {
         mut hooks: Hooks,
     ) -> impl Into<AnyElement<'static>> {
         let mounted = hooks.use_state(|| true);
+        // Each result, the late one included (it lands on a runtime thread
+        // after the panel is gone), is drawn so a test can wait for it.
+        let results = hooks.use_state(|| 0usize);
         let (command_stdout, _) = hooks.use_output();
         let done = props.done.clone();
         if !mounted.get() {
-            return element! { Text(content: "export-parent-after-done") }.into_any();
+            return element! {
+                Text(content: format!("export-parent-after-done results={}", results.get()))
+            }
+            .into_any();
         }
         element! {
             ExportDialog(command_stdout: Some(command_stdout), content: "hello\n你好".to_string(), default_filename: "fixture.md".to_string(),
-                on_done: move |result: ExportDialogResult| { done.lock().unwrap().push(result); let mut mounted = mounted; mounted.set(false); })
+                on_done: move |result: ExportDialogResult| {
+                    done.lock().unwrap().push(result);
+                    let mut results = results;
+                    results.set(results.get() + 1);
+                    let mut mounted = mounted;
+                    mounted.set(false);
+                })
         }.into_any()
     }
     /// CC :47-49,84-90: Esc settles the parent first; native/tmux work and raw
@@ -798,7 +858,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn export_clipboard_matches_official_parent_unmount_after_feedback() {
-        use std::os::unix::fs::PermissionsExt;
         // iocraft reads the session's terminal from the OS environment.
         if !in_child_process(
             module_path!(),
@@ -810,65 +869,73 @@ mod tests {
         ) {
             return;
         }
-        // The actual tmux subprocess blocks until after Esc unmounts the panel.
-        let directory =
-            std::env::temp_dir().join(format!("cometix-export-clipboard-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let tool = directory.join("tmux");
-        std::fs::write(&tool, "#!/bin/sh\n/bin/cat > \"$CLIPBOARD_FIXTURE_DIR/input\"\n/bin/sleep 0.25\n: > \"$CLIPBOARD_FIXTURE_DIR/finished\"\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = EnvVarGuard::set("PATH", &directory);
-        let _fixture = EnvVarGuard::set("CLIPBOARD_FIXTURE_DIR", &directory);
+        // The copy is held until the test has seen Esc settle the parent, so
+        // it finishes after that.
+        let clipboard = Arc::new(crate::utils::test_env::HeldTmuxClipboard::install(
+            "export-clipboard",
+            false,
+        ));
         crate::utils::process_runtime::initialize_test_process_runtime();
         let done = Arc::new(Mutex::new(Vec::new()));
         let done_for_app = done.clone();
-        let frames = futures::executor::block_on(async {
-            let (sender, receiver) = async_channel::unbounded();
-            let app = element! {
-                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None))) {
-                    ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
-                        ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                            FocusScope(handle_keys: false) { UnmountAfterExport(done: done_for_app) }
-                        }
+        let app = element! {
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None))) {
+                ContextProvider(value: Context::owned(KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                        FocusScope(handle_keys: false) { UnmountAfterExport(done: done_for_app) }
                     }
                 }
-            };
-            let mut app = element! {
-                ContextProvider(value: Context::owned(iocraft::Clipboard::new(std::sync::Arc::new(crate::utils::exec_file_no_throw::ExecFileClipboardBackend)))) {
-                    #(app)
-                }
-            };
-            let mut output = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(receiver).with_size(80, 20),
-            ));
-            let mut frames = Vec::new();
-            let collect = async {
-                while let Some(frame) = output.next().await {
-                    frames.push(frame.to_string());
-                }
-            };
-            let drive = async move {
-                sender.send(TerminalEvent::FocusGained).await.unwrap();
-                futures_timer::Delay::new(Duration::from_millis(35)).await;
-                sender.send(key(KeyCode::Enter)).await.unwrap();
-                futures_timer::Delay::new(Duration::from_millis(60)).await;
-                sender.send(key(KeyCode::Esc)).await.unwrap();
-                futures_timer::Delay::new(Duration::from_millis(450)).await;
-            };
-            crate::utils::race(collect, drive).await;
-            frames
-        });
+            }
+        };
+        let app = element! {
+            ContextProvider(value: Context::owned(iocraft::Clipboard::new(std::sync::Arc::new(crate::utils::exec_file_no_throw::ExecFileClipboardBackend)))) {
+                #(app)
+            }
+        }
+        .into_any();
+        // Enter starts the copy (with the terminal's focus, see `run_dialog`);
+        // Esc, once Enter's frame is drawn, settles the parent. Only once the
+        // frame shows that first result is the copy let finish, while the
+        // app still runs: the late result first writes its control sequence
+        // and waits for the render loop to take it
+        // (`write_control_sequence_and_wait`), and gives no result once the
+        // loop is gone. Then the run waits for that result.
+        let released = std::sync::atomic::AtomicBool::new(false);
+        let holder = Arc::clone(&clipboard);
+        let frames = play_keys(
+            app,
+            (80, 20),
+            vec![
+                KeyBatch::new(vec![TerminalEvent::FocusGained, key(KeyCode::Enter)]),
+                KeyBatch::new(vec![key(KeyCode::Esc)]),
+                KeyBatch::until(
+                    "the panel gone, then the copy released",
+                    move |text| {
+                        if !text.contains("export-parent-after-done results=1") {
+                            return false;
+                        }
+                        if !released.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            holder.release();
+                        }
+                        true
+                    },
+                    Vec::new(),
+                ),
+                KeyBatch::after("export-parent-after-done results=2", Vec::new()),
+            ],
+        )
+        .frames
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
         // This is the component's arbitrary owned callback, before the outer
         // local-jsx Promise gate: source calls late success even after unmount.
         assert_eq!(
             *done.lock().unwrap(),
             vec![export_cancelled_result(), export_clipboard_result()]
         );
-        assert!(directory.join("finished").exists());
-        assert_eq!(
-            std::fs::read_to_string(directory.join("input")).unwrap(),
-            "hello\n你好"
-        );
+        assert!(clipboard.finished());
+        assert_eq!(clipboard.input(), "hello\n你好");
         assert!(
             frames
                 .iter()
@@ -880,6 +947,5 @@ mod tests {
             "{frames:?}"
         );
         assert!(!final_frame.contains("Export Conversation"));
-        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

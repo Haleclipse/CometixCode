@@ -284,8 +284,6 @@ pub fn AgentsMenu<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
 
     fn custom_agent() -> AgentDefinition {
         let mut agent = AgentDefinition::new(
@@ -316,45 +314,36 @@ mod tests {
 
     #[test]
     fn list_action_opens_editable_agent_menu_without_mutation() {
-        let events = stream::iter(vec![KeyCode::Down, KeyCode::Enter])
-            .then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(45)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            })
-            .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let agent = custom_agent();
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        AgentsMenu(all_agents: vec![agent.clone()], active_agents: vec![agent])
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(110, 28),
-            ));
-            let mut opened = false;
-            for _ in 0..30 {
-                if let Some(frame) = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await
-                {
-                    let text = frame.to_string();
-                    if text.contains("View agent")
-                        && text.contains("Edit agent")
-                        && text.contains("Delete agent")
-                    {
-                        opened = true;
-                        break;
-                    }
+        let agent = custom_agent();
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    AgentsMenu(all_agents: vec![agent.clone()], active_agents: vec![agent])
                 }
             }
-            assert!(opened);
-        });
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (110, 28),
+            crate::utils::test_render::KeyBatch::each(vec![
+                press(KeyCode::Down),
+                press(KeyCode::Enter),
+            ]),
+        );
+        let text = played
+            .frames
+            .last()
+            .expect("the run drew a frame")
+            .to_string();
+        assert!(
+            text.contains("View agent")
+                && text.contains("Edit agent")
+                && text.contains("Delete agent"),
+            "canvas=\n{text}"
+        );
     }
 }

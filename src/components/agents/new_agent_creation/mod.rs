@@ -13,10 +13,8 @@ mod tests {
         ConfirmStep, LocationStep, MemoryStep, MethodStep, PromptStep, TypeStep,
     };
     use crate::components::wizard::{WizardData, WizardProvider, WizardStep};
-    use futures::{StreamExt, stream};
     use iocraft::prelude::*;
     use serde_json::json;
-    use std::time::Duration;
 
     #[component]
     fn Marker() -> impl Into<AnyElement<'static>> {
@@ -103,36 +101,23 @@ mod tests {
 
     #[test]
     fn location_accept_updates_data_and_advances() {
-        let events = stream::iter(vec![KeyCode::Enter])
-            .then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(45)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            })
-            .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = provider(
+        let played = crate::utils::test_render::play_keys(
+            provider(
                 WizardStep::new(|| element! { LocationStep }.into_any()),
                 WizardData::new(),
-            );
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            let mut reached = false;
-            for _ in 0..25 {
-                if let Some(frame) = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await
-                {
-                    if frame.to_string().contains("NEXT STEP") {
-                        reached = true;
-                        break;
-                    }
-                }
-            }
-            assert!(reached);
-        });
+            ),
+            (100, 24),
+            crate::utils::test_render::KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Enter,
+            ))]),
+        );
+        let text = played
+            .frames
+            .last()
+            .expect("the run drew a frame")
+            .to_string();
+        assert!(text.contains("NEXT STEP"), "canvas=\n{text}");
     }
 
     #[test]

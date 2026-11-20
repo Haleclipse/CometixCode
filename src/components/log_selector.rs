@@ -2409,53 +2409,35 @@ mod tests {
         let callback_count = Arc::new(AtomicUsize::new(0));
         let callback_for_handler = callback_count.clone();
         let current_theme = *crate::utils::theme::current();
-        let events = vec![
-            (ctrl_char('r'), 0),
-            (press(KeyCode::Char('N')), 20),
-            (press(KeyCode::Char('e')), 20),
-            (press(KeyCode::Char('w')), 20),
-            (press(KeyCode::Enter), 20),
-        ];
-        let event_stream = stream::unfold(events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
+        let app = element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                LogSelector(
+                    logs: vec![log],
+                    max_height: 20usize,
+                    force_width: Some(80usize),
+                    on_cancel: move |_| {},
+                    on_select: move |_| {},
+                    on_logs_changed: move |_| {
+                        callback_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
+                    },
+                    show_all_projects: false,
+                    on_toggle_all_projects: move |_| {},
+                )
             }
-            Some((event, events))
-        });
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    LogSelector(
-                        logs: vec![log],
-                        max_height: 20usize,
-                        force_width: Some(80usize),
-                        on_cancel: move |_| {},
-                        on_select: move |_| {},
-                        on_logs_changed: move |_| {
-                            callback_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
-                        },
-                        show_all_projects: false,
-                        on_toggle_all_projects: move |_| {},
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_stream).with_size(80, 24),
-            ));
-            for _ in 0..20 {
-                if crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await
-                .is_none()
-                {
-                    break;
-                }
-            }
-        });
+        }
+        .into_any();
+        // The rename saves in the render after Enter (`pending_rename_save`).
+        crate::utils::test_render::play_keys(
+            app,
+            (80, 24),
+            crate::utils::test_render::KeyBatch::each(vec![
+                ctrl_char('r'),
+                press(KeyCode::Char('N')),
+                press(KeyCode::Char('e')),
+                press(KeyCode::Char('w')),
+                press(KeyCode::Enter),
+            ]),
+        );
 
         let entries = std::fs::read_to_string(&path)
             .unwrap()
@@ -2509,58 +2491,44 @@ mod tests {
         );
 
         let current_theme = *crate::utils::theme::current();
-        let events = vec![(ctrl_char('v'), 0), (press(KeyCode::Esc), 50)];
-        let event_stream = stream::unfold(events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        });
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        // The preview pane renders transcript rows, which read
-                        // app state — strict since P7.
-                        crate::state::app_state::AppStateProvider(
-                            children: crate::state::app_state::ProviderChildren::new(move || element! {
-                                LogSelector(
-                                    logs: vec![log.clone()],
-                                    max_height: 20usize,
-                                    force_width: Some(80usize),
-                                    on_cancel: move |_| {},
-                                    on_select: move |_| {},
-                                    show_all_projects: false,
-                                    on_toggle_all_projects: move |_| {},
-                                )
-                            }.into_any()),
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_stream).with_size(80, 24),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    // The preview pane renders transcript rows, which read
+                    // app state — strict since P7.
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            LogSelector(
+                                logs: vec![log.clone()],
+                                max_height: 20usize,
+                                force_width: Some(80usize),
+                                on_cancel: move |_| {},
+                                on_select: move |_| {},
+                                show_all_projects: false,
+                                on_toggle_all_projects: move |_| {},
+                            )
+                        }.into_any()),
+                    )
                 }
             }
-            canvases
-        });
+        }
+        .into_any();
+        // Esc goes once the preview shows the transcript, which it may load
+        // after the key that opens it.
+        let canvases = crate::utils::test_render::play_keys(
+            app,
+            (80, 24),
+            vec![
+                crate::utils::test_render::KeyBatch::new(vec![ctrl_char('v')]),
+                crate::utils::test_render::KeyBatch::after(
+                    "Preview restore assistant line",
+                    vec![press(KeyCode::Esc)],
+                ),
+            ],
+        )
+        .frames;
 
         let rendered = canvases.iter().map(canvas_text).collect::<Vec<_>>();
         assert!(
@@ -2629,66 +2597,51 @@ mod tests {
         let selected_session = Arc::new(Mutex::new(None::<String>));
         let selected_for_handler = Arc::clone(&selected_session);
         let current_theme = *crate::utils::theme::current();
-        let events = vec![(ctrl_char('v'), 0), (press(KeyCode::Enter), 50)];
-        let event_stream = stream::unfold(events.into_iter(), |mut events| async move {
-            let (event, delay_ms) = events.next()?;
-            if delay_ms > 0 {
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-            }
-            Some((event, events))
-        });
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        // The preview pane renders transcript rows, which read
-                        // app state — strict since P7.
-                        crate::state::app_state::AppStateProvider(
-                            children: crate::state::app_state::ProviderChildren::new(move || element! {
-                                LogSelector(
-                                    logs: vec![log.clone()],
-                                    max_height: 20usize,
-                                    force_width: Some(80usize),
-                                    on_cancel: move |_| {},
-                                    on_select: {
-                                        let selected_for_handler = Arc::clone(&selected_for_handler);
-                                        move |log: LogOption| {
-                                            *selected_for_handler
-                                                .lock()
-                                                .expect("selected session lock should not be poisoned") =
-                                                log.session_id;
-                                        }
-                                    },
-                                    show_all_projects: false,
-                                    on_toggle_all_projects: move |_| {},
-                                )
-                            }.into_any()),
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_stream).with_size(80, 24),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    // The preview pane renders transcript rows, which read
+                    // app state — strict since P7.
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            LogSelector(
+                                logs: vec![log.clone()],
+                                max_height: 20usize,
+                                force_width: Some(80usize),
+                                on_cancel: move |_| {},
+                                on_select: {
+                                    let selected_for_handler = Arc::clone(&selected_for_handler);
+                                    move |log: LogOption| {
+                                        *selected_for_handler
+                                            .lock()
+                                            .expect("selected session lock should not be poisoned") =
+                                            log.session_id;
+                                    }
+                                },
+                                show_all_projects: false,
+                                on_toggle_all_projects: move |_| {},
+                            )
+                        }.into_any()),
+                    )
                 }
             }
-            canvases
-        });
+        }
+        .into_any();
+        // Enter goes once the preview shows the transcript.
+        let canvases = crate::utils::test_render::play_keys(
+            app,
+            (80, 24),
+            vec![
+                crate::utils::test_render::KeyBatch::new(vec![ctrl_char('v')]),
+                crate::utils::test_render::KeyBatch::after(
+                    "Preview select assistant line",
+                    vec![press(KeyCode::Enter)],
+                ),
+            ],
+        )
+        .frames;
 
         let rendered = canvases.iter().map(canvas_text).collect::<Vec<_>>();
         assert!(

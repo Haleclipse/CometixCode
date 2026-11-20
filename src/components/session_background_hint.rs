@@ -94,7 +94,6 @@ pub fn SessionBackgroundHint(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -226,55 +225,36 @@ mod tests {
                 let snapshots = Arc::new(Mutex::new(Vec::new()));
                 let captured = Arc::clone(&snapshots);
                 let store_for_tree = store.clone();
-                let frames = futures::executor::block_on(async move {
-                    let mut app = element! {
-                        ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                                crate::state::app_state::AppStateProvider(
-                                    prebuilt_store: Some(store_for_tree),
-                                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                                        BackgroundInputProbe(parent_owner: parent_owner, snapshots: Some(Arc::clone(&captured)))
-                                    }.into_any()),
-                                )
-                            }
+                let app = element! {
+                    ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                        ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                            crate::state::app_state::AppStateProvider(
+                                prebuilt_store: Some(store_for_tree),
+                                children: crate::state::app_state::ProviderChildren::new(move || element! {
+                                    BackgroundInputProbe(parent_owner: parent_owner, snapshots: Some(Arc::clone(&captured)))
+                                }.into_any()),
+                            )
                         }
-                    };
-                    let mut ctrl_b = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('b'));
-                    ctrl_b.modifiers = KeyModifiers::CONTROL;
-                    let events = stream::unfold(
-                        vec![
-                            TerminalEvent::Key(ctrl_b),
-                            TerminalEvent::Key(KeyEvent::new(
-                                KeyEventKind::Press,
-                                KeyCode::Char(' '),
-                            )),
-                            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Left)),
-                            TerminalEvent::Key(KeyEvent::new(
-                                KeyEventKind::Press,
-                                KeyCode::Char('x'),
-                            )),
-                        ]
-                        .into_iter(),
-                        |mut events| async move {
-                            let event = events.next()?;
-                            futures_timer::Delay::new(Duration::from_millis(30)).await;
-                            Some((event, events))
-                        },
-                    );
-                    let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                        MockTerminalConfig::with_events(events).with_size(90, 10),
-                    ));
-                    let mut frames = Vec::new();
-                    while let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                        futures_timer::Delay::new(Duration::from_millis(150)).await;
-                        None
-                    })
-                    .await
-                    {
-                        frames.push(canvas.to_string());
                     }
-                    frames
-                });
+                }
+                .into_any();
+                let mut ctrl_b = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('b'));
+                ctrl_b.modifiers = KeyModifiers::CONTROL;
+                let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+                let frames = crate::utils::test_render::play_keys(
+                    app,
+                    (90, 10),
+                    crate::utils::test_render::KeyBatch::each(vec![
+                        TerminalEvent::Key(ctrl_b),
+                        press(KeyCode::Char(' ')),
+                        press(KeyCode::Left),
+                        press(KeyCode::Char('x')),
+                    ]),
+                )
+                .frames
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
                 let last = frames.last().unwrap();
                 assert!(
                     last.contains("value=\"abx c\";cursor=3;foreground=false"),
@@ -305,10 +285,9 @@ mod tests {
                     );
                     writeln!(stdin, "{marker}").unwrap();
                     drop(stdin);
-                    let result = shell
-                        .0
-                        .wait_result_timeout(Duration::from_secs(2))
-                        .expect("backgrounded shell completes after stdin handshake");
+                    // The shell exits once it reads the marker; one that does
+                    // not leaves the test to the harness timeout.
+                    let result = shell.0.wait_result();
                     assert_eq!(result.code, 0);
                     assert!(!result.interrupted);
                     // CC ShellCommand.ts:349-361 forces pipe output to disk.

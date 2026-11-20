@@ -1462,7 +1462,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn remote_clipboard_matches_official_parent_unmount_guard() {
-        use std::os::unix::fs::PermissionsExt;
         // iocraft reads the session's terminal from the OS environment.
         if !in_child_process(
             module_path!(),
@@ -1475,56 +1474,53 @@ mod tests {
             return;
         }
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let directory =
-            std::env::temp_dir().join(format!("cometix-mcp-clipboard-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let tool = directory.join("tmux");
-        std::fs::write(&tool, "#!/bin/sh\n/bin/cat > \"$CLIPBOARD_FIXTURE_DIR/input\"\n/bin/sleep 0.25\n: > \"$CLIPBOARD_FIXTURE_DIR/finished\"\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = EnvVarGuard::set("PATH", &directory);
-        let _directory = EnvVarGuard::set("CLIPBOARD_FIXTURE_DIR", &directory);
+        // The copy is held until the run has ended with the menu gone, then
+        // reports that it finished.
+        let clipboard = crate::utils::test_env::HeldTmuxClipboard::install("mcp-clipboard", true);
         let _oauth = EnvVarGuard::unset("CLAUDE_CODE_CUSTOM_OAUTH_URL");
-        let (sender, receiver) = async_channel::unbounded();
         let app = element! {
             ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                 RemoteToggleHarness(server: Some(server(McpServerConnectionType::NeedsAuth, Transport::ClaudeAiProxy, None)), cancels: Arc::new(Mutex::new(0)), unmount_on_escape: true)
             }
         };
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(iocraft::Clipboard::new(std::sync::Arc::new(crate::utils::exec_file_no_throw::ExecFileClipboardBackend)))) {
                 #(app)
             }
-        };
-        let mut output = Box::pin(app.mock_terminal_render_loop(
-            MockTerminalConfig::with_events(receiver).with_size(120, 24),
-        ));
-        let mut frames = Vec::new();
-        let collect = async {
-            while let Some(frame) = output.next().await {
-                frames.push(frame.to_string());
-            }
-        };
-        let drive = async move {
-            for (delay, code) in [
-                (40, KeyCode::Enter),
-                (80, KeyCode::Char('c')),
-                (60, KeyCode::Esc),
-            ] {
-                futures_timer::Delay::new(Duration::from_millis(delay)).await;
-                sender
-                    .send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)))
-                    .await
-                    .unwrap();
-            }
-            futures_timer::Delay::new(Duration::from_millis(450)).await;
-        };
-        crate::utils::race(collect, drive).await;
-        assert!(directory.join("finished").exists());
-        assert!(
-            std::fs::read_to_string(directory.join("input"))
-                .unwrap()
-                .contains("/settings/connectors")
-        );
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        // Enter shows the authentication URL and its copy hint, c starts the
+        // copy, Esc removes the menu while the copy is still blocked.
+        let frames = crate::utils::test_render::play_keys_async(
+            app,
+            (120, 24),
+            vec![
+                crate::utils::test_render::KeyBatch::new(vec![press(KeyCode::Enter)]),
+                crate::utils::test_render::KeyBatch::after(
+                    "(c copy)",
+                    vec![press(KeyCode::Char('c'))],
+                ),
+                crate::utils::test_render::KeyBatch::new(vec![press(KeyCode::Esc)]),
+                crate::utils::test_render::KeyBatch::after("mcp-parent-after-unmount", Vec::new()),
+            ],
+        )
+        .await
+        .frames
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        eprintln!("remote clipboard: releasing the copy");
+        clipboard.release();
+        eprintln!("remote clipboard: waiting for the copy to finish");
+        clipboard.wait_done();
+        // What this shows is the copy finishing after the menu went. The
+        // guard against feedback after removal (`MCPRemoteServerMenu.tsx:
+        // 107-121, 261-270`) is not observed here: the menu is gone before
+        // the copy can finish, so no frame could show "(Copied!)", and the
+        // mock terminal drops raw output.
+        assert!(clipboard.finished());
+        assert!(clipboard.input().contains("/settings/connectors"));
         assert!(
             !frames.iter().any(|frame| frame.contains("(Copied!)")),
             "{frames:?}"
@@ -1533,6 +1529,5 @@ mod tests {
             frames.last().unwrap().contains("mcp-parent-after-unmount"),
             "{frames:?}"
         );
-        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

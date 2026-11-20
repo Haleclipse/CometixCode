@@ -678,7 +678,6 @@ mod tests {
     }
     #[test]
     fn editable_input_matches_official_non_ascii_initial_cursor() {
-        use futures::StreamExt;
         let result = std::sync::Arc::new(std::sync::Mutex::new(None));
         let submitted = result.clone();
         // CC useTextInput.ts:105-106 requires the notification/store context;
@@ -687,41 +686,28 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(store)) {
-                    ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                        FocusScope(handle_keys: false) {
-                            ContextProvider(value: Context::owned(*theme::current())) {
-                                SelectInputOption(label: "Context".to_string(), input_value: "你好".to_string(), is_focused: true,
-                                    on_submit: Handler::from(move |text| { *submitted.lock().unwrap() = Some(text); }))
-                            }
+        let app = element! {
+            ContextProvider(value: Context::owned(store)) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    FocusScope(handle_keys: false) {
+                        ContextProvider(value: Context::owned(*theme::current())) {
+                            SelectInputOption(label: "Context".to_string(), input_value: "你好".to_string(), is_focused: true,
+                                on_submit: Handler::from(move |text| { *submitted.lock().unwrap() = Some(text); }))
                         }
                     }
                 }
-            };
-            let events = futures::stream::unfold(
-                vec![KeyCode::Char('X'), KeyCode::Enter].into_iter(),
-                |mut events| async move {
-                    let code = events.next()?;
-                    futures_timer::Delay::new(std::time::Duration::from_millis(50)).await;
-                    Some((
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)),
-                        events,
-                    ))
-                },
-            );
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(80, 10),
-            ));
-            while crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(200)).await;
-                None
-            })
-            .await
-            .is_some()
-            {}
-        });
+            }
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        crate::utils::test_render::play_keys(
+            app,
+            (80, 10),
+            crate::utils::test_render::KeyBatch::each(vec![
+                press(KeyCode::Char('X')),
+                press(KeyCode::Enter),
+            ]),
+        );
         // CC select-input-option.tsx:120: initial cursor is the end of the value.
         assert_eq!(*result.lock().unwrap(), Some("你好X".to_string()));
     }

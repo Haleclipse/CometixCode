@@ -173,9 +173,7 @@ pub fn ColorPicker<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     #[test]
     fn picker_renders_automatic_all_colors_and_preview() {
@@ -199,40 +197,28 @@ mod tests {
     fn action_navigation_confirms_selected_color() {
         let confirmed = Arc::new(Mutex::new(Vec::<Option<AgentColorName>>::new()));
         let confirmed_handler = Arc::clone(&confirmed);
-        let confirmed_wait = Arc::clone(&confirmed);
-        let events = stream::iter(vec![KeyCode::Down, KeyCode::Enter])
-            .then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(40)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            })
-            .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        ColorPicker(
-                            agent_name: "reviewer".to_string(),
-                            on_confirm: move |color| confirmed_handler.lock().expect("confirm mutex").push(color),
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(80, 24),
-            ));
-            for _ in 0..25 {
-                let _ = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if !confirmed_wait.lock().expect("confirm mutex").is_empty() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    ColorPicker(
+                        agent_name: "reviewer".to_string(),
+                        on_confirm: move |color| confirmed_handler.lock().expect("confirm mutex").push(color),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        crate::utils::test_render::play_keys(
+            app,
+            (80, 24),
+            crate::utils::test_render::KeyBatch::each(vec![
+                press(KeyCode::Down),
+                press(KeyCode::Enter),
+            ]),
+        );
         assert_eq!(
             *confirmed.lock().expect("confirm mutex"),
             vec![Some(AgentColorName::Red)]

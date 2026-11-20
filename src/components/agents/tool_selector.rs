@@ -465,9 +465,7 @@ pub fn ToolSelector<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn tools() -> Vec<AgentToolOption> {
         vec![
@@ -523,45 +521,30 @@ mod tests {
     fn action_keys_toggle_all_then_confirm_empty_selection() {
         let completed = Arc::new(Mutex::new(Vec::<Option<Vec<String>>>::new()));
         let completed_handler = Arc::clone(&completed);
-        let completed_wait = Arc::clone(&completed);
-        let events = stream::iter(vec![
-            KeyCode::Down,
-            KeyCode::Enter,
-            KeyCode::Up,
-            KeyCode::Enter,
-        ])
-        .then(|code| async move {
-            futures_timer::Delay::new(Duration::from_millis(40)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-        })
-        .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        ToolSelector(
-                            tools: tools(),
-                            on_complete: move |value| completed_handler.lock().expect("complete mutex").push(value),
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 30),
-            ));
-            for _ in 0..40 {
-                let _ = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if !completed_wait.lock().expect("complete mutex").is_empty() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    ToolSelector(
+                        tools: tools(),
+                        on_complete: move |value| completed_handler.lock().expect("complete mutex").push(value),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        crate::utils::test_render::play_keys(
+            app,
+            (100, 30),
+            crate::utils::test_render::KeyBatch::each(vec![
+                press(KeyCode::Down),
+                press(KeyCode::Enter),
+                press(KeyCode::Up),
+                press(KeyCode::Enter),
+            ]),
+        );
         assert_eq!(
             *completed.lock().expect("complete mutex"),
             vec![Some(Vec::new())]

@@ -394,9 +394,7 @@ pub fn AgentsList<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn resolved(name: &str, source: AgentDefinitionSource) -> ResolvedAgent {
         ResolvedAgent::from_agent(AgentDefinition::new(name, format!("Use {name}"), source))
@@ -454,42 +452,30 @@ mod tests {
     fn action_navigation_moves_from_create_to_first_agent_and_selects() {
         let selected = Arc::new(Mutex::new(Vec::<String>::new()));
         let selected_handler = Arc::clone(&selected);
-        let selected_wait = Arc::clone(&selected);
-        let events = stream::iter(vec![KeyCode::Down, KeyCode::Enter])
-            .then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(40)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            })
-            .chain(stream::pending());
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        AgentsList(
-                            source: Some(AgentsListSource::All),
-                            agents: vec![resolved("reviewer", AgentDefinitionSource::ProjectSettings)],
-                            on_create_new: move |_| {},
-                            on_select: move |agent: AgentDefinition| selected_handler.lock().expect("select mutex").push(agent.agent_type),
-                        )
-                    }
-                }
-            };
-            let mut loop_ = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..25 {
-                let _ = crate::utils::race(loop_.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if !selected_wait.lock().expect("select mutex").is_empty() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    AgentsList(
+                        source: Some(AgentsListSource::All),
+                        agents: vec![resolved("reviewer", AgentDefinitionSource::ProjectSettings)],
+                        on_create_new: move |_| {},
+                        on_select: move |agent: AgentDefinition| selected_handler.lock().expect("select mutex").push(agent.agent_type),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        crate::utils::test_render::play_keys(
+            app,
+            (100, 24),
+            crate::utils::test_render::KeyBatch::each(vec![
+                press(KeyCode::Down),
+                press(KeyCode::Enter),
+            ]),
+        );
         assert_eq!(*selected.lock().expect("select mutex"), vec!["reviewer"]);
     }
 }

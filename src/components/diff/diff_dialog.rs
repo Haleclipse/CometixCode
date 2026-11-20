@@ -420,9 +420,7 @@ mod tests {
     use crate::hooks::use_diff_data::DiffDataOverride;
     use crate::utils::git_diff::GitDiffStats;
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::Mutex;
-    use std::time::Duration;
 
     fn data(files: Vec<DiffFile>) -> DiffData {
         DiffData {
@@ -558,65 +556,41 @@ mod tests {
                 lines: vec!["-old".to_string(), "+new".to_string()],
             }],
         );
-        let events = vec![
-            (
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-                30u64,
-            ),
-            (
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Left)),
-                30u64,
-            ),
-            (
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc)),
-                30u64,
-            ),
-        ];
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        ContextProvider(value: Context::owned(DiffDataOverride(current))) {
-                            // The detail view renders StructuredDiffList, which
-                            // reads `settings.syntax_highlighting_disabled` —
-                            // strict since P7.
-                            crate::state::app_state::AppStateProvider(
-                                children: crate::state::app_state::ProviderChildren::new(move || element! {
-                                    DiffDialog(
-                                        messages: Arc::new(Vec::new()),
-                                        on_done: {
-                                            let done_for_handler = Arc::clone(&done_for_handler);
-                                            move |result| done_for_handler.lock().unwrap().push(result)
-                                        },
-                                    )
-                                }.into_any()),
-                            )
-                        }
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    ContextProvider(value: Context::owned(DiffDataOverride(current))) {
+                        // The detail view renders StructuredDiffList, which
+                        // reads `settings.syntax_highlighting_disabled` —
+                        // strict since P7.
+                        crate::state::app_state::AppStateProvider(
+                            children: crate::state::app_state::ProviderChildren::new(move || element! {
+                                DiffDialog(
+                                    messages: Arc::new(Vec::new()),
+                                    on_done: {
+                                        let done_for_handler = Arc::clone(&done_for_handler);
+                                        move |result| done_for_handler.lock().unwrap().push(result)
+                                    },
+                                )
+                            }.into_any()),
+                        )
                     }
                 }
-            };
-            let event_stream = stream::unfold(events.into_iter(), |mut events| async move {
-                let (event, delay_ms) = events.next()?;
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-                Some((event, events))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_stream).with_size(100, 30),
-            ));
-            for _ in 0..12 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
             }
-        });
+        }
+        .into_any();
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        crate::utils::test_render::play_keys(
+            app,
+            (100, 30),
+            crate::utils::test_render::KeyBatch::each(vec![
+                press(KeyCode::Enter),
+                press(KeyCode::Left),
+                press(KeyCode::Esc),
+            ]),
+        );
 
         let done = done.lock().unwrap();
         assert_eq!(

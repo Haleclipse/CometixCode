@@ -103,9 +103,7 @@ mod tests {
     use super::*;
     use crate::types::hooks::PromptRequestOption;
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     #[test]
     fn prompt_dialog_renders_permission_shell_summary_and_options() {
@@ -143,10 +141,6 @@ mod tests {
         let abort_for_handler = Arc::clone(&abort_count);
         // Cometix binds Ctrl+C to app:exit; F6 stands in for a key a user
         // binds to app:interrupt.
-        let event_stream = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(30)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::F(6)))
-        });
         let mut bindings = crate::keybindings::default_bindings::default_bindings();
         bindings.push(crate::keybindings::types::ParsedBinding {
             chord: crate::keybindings::parser::parse_chord("f6"),
@@ -154,13 +148,12 @@ mod tests {
             context: crate::keybindings::types::ContextName::Global,
         });
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    KeybindingRuntime::new(bindings)
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        PromptDialog(
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                KeybindingRuntime::new(bindings)
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    PromptDialog(
                         title: "Hook prompt".to_string(),
                         request: PromptRequest {
                             prompt: "prompt-1".to_string(),
@@ -171,25 +164,20 @@ mod tests {
                                 description: None,
                             }],
                         },
-                            on_abort: move |_| *abort_for_handler.lock().expect("abort mutex") += 1,
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_stream).with_size(90, 24),
-            ));
-            for _ in 0..12 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+                        on_abort: move |_| *abort_for_handler.lock().expect("abort mutex") += 1,
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        crate::utils::test_render::play_keys(
+            app,
+            (90, 24),
+            crate::utils::test_render::KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::F(6),
+            ))]),
+        );
 
         assert_eq!(*abort_count.lock().expect("abort mutex"), 1);
     }

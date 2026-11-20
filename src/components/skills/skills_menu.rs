@@ -270,9 +270,7 @@ pub fn SkillsMenu<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::stream::{self, StreamExt};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn skill(
         name: &str,
@@ -375,39 +373,27 @@ mod tests {
     fn escape_action_returns_official_system_dismissal() {
         let done = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let done_for_handler = Arc::clone(&done);
-        let done_for_wait = Arc::clone(&done);
-        let events = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(35)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc))
-        });
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        SkillsMenu(
-                            commands: Vec::new(),
-                            on_exit: move |result| done_for_handler.lock().expect("done mutex").push(result),
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 24),
-            ));
-            for _ in 0..20 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
-                    None
-                })
-                .await;
-                if next.is_none() || !done_for_wait.lock().expect("done mutex").is_empty() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    SkillsMenu(
+                        commands: Vec::new(),
+                        on_exit: move |result| done_for_handler.lock().expect("done mutex").push(result),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        crate::utils::test_render::play_keys(
+            app,
+            (100, 24),
+            crate::utils::test_render::KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Esc,
+            ))]),
+        );
 
         assert_eq!(
             *done.lock().expect("done mutex"),
