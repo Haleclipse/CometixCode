@@ -3971,11 +3971,11 @@ mod tests {
     use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
     use crate::utils::cursor::Cursor;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use futures::{StreamExt, stream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     /// CC `PromptInput.tsx:598-619` `cachedTeams` — no teams pill without a
     /// team, or in in-process mode — and `TeamStatus.tsx:21-28`, which counts
@@ -4532,47 +4532,36 @@ mod tests {
         let cycle_count_for_handler = cycle_count.clone();
         let mut key_event = KeyEvent::new(KeyEventKind::Press, KeyCode::Tab);
         key_event.modifiers = KeyModifiers::SHIFT;
-        let events = vec![TerminalEvent::Key(key_event)];
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        crate::state::app_state::AppStateProvider(
-                            children: crate::state::app_state::ProviderChildren::new(move || element! {
-                                View(width: 80u32) {
-                                    PromptInput(
-                                        on_submit: move |_| {},
-                                        on_exit: move |_| {},
-                                        on_permission_mode_cycle: {
-                                            let cycle_count_for_handler = cycle_count_for_handler.clone();
-                                            move |_| {
-                                                cycle_count_for_handler.fetch_add(1, Ordering::SeqCst);
-                                            }
-                                        },
-                                    )
-                                }
-                            }.into_any()),
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(80, 20),
-            ));
-            for _ in 0..4 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            View(width: 80u32) {
+                                PromptInput(
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                    on_permission_mode_cycle: {
+                                        let cycle_count_for_handler = cycle_count_for_handler.clone();
+                                        move |_| {
+                                            cycle_count_for_handler.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    },
+                                )
+                            }
+                        }.into_any()),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (80, 20),
+            vec![KeyBatch::new(vec![TerminalEvent::Key(key_event)])],
+        );
 
         assert_eq!(cycle_count.load(Ordering::SeqCst), 1);
     }
@@ -4581,6 +4570,8 @@ mod tests {
         prompt_with_initial_after_events(None, None, None, None, is_local_command_ui_active, events)
     }
 
+    /// One key per handled frame (`play_keys`); returns the prompt's text
+    /// once the run has exited.
     fn prompt_with_initial_after_events(
         initial_input: Option<String>,
         controlled_input: Option<PromptInputTextUpdate>,
@@ -4589,206 +4580,120 @@ mod tests {
         is_local_command_ui_active: bool,
         events: Vec<TerminalEvent>,
     ) -> String {
-        let current_theme = *theme::current();
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        // PromptInput reads AppState and raises notifications, both
-                        // of which are strict at the source. A harness that skips
-                        // the Provider is not a lighter test — it is a different
-                        // component tree than the one that ships.
-                        crate::state::app_state::AppStateProvider(
-                            children: crate::state::app_state::ProviderChildren::new(move || element! {
-                                View(width: 80u32) {
-                                    PromptInput(
-                                        initial_input: initial_input.clone(),
-                                        controlled_input: controlled_input.clone(),
-                                        insert_text: insert_text.clone(),
-                                        vim_enabled_override: vim_enabled_override,
-                                        on_submit: move |_| {},
-                                        on_exit: move |_| {},
-                                        is_local_command_ui_active: is_local_command_ui_active,
-                                    )
-                                }
-                            }.into_any()),
-                        )
-                    }
-                }
-            };
-            let max_canvases = events.len() * 4 + 10;
-            let delayed_events = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = std::iter::Iterator::next(&mut events)?;
-                futures_timer::Delay::new(Duration::from_millis(30)).await;
-                Some((event, events))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(delayed_events).with_size(80, 20),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= max_canvases {
-                    break;
-                }
-            }
-            canvases
-        });
-        canvas_lines(
-            canvases
-                .last()
-                .expect("mock render should produce a canvas"),
+        prompt_with_initial_after_batches(
+            initial_input,
+            controlled_input,
+            insert_text,
+            vim_enabled_override,
+            is_local_command_ui_active,
+            KeyBatch::each(events),
         )
-        .join("\n")
     }
 
-    fn prompt_with_clipboard_image_after_events(events: Vec<TerminalEvent>) -> String {
-        let canvases = futures::executor::block_on(async move {
-            let mut app = crate::keybindings::keybinding_provider_setup::test_keybinding_root(
-                element!(PromptWithClipboardImage).into_any(),
-            );
-            let delayed_events = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = std::iter::Iterator::next(&mut events)?;
-                futures_timer::Delay::new(Duration::from_millis(40)).await;
-                Some((event, events))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(delayed_events).with_size(80, 20),
-            ));
-            let mut canvases = Vec::new();
-            while let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(150)).await;
-                None
-            })
-            .await
-            {
-                canvases.push(canvas);
-                if canvases.len() >= 10 {
-                    break;
+    /// `prompt_with_initial_after_events` with the batches spelled out, for
+    /// an action PromptInput runs after its key's frame: the six deferred
+    /// actions (`PromptDeferredAction`) wait on a timer, so a batch waits
+    /// for what the action shows before the run goes on or exits.
+    fn prompt_with_initial_after_batches(
+        initial_input: Option<String>,
+        controlled_input: Option<PromptInputTextUpdate>,
+        insert_text: Option<PromptInputTextUpdate>,
+        vim_enabled_override: Option<bool>,
+        is_local_command_ui_active: bool,
+        batches: Vec<KeyBatch>,
+    ) -> String {
+        let current_theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    // PromptInput reads AppState and raises notifications, both
+                    // of which are strict at the source. A harness that skips
+                    // the Provider is not a lighter test — it is a different
+                    // component tree than the one that ships.
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            View(width: 80u32) {
+                                PromptInput(
+                                    initial_input: initial_input.clone(),
+                                    controlled_input: controlled_input.clone(),
+                                    insert_text: insert_text.clone(),
+                                    vim_enabled_override: vim_enabled_override,
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                    is_local_command_ui_active: is_local_command_ui_active,
+                                )
+                            }
+                        }.into_any()),
+                    )
                 }
             }
-            canvases
-        });
-        canvas_lines(canvases.last().expect("clipboard image render")).join("\n")
+        }
+        .into_any();
+        played_prompt_text(play_keys(app, (80, 20), batches))
+    }
+
+    /// The last frame of a `play_keys` run, without the key count it draws
+    /// below the app.
+    fn played_prompt_text(played: crate::utils::test_render::Played) -> String {
+        canvas_lines(played.frames.last().expect("the run drew a frame"))
+            .into_iter()
+            .filter(|line| !line.starts_with("keys="))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The `chat:imagePaste` handler reads the clipboard on a thread, so the
+    /// image attaches a render after its key (CC `handleImagePaste`,
+    /// `:2100-2121`, awaits `getImageFromClipboard()` too): a batch after the
+    /// paste waits for its chip.
+    fn prompt_with_clipboard_image_after_batches(batches: Vec<KeyBatch>) -> String {
+        let app = crate::keybindings::keybinding_provider_setup::test_keybinding_root(
+            element!(PromptWithClipboardImage).into_any(),
+        );
+        played_prompt_text(play_keys(app, (80, 20), batches))
     }
 
     fn prompt_with_notification_after_events(events: Vec<TerminalEvent>) -> String {
         let current_theme = *theme::current();
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    PromptWithNotification
-                }
-            };
-            let delayed_events = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = std::iter::Iterator::next(&mut events)?;
-                futures_timer::Delay::new(Duration::from_millis(30)).await;
-                Some((event, events))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(delayed_events).with_size(80, 20),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 10 {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                PromptWithNotification
             }
-            canvases
-        });
-        canvas_lines(
-            canvases
-                .last()
-                .expect("mock render should produce a canvas"),
-        )
-        .join("\n")
+        }
+        .into_any();
+        played_prompt_text(play_keys(app, (80, 20), KeyBatch::each(events)))
     }
 
+    /// Sends `events` in one batch, as one terminal read.
     fn prompt_with_external_editor_after_events(events: Vec<TerminalEvent>) -> String {
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element!(PromptWithExternalEditorHint);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(40, 20),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 12 {
-                    break;
-                }
-            }
-            canvases
-        });
-        canvas_lines(
-            canvases
-                .last()
-                .expect("mock render should produce a canvas"),
-        )
-        .join("\n")
+        let app = element!(PromptWithExternalEditorHint).into_any();
+        played_prompt_text(play_keys(app, (40, 20), vec![KeyBatch::new(events)]))
     }
 
+    /// Mounts PromptInput over `store` and plays `events` one key per handled
+    /// frame, to the end of the run.
     fn drive_prompt_with_store(store: crate::state::store::AppStore, events: Vec<TerminalEvent>) {
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        crate::state::app_state::AppStateProvider(
-                            prebuilt_store: Some(store),
-                            children: crate::state::app_state::ProviderChildren::new(|| element! {
-                                PromptInput(
-                                    on_submit: move |_| {},
-                                    on_exit: move |_| {},
-                                )
-                            }.into_any()),
-                        )
-                    }
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            PromptInput(
+                                on_submit: move |_| {},
+                                on_exit: move |_| {},
+                            )
+                        }.into_any()),
+                    )
                 }
-            };
-            let delayed_events = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = std::iter::Iterator::next(&mut events)?;
-                futures_timer::Delay::new(Duration::from_millis(30)).await;
-                Some((event, events))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(delayed_events).with_size(90, 24),
-            ));
-            while crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await
-            .is_some()
-            {}
-        });
+            }
+        }
+        .into_any();
+        play_keys(app, (90, 24), KeyBatch::each(events));
     }
 
     /// Mounts PromptInput over `store` and plays `steps`, each key sent once
@@ -5026,6 +4931,35 @@ mod tests {
         assert!(visible_prompt_suggestion(&state, "", false, true, true, false).is_none());
     }
 
+    #[derive(Default, Props)]
+    struct SubmittingPromptProps {
+        submitted: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    }
+
+    /// PromptInput recording each submission and showing how many it has
+    /// seen, so a submission draws a frame. Mounted under the providers
+    /// PromptInput needs.
+    #[component]
+    fn SubmittingPrompt(
+        props: &SubmittingPromptProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let mut count = hooks.use_state(|| 0usize);
+        let submitted = props.submitted.clone().unwrap_or_default();
+        element! {
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
+                PromptInput(
+                    on_submit: move |submission: PromptSubmission| {
+                        submitted.lock().unwrap().push(submission.text);
+                        count.set(count.get() + 1);
+                    },
+                    on_exit: move |_| {},
+                )
+                Text(content: format!("submitted={}", count.get()))
+            }
+        }
+    }
+
     #[test]
     fn empty_enter_accepts_shown_prompt_suggestion_and_resets_state() {
         let mut initial = crate::state::app_state_store::AppState::default();
@@ -5039,51 +4973,32 @@ mod tests {
         };
         let store = crate::state::store::AppStore::new(initial, None);
         let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let submitted_for_handler = submitted.clone();
-        futures::executor::block_on(async {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        crate::state::app_state::AppStateProvider(
-                            prebuilt_store: Some(store.clone()),
-                            children: crate::state::app_state::ProviderChildren::new(move || {
-                                let submitted_for_handler = submitted_for_handler.clone();
-                                element! {
-                                    PromptInput(
-                                        on_submit: move |submission: PromptSubmission| {
-                                            submitted_for_handler.lock().unwrap().push(submission.text);
-                                        },
-                                        on_exit: move |_| {},
-                                    )
-                                }
+        let submitted_for_tree = submitted.clone();
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store.clone()),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            element!(SubmittingPrompt(submitted: Some(submitted_for_tree.clone())))
                                 .into_any()
-                            }),
-                        )
-                    }
-                }
-            };
-            let events = stream::unfold(Some(key(KeyCode::Enter)), |event| async move {
-                let event = event?;
-                futures_timer::Delay::new(Duration::from_millis(30)).await;
-                Some((event, None))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(90, 24),
-            ));
-            for _ in 0..10 {
-                if crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await
-                .is_none()
-                {
-                    break;
+                        }),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        // Enter submits through a deferred action, after its key's frame.
+        play_keys(
+            app,
+            (90, 24),
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Enter)]),
+                KeyBatch::after("submitted=1", Vec::new()),
+            ],
+        );
 
         assert_eq!(submitted.lock().unwrap().as_slice(), ["run the tests"]);
         assert!(store.get().prompt_suggestion.text.is_none());
@@ -5142,25 +5057,30 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(90, 24),
             ));
-        // Wait for the frame showing the typed 'x', then for the speculation
-        // reset; the 20ms tick only re-checks the store between frames, and
-        // the budget is reached only when the reset never lands.
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let mut typed = false;
-        while !(typed
-            && matches!(
+        // The reset lands from a task the keystroke spawns, with no frame of
+        // its own: a store listener reports each change, and the loop keeps
+        // drawing (and its futures running) until the typed 'x' is on screen
+        // and the store is idle.
+        let (changed, changes) = async_channel::unbounded::<()>();
+        let _listener = store.subscribe(Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
+        let idle = || {
+            matches!(
                 store.get().speculation,
                 crate::state::app_state_store::SpeculationState::Idle
-            ))
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "typing never reset the speculation (typed frame seen: {typed})"
-            );
-            let frame = crate::utils::race(render_loop.next(), async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                None
-            })
+            )
+        };
+        let mut typed = false;
+        while !(typed && idle()) {
+            eprintln!("speculation: waiting (typed frame seen: {typed})");
+            let frame = crate::utils::race(
+                async { Some(render_loop.next().await.expect("the prompt ended")) },
+                async {
+                    let _ = changes.recv().await;
+                    None
+                },
+            )
             .await;
             if let Some(canvas) = frame {
                 typed |= canvas_lines(&canvas).join("\n").contains("❯ x");
@@ -5270,11 +5190,9 @@ mod tests {
         } else {
             key_with_modifiers(KeyCode::Char('v'), KeyModifiers::CONTROL)
         };
-        let text = prompt_with_clipboard_image_after_events(vec![
-            paste_key,
-            key(KeyCode::F(24)),
-            key(KeyCode::Char('x')),
-            key(KeyCode::F(24)),
+        let text = prompt_with_clipboard_image_after_batches(vec![
+            KeyBatch::new(vec![paste_key]),
+            KeyBatch::after("[Image #1]", vec![key(KeyCode::Char('x'))]),
         ]);
         assert!(text.contains("[Image #1] x"), "canvas=\n{text}");
     }
@@ -5295,7 +5213,7 @@ mod tests {
             }),
             None,
             false,
-            vec![key(KeyCode::F(24)), key(KeyCode::F(24))],
+            Vec::new(),
         );
         assert!(text.contains("❯ owner voice"), "canvas=\n{text}");
     }
@@ -5446,17 +5364,30 @@ mod tests {
 
     #[test]
     fn prompt_input_undo_action_restores_previous_edit_snapshot() {
-        let text = prompt_with_initial_after_events(
+        // Undo is a deferred action: it goes once the typed x is on screen,
+        // and the run waits for the edit to go.
+        let batches = vec![
+            KeyBatch::new(vec![key(KeyCode::Char('x'))]),
+            KeyBatch::after(
+                "❯ draftx",
+                vec![key_with_modifiers(
+                    KeyCode::Char('_'),
+                    KeyModifiers::CONTROL,
+                )],
+            ),
+            KeyBatch::until(
+                "the x undone",
+                |text| text.contains("❯ draft") && !text.contains("❯ draftx"),
+                Vec::new(),
+            ),
+        ];
+        let text = prompt_with_initial_after_batches(
             Some("draft".to_string()),
             None,
             None,
             None,
             false,
-            vec![
-                key(KeyCode::Char('x')),
-                key_with_modifiers(KeyCode::Char('_'), KeyModifiers::CONTROL),
-                key(KeyCode::F(24)),
-            ],
+            batches,
         );
         assert!(text.contains("❯ draft"), "canvas=\n{text}");
         assert!(!text.contains("❯ draftx"), "canvas=\n{text}");
@@ -5464,41 +5395,37 @@ mod tests {
 
     #[test]
     fn prompt_input_stash_action_stashes_and_restores_prompt() {
-        let stashed = prompt_with_initial_after_events(
+        // Stash is a deferred action: each one is waited for on screen.
+        const STASHED: &str = "Stashed (auto-restores after submit)";
+        let stash = || key_with_modifiers(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let stashed = prompt_with_initial_after_batches(
             Some("draft".to_string()),
             None,
             None,
             None,
             false,
             vec![
-                key_with_modifiers(KeyCode::Char('s'), KeyModifiers::CONTROL),
-                key(KeyCode::F(24)),
+                KeyBatch::new(vec![stash()]),
+                KeyBatch::after(STASHED, Vec::new()),
             ],
         );
-        assert!(
-            stashed.contains("Stashed (auto-restores after submit)"),
-            "canvas=\n{stashed}"
-        );
+        assert!(stashed.contains(STASHED), "canvas=\n{stashed}");
         assert!(!stashed.contains("❯ draft"), "canvas=\n{stashed}");
 
-        let restored = prompt_with_initial_after_events(
+        let restored = prompt_with_initial_after_batches(
             Some("draft".to_string()),
             None,
             None,
             None,
             false,
             vec![
-                key_with_modifiers(KeyCode::Char('s'), KeyModifiers::CONTROL),
-                key(KeyCode::F(24)),
-                key_with_modifiers(KeyCode::Char('s'), KeyModifiers::CONTROL),
-                key(KeyCode::F(24)),
+                KeyBatch::new(vec![stash()]),
+                KeyBatch::after(STASHED, vec![stash()]),
+                KeyBatch::after("❯ draft", Vec::new()),
             ],
         );
         assert!(restored.contains("❯ draft"), "canvas=\n{restored}");
-        assert!(
-            !restored.contains("Stashed (auto-restores after submit)"),
-            "canvas=\n{restored}"
-        );
+        assert!(!restored.contains(STASHED), "canvas=\n{restored}");
     }
 
     #[test]
@@ -5796,22 +5723,18 @@ mod tests {
         assert!(text.lines().filter(|line| line.contains('─')).count() >= 2);
     }
 
-    /// The next frame, or a failure if none comes: the guard turns a wait for
-    /// a frame that never renders into a prompt failure instead of the
-    /// harness timeout.
-    async fn guarded_frame<S>(frames: &mut S) -> Canvas
+    /// The next frame. One that never comes leaves the test to the harness
+    /// timeout.
+    async fn next_frame<S>(frames: &mut S) -> Canvas
     where
         S: futures::Stream<Item = Canvas> + Unpin,
     {
-        tokio::time::timeout(Duration::from_secs(10), frames.next())
-            .await
-            .expect("no frame came")
-            .expect("the prompt ended")
+        frames.next().await.expect("the prompt ended")
     }
 
-    /// Frames until one satisfies `done`, as a named step. The guard fails the
-    /// step if no such frame comes — frames that keep coming (the panel's
-    /// tick draws one a second) cannot hold the wait open.
+    /// Frames until one satisfies `done`, as a named step printed to stderr,
+    /// so a step whose frame never comes names itself when the harness times
+    /// the test out (the panel's tick keeps drawing frames meanwhile).
     async fn frame_until<S>(
         frames: &mut S,
         step: &str,
@@ -5820,16 +5743,13 @@ mod tests {
     where
         S: futures::Stream<Item = Canvas> + Unpin,
     {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let frame = frames.next().await.expect("the prompt ended");
-                if done(&frame) {
-                    return frame;
-                }
+        eprintln!("coordinator panel: waiting for {step}");
+        loop {
+            let frame = frames.next().await.expect("the prompt ended");
+            if done(&frame) {
+                return frame;
             }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{step}: no such frame came"))
+        }
     }
 
     /// A local agent task for the coordinator panel tests, started a minute
@@ -5946,7 +5866,7 @@ mod tests {
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
         let main_selected = format!("{} {BLACK_CIRCLE} main", figures.pointer);
-        let first = guarded_frame(&mut frames).await;
+        let first = next_frame(&mut frames).await;
 
         if !is_internal {
             // `"external" === 'ant'` is false: no panel, no rows, and the
@@ -6135,16 +6055,31 @@ mod tests {
 
         // `x` on the running row stops it: `stopOrDismissAgent` aborts its
         // controller and leaves the state for the run loop to settle
-        // (`teammateViewHelpers.ts:123-126`); the index stays.
+        // (`teammateViewHelpers.ts:123-126`); the index stays. The abort
+        // draws nothing, so the wait is on the controller's abort event,
+        // with frames read meanwhile so the loop handles the key.
         let running_abort = match store.get().tasks["arunning"].as_ref() {
             crate::tasks::types::TaskState::LocalAgent(task) => task.abort_controller.clone(),
             _ => panic!("the running agent is a local agent"),
         };
+        let (abort_seen, aborts) = async_channel::unbounded::<()>();
+        // Dropping the registration removes the listener.
+        let _abort_listener = running_abort.add_abort_listener(move |_| {
+            let _ = abort_seen.try_send(());
+        });
         keys.try_send(key(KeyCode::Char('x'))).unwrap();
-        frame_until(&mut frames, "running agent aborted", |_| {
-            running_abort.is_aborted()
-        })
-        .await;
+        eprintln!("coordinator panel: waiting for running agent aborted");
+        while !running_abort.is_aborted() {
+            crate::utils::race(
+                async {
+                    frames.next().await.expect("the prompt ended");
+                },
+                async {
+                    let _ = aborts.recv().await;
+                },
+            )
+            .await;
+        }
         assert_eq!(store.get().tasks["arunning"].status(), "running");
         assert_eq!(store.get().coordinator_task_index, 1);
         assert_eq!(dialogs.load(Ordering::SeqCst), 0);
@@ -6196,7 +6131,7 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
-        let first = guarded_frame(&mut frames).await;
+        let first = next_frame(&mut frames).await;
         assert_eq!(store.get().coordinator_task_index, -1);
         let text = canvas_lines(&first).join("\n");
         assert!(text.contains(" main"), "{text}");
@@ -6226,7 +6161,7 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
-        let text = canvas_lines(&guarded_frame(&mut frames).await).join("\n");
+        let text = canvas_lines(&next_frame(&mut frames).await).join("\n");
         assert!(text.contains("write the notes"), "{text}");
         assert_eq!(store.get().footer_selection, Some(FooterItem::Tasks));
     }
@@ -6551,13 +6486,13 @@ mod tests {
         crate::utils::message_queue_manager::enqueue(
             crate::utils::message_queue_manager::QueuedCommand::new("queued edit", "prompt"),
         );
-        let text = prompt_after_events(false, vec![key(KeyCode::Esc), key(KeyCode::F(24))]);
+        let text = prompt_after_events(false, vec![key(KeyCode::Esc)]);
         assert!(text.contains("❯ queued edit"), "canvas=\n{text}");
         assert!(crate::utils::message_queue_manager::get_command_queue().is_empty());
     }
 
     // Drive the actual PromptInput, AppState and keybinding owners. Each Vec
-    // is one event batch; successive batches allow a render in between.
+    // is one event batch; each batch waits for the previous one's frame.
     fn rewind_escape_after_batches(
         initial_input: &str,
         has_messages: bool,
@@ -6600,53 +6535,42 @@ mod tests {
         } else {
             Vec::new()
         });
-        let frames = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        crate::state::app_state::AppStateProvider(
-                            children: crate::state::app_state::ProviderChildren::new(move || {
-                                let opened = Arc::clone(&opened_for_handler);
-                                element! {
-                                    PromptInput(
-                                        initial_input: Some(input.clone()),
-                                        messages: Arc::clone(&messages),
-                                        is_loading: is_loading,
-                                        vim_enabled_override: Some(false),
-                                        on_show_message_selector: move |_| {
-                                            opened.fetch_add(1, Ordering::SeqCst);
-                                        },
-                                        on_submit: move |_| {},
-                                        on_exit: move |_| {},
-                                    )
-                                }.into_any()
-                            }),
-                        )
-                    }
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let opened = Arc::clone(&opened_for_handler);
+                            element! {
+                                PromptInput(
+                                    initial_input: Some(input.clone()),
+                                    messages: Arc::clone(&messages),
+                                    is_loading: is_loading,
+                                    vim_enabled_override: Some(false),
+                                    on_show_message_selector: move |_| {
+                                        opened.fetch_add(1, Ordering::SeqCst);
+                                    },
+                                    on_submit: move |_| {},
+                                    on_exit: move |_| {},
+                                )
+                            }.into_any()
+                        }),
+                    )
                 }
-            };
-            let events = stream::unfold(batches.into_iter(), |mut batches| async move {
-                let batch = batches.next()?;
-                futures_timer::Delay::new(Duration::from_millis(30)).await;
-                Some((batch, batches))
-            })
-            .flat_map(stream::iter);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(90, 24),
-            ));
-            let mut frames = Vec::new();
-            while let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(120)).await;
-                None
-            })
-            .await
-            {
-                frames.push(canvas.to_string());
             }
-            frames
-        });
+        }
+        .into_any();
+        // Each batch is one read, sent once the previous one's frame is
+        // drawn. The keys stay well inside the 800 ms double-press window
+        // (product time, as CC's `useDoublePress`).
+        let played = play_keys(
+            app,
+            (90, 24),
+            batches.into_iter().map(KeyBatch::new).collect(),
+        );
+        let frames = played.frames.iter().map(ToString::to_string).collect();
         (opened.load(Ordering::SeqCst), frames)
     }
 
@@ -6793,8 +6717,9 @@ mod tests {
     #[test]
     fn prompt_rewind_escape_matches_official_model_picker_child_unmount() {
         crate::utils::process_runtime::initialize_test_process_runtime();
-        // Each batch waits 30ms so the picker really mounts and unmounts;
-        // all four/five keypresses remain within the 800ms double-press window.
+        // Each batch waits for the previous one's frame, so the picker really
+        // mounts and unmounts; all four/five keypresses remain within the
+        // 800ms double-press window.
         for additional_escape in [false, true] {
             let mut batches = vec![
                 vec![key(KeyCode::Esc)],

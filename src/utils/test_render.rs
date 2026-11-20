@@ -77,12 +77,20 @@ pub(crate) fn KeyCountEcho(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     element! { Text(content: format!("keys={} pressed", keys.get())) }
 }
 
+/// What a batch waits for besides the key count: a frame `holds`, named on
+/// stderr by `describe`.
+pub(crate) struct FrameCondition {
+    pub describe: &'static str,
+    pub holds: Box<dyn Fn(&str) -> bool>,
+}
+
 /// Events sent together once a frame shows every earlier batch handled and,
-/// if set, `wait_for` (for a view that loads after the key that opens it).
-/// Only key presses and pastes are counted, so a batch that sends anything
-/// holds at least one of them.
+/// if set, satisfies `wait_for` (for a view that loads after the key that
+/// opens it, or a change a timer or another thread makes). Only key presses
+/// and pastes are counted, so a batch that sends anything holds at least one
+/// of them.
 pub(crate) struct KeyBatch {
-    pub wait_for: Option<&'static str>,
+    pub wait_for: Option<FrameCondition>,
     pub keys: Vec<TerminalEvent>,
 }
 
@@ -94,9 +102,23 @@ impl KeyBatch {
         }
     }
 
-    pub(crate) fn after(wait_for: &'static str, keys: Vec<TerminalEvent>) -> Self {
+    /// Waits for a frame containing `marker`.
+    pub(crate) fn after(marker: &'static str, keys: Vec<TerminalEvent>) -> Self {
+        Self::until(marker, move |text| text.contains(marker), keys)
+    }
+
+    /// Waits for a frame whose text `holds`, for a change no single marker
+    /// shows (text that goes away).
+    pub(crate) fn until(
+        describe: &'static str,
+        holds: impl Fn(&str) -> bool + 'static,
+        keys: Vec<TerminalEvent>,
+    ) -> Self {
         Self {
-            wait_for: Some(wait_for),
+            wait_for: Some(FrameCondition {
+                describe,
+                holds: Box::new(holds),
+            }),
             keys,
         }
     }
@@ -180,15 +202,17 @@ pub(crate) async fn play_keys_async(
     ))]);
     for (index, batch) in batches.into_iter().chain(std::iter::once(exit)).enumerate() {
         let echo = format!("keys={sent} ");
+        let condition = batch.wait_for.as_ref().map(|condition| condition.describe);
         let ready = |canvas: &Canvas| {
             let text = canvas.to_string();
-            text.contains(&echo) && batch.wait_for.is_none_or(|marker| text.contains(marker))
+            text.contains(&echo)
+                && batch
+                    .wait_for
+                    .as_ref()
+                    .is_none_or(|condition| (condition.holds)(&text))
         };
         if index < total {
-            eprintln!(
-                "key batch {index}: waiting for {echo:?} and {:?}",
-                batch.wait_for
-            );
+            eprintln!("key batch {index}: waiting for {echo:?} and {condition:?}");
         } else {
             eprintln!("exit: waiting for {echo:?}");
         }
@@ -197,8 +221,7 @@ pub(crate) async fn play_keys_async(
         while !frames.last().is_some_and(ready) {
             let canvas = render_loop.next().await.unwrap_or_else(|| {
                 panic!(
-                    "the render loop ended before {echo:?} and {:?}; last frame:\n{}",
-                    batch.wait_for,
+                    "the render loop ended before {echo:?} and {condition:?}; last frame:\n{}",
                     frames.last().map(ToString::to_string).unwrap_or_default()
                 )
             });
@@ -263,41 +286,65 @@ mod tests {
         );
     }
 
-    /// Shows `loaded` once a thread started by its first key reports back,
-    /// as a view that loads in the background after the key that opens it.
+    #[derive(Default, Props)]
+    struct StagedLoadProps {
+        advance: Option<async_channel::Receiver<()>>,
+    }
+
+    /// Shows `stage 0`, `stage 1`, then `done`, one step per message on
+    /// `advance`, as a view that loads in the background.
     #[component]
-    fn BackgroundLoad(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let channel = hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<()>()));
-        let mut loaded = hooks.use_state(|| false);
-        let done = channel.0.clone();
-        hooks.use_terminal_events(move |event| {
-            if matches!(event, TerminalEvent::Key(key) if key.kind == KeyEventKind::Press) {
-                let done = done.clone();
-                std::thread::spawn(move || {
-                    let _ = done.send_blocking(());
-                });
-            }
-        });
-        let reports = channel.1.clone();
+    fn StagedLoad(props: &StagedLoadProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut stage = hooks.use_state(|| 0usize);
+        let advance = props.advance.clone();
         hooks.use_future(async move {
-            if reports.recv().await.is_ok() {
-                loaded.set(true);
+            let Some(advance) = advance else {
+                return;
+            };
+            while advance.recv().await.is_ok() {
+                stage.set(stage.get() + 1);
             }
         });
-        element! { Text(content: if loaded.get() { "loaded" } else { "loading" }) }
+        let text = match stage.get() {
+            0 | 1 => format!("stage {}", stage.get()),
+            _ => "done".to_string(),
+        };
+        element! { Text(content: text) }
+    }
+
+    /// The condition itself moves `StagedLoad` on, a step each time it sees
+    /// a stage. A run that skipped the condition settles on `stage 0`, and
+    /// one that evaluated it once but did not wait on its answer on
+    /// `stage 1`, as the frames taken from the same poll are not evaluated.
+    #[test]
+    fn an_empty_batch_waits_for_its_condition() {
+        let (advance, advanced) = async_channel::unbounded();
+        let played = play_keys(
+            element!(StagedLoad(advance: Some(advanced))).into_any(),
+            (40, 4),
+            vec![KeyBatch::until(
+                "done",
+                move |text| {
+                    if text.contains("stage") {
+                        let _ = advance.try_send(());
+                    }
+                    text.contains("done")
+                },
+                Vec::new(),
+            )],
+        );
+        let settled = played.settled[0].to_string();
+        assert!(settled.contains("done"), "{settled}");
     }
 
     #[test]
-    fn an_empty_batch_waits_for_its_marker() {
-        let played = play_keys(
-            element!(BackgroundLoad).into_any(),
-            (40, 4),
-            vec![
-                KeyBatch::new(vec![press(KeyCode::Enter)]),
-                KeyBatch::after("loaded", Vec::new()),
-            ],
-        );
-        assert!(played.settled[2].to_string().contains("loaded"));
+    fn after_waits_for_a_frame_containing_its_marker() {
+        let condition = KeyBatch::after("done", Vec::new())
+            .wait_for
+            .expect("a condition");
+        assert_eq!(condition.describe, "done");
+        assert!((condition.holds)("all done here"));
+        assert!(!(condition.holds)("stage 1"));
     }
 
     /// Exits on its first key, as an app that closes before a test is done.

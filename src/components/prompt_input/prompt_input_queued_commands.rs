@@ -131,25 +131,6 @@ mod tests {
         assert!(visible.contains("! echo hi"));
     }
 
-    #[component]
-    fn ReactiveQueueHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut app = hooks.use_app();
-        hooks.use_future(async move {
-            futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
-            crate::utils::message_queue_manager::enqueue(QueuedCommand::new(
-                "reactive command",
-                "prompt",
-            ));
-            futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
-            app.exit();
-        });
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                PromptInputQueuedCommands
-            }
-        }
-    }
-
     #[test]
     fn live_component_re_renders_from_queue_subscription() {
         use futures::StreamExt;
@@ -157,16 +138,29 @@ mod tests {
             .lock()
             .unwrap();
         crate::utils::message_queue_manager::clear_command_queue();
-        let frames = futures::executor::block_on(
-            element!(ReactiveQueueHarness)
-                .mock_terminal_render_loop(MockTerminalConfig::default())
-                .collect::<Vec<_>>(),
-        );
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                PromptInputQueuedCommands
+            }
+        };
+        futures::executor::block_on(async {
+            let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+            // The first render subscribes to the queue (`use_command_queue`),
+            // so a command enqueued after the mount frame must draw one.
+            frames.next().await.expect("the mount frame");
+            crate::utils::message_queue_manager::enqueue(QueuedCommand::new(
+                "reactive command",
+                "prompt",
+            ));
+            eprintln!("queued commands: waiting for the enqueued command's frame");
+            while !frames
+                .next()
+                .await
+                .expect("the render loop ended")
+                .to_string()
+                .contains("reactive command")
+            {}
+        });
         crate::utils::message_queue_manager::clear_command_queue();
-        assert!(
-            frames
-                .iter()
-                .any(|frame| frame.to_string().contains("reactive command"))
-        );
     }
 }
