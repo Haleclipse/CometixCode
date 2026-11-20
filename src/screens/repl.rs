@@ -11394,6 +11394,7 @@ mod tests {
         CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedModelOptions, IsolatedProjectSettings,
         PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir, TestEnvLock, in_child_process,
     };
+    use crate::utils::test_render::{SCRIPT_EXIT_KEY, ScriptExit};
     use crate::utils::{conversation, conversation_recovery, theme};
     use futures::{StreamExt, stream};
     use serde_json::json;
@@ -17512,47 +17513,6 @@ mod tests {
     }
 
     const REPL_SCRIPT_MAX_FRAMES: usize = 400;
-
-    /// The key [`ScriptExit`] ends the render loop on. Nothing in the app
-    /// binds F24.
-    const SCRIPT_EXIT_KEY: KeyCode = KeyCode::F(24);
-
-    #[derive(Default, Props)]
-    struct ScriptExitProps<'a> {
-        children: Vec<AnyElement<'a>>,
-    }
-
-    /// Test-only exit for [`drive_repl_script`]: on [`SCRIPT_EXIT_KEY`] it
-    /// asks the framework to end the render loop, bypassing the product's
-    /// exit flow. The product's Ctrl-D exit is a double press inside an 800ms
-    /// wall-clock window, so a script ending on it would pass or hang
-    /// depending on how fast the machine is; it also exits only from an
-    /// empty prompt, and writes nothing here that a test might be checking.
-    /// A plain `use_terminal_events` listener observes the key even when a
-    /// focused dialog consumes it.
-    #[component]
-    fn ScriptExit<'a>(
-        props: &mut ScriptExitProps<'a>,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'a>> {
-        let mut exiting = hooks.use_state(|| false);
-        hooks.use_terminal_events(move |event| {
-            if let TerminalEvent::Key(key) = event
-                && key.code == SCRIPT_EXIT_KEY
-                && key.kind == KeyEventKind::Press
-            {
-                exiting.set(true);
-            }
-        });
-        if exiting.get() {
-            hooks.use_context_mut::<SystemContext>().exit();
-        }
-        element! {
-            Fragment {
-                #(&mut props.children)
-            }
-        }
-    }
 
     fn render_script_frames(canvases: &[Canvas]) -> String {
         canvases

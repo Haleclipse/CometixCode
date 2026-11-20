@@ -297,8 +297,7 @@ pub fn Settings<'a>(
 mod tests {
     use super::*;
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
+    use futures::StreamExt;
 
     #[component]
     fn SettingsHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -434,44 +433,24 @@ mod tests {
         render_settings_probe_text(element!(SettingsStatusHarness), events)
     }
 
-    fn render_settings_probe_text<T>(
-        mut app: Element<'static, T>,
-        events: Vec<TerminalEvent>,
-    ) -> String
+    /// Plays `events` one per frame, as a terminal delivers them, then exits;
+    /// the text of the last frame, which shows every key handled.
+    fn render_settings_probe_text<T>(app: Element<'static, T>, events: Vec<TerminalEvent>) -> String
     where
         T: Component + 'static,
     {
-        futures::executor::block_on(async {
-            let events = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = events.next()?;
-                futures_timer::Delay::new(Duration::from_millis(1)).await;
-                Some((event, events))
-            });
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(110, 30),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 30 {
-                    break;
-                }
-            }
-            canvas_lines(
-                canvases
-                    .last()
-                    .expect("mock render should produce a canvas"),
-            )
-            .join("\n")
-        })
+        let played = crate::utils::test_render::play_keys(
+            app.into_any(),
+            (110, 30),
+            crate::utils::test_render::KeyBatch::each(events),
+        );
+        canvas_lines(
+            played
+                .frames
+                .last()
+                .expect("mock render should produce a canvas"),
+        )
+        .join("\n")
     }
 
     #[test]

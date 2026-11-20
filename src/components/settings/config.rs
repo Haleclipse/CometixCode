@@ -1436,12 +1436,13 @@ mod tests {
     use crate::utils::config::GlobalConfig;
     use crate::utils::settings::types::SettingsJson;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, TestEnvLock};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme::{self, ThemeName};
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     #[test]
     fn config_change_summary_uses_official_save_close_shape_with_readonly_note() {
@@ -1714,32 +1715,8 @@ mod tests {
         }
     }
 
-    /// Counts key presses (a bypass listener, so consumption does not hide
-    /// one) so each key produces a frame for `drive_harness`.
     #[component]
-    fn KeyCountEcho(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut keys = hooks.use_state(|| 0usize);
-        hooks.use_terminal_events(move |event| {
-            if matches!(event, TerminalEvent::Key(key) if key.kind == KeyEventKind::Press) {
-                keys.set(keys.get() + 1);
-            }
-        });
-        // Text after the count: `canvas_lines` trims trailing spaces, and
-        // `drive_harness` matches `keys=<count> `.
-        element! { Text(content: format!("keys={} pressed", keys.get())) }
-    }
-
-    #[derive(Default, Props)]
-    struct ConfigAutoUpdatesDisabledHarnessProps {
-        /// Adds a `KeyCountEcho` below Config.
-        echo: bool,
-    }
-
-    #[component]
-    fn ConfigAutoUpdatesDisabledHarness(
-        props: &ConfigAutoUpdatesDisabledHarnessProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
+    fn ConfigAutoUpdatesDisabledHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let current_theme = *theme::current();
         let keybinding_runtime =
             crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
@@ -1755,7 +1732,6 @@ mod tests {
             initial.settings = Arc::new(settings);
             crate::state::store::AppStore::new(initial, None)
         });
-        let echo = props.echo;
 
         element! {
             ContextProvider(value: Context::owned(keybinding_runtime)) {
@@ -1766,7 +1742,6 @@ mod tests {
                         children: crate::state::app_state::ProviderChildren::new(move || element! {
                             View(flex_direction: FlexDirection::Column) {
                                 Config(max_visible: Some(12u32), header_focused: false)
-                                #(echo.then(|| element! { KeyCountEcho }))
                             }
                         }.into_any()),
                     )
@@ -1798,119 +1773,52 @@ mod tests {
             .find_map(|(y, line)| line.find(needle).map(|x| (x, y)))
     }
 
-    fn render_with_config(config: MockTerminalConfig) -> Vec<Canvas> {
-        futures::executor::block_on(async {
-            let mut app = element!(ConfigHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(config));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
-                }
-            }
-            canvases
-        })
+    /// Plays `events` into `app` one per frame, as a terminal delivers them
+    /// (keybinding actions and raw search or picker input are separate
+    /// consumers, and retained state commits between keys), then exits;
+    /// returns every frame, through the one the exit drew, which shows
+    /// everything the keys led to.
+    fn play_events(
+        app: AnyElement<'static>,
+        size: (u16, u16),
+        events: Vec<TerminalEvent>,
+    ) -> Vec<Canvas> {
+        play_keys(app, size, KeyBatch::each(events)).frames
     }
 
-    fn render_with_runtime_spinner(config: MockTerminalConfig) -> Vec<Canvas> {
-        futures::executor::block_on(async {
-            let mut app = element!(ConfigRuntimeDisplaySpinnerHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(config));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
-                }
-            }
-            canvases
-        })
+    fn render_with_config(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
+        play_events(element!(ConfigHarness).into_any(), size, events)
     }
 
-    fn render_with_prompt_footer(config: MockTerminalConfig) -> Vec<Canvas> {
-        futures::executor::block_on(async {
-            let mut app = element!(ConfigPromptFooterHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(config));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
-                }
-            }
-            canvases
-        })
+    fn render_with_runtime_spinner(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
+        play_events(
+            element!(ConfigRuntimeDisplaySpinnerHarness).into_any(),
+            size,
+            events,
+        )
     }
 
-    fn render_with_settings_override(config: MockTerminalConfig) -> Vec<Canvas> {
-        futures::executor::block_on(async {
-            let mut app = element!(ConfigSettingsOverrideHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(config));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
-                }
-            }
-            canvases
-        })
+    fn render_with_prompt_footer(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
+        play_events(element!(ConfigPromptFooterHarness).into_any(), size, events)
     }
 
-    fn render_with_auto_updates_disabled_config(config: MockTerminalConfig) -> Vec<Canvas> {
-        futures::executor::block_on(async {
-            let mut app = element!(ConfigAutoUpdatesDisabledHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(config));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 20 {
-                    break;
-                }
-            }
-            canvases
-        })
+    fn render_with_settings_override(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
+        play_events(
+            element!(ConfigSettingsOverrideHarness).into_any(),
+            size,
+            events,
+        )
+    }
+
+    fn render_with_auto_updates_disabled_config(
+        events: Vec<TerminalEvent>,
+        size: (u16, u16),
+    ) -> Vec<Canvas> {
+        play_events(
+            element!(ConfigAutoUpdatesDisabledHarness).into_any(),
+            size,
+            events,
+        )
     }
 
     fn press(code: KeyCode) -> TerminalEvent {
@@ -1927,24 +1835,8 @@ mod tests {
         text.chars().map(|ch| press(KeyCode::Char(ch))).collect()
     }
 
-    fn terminal_timed_events(
-        events: Vec<TerminalEvent>,
-    ) -> impl futures::Stream<Item = TerminalEvent> {
-        stream::unfold(events.into_iter(), |mut events| async move {
-            let event = events.next()?;
-            futures_timer::Delay::new(Duration::from_millis(1)).await;
-            Some((event, events))
-        })
-    }
-
     fn render_text_with_events(events: Vec<TerminalEvent>) -> String {
-        // Keybinding actions and raw search/picker input are separate React-
-        // style consumers. Deliver one event per update, matching a terminal,
-        // rather than draining a synthetic stream before retained state can
-        // commit between events.
-        let events = terminal_timed_events(events);
-        let canvases =
-            render_with_config(MockTerminalConfig::with_events(events).with_size(100, 24));
+        let canvases = render_with_config(events, (100, 24));
         canvas_lines(
             canvases
                 .last()
@@ -1954,35 +1846,11 @@ mod tests {
     }
 
     fn render_remapped_accept_text(events: Vec<TerminalEvent>) -> String {
-        futures::executor::block_on(async {
-            let mut app = element!(ConfigRemappedAcceptHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(terminal_timed_events(events)).with_size(100, 24),
-            ));
-            let mut last = None;
-            for _ in 0..20 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = Some(canvas);
-            }
-            canvas_lines(&last.expect("mock render should produce a canvas")).join("\n")
-        })
-    }
-
-    fn render_text_with_timed_events(events: Vec<TerminalEvent>) -> String {
-        let events = stream::unfold(events.into_iter(), |mut events| async move {
-            let event = events.next()?;
-            futures_timer::Delay::new(Duration::from_millis(10)).await;
-            Some((event, events))
-        });
-        let canvases =
-            render_with_config(MockTerminalConfig::with_events(events).with_size(100, 24));
+        let canvases = play_events(
+            element!(ConfigRemappedAcceptHarness).into_any(),
+            (100, 24),
+            events,
+        );
         canvas_lines(
             canvases
                 .last()
@@ -1992,9 +1860,7 @@ mod tests {
     }
 
     fn render_auto_updates_disabled_text_with_events(events: Vec<TerminalEvent>) -> String {
-        let canvases = render_with_auto_updates_disabled_config(
-            MockTerminalConfig::with_events(stream::iter(events)).with_size(100, 24),
-        );
+        let canvases = render_with_auto_updates_disabled_config(events, (100, 24));
         canvas_lines(
             canvases
                 .last()
@@ -2092,7 +1958,7 @@ mod tests {
 
     #[test]
     fn config_unselected_values_use_default_color_like_official() {
-        let canvases = render_with_config(MockTerminalConfig::default().with_size(100, 24));
+        let canvases = render_with_config(Vec::new(), (100, 24));
         let canvas = canvases
             .last()
             .expect("mock render should produce a canvas");
@@ -2205,7 +2071,7 @@ mod tests {
     /// the text of the frame the last key produced.
     fn drive_auto_updates_disabled_keys_text(events: Vec<TerminalEvent>) -> String {
         let canvases = drive_harness(
-            element!(ConfigAutoUpdatesDisabledHarness(echo: true)).into_any(),
+            element!(ConfigAutoUpdatesDisabledHarness).into_any(),
             events.into_iter().map(|event| vec![event]).collect(),
         );
         canvas_lines(canvases.last().unwrap()).join("\n")
@@ -2425,9 +2291,7 @@ mod tests {
 
     #[test]
     fn config_selected_row_uses_suggestion_color_for_label_and_value() {
-        let events = stream::iter([press(KeyCode::Enter)]);
-        let canvases =
-            render_with_config(MockTerminalConfig::with_events(events).with_size(100, 24));
+        let canvases = render_with_config(vec![press(KeyCode::Enter)], (100, 24));
         let canvas = canvases
             .last()
             .expect("mock render should produce a canvas");
@@ -2470,7 +2334,7 @@ mod tests {
 
     #[test]
     fn config_slash_key_enters_search_mode_from_list_like_official_settings_search() {
-        let text = render_text_with_timed_events(vec![
+        let text = render_text_with_events(vec![
             press(KeyCode::Enter),
             press(KeyCode::Down),
             press(KeyCode::Char('/')),
@@ -2544,8 +2408,7 @@ mod tests {
 
     #[test]
     fn config_reads_injected_config_and_settings_without_writes() {
-        let canvases =
-            render_with_settings_override(MockTerminalConfig::default().with_size(100, 24));
+        let canvases = render_with_settings_override(Vec::new(), (100, 24));
         let text = canvas_lines(
             canvases
                 .last()
@@ -2626,14 +2489,13 @@ mod tests {
 
     #[test]
     fn config_reduce_motion_preview_updates_live_spinner_context() {
-        let events = stream::iter([
+        let events = vec![
             press(KeyCode::Enter),
             press(KeyCode::Down),
             press(KeyCode::Down),
             press(KeyCode::Char(' ')),
-        ]);
-        let canvases =
-            render_with_runtime_spinner(MockTerminalConfig::with_events(events).with_size(100, 30));
+        ];
+        let canvases = render_with_runtime_spinner(events, (100, 30));
         let text = canvas_lines(
             canvases
                 .last()
@@ -2655,7 +2517,7 @@ mod tests {
     fn config_verbose_preview_updates_app_state_for_footer() {
         // Six Downs from the top reached "Verbose output" before the
         // Cometix-only "Streaming text" row was added above it.
-        let events = stream::iter([
+        let events = vec![
             press(KeyCode::Enter),
             press(KeyCode::Down),
             press(KeyCode::Down),
@@ -2665,9 +2527,8 @@ mod tests {
             press(KeyCode::Down),
             press(KeyCode::Down),
             press(KeyCode::Char(' ')),
-        ]);
-        let canvases =
-            render_with_prompt_footer(MockTerminalConfig::with_events(events).with_size(100, 32));
+        ];
+        let canvases = render_with_prompt_footer(events, (100, 32));
         let text = canvas_lines(
             canvases
                 .last()
@@ -2987,9 +2848,12 @@ mod tests {
         drive_harness(element!(ConfigWithProviderEchoHarness).into_any(), batches)
     }
 
-    /// Drives a harness that renders a `keys=<count> ` echo one key batch at
-    /// a time; returns the mount canvas and the canvas each batch's last key
-    /// produced.
+    /// Drives a harness one key batch at a time (`play_keys` adds the key
+    /// count echo it waits on); returns the mount canvas and, for each batch,
+    /// the last canvas drawn once its keys were handled. Everything the keys
+    /// led to synchronously is in it; only background work (a load on another
+    /// thread) can still change the screen, and such a view is waited for by
+    /// its marker.
     fn drive_harness(app: AnyElement<'static>, batches: Vec<Vec<TerminalEvent>>) -> Vec<Canvas> {
         drive_harness_waiting(
             app,
@@ -2999,65 +2863,27 @@ mod tests {
 
     /// `drive_harness` where a batch paired with a marker also waits for a
     /// frame showing it — for a submenu that loads after it opens (CC's
-    /// OutputStylePicker takes no keys until its styles load). An empty batch
-    /// sends nothing, so no frame follows it: it ends the run.
+    /// OutputStylePicker takes no keys until its styles load). An empty last
+    /// batch sends nothing: it only waits for its marker, and its frame ends
+    /// the list.
     fn drive_harness_waiting(
-        mut app: AnyElement<'static>,
+        app: AnyElement<'static>,
         batches: Vec<(Option<&'static str>, Vec<TerminalEvent>)>,
     ) -> Vec<Canvas> {
-        futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(110, 40),
-            ));
-            let mut sent = 0;
-            let mut batch = 0;
-            let mut canvases = Vec::new();
-            let mut last_text = String::new();
-            loop {
-                // Frames only follow a change: a frame awaited for this long
-                // (a key count or marker that never renders) fails the test
-                // instead of stalling it until the runner's timeout.
-                let next_frame = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_secs(10)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next_frame else {
-                    panic!(
-                        "no frame with keys={sent} and batch {batch}'s marker; last frame:\n{last_text}"
-                    );
-                };
-                let text = canvas_lines(&canvas).join("\n");
-                assert!(
-                    text.contains("keys="),
-                    "the echo stopped rendering:\n{text}"
-                );
-                last_text = text.clone();
-                if !text.contains(&format!("keys={sent} ")) {
-                    continue;
-                }
-                if let Some((Some(marker), _)) = batches.get(batch) {
-                    if !text.contains(marker) {
-                        continue;
-                    }
-                }
-                canvases.push(canvas);
-                let Some((_, next)) = batches.get(batch) else {
-                    break;
-                };
-                if next.is_empty() {
-                    assert_eq!(batch + 1, batches.len(), "an empty batch must come last");
-                    break;
-                }
-                sent += next.len();
-                for event in next.iter().cloned() {
-                    keys.send(event).await.unwrap();
-                }
-                batch += 1;
-            }
-            canvases
-        })
+        let ends_on_marker = batches.last().is_some_and(|(_, keys)| keys.is_empty());
+        let batches = batches
+            .into_iter()
+            .map(|(wait_for, keys)| match wait_for {
+                Some(marker) => KeyBatch::after(marker, keys),
+                None => KeyBatch::new(keys),
+            })
+            .collect();
+        let mut settled = play_keys(app, (110, 40), batches).settled;
+        if ends_on_marker {
+            // The frame showing every key handled is that marker's frame.
+            settled.pop();
+        }
+        settled
     }
 
     /// `drive_config_with_provider` with one key per frame, as a terminal
@@ -3483,10 +3309,7 @@ mod tests {
         // CC Config.tsx:1789-1791 `width="100%"`: under a row parent — CC's
         // Tab (Tabs.tsx:308), or this harness's root — Config would shrink to
         // its widest row without it. The search box stretches across Config.
-        let canvases = render_with_config(
-            MockTerminalConfig::with_events(stream::iter(Vec::<TerminalEvent>::new()))
-                .with_size(100, 24),
-        );
+        let canvases = render_with_config(Vec::new(), (100, 24));
         let lines = canvas_lines(canvases.last().unwrap());
         let top = lines
             .iter()
@@ -3602,9 +3425,7 @@ mod tests {
         let mut events = text_events("language");
         events.push(press(KeyCode::Enter));
         events.push(press(KeyCode::Char(' ')));
-        let canvases = render_with_config(
-            MockTerminalConfig::with_events(stream::iter(events)).with_size(100, 24),
-        );
+        let canvases = render_with_config(events, (100, 24));
         let canvas = canvases
             .last()
             .expect("mock render should produce a canvas");
@@ -3774,49 +3595,66 @@ mod tests {
             MockTerminalConfig::with_events(receiver).with_size(100, 24),
         ));
         let mut step = 0usize;
-        let mut last = String::new();
-        let deadline = futures_timer::Delay::new(Duration::from_secs(5));
-        tokio::pin!(deadline);
         loop {
-            tokio::select! {
-                _ = &mut deadline => panic!("Config source flow stalled at {step}:\n{last}"),
-                canvas = frames.next() => {
-                    let canvas = canvas.expect("Config terminal must stay mounted");
-                    last = canvas_lines(&canvas).join("\n");
-                    match step {
-                        0 if last.contains("Search settings") && last.contains("owns-escape=true") => {
-                            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Backspace);
-                            key.modifiers = KeyModifiers::ALT;
-                            sender.send(TerminalEvent::Key(key)).await.unwrap();
-                            sender.send(TerminalEvent::Paste("zz-search🙂".to_string())).await.unwrap();
-                            step = 1;
-                        }
-                        1 if last.contains("zz-search🙂") => {
-                            assert!(last.contains("peer-header=false forwarded= owns-escape=true"), "{last}");
-                            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('c'));
-                            key.modifiers = KeyModifiers::CONTROL;
-                            sender.send(TerminalEvent::Key(key)).await.unwrap();
-                            step = 2;
-                        }
-                        2 if last.contains("forwarded=c owns-escape=true") => {
-                            assert!(last.contains("zz-search🙂"), "Ctrl+C must not clear search: {last}");
-                            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('d'));
-                            key.modifiers = KeyModifiers::CONTROL;
-                            sender.send(TerminalEvent::Key(key)).await.unwrap();
-                            step = 3;
-                        }
-                        3 if last.contains("forwarded=cd owns-escape=true") => {
-                            assert!(last.contains("zz-search🙂"), "Ctrl+D must not delete search: {last}");
-                            sender.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Up))).await.unwrap();
-                            step = 4;
-                        }
-                        4 if last.contains("peer-header=true forwarded=cd owns-escape=false") => {
-                            assert!(last.contains("zz-search🙂"), "Up must retain query: {last}");
-                            break;
-                        }
-                        _ => {}
-                    }
+            let canvas = frames
+                .next()
+                .await
+                .expect("Config terminal must stay mounted");
+            let last = canvas_lines(&canvas).join("\n");
+            let before = step;
+            match step {
+                0 if last.contains("Search settings") && last.contains("owns-escape=true") => {
+                    let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Backspace);
+                    key.modifiers = KeyModifiers::ALT;
+                    sender.send(TerminalEvent::Key(key)).await.unwrap();
+                    sender
+                        .send(TerminalEvent::Paste("zz-search🙂".to_string()))
+                        .await
+                        .unwrap();
+                    step = 1;
                 }
+                1 if last.contains("zz-search🙂") => {
+                    assert!(
+                        last.contains("peer-header=false forwarded= owns-escape=true"),
+                        "{last}"
+                    );
+                    let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('c'));
+                    key.modifiers = KeyModifiers::CONTROL;
+                    sender.send(TerminalEvent::Key(key)).await.unwrap();
+                    step = 2;
+                }
+                2 if last.contains("forwarded=c owns-escape=true") => {
+                    assert!(
+                        last.contains("zz-search🙂"),
+                        "Ctrl+C must not clear search: {last}"
+                    );
+                    let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('d'));
+                    key.modifiers = KeyModifiers::CONTROL;
+                    sender.send(TerminalEvent::Key(key)).await.unwrap();
+                    step = 3;
+                }
+                3 if last.contains("forwarded=cd owns-escape=true") => {
+                    assert!(
+                        last.contains("zz-search🙂"),
+                        "Ctrl+D must not delete search: {last}"
+                    );
+                    sender
+                        .send(TerminalEvent::Key(KeyEvent::new(
+                            KeyEventKind::Press,
+                            KeyCode::Up,
+                        )))
+                        .await
+                        .unwrap();
+                    step = 4;
+                }
+                4 if last.contains("peer-header=true forwarded=cd owns-escape=false") => {
+                    assert!(last.contains("zz-search🙂"), "Up must retain query: {last}");
+                    break;
+                }
+                _ => {}
+            }
+            if step != before {
+                eprintln!("Config search flow: step {step}");
             }
         }
         assert_eq!(step, 4);

@@ -203,6 +203,8 @@ pub mod terminal;
 pub mod terminal_notification;
 #[cfg(test)]
 pub mod test_env;
+#[cfg(test)]
+pub mod test_render;
 pub mod theme;
 pub mod thinking;
 pub mod timeouts;
