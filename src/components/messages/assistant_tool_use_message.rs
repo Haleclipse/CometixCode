@@ -4382,7 +4382,7 @@ mod tests {
 
     #[test]
     fn live_edit_tool_use_uses_update_name_and_path_instead_of_json() {
-        let path = std::env::current_dir().unwrap().join("src/main.rs");
+        let path = crate::utils::cwd::get_cwd().join("src/main.rs");
         let input = serde_json::json!({
             "file_path": path.display().to_string(),
             "old_string": "old",

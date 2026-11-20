@@ -2771,7 +2771,17 @@ mod tests {
 
     #[tokio::test]
     async fn session_plugin_paths_resolve_without_symlink_canonicalization() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // The relative path resolves against the process cwd
+        // (`pluginLoader.ts:2940` `resolve(pluginPath)`), not the cwd state:
+        // move the process cwd off this repository into a directory of its
+        // own, apart from the pinned project, so the two stay distinguishable.
+        let project =
+            crate::utils::test_env::TempProjectDir::with_files(&[("process-cwd/.keep", "")]);
+        let _process_cwd =
+            crate::utils::test_env::ProcessCwd::set(project.path().join("process-cwd"));
         let cwd = std::env::current_dir().expect("cwd");
+        assert_ne!(cwd, crate::utils::cwd::get_cwd());
         let relative = format!("missing-plugin-{}", uuid::Uuid::new_v4());
         let (plugins, errors) = load_session_only_plugins(&[PathBuf::from(&relative)]).await;
         assert!(plugins.is_empty());

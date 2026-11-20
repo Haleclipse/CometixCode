@@ -1249,6 +1249,7 @@ mod tests {
     /// normalizeCwd/node:path.resolve; review-a-oracle.json is a real Bun run.
     #[test]
     fn options_matches_official_lexical_symlink_parent_and_relative_missing_cwd() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
         let dir = workdir();
         let a = dir.join("a");
         let b = dir.join("b");
@@ -1281,6 +1282,9 @@ mod tests {
                 .unwrap(),
             b.canonicalize().unwrap()
         );
+        // The relative cwd resolves against the process cwd (`path.resolve`);
+        // move that off this repository.
+        let _process_cwd = crate::utils::test_env::ProcessCwd::set(&dir);
         let relative =
             std::path::PathBuf::from(format!("./missing-exec-cwd-{}", uuid::Uuid::new_v4()));
         let absolute = std::env::current_dir()
@@ -1311,6 +1315,7 @@ mod tests {
             native_resolve_cwd(std::path::Path::new("/a/e\u{301}")).unwrap(),
             std::path::PathBuf::from("/a/e\u{301}")
         );
+        drop(_process_cwd);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
