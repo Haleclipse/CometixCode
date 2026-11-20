@@ -215,10 +215,9 @@ pub fn IdeDisableAutoConnectDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -281,28 +280,15 @@ mod tests {
             let completions = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
             let completions_for_handler = Arc::clone(&completions);
 
-            futures::executor::block_on(async move {
-                let mut app = element! {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        IdeAutoConnectDialog(on_complete: move |auto_connect| {
-                            completions_for_handler.lock().expect("completions mutex").push(auto_connect);
-                        })
-                    }
-                };
-                let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(events)).with_size(120, 24),
-                ));
-                for _ in 0..8 {
-                    let next = crate::utils::race(render_loop.next(), async {
-                        futures_timer::Delay::new(Duration::from_millis(100)).await;
-                        None
+            let app = element! {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IdeAutoConnectDialog(on_complete: move |auto_connect| {
+                        completions_for_handler.lock().expect("completions mutex").push(auto_connect);
                     })
-                    .await;
-                    if next.is_none() {
-                        break;
-                    }
                 }
-            });
+            }
+            .into_any();
+            play_keys(app, (120, 24), KeyBatch::all_at_once(events));
 
             assert_eq!(
                 completions.lock().expect("completions mutex").as_slice(),
@@ -316,35 +302,23 @@ mod tests {
         let completions = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
         let completions_for_handler = Arc::clone(&completions);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        IdeAutoConnectDialog(on_complete: move |auto_connect| {
-                            completions_for_handler.lock().expect("completions mutex").push(auto_connect);
-                        })
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                        .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IdeAutoConnectDialog(on_complete: move |auto_connect| {
+                        completions_for_handler.lock().expect("completions mutex").push(auto_connect);
+                    })
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Esc)]),
+        );
 
         assert_eq!(
             completions.lock().expect("completions mutex").as_slice(),
@@ -361,32 +335,19 @@ mod tests {
             let completions = Arc::new(Mutex::new(Vec::<bool>::new()));
             let completions_for_handler = Arc::clone(&completions);
 
-            futures::executor::block_on(async move {
-                let mut app = element! {
-                    ContextProvider(value: Context::owned(
+            let app = element! {
+                ContextProvider(value: Context::owned(
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
                 )) {
-                        ContextProvider(value: Context::owned(*theme::current())) {
-                            IdeDisableAutoConnectDialog(on_complete: move |disable| {
-                                completions_for_handler.lock().expect("completions mutex").push(disable);
-                            })
-                        }
-                    }
-                };
-                let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(events)).with_size(120, 24),
-                ));
-                for _ in 0..8 {
-                    let next = crate::utils::race(render_loop.next(), async {
-                        futures_timer::Delay::new(Duration::from_millis(100)).await;
-                        None
-                    })
-                    .await;
-                    if next.is_none() {
-                        break;
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IdeDisableAutoConnectDialog(on_complete: move |disable| {
+                            completions_for_handler.lock().expect("completions mutex").push(disable);
+                        })
                     }
                 }
-            });
+            }
+            .into_any();
+            play_keys(app, (120, 24), KeyBatch::all_at_once(events));
 
             assert_eq!(
                 completions.lock().expect("completions mutex").as_slice(),

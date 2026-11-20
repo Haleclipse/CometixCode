@@ -170,10 +170,9 @@ pub fn ManagedSettingsSecurityDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -232,33 +231,21 @@ mod tests {
         let accepted_for_handler = Arc::clone(&accepted);
         let rejected_for_handler = Arc::clone(&rejected);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ManagedSettingsSecurityDialog(
-                        settings: SettingsJson::default(),
-                        on_accept: move |_| *accepted_for_handler.lock().expect("accepted mutex") += 1,
-                        on_reject: move |_| *rejected_for_handler.lock().expect("rejected mutex") += 1,
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(120, 30),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ManagedSettingsSecurityDialog(
+                    settings: SettingsJson::default(),
+                    on_accept: move |_| *accepted_for_handler.lock().expect("accepted mutex") += 1,
+                    on_reject: move |_| *rejected_for_handler.lock().expect("rejected mutex") += 1,
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 30),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*accepted.lock().expect("accepted mutex"), 1);
         assert_eq!(*rejected.lock().expect("rejected mutex"), 0);

@@ -123,9 +123,16 @@ impl KeyBatch {
         }
     }
 
-    /// One batch per key.
+    /// One batch per key: a frame between keys, as typing at human speed.
     pub(crate) fn each(keys: Vec<TerminalEvent>) -> Vec<Self> {
         keys.into_iter().map(|key| Self::new(vec![key])).collect()
+    }
+
+    /// All keys in one batch, so they arrive in one terminal read and the
+    /// handlers take them with no render in between, which keeps a handler
+    /// that reads a render-time snapshot instead of state from passing.
+    pub(crate) fn all_at_once(keys: Vec<TerminalEvent>) -> Vec<Self> {
+        vec![Self::new(keys)]
     }
 }
 

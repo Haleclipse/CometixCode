@@ -204,10 +204,9 @@ pub fn WorktreeExitDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -324,31 +323,19 @@ mod tests {
         let dones = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let dones_for_handler = Arc::clone(&dones);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    WorktreeExitDialog(
-                        session: Option::<WorktreeSession>::None,
-                        on_done: move |done| {
-                            dones_for_handler.lock().expect("dones mutex").push(done);
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 20)),
-            );
-            for _ in 0..4 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                WorktreeExitDialog(
+                    session: Option::<WorktreeSession>::None,
+                    on_done: move |done| {
+                        dones_for_handler.lock().expect("dones mutex").push(done);
+                    },
+                )
             }
-        });
+        }
+        .into_any();
+        // No keys: the dialog reports its missing session on mount.
+        play_keys(app, (100, 20), Vec::new());
 
         assert_eq!(
             dones.lock().expect("dones mutex").as_slice(),
@@ -365,36 +352,24 @@ mod tests {
         let dones = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let dones_for_handler = Arc::clone(&dones);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    WorktreeExitDialog(
-                        session: Some(session(false)),
-                        changes: Vec::<String>::new(),
-                        commit_count: 0usize,
-                        on_done: move |done| {
-                            dones_for_handler.lock().expect("dones mutex").push(done);
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                WorktreeExitDialog(
+                    session: Some(session(false)),
+                    changes: Vec::<String>::new(),
+                    commit_count: 0usize,
+                    on_done: move |done| {
+                        dones_for_handler.lock().expect("dones mutex").push(done);
+                    },
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(
             dones.lock().expect("dones mutex").as_slice(),
@@ -414,39 +389,24 @@ mod tests {
         let dones = Arc::new(Mutex::new(Vec::<LocalCommandUiDone>::new()));
         let dones_for_handler = Arc::clone(&dones);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    WorktreeExitDialog(
-                        session: Some(session(false)),
-                        changes: vec!["M src/main.rs".to_string()],
-                        commit_count: 2usize,
-                        on_done: move |done| {
-                            dones_for_handler.lock().expect("dones mutex").push(done);
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                WorktreeExitDialog(
+                    session: Some(session(false)),
+                    changes: vec!["M src/main.rs".to_string()],
+                    commit_count: 2usize,
+                    on_done: move |done| {
+                        dones_for_handler.lock().expect("dones mutex").push(done);
+                    },
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(
             dones.lock().expect("dones mutex").as_slice(),
@@ -466,38 +426,26 @@ mod tests {
         let cancelled = Arc::new(Mutex::new(0usize));
         let cancelled_for_handler = Arc::clone(&cancelled);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        WorktreeExitDialog(
-                            session: Some(session(false)),
-                            on_cancel: move |_| {
-                                *cancelled_for_handler.lock().expect("cancelled mutex") += 1;
-                            },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                        .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    WorktreeExitDialog(
+                        session: Some(session(false)),
+                        on_cancel: move |_| {
+                            *cancelled_for_handler.lock().expect("cancelled mutex") += 1;
+                        },
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Esc)]),
+        );
 
         assert_eq!(*cancelled.lock().expect("cancelled mutex"), 1);
     }
@@ -519,7 +467,8 @@ mod tests {
     /// hook type!".
     #[test]
     fn worktree_exit_dialog_survives_loading_then_asking_on_one_instance() {
-        let saw_options = futures::executor::block_on(async {
+        use futures::StreamExt as _;
+        futures::executor::block_on(async {
             let mut app = element! {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     LoadingThenAskingHarness
@@ -528,17 +477,15 @@ mod tests {
             let mut frames = Box::pin(
                 app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 24)),
             );
-            for _ in 0..8 {
-                let Some(canvas) = frames.next().await else {
-                    break;
-                };
-                if canvas.to_string().contains("Keep worktree") {
-                    return true;
-                }
-            }
-            false
+            // A panic on the asking render fails the test at once; options
+            // that never show leave it to the harness timeout.
+            while !frames
+                .next()
+                .await
+                .expect("the asking render never showed the options")
+                .to_string()
+                .contains("Keep worktree")
+            {}
         });
-
-        assert!(saw_options, "the asking render never showed the options");
     }
 }

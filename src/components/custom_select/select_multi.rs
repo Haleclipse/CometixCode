@@ -607,10 +607,9 @@ pub fn SelectMulti<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn option(value: &str) -> SelectOptionData {
         SelectOptionData {
@@ -926,36 +925,21 @@ mod tests {
         let submitted = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let submitted_for_handler = Arc::clone(&submitted);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    SelectMulti(
-                        options: vec![option("alpha"), option("beta")],
-                        default_value: vec!["alpha".to_string(), "beta".to_string()],
-                        on_submit: move |values| submitted_for_handler.lock().expect("submitted mutex").push(values),
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Char(' ')),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(100, 20),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                SelectMulti(
+                    options: vec![option("alpha"), option("beta")],
+                    default_value: vec!["alpha".to_string(), "beta".to_string()],
+                    on_submit: move |values| submitted_for_handler.lock().expect("submitted mutex").push(values),
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 20),
+            KeyBatch::all_at_once(vec![key(KeyCode::Char(' ')), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(
             submitted.lock().expect("submitted mutex").as_slice(),
@@ -968,38 +952,26 @@ mod tests {
         let submitted = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let submitted_for_handler = Arc::clone(&submitted);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    SelectMulti(
-                        options: vec![option("alpha"), option("beta")],
-                        default_value: vec!["alpha".to_string()],
-                        submit_button_text: Some("Confirm".to_string()),
-                        on_submit: move |values| submitted_for_handler.lock().expect("submitted mutex").push(values),
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(100, 20),
-                ),
-            );
-            for _ in 0..10 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                SelectMulti(
+                    options: vec![option("alpha"), option("beta")],
+                    default_value: vec!["alpha".to_string()],
+                    submit_button_text: Some("Confirm".to_string()),
+                    on_submit: move |values| submitted_for_handler.lock().expect("submitted mutex").push(values),
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 20),
+            KeyBatch::all_at_once(vec![
+                key(KeyCode::Down),
+                key(KeyCode::Down),
+                key(KeyCode::Enter),
+            ]),
+        );
 
         assert_eq!(
             submitted.lock().expect("submitted mutex").as_slice(),
@@ -1023,39 +995,27 @@ mod tests {
             ..Default::default()
         };
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    SelectMulti(
-                        options: vec![input],
-                        submit_button_text: Some("Confirm".to_string()),
-                        on_input_change: move |change| changes_for_handler.lock().expect("changes mutex").push(change),
-                        on_submit: move |values| submitted_for_handler.lock().expect("submitted mutex").push(values),
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Char('x')),
-                        key(KeyCode::Char('y')),
-                        key(KeyCode::Backspace),
-                        modified_key(KeyCode::Enter, KeyModifiers::CONTROL),
-                    ]))
-                    .with_size(100, 20),
-                ),
-            );
-            for _ in 0..12 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                SelectMulti(
+                    options: vec![input],
+                    submit_button_text: Some("Confirm".to_string()),
+                    on_input_change: move |change| changes_for_handler.lock().expect("changes mutex").push(change),
+                    on_submit: move |values| submitted_for_handler.lock().expect("submitted mutex").push(values),
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 20),
+            KeyBatch::all_at_once(vec![
+                key(KeyCode::Char('x')),
+                key(KeyCode::Char('y')),
+                key(KeyCode::Backspace),
+                modified_key(KeyCode::Enter, KeyModifiers::CONTROL),
+            ]),
+        );
 
         assert_eq!(
             changes.lock().expect("changes mutex").as_slice(),
@@ -1073,41 +1033,23 @@ mod tests {
 
     #[test]
     fn attachment_actions_honor_null_unbind_and_live_remap() {
-        let text = futures::executor::block_on(async move {
-            let events = vec![
+        let played = play_keys(
+            element!(AttachmentKeybindingHarness).into_any(),
+            (120, 20),
+            KeyBatch::each(vec![
                 key(KeyCode::Down),
                 key(KeyCode::Right),
                 key(KeyCode::F(4)),
                 key(KeyCode::Backspace),
                 key(KeyCode::Esc),
                 key(KeyCode::Char('x')),
-            ];
-            let paced = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = events.next()?;
-                futures_timer::Delay::new(Duration::from_millis(25)).await;
-                Some((event, events))
-            });
-            let mut app = element!(AttachmentKeybindingHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(paced).with_size(120, 20),
-            ));
-            let mut last = String::new();
-            for _ in 0..64 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(120)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("removed=[1]") && last.contains("Extra: x") {
-                    break;
-                }
-            }
-            last
-        });
+            ]),
+        );
+        let text = played
+            .frames
+            .last()
+            .expect("the run drew a frame")
+            .to_string();
 
         // Entry starts on the last image. Right is explicitly unbound, while
         // F4 remaps attachments:next and wraps to image #1, so Backspace must

@@ -362,9 +362,7 @@ mod tests {
     use crate::services::mcp::types::{ConfigScope, ScopedMcpServerConfig, Transport};
     use crate::state::app_state_store::McpState;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn server(status: McpServerConnectionType) -> ServerInfo {
         ServerInfo {
@@ -424,30 +422,41 @@ mod tests {
             crate::state::store::AppStore::new(initial, None)
         });
         let cancels = Arc::clone(&props.cancels);
+        // The toggle cancels once its awaited service call returns, in a
+        // frame after the key's (the same poll in practice, which nothing
+        // guarantees): the count is drawn so a test can wait for it.
+        let cancelled = hooks.use_state(|| 0usize);
         element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(runtime_state.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new({
-                        let store = runtime_state.read().clone();
-                        move || {
-                        let cancels = Arc::clone(&cancels);
-                        let menu_server = menu_server.clone();
-                        element! {
-                            // The menu reads `useMcpReconnect`/`useMcpToggleEnabled`,
-                            // which throw outside the manager — same as the source.
-                            crate::services::mcp::mcp_connection_manager::McpConnectionManager(
-                                app_store: Some(store.clone()),
-                            ) {
-                                MCPStdioServerMenu(
-                                    server: Some(menu_server),
-                                    on_cancel: move |_| *cancels.lock().expect("cancel mutex") += 1,
-                                )
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(runtime_state.read().clone()),
+                        children: crate::state::app_state::ProviderChildren::new({
+                            let store = runtime_state.read().clone();
+                            move || {
+                            let cancels = Arc::clone(&cancels);
+                            let mut cancelled = cancelled;
+                            let menu_server = menu_server.clone();
+                            element! {
+                                // The menu reads `useMcpReconnect`/`useMcpToggleEnabled`,
+                                // which throw outside the manager — same as the source.
+                                crate::services::mcp::mcp_connection_manager::McpConnectionManager(
+                                    app_store: Some(store.clone()),
+                                ) {
+                                    MCPStdioServerMenu(
+                                        server: Some(menu_server),
+                                        on_cancel: move |_| {
+                                            *cancels.lock().expect("cancel mutex") += 1;
+                                            cancelled.set(cancelled.get() + 1);
+                                        },
+                                    )
+                                }
                             }
-                        }
-                        .into_any()
-                    }}),
-                )
+                            .into_any()
+                        }}),
+                    )
+                }
+                Text(content: format!("cancelled={}", cancelled.get()))
             }
         }
     }
@@ -475,28 +484,18 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async move {
-            let mut app = element! { StdioToggleHarness(cancels: cancels_for_app) };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(futures::stream::iter(vec![
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Down)),
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-                    ]))
-                    .with_size(120, 24),
-                ),
-            );
-            for _ in 0..10 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        runtime.block_on(crate::utils::test_render::play_keys_async(
+            element! { StdioToggleHarness(cancels: cancels_for_app) }.into_any(),
+            (120, 24),
+            vec![
+                crate::utils::test_render::KeyBatch::new(vec![
+                    press(KeyCode::Down),
+                    press(KeyCode::Enter),
+                ]),
+                crate::utils::test_render::KeyBatch::after("cancelled=1", Vec::new()),
+            ],
+        ));
 
         assert_eq!(*cancels.lock().expect("cancel mutex"), 1);
         assert!(crate::services::mcp::config::is_mcp_server_disabled("docs"));
@@ -538,37 +537,23 @@ mod tests {
 
     #[test]
     fn stdio_menu_navigation_wraps_from_first_to_last_like_official_select() {
-        let text = futures::executor::block_on(async {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                    crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                        MCPStdioServerMenu(server: Some(server(McpServerConnectionType::Connected)))
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(futures::stream::iter(vec![
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Up)),
-                    ]))
-                    .with_size(100, 24),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..6 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                last = canvas.to_string();
-                if last.contains(&format!("{} Disable", figures::get().pointer)) {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
+                    MCPStdioServerMenu(server: Some(server(McpServerConnectionType::Connected)))
                 }
             }
-            last
-        });
+        }
+        .into_any();
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (100, 24),
+            crate::utils::test_render::KeyBatch::all_at_once(vec![TerminalEvent::Key(
+                KeyEvent::new(KeyEventKind::Press, KeyCode::Up),
+            )]),
+        );
+        // The frame Up settled on.
+        let text = played.settled[1].to_string();
 
         assert!(
             text.contains(&format!("{} Disable", figures::get().pointer)),
@@ -578,48 +563,37 @@ mod tests {
 
     #[test]
     fn stdio_menu_first_ctrl_c_replaces_navigation_footer_with_exit_hint() {
-        let text = futures::executor::block_on(async {
-            let mut ctrl_c = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('c'));
-            ctrl_c.modifiers = KeyModifiers::CONTROL;
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                        crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
-                            MCPStdioServerMenu(server: Some(server(McpServerConnectionType::Connected)))
-                        }
+        let mut ctrl_c = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('c'));
+        ctrl_c.modifiers = KeyModifiers::CONTROL;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::services::mcp::mcp_connection_manager::McpConnectionManager() {
+                        MCPStdioServerMenu(server: Some(server(McpServerConnectionType::Connected)))
                     }
                 }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(futures::stream::iter(vec![
-                        TerminalEvent::Key(ctrl_c),
-                    ]))
-                    .with_size(100, 24),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..6 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                last = canvas.to_string();
-                if last.contains("Press Ctrl-C again to exit") {
-                    break;
-                }
             }
-            last
-        });
-
-        assert!(
-            text.contains("Press Ctrl-C again to exit"),
-            "canvas=\n{text}"
+        }
+        .into_any();
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (100, 24),
+            crate::utils::test_render::KeyBatch::all_at_once(vec![TerminalEvent::Key(ctrl_c)]),
         );
+        // The frame showing the hint: it goes once the double-press window
+        // (product time) ends, so no one frame is taken at a moment.
+        let frames = played
+            .frames
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let text = frames
+            .iter()
+            .find(|text| text.contains("Press Ctrl-C again to exit"))
+            .unwrap_or_else(|| panic!("no frame showed the exit hint: {frames:#?}"));
+
         assert!(!text.contains("↑↓ to navigate"), "canvas=\n{text}");
     }
 

@@ -172,13 +172,35 @@ pub fn TeleportRepoMismatchDialog<'a>(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// The dialog over `paths`, recording selections and counting cancels.
+    fn dialog(
+        paths: Vec<String>,
+        selected: Arc<Mutex<Vec<String>>>,
+        cancelled: Arc<Mutex<usize>>,
+    ) -> AnyElement<'static> {
+        element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                TeleportRepoMismatchDialog(
+                    target_repo: "anthropic/claude-code".to_string(),
+                    initial_paths: paths,
+                    on_select_path: move |path| {
+                        selected.lock().expect("selected mutex").push(path);
+                    },
+                    on_cancel: move |_| {
+                        *cancelled.lock().expect("cancelled mutex") += 1;
+                    },
+                )
+            }
+        }
+        .into_any()
     }
 
     #[test]
@@ -267,38 +289,15 @@ mod tests {
         let selected_for_handler = Arc::clone(&selected);
         let cancelled_for_handler = Arc::clone(&cancelled);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    TeleportRepoMismatchDialog(
-                        target_repo: "anthropic/claude-code".to_string(),
-                        initial_paths: vec!["/tmp/repo-a".to_string(), "/tmp/repo-b".to_string()],
-                        on_select_path: move |path| {
-                            selected_for_handler.lock().expect("selected mutex").push(path);
-                        },
-                        on_cancel: move |_| {
-                            *cancelled_for_handler.lock().expect("cancelled mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(
+                vec!["/tmp/repo-a".to_string(), "/tmp/repo-b".to_string()],
+                selected_for_handler,
+                cancelled_for_handler,
+            ),
+            (100, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(
             selected.lock().expect("selected mutex").as_slice(),
@@ -314,41 +313,15 @@ mod tests {
         let selected_for_handler = Arc::clone(&selected);
         let cancelled_for_handler = Arc::clone(&cancelled);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    TeleportRepoMismatchDialog(
-                        target_repo: "anthropic/claude-code".to_string(),
-                        initial_paths: vec!["/tmp/repo-a".to_string()],
-                        on_select_path: move |path| {
-                            selected_for_handler.lock().expect("selected mutex").push(path);
-                        },
-                        on_cancel: move |_| {
-                            *cancelled_for_handler.lock().expect("cancelled mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(
+                vec!["/tmp/repo-a".to_string()],
+                selected_for_handler,
+                cancelled_for_handler,
+            ),
+            (100, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+        );
 
         assert!(selected.lock().expect("selected mutex").is_empty());
         assert_eq!(*cancelled.lock().expect("cancelled mutex"), 1);

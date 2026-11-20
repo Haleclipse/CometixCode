@@ -561,9 +561,7 @@ mod tests {
     use crate::utils::settings::SettingsJson;
     use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
     use uuid::Uuid;
 
     fn temp_path(label: &str) -> PathBuf {
@@ -606,42 +604,28 @@ mod tests {
         let close_for_handler = Arc::clone(&close_count);
         let current_theme = *theme::current();
 
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        MemoryFileSelector(
-                            on_cancel: move |_| {
-                                *close_for_handler.lock().expect("close mutex") += 1;
-                            },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(100, 30),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 12 {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    MemoryFileSelector(
+                        on_cancel: move |_| {
+                            *close_for_handler.lock().expect("close mutex") += 1;
+                        },
+                    )
                 }
             }
-            canvases
-        });
+        }
+        .into_any();
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (100, 30),
+            crate::utils::test_render::KeyBatch::all_at_once(events),
+        );
 
-        let canvas = canvases
+        let canvas = played
+            .frames
             .last()
             .expect("mock render should produce a canvas")
             .clone();

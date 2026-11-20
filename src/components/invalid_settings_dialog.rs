@@ -134,10 +134,27 @@ pub fn InvalidSettingsDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+
+    /// The dialog over one invalid setting, counting exits and continues.
+    fn dialog(exited: Arc<Mutex<usize>>, continued: Arc<Mutex<usize>>) -> AnyElement<'static> {
+        element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                InvalidSettingsDialog(
+                    settings_errors: vec![validation_error("model")],
+                    on_exit: move |_| {
+                        *exited.lock().expect("exited mutex") += 1;
+                    },
+                    on_continue: move |_| {
+                        *continued.lock().expect("continued mutex") += 1;
+                    },
+                )
+            }
+        }
+        .into_any()
+    }
 
     fn validation_error(path: &str) -> ValidationError {
         ValidationError {
@@ -196,37 +213,11 @@ mod tests {
         let exited_for_handler = Arc::clone(&exited);
         let continued_for_handler = Arc::clone(&continued);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    InvalidSettingsDialog(
-                        settings_errors: vec![validation_error("model")],
-                        on_exit: move |_| {
-                            *exited_for_handler.lock().expect("exited mutex") += 1;
-                        },
-                        on_continue: move |_| {
-                            *continued_for_handler.lock().expect("continued mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(exited_for_handler, continued_for_handler),
+            (100, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*exited.lock().expect("exited mutex"), 1);
         assert_eq!(*continued.lock().expect("continued mutex"), 0);
@@ -239,40 +230,11 @@ mod tests {
         let exited_for_handler = Arc::clone(&exited);
         let continued_for_handler = Arc::clone(&continued);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    InvalidSettingsDialog(
-                        settings_errors: vec![validation_error("model")],
-                        on_exit: move |_| {
-                            *exited_for_handler.lock().expect("exited mutex") += 1;
-                        },
-                        on_continue: move |_| {
-                            *continued_for_handler.lock().expect("continued mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(exited_for_handler, continued_for_handler),
+            (100, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*exited.lock().expect("exited mutex"), 0);
         assert_eq!(*continued.lock().expect("continued mutex"), 1);

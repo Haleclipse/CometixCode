@@ -625,8 +625,6 @@ pub fn ScrollKeybindingHandler(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
 
     #[component]
     fn ScrollHandlerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -675,28 +673,14 @@ mod tests {
             .join("\n")
     }
 
+    /// Every frame from the mount to the end of the run, one key per frame.
     fn render_scroll_handler(events: Vec<TerminalEvent>) -> Vec<String> {
-        let canvases = futures::executor::block_on(async move {
-            let mut app = element!(ScrollHandlerHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(20, 6),
-            ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                canvases.push(canvas);
-                if canvases.len() >= 8 {
-                    break;
-                }
-            }
-            canvases
-        });
-        canvases.iter().map(canvas_text).collect()
+        let played = crate::utils::test_render::play_keys(
+            element!(ScrollHandlerHarness).into_any(),
+            (20, 6),
+            crate::utils::test_render::KeyBatch::all_at_once(events),
+        );
+        played.frames.iter().map(canvas_text).collect()
     }
 
     #[test]

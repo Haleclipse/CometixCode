@@ -168,10 +168,9 @@ pub fn RemoteCallout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -192,29 +191,20 @@ mod tests {
         results: Arc<Mutex<Vec<RemoteCalloutDone>>>,
     ) -> String {
         let results_for_handler = results.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 RemoteCallout(
                     on_done: move |done: RemoteCalloutDone| results_for_handler.lock().unwrap().push(done),
                 )
             }
-        };
-        let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-            MockTerminalConfig::with_events(stream::iter(events)).with_size(120, 24),
-        ));
-        let mut last = String::new();
-        for _ in 0..6 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            let Some(canvas) = next else {
-                break;
-            };
-            last = canvas.to_string();
         }
-        last
+        .into_any();
+        let played = play_keys_async(app, (120, 24), KeyBatch::all_at_once(events)).await;
+        played
+            .frames
+            .last()
+            .expect("the run drew a frame")
+            .to_string()
     }
 
     #[test]

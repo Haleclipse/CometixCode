@@ -109,10 +109,9 @@ pub fn ClaudeInChromeOnboarding<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn text(canvas: &Canvas) -> String {
         canvas.to_string()
@@ -176,34 +175,23 @@ mod tests {
         let done_count = Arc::new(Mutex::new(0usize));
         let done_for_handler = Arc::clone(&done_count);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    ClaudeInChromeOnboarding(
-                        is_extension_installed: false,
-                        on_done: move |_| *done_for_handler.lock().expect("done mutex") += 1,
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(futures::stream::iter(vec![
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-                    ]))
-                    .with_size(100, 24),
-                ),
-            );
-            for _ in 0..4 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                ClaudeInChromeOnboarding(
+                    is_extension_installed: false,
+                    on_done: move |_| *done_for_handler.lock().expect("done mutex") += 1,
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 24),
+            KeyBatch::all_at_once(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Enter,
+            ))]),
+        );
 
         assert_eq!(*done_count.lock().expect("done mutex"), 1);
     }

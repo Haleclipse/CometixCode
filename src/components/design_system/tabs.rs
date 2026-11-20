@@ -700,45 +700,29 @@ mod tests {
 
     #[test]
     fn tabs_actions_follow_live_user_binding_instead_of_raw_arrow_keys() {
-        use futures::{StreamExt, stream};
-        use std::time::Duration;
-
         let runtime = KeybindingRuntime::new(vec![crate::keybindings::types::ParsedBinding {
             chord: crate::keybindings::parser::parse_chord("f2"),
             action: Some("tabs:next".to_string()),
             context: ContextName::Tabs,
         }]);
-        let text = futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(runtime)) {
-                    TabsBindingHarness
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(
-                        KeyEvent::new(KeyEventKind::Press, KeyCode::F(2)),
-                    )]))
-                    .with_size(24, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..12 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("selected=1") {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(runtime)) {
+                TabsBindingHarness
             }
-            last
-        });
+        }
+        .into_any();
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (24, 4),
+            crate::utils::test_render::KeyBatch::all_at_once(vec![TerminalEvent::Key(
+                KeyEvent::new(KeyEventKind::Press, KeyCode::F(2)),
+            )]),
+        );
+        let text = played
+            .frames
+            .last()
+            .expect("the run drew a frame")
+            .to_string();
         assert!(text.contains("selected=1"), "canvas=\n{text}");
     }
 

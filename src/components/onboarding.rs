@@ -1150,38 +1150,26 @@ mod tests {
         let done_for_handler = Arc::clone(&done_count);
         let current_theme = *theme::current();
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        Onboarding(
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    Onboarding(
                         initial_step: Some(OnboardingStepId::Security),
                         on_done: move |_| {
                             *done_for_handler.lock().expect("done mutex") += 1;
                         },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(120, 40),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        crate::utils::test_render::play_keys(
+            app,
+            (120, 40),
+            crate::utils::test_render::KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*done_count.lock().expect("done mutex"), 1);
     }

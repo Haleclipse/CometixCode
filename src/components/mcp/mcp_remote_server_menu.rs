@@ -1106,6 +1106,12 @@ mod tests {
             crate::state::store::AppStore::new(initial, None)
         });
         let mut mounted = hooks.use_state(|| true);
+        // The toggle cancels once its awaited service call returns, in a
+        // frame after the key's (the same poll in practice, which nothing
+        // guarantees): the count is drawn so a test can wait for it.
+        // Called before the unmounted return, so every render calls the
+        // same hooks.
+        let cancelled = hooks.use_state(|| 0usize);
         let unmount_on_escape = props.unmount_on_escape;
         hooks.use_terminal_events(move |event| {
             if unmount_on_escape
@@ -1125,27 +1131,34 @@ mod tests {
         }
         let cancels = Arc::clone(&props.cancels);
         element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(runtime_state.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new({
-                        let store = runtime_state.read().clone();
-                        move || {
-                        let cancels = Arc::clone(&cancels);
-                        let menu_server = menu_server.clone();
-                        element! {
-                            crate::services::mcp::mcp_connection_manager::McpConnectionManager(
-                                app_store: Some(store.clone()),
-                            ) {
-                                MCPRemoteServerMenu(
-                                    server: Some(menu_server),
-                                    on_cancel: move |_| *cancels.lock().expect("cancel mutex") += 1,
-                                )
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(runtime_state.read().clone()),
+                        children: crate::state::app_state::ProviderChildren::new({
+                            let store = runtime_state.read().clone();
+                            move || {
+                            let cancels = Arc::clone(&cancels);
+                            let mut cancelled = cancelled;
+                            let menu_server = menu_server.clone();
+                            element! {
+                                crate::services::mcp::mcp_connection_manager::McpConnectionManager(
+                                    app_store: Some(store.clone()),
+                                ) {
+                                    MCPRemoteServerMenu(
+                                        server: Some(menu_server),
+                                        on_cancel: move |_| {
+                                            *cancels.lock().expect("cancel mutex") += 1;
+                                            cancelled.set(cancelled.get() + 1);
+                                        },
+                                    )
+                                }
                             }
-                        }
-                        .into_any()
-                    }}),
-                )
+                            .into_any()
+                        }}),
+                    )
+                }
+                Text(content: format!("cancelled={}", cancelled.get()))
             }
         }
         .into_any()
@@ -1174,29 +1187,21 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async move {
-            let mut app = element! { RemoteToggleHarness(cancels: cancels_for_app) };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(futures::stream::iter(vec![
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Down)),
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Down)),
-                        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-                    ]))
-                    .with_size(120, 24),
-                ),
-            );
-            for _ in 0..10 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        // The keys in one read, as before; the cancel follows the awaited
+        // toggle, so the run waits for its count.
+        runtime.block_on(crate::utils::test_render::play_keys_async(
+            element! { RemoteToggleHarness(cancels: cancels_for_app) }.into_any(),
+            (120, 24),
+            vec![
+                crate::utils::test_render::KeyBatch::new(vec![
+                    press(KeyCode::Down),
+                    press(KeyCode::Down),
+                    press(KeyCode::Enter),
+                ]),
+                crate::utils::test_render::KeyBatch::after("cancelled=1", Vec::new()),
+            ],
+        ));
 
         assert_eq!(*cancels.lock().expect("cancel mutex"), 1);
         assert!(crate::services::mcp::config::is_mcp_server_disabled(

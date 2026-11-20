@@ -150,13 +150,31 @@ pub async fn show_invalid_config_dialog(_error: ConfigParseError) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// The dialog over a broken config, counting exits and resets.
+    fn dialog(exited: Arc<Mutex<usize>>, reset: Arc<Mutex<usize>>) -> AnyElement<'static> {
+        element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                InvalidConfigDialog(
+                    file_path: "/tmp/claude.json".to_string(),
+                    error_description: "Unexpected token".to_string(),
+                    on_exit: move |_| {
+                        *exited.lock().expect("exited mutex") += 1;
+                    },
+                    on_reset: move |_| {
+                        *reset.lock().expect("reset mutex") += 1;
+                    },
+                )
+            }
+        }
+        .into_any()
     }
 
     #[test]
@@ -203,38 +221,11 @@ mod tests {
         let exited_for_handler = Arc::clone(&exited);
         let reset_for_handler = Arc::clone(&reset);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    InvalidConfigDialog(
-                        file_path: "/tmp/claude.json".to_string(),
-                        error_description: "Unexpected token".to_string(),
-                        on_exit: move |_| {
-                            *exited_for_handler.lock().expect("exited mutex") += 1;
-                        },
-                        on_reset: move |_| {
-                            *reset_for_handler.lock().expect("reset mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(exited_for_handler, reset_for_handler),
+            (100, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*exited.lock().expect("exited mutex"), 1);
         assert_eq!(*reset.lock().expect("reset mutex"), 0);
@@ -247,41 +238,11 @@ mod tests {
         let exited_for_handler = Arc::clone(&exited);
         let reset_for_handler = Arc::clone(&reset);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    InvalidConfigDialog(
-                        file_path: "/tmp/claude.json".to_string(),
-                        error_description: "Unexpected token".to_string(),
-                        on_exit: move |_| {
-                            *exited_for_handler.lock().expect("exited mutex") += 1;
-                        },
-                        on_reset: move |_| {
-                            *reset_for_handler.lock().expect("reset mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(100, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(exited_for_handler, reset_for_handler),
+            (100, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*exited.lock().expect("exited mutex"), 0);
         assert_eq!(*reset.lock().expect("reset mutex"), 1);

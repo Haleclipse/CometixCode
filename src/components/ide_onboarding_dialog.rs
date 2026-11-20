@@ -149,10 +149,9 @@ pub fn IdeOnboardingDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -250,13 +249,12 @@ mod tests {
         let marks_for_handler = Arc::clone(&marks);
         let dones_for_handler = Arc::clone(&dones);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        IdeOnboardingDialog(
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IdeOnboardingDialog(
                         terminal: Some("vscode".to_string()),
                         terminal_ide_type: Some("vscode".to_string()),
                         platform: Some("darwin".to_string()),
@@ -266,27 +264,16 @@ mod tests {
                         on_done: move |_| {
                             *dones_for_handler.lock().expect("dones mutex") += 1;
                         },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(marks.lock().expect("marks mutex").as_slice(), &["vscode"]);
         assert_eq!(*dones.lock().expect("dones mutex"), 1);

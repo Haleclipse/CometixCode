@@ -295,10 +295,9 @@ mod tests {
     use super::*;
     use crate::utils::teleport::environment_selection::get_environment_selection_info_from_snapshot;
     use crate::utils::teleport::environments::EnvironmentKind;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -464,42 +463,27 @@ mod tests {
         let completions = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let completions_for_handler = Arc::clone(&completions);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        RemoteEnvironmentDialog(
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    RemoteEnvironmentDialog(
                         loading_state: RemoteEnvironmentLoadingState::Ready,
                         info: selection,
                         on_done: move |message| {
                             completions_for_handler.lock().expect("completions mutex").push(message);
                         },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(140, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (140, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(
             completions.lock().expect("completions mutex").as_slice(),
@@ -516,39 +500,27 @@ mod tests {
         let completions = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let completions_for_handler = Arc::clone(&completions);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        RemoteEnvironmentDialog(
-                            loading_state: RemoteEnvironmentLoadingState::Ready,
-                            info: info(vec![cloud, byoc]),
-                            on_done: move |message| {
-                                completions_for_handler.lock().expect("completions mutex").push(message);
-                            },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                        .with_size(140, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    RemoteEnvironmentDialog(
+                        loading_state: RemoteEnvironmentLoadingState::Ready,
+                        info: info(vec![cloud, byoc]),
+                        on_done: move |message| {
+                            completions_for_handler.lock().expect("completions mutex").push(message);
+                        },
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (140, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Esc)]),
+        );
 
         assert_eq!(
             completions.lock().expect("completions mutex").as_slice(),

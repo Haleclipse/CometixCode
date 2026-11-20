@@ -166,10 +166,9 @@ pub fn LspRecommendationMenu<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -214,33 +213,21 @@ mod tests {
     fn lsp_recommendation_enter_and_escape_emit_official_responses() {
         let responses = Arc::new(Mutex::new(Vec::new()));
         let responses_for_handler = Arc::clone(&responses);
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    LspRecommendationMenu(
-                        plugin_name: "rust-analyzer".to_string(),
-                        file_extension: "rs".to_string(),
-                        on_response: move |response| responses_for_handler.lock().expect("responses").push(response),
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                        .with_size(100, 30),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                LspRecommendationMenu(
+                    plugin_name: "rust-analyzer".to_string(),
+                    file_extension: "rs".to_string(),
+                    on_response: move |response| responses_for_handler.lock().expect("responses").push(response),
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (100, 30),
+            KeyBatch::all_at_once(vec![key(KeyCode::Esc)]),
+        );
         assert_eq!(
             *responses.lock().expect("responses"),
             vec![LspRecommendationResponse::No]

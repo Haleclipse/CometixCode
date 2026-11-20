@@ -138,10 +138,9 @@ pub fn MCPServerMultiselectDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -190,36 +189,21 @@ mod tests {
         let results_for_handler = Arc::clone(&results);
         let done_for_handler = Arc::clone(&done);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    MCPServerMultiselectDialog(
-                        server_names: vec!["fs".to_string(), "git".to_string()],
-                        on_submit: move |result| results_for_handler.lock().expect("results mutex").push(result),
-                        on_done: move |_| *done_for_handler.lock().expect("done mutex") += 1,
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Char(' ')),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                MCPServerMultiselectDialog(
+                    server_names: vec!["fs".to_string(), "git".to_string()],
+                    on_submit: move |result| results_for_handler.lock().expect("results mutex").push(result),
+                    on_done: move |_| *done_for_handler.lock().expect("done mutex") += 1,
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Char(' ')), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(
             results.lock().expect("results mutex").as_slice(),
@@ -236,36 +220,24 @@ mod tests {
         let results = Arc::new(Mutex::new(Vec::<MCPServerMultiselectResult>::new()));
         let results_for_handler = Arc::clone(&results);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        MCPServerMultiselectDialog(
-                            server_names: vec!["fs".to_string(), "git".to_string()],
-                            on_submit: move |result| results_for_handler.lock().expect("results mutex").push(result),
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                        .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    MCPServerMultiselectDialog(
+                        server_names: vec!["fs".to_string(), "git".to_string()],
+                        on_submit: move |result| results_for_handler.lock().expect("results mutex").push(result),
+                    )
                 }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Esc)]),
+        );
 
         assert_eq!(
             results.lock().expect("results mutex").as_slice(),

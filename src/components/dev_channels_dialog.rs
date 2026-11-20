@@ -166,13 +166,27 @@ pub fn DevChannelsDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// The dialog over one channel, counting its accepts in `accepted`.
+    fn dialog(accepted: Arc<Mutex<usize>>) -> AnyElement<'static> {
+        element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                DevChannelsDialog(
+                    channels: vec![ChannelEntry::server("planner", true)],
+                    on_accept: move |_| {
+                        *accepted.lock().expect("accepted mutex") += 1;
+                    },
+                )
+            }
+        }
+        .into_any()
     }
 
     #[test]
@@ -244,34 +258,11 @@ mod tests {
         let accepted = Arc::new(Mutex::new(0usize));
         let accepted_for_handler = Arc::clone(&accepted);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    DevChannelsDialog(
-                        channels: vec![ChannelEntry::server("planner", true)],
-                        on_accept: move |_| {
-                            *accepted_for_handler.lock().expect("accepted mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(110, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(accepted_for_handler),
+            (110, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*accepted.lock().expect("accepted mutex"), 1);
     }
@@ -281,37 +272,11 @@ mod tests {
         let accepted = Arc::new(Mutex::new(0usize));
         let accepted_for_handler = Arc::clone(&accepted);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    DevChannelsDialog(
-                        channels: vec![ChannelEntry::server("planner", true)],
-                        on_accept: move |_| {
-                            *accepted_for_handler.lock().expect("accepted mutex") += 1;
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                    ]))
-                    .with_size(110, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
-            }
-        });
+        play_keys(
+            dialog(accepted_for_handler),
+            (110, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+        );
 
         assert_eq!(*accepted.lock().expect("accepted mutex"), 0);
     }

@@ -506,10 +506,9 @@ fn ElicitationURLDialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -641,32 +640,20 @@ mod tests {
     fn elicitation_form_enter_emits_accept_with_default_content() {
         let responses = Arc::new(Mutex::new(Vec::<ElicitationResult>::new()));
         let responses_for_handler = Arc::clone(&responses);
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ElicitationDialog(
-                        event: Some(form_event()),
-                        on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(120, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ElicitationDialog(
+                    event: Some(form_event()),
+                    on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
+                )
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
         assert_eq!(
             responses.lock().expect("responses mutex").as_slice(),
             &[ElicitationResult {
@@ -680,37 +667,27 @@ mod tests {
     fn elicitation_url_accept_enters_waiting_and_emits_accept_without_opening_browser() {
         let responses = Arc::new(Mutex::new(Vec::<ElicitationResult>::new()));
         let responses_for_handler = Arc::clone(&responses);
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ElicitationDialog(
-                        event: Some(url_event()),
-                        on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Enter)]))
-                        .with_size(120, 24),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if let Some(canvas) = next {
-                    last = canvas.to_string();
-                } else {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ElicitationDialog(
+                    event: Some(url_event()),
+                    on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
+                )
             }
-            assert!(last.contains("waiting for completion"), "canvas=\n{last}");
-            assert!(last.contains("Skip confirmation"), "canvas=\n{last}");
-        });
+        }
+        .into_any();
+        let played = play_keys(
+            app,
+            (120, 24),
+            KeyBatch::all_at_once(vec![key(KeyCode::Enter)]),
+        );
+        let last = played
+            .frames
+            .last()
+            .expect("the run drew a frame")
+            .to_string();
+        assert!(last.contains("waiting for completion"), "canvas=\n{last}");
+        assert!(last.contains("Skip confirmation"), "canvas=\n{last}");
         assert_eq!(
             responses.lock().expect("responses mutex").as_slice(),
             &[ElicitationResult::new(ElicitationAction::Accept)]

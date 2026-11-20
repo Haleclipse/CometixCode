@@ -223,10 +223,9 @@ pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<An
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn canvas_text(canvas: &Canvas) -> String {
         canvas.to_string()
@@ -238,48 +237,32 @@ mod tests {
         TerminalEvent::Key(event)
     }
 
+    /// Every frame of the run, `events` in one read. A Ctrl-C hint goes when
+    /// the double-press window (product time) ends, so a test looks for the
+    /// frame that shows it, or checks that none does, rather than taking one
+    /// frame at a moment.
     fn render_dialog_with_events(
         events: Vec<TerminalEvent>,
         is_cancel_active: Option<bool>,
-        stop_when: impl Fn(&str) -> bool,
-    ) -> String {
+    ) -> Vec<String> {
         let current_theme = *theme::current();
-
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        Dialog(
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    Dialog(
                         title: "Memory".to_string(),
                         is_cancel_active: is_cancel_active,
-                        ) {
-                            Text(content: "Body".to_string())
-                        }
+                    ) {
+                        Text(content: "Body".to_string())
                     }
                 }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(80, 24),
-            ));
-            let mut last = String::new();
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(150)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if stop_when(&last) {
-                    break;
-                }
             }
-            last
-        })
+        }
+        .into_any();
+        let played = play_keys(app, (80, 24), KeyBatch::all_at_once(events));
+        played.frames.iter().map(ToString::to_string).collect()
     }
 
     #[test]
@@ -308,43 +291,32 @@ mod tests {
         let cancel_count = Arc::new(Mutex::new(0usize));
         let cancel_for_handler = Arc::clone(&cancel_count);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        Dialog(
-                            title: "Memory".to_string(),
-                            is_cancel_active: is_cancel_active,
-                            on_cancel: move |_| {
-                                *cancel_for_handler.lock().expect("cancel mutex") += 1;
-                            },
-                        ) {
-                            Text(content: "Body".to_string())
-                        }
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    Dialog(
+                        title: "Memory".to_string(),
+                        is_cancel_active: is_cancel_active,
+                        on_cancel: move |_| {
+                            *cancel_for_handler.lock().expect("cancel mutex") += 1;
+                        },
+                    ) {
+                        Text(content: "Body".to_string())
                     }
                 }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(
-                        KeyEvent::new(KeyEventKind::Press, code),
-                    )]))
-                    .with_size(80, 24),
-                ),
-            );
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
             }
-        });
+        }
+        .into_any();
+        play_keys(
+            app,
+            (80, 24),
+            KeyBatch::all_at_once(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                code,
+            ))]),
+        );
 
         let count = *cancel_count.lock().expect("cancel mutex");
         count
@@ -358,14 +330,12 @@ mod tests {
 
     #[test]
     fn dialog_ctrl_c_first_press_shows_official_exit_pending_input_guide() {
-        let text = render_dialog_with_events(vec![ctrl_key('c')], None, |text| {
-            text.contains("Press Ctrl-C again to exit")
-        });
+        let frames = render_dialog_with_events(vec![ctrl_key('c')], None);
+        let text = frames
+            .iter()
+            .find(|text| text.contains("Press Ctrl-C again to exit"))
+            .unwrap_or_else(|| panic!("no frame showed the exit hint: {frames:#?}"));
 
-        assert!(
-            text.contains("Press Ctrl-C again to exit"),
-            "canvas=\n{text}"
-        );
         assert!(
             !text.contains("Enter to confirm · Esc to cancel"),
             "pending exit guide should replace default guide; canvas=\n{text}"
@@ -374,17 +344,19 @@ mod tests {
 
     #[test]
     fn dialog_ctrl_c_is_ignored_when_cancel_inactive_so_embedded_inputs_keep_control() {
-        let text = render_dialog_with_events(vec![ctrl_key('c')], Some(false), |text| {
-            text.contains("Press Ctrl-C again to exit")
-        });
+        let frames = render_dialog_with_events(vec![ctrl_key('c')], Some(false));
 
         assert!(
-            !text.contains("Press Ctrl-C again to exit"),
-            "inactive Dialog should not consume ctrl-c; canvas=\n{text}"
+            frames
+                .iter()
+                .all(|text| !text.contains("Press Ctrl-C again to exit")),
+            "inactive Dialog should not consume ctrl-c; frames={frames:#?}"
         );
         assert!(
-            text.contains("Enter to confirm · Esc to cancel"),
-            "canvas=\n{text}"
+            frames
+                .iter()
+                .all(|text| text.contains("Enter to confirm · Esc to cancel")),
+            "frames={frames:#?}"
         );
     }
 

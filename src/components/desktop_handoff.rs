@@ -170,10 +170,9 @@ pub fn DesktopHandoff<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -184,31 +183,48 @@ mod tests {
         key_code: KeyCode,
         results: Arc<Mutex<Vec<DesktopHandoffDone>>>,
     ) {
-        let results_for_handler = results.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
+                HandoffHost(state: state, results: Some(results))
+            }
+        }
+        .into_any();
+        play_keys_async(app, (100, 24), KeyBatch::all_at_once(vec![key(key_code)])).await;
+    }
+
+    #[derive(Default, Props)]
+    struct HandoffHostProps {
+        state: DesktopHandoffState,
+        results: Option<Arc<Mutex<Vec<DesktopHandoffDone>>>>,
+    }
+
+    /// Mounts the handoff until its first `on_done`, as both of CC's hosts
+    /// take it down then (`/desktop`, `commands/desktop/desktop.tsx:11`,
+    /// whose local UI is cleared once done, and `DesktopUpsellStartup.tsx:64`,
+    /// whose parent hides it): the error state's any-key handler
+    /// (`DesktopHandoff.tsx:47-51`) would otherwise answer the run's exit key
+    /// too.
+    #[component]
+    fn HandoffHost(props: &HandoffHostProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut closed = hooks.use_state(|| false);
+        let results = props.results.clone().unwrap_or_default();
+        let state = props.state;
+        let dialog = (!closed.get()).then(|| {
+            element! {
                 DesktopHandoff(
                     state: state,
                     error: Some("boom".to_string()),
                     download_message: Some("Claude Desktop is not installed.".to_string()),
-                    on_done: move |done: DesktopHandoffDone| results_for_handler.lock().unwrap().push(done),
+                    on_done: move |done: DesktopHandoffDone| {
+                        results.lock().unwrap().push(done);
+                        closed.set(true);
+                    },
                 )
             }
-        };
-        let mut render_loop = Box::pin(
-            app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(futures::stream::iter(vec![key(key_code)]))
-                    .with_size(100, 24),
-            ),
-        );
-        for _ in 0..4 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
+        });
+        element! {
+            View {
+                #(dialog)
             }
         }
     }
