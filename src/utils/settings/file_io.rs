@@ -99,6 +99,7 @@ pub(super) fn update_settings_for_source(
     crate::utils::file::write_file_sync_and_flush_deprecated(
         &path,
         format!("{}\n", serde_json::to_string_pretty(&value)?).as_bytes(),
+        None,
     )?;
     settings_cache::reset_settings_cache();
     Ok(())

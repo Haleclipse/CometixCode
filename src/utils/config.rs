@@ -62,6 +62,9 @@ static GLOBAL_CONFIG_CACHE: LazyLock<RwLock<Option<GlobalConfigCacheEntry>>> =
     LazyLock::new(|| RwLock::new(None));
 static LAST_READ_FILE_STATS: LazyLock<RwLock<Option<ConfigFileStats>>> =
     LazyLock::new(|| RwLock::new(None));
+/// Bumped under the cache's write lock by every store and clear, so a read of
+/// the file can tell whether the cache moved on while it was reading.
+static GLOBAL_CONFIG_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ConfigFileStats {
@@ -1330,21 +1333,47 @@ fn write_through_global_config_cache(path: &Path, config: GlobalConfig) {
             // authoritative immediately after a successful write.
             mtime_ms: current_time_millis(),
         });
+        GLOBAL_CONFIG_CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     remember_last_read_file_stats(None);
 }
 
-fn cache_global_config(path: PathBuf, config: GlobalConfig, stats: Option<ConfigFileStats>) {
-    if let Ok(mut cache) = GLOBAL_CONFIG_CACHE.write() {
-        *cache = Some(GlobalConfigCacheEntry {
-            path,
-            config,
-            mtime_ms: stats
-                .map(|file_stats| file_stats.mtime_ms)
-                .unwrap_or_else(current_time_millis),
-        });
+/// The cache generation to pass to [`cache_global_config`], taken before
+/// the file is stat'd and read.
+fn global_config_cache_generation() -> u64 {
+    GLOBAL_CONFIG_CACHE_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Caches what a read of the file found, unless the cache moved on since
+/// `read_from` (taken before the read): a write-through or another read
+/// that finished in the meantime is at least as new, and storing over it
+/// would put back a snapshot older than what is on disk under stats that no
+/// later read sees as stale. CC's watcher makes the same check after its read
+/// (`config.ts:1013-1015`); its startup read is synchronous and cannot
+/// interleave, while here any thread can read the file while another saves.
+fn cache_global_config(
+    path: PathBuf,
+    config: GlobalConfig,
+    stats: Option<ConfigFileStats>,
+    read_from: u64,
+) -> bool {
+    let Ok(mut cache) = GLOBAL_CONFIG_CACHE.write() else {
+        return false;
+    };
+    if GLOBAL_CONFIG_CACHE_GENERATION.load(Ordering::SeqCst) != read_from {
+        return false;
     }
+    *cache = Some(GlobalConfigCacheEntry {
+        path,
+        config,
+        mtime_ms: stats
+            .map(|file_stats| file_stats.mtime_ms)
+            .unwrap_or_else(current_time_millis),
+    });
+    GLOBAL_CONFIG_CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    drop(cache);
     remember_last_read_file_stats(stats);
+    true
 }
 
 fn cached_global_config_mtime_ms(path: &Path) -> Option<u128> {
@@ -1372,6 +1401,7 @@ fn start_global_config_freshness_watcher() {
             loop {
                 thread::sleep(Duration::from_millis(CONFIG_FRESHNESS_POLL_MS));
 
+                let read_from = global_config_cache_generation();
                 let Some(stats) = read_config_file_stats(&path) else {
                     continue;
                 };
@@ -1386,13 +1416,9 @@ fn start_global_config_freshness_watcher() {
                 else {
                     continue;
                 };
-                if cached_global_config_mtime_ms(&path)
-                    .is_some_and(|mtime_ms| stats.mtime_ms <= mtime_ms)
-                {
-                    continue;
-                }
-
-                cache_global_config(path.clone(), config, Some(stats));
+                // CC `config.ts:1013-1015`: a write-through that landed while
+                // reading wins over this snapshot.
+                cache_global_config(path.clone(), config, Some(stats), read_from);
             }
         });
 }
@@ -1561,14 +1587,25 @@ fn acquire_config_lock(path: &Path) -> anyhow::Result<ConfigLockGuard> {
     }
 }
 
+/// Maps to CC `config.ts:1311-1319`: `writeFileSyncAndFlush_DEPRECATED` with
+/// `mode: 0o600`, which applies to a new file only. Its temp file renamed
+/// over the config means a read on another thread sees the old file or the
+/// new one; only its direct-write fallback, taken when the rename fails,
+/// truncates in place, as CC's does.
 fn write_config_value(path: &Path, value: &serde_json::Value) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(value)?;
-    fs::write(path, json)?;
+    crate::utils::file::write_file_sync_and_flush_deprecated(path, json.as_bytes(), Some(0o600))?;
 
+    // DEVIATION(SAFETY): CC leaves an existing file's mode as it was; the
+    // file can hold `primaryApiKey` and the OAuth account, so every write
+    // takes the group and other bits off it, leaving the owner's as they are.
     #[cfg(unix)]
-    {
+    if let Ok(metadata) = fs::metadata(path) {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o077));
+        }
     }
 
     GLOBAL_CONFIG_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1623,18 +1660,15 @@ pub fn load_global_config() -> GlobalConfig {
         }
     }
 
+    let read_from = global_config_cache_generation();
     let stats = read_config_file_stats(&path);
     if let Some(config) = read_cached_global_config(&path, stats) {
         return config;
     }
 
     CONFIG_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-    match read_global_config_value(&path).and_then(load_global_config_from_value) {
-        Ok(config) => {
-            cache_global_config(path, config.clone(), stats);
-            start_global_config_freshness_watcher();
-            config
-        }
+    let config = match read_global_config_value(&path).and_then(load_global_config_from_value) {
+        Ok(config) => config,
         Err(error) => {
             if path.exists() {
                 tracing::warn!("Failed to parse {}: {}", path.display(), error);
@@ -1642,12 +1676,18 @@ pub fn load_global_config() -> GlobalConfig {
                     backup_corrupted_config(&path, &content);
                 }
             }
-            let config = create_official_default_global_config();
-            cache_global_config(path, config.clone(), stats);
-            start_global_config_freshness_watcher();
-            config
+            create_official_default_global_config()
+        }
+    };
+    if !cache_global_config(path.clone(), config.clone(), stats, read_from) {
+        // A save or another read landed while this one read the file; what
+        // it cached is at least as new.
+        if let Some(newer) = read_cached_global_config(&path, None) {
+            return newer;
         }
     }
+    start_global_config_freshness_watcher();
+    config
 }
 
 pub fn enable_configs() -> anyhow::Result<()> {
@@ -1667,6 +1707,7 @@ pub fn configs_are_enabled() -> bool {
 pub fn clear_global_config_cache_for_testing() {
     if let Ok(mut cache) = GLOBAL_CONFIG_CACHE.write() {
         *cache = None;
+        GLOBAL_CONFIG_CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     remember_last_read_file_stats(None);
     CONFIG_CACHE_HITS.store(0, Ordering::Relaxed);
@@ -2449,6 +2490,179 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(reloaded.user_id.as_deref(), Some(minted.as_str()));
+    }
+
+    /// CC writes the config through `writeFileSyncAndFlush_DEPRECATED`
+    /// (`config.ts:1312-1319`): a temp file renamed over the target, so a
+    /// read sees the old file or the new one. A direct write truncates first,
+    /// and a read on another thread that lands in between parses an empty or
+    /// half-written file, backs it up as corrupted and caches the default
+    /// config under the stats it took before reading.
+    #[test]
+    fn a_config_read_racing_a_save_never_sees_a_partial_file() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir("config-save-race");
+        fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let previous = replace_test_global_config(None);
+        clear_global_config_cache_for_testing();
+        let file = crate::utils::env::get_global_claude_file();
+        fs::write(&file, r#"{"userID":"kept"}"#).unwrap();
+
+        let saving = std::sync::Arc::new(AtomicBool::new(true));
+        let reader = std::thread::spawn({
+            let saving = std::sync::Arc::clone(&saving);
+            move || {
+                let mut lost = 0usize;
+                while saving.load(Ordering::SeqCst) {
+                    if load_global_config().user_id.as_deref() != Some("kept") {
+                        lost += 1;
+                    }
+                }
+                lost
+            }
+        });
+        for index in 0..200 {
+            // Alternate, so every save changes the file.
+            let theme = if index % 2 == 0 { "light" } else { "dark" };
+            save_global_config(|config| config.theme = Some(theme.to_string())).unwrap();
+        }
+        saving.store(false, Ordering::SeqCst);
+        let lost = reader.join().unwrap();
+        let corrupted = fs::read_dir(get_config_backup_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().contains(".corrupted."))
+                    .count()
+            })
+            .unwrap_or(0);
+        replace_test_global_config(previous);
+        clear_global_config_cache_for_testing();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            (lost, corrupted),
+            (0, 0),
+            "(reads that returned the default config, partial files backed up as corrupted)"
+        );
+    }
+
+    /// A read of the file that a save overtook must not cache its snapshot
+    /// over the save's write-through: under the stats it took, a later read
+    /// would keep returning it. The save's file is given the earlier file's
+    /// mtime, as a save within the same millisecond leaves it, and a read of a
+    /// missing file is overtaken by the save that creates it.
+    #[test]
+    fn a_config_read_overtaken_by_a_save_does_not_cache_over_it() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir("config-overtaken-read");
+        fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let previous = replace_test_global_config(None);
+        let file = crate::utils::env::get_global_claude_file();
+
+        // The file is missing when the read starts.
+        clear_global_config_cache_for_testing();
+        let read_from = global_config_cache_generation();
+        let missing = read_config_file_stats(&file);
+        assert_eq!(missing, None);
+        save_global_config(|config| config.theme = Some("light".to_string())).unwrap();
+        let stored = cache_global_config(
+            file.clone(),
+            create_official_default_global_config(),
+            missing,
+            read_from,
+        );
+        let after_missing = load_global_config().theme;
+
+        // The file exists, and the save lands within the read's millisecond.
+        clear_global_config_cache_for_testing();
+        let read_from = global_config_cache_generation();
+        let earlier = read_config_file_stats(&file).unwrap();
+        let snapshot = read_global_config_value(&file)
+            .and_then(load_global_config_from_value)
+            .unwrap();
+        let earlier_mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        save_global_config(|config| config.theme = Some("light-ansi".to_string())).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(earlier_mtime)
+            .unwrap();
+        let stored_stale = cache_global_config(file.clone(), snapshot, Some(earlier), read_from);
+        let after_existing = load_global_config().theme;
+
+        replace_test_global_config(previous);
+        clear_global_config_cache_for_testing();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(after_missing.as_deref(), Some("light"));
+        assert_eq!(after_existing.as_deref(), Some("light-ansi"));
+        assert!(!stored && !stored_stale);
+    }
+
+    /// CC writes a symlinked config through to its target, keeping the link
+    /// (`file.ts:369-383`); the target ends up without group or other access,
+    /// and one the owner made read-only stays read-only.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_is_saved_through_to_its_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir("config-symlink-save");
+        fs::create_dir_all(&root).unwrap();
+        let _config_dir = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let previous = replace_test_global_config(None);
+        let file = crate::utils::env::get_global_claude_file();
+        let target = root.join("real-config.json");
+        std::os::unix::fs::symlink("real-config.json", &file).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let mut seen = Vec::new();
+        for (initial, theme) in [(0o644, "light"), (0o444, "light-ansi")] {
+            fs::write(&target, r#"{"userID":"kept"}"#).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(initial)).unwrap();
+            clear_global_config_cache_for_testing();
+            save_global_config(|config| config.theme = Some(theme.to_string())).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+            seen.push((
+                fs::symlink_metadata(&file)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                saved["theme"].clone(),
+                saved["userID"].clone(),
+                mode(&target),
+            ));
+        }
+
+        replace_test_global_config(previous);
+        clear_global_config_cache_for_testing();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    true,
+                    serde_json::json!("light"),
+                    serde_json::json!("kept"),
+                    0o600
+                ),
+                (
+                    true,
+                    serde_json::json!("light-ansi"),
+                    serde_json::json!("kept"),
+                    0o400
+                ),
+            ]
+        );
     }
 
     #[test]

@@ -80,17 +80,34 @@ fn write_and_flush(mut file: std::fs::File, bytes: &[u8]) -> std::io::Result<()>
     file.sync_all()
 }
 
-fn sync_write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+/// `mode` applies to a file this call creates, as Node's `writeFileSync`
+/// `mode` option does; the platforms without Unix modes ignore it.
+fn set_creation_mode(options: &mut std::fs::OpenOptions, mode: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = (options, mode);
+}
+
+fn sync_write_new(path: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    set_creation_mode(&mut options, mode);
+    let file = options.open(path)?;
     write_and_flush(file, bytes)
 }
 
-fn sync_write_no_follow(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+fn sync_write_no_follow(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
+    set_creation_mode(&mut options, mode);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -105,14 +122,34 @@ fn sync_write_no_follow(path: &std::path::Path, bytes: &[u8]) -> std::io::Result
     write_and_flush(file, bytes)
 }
 
-/// Maps to CC `writeFileSyncAndFlushDeprecated(...)`.
+/// The mode the temporary file is created with: CC's `options.mode` for a
+/// new target (`file.ts:418-421`).
+///
+/// SECURITY DEVIATION: for an existing target CC creates the temporary file
+/// with the default mode and copies the target's permissions onto it only
+/// after the content is written and flushed (`file.ts:409-431`), so a private
+/// file (a 0600 `~/.claude.json`) has a world-readable full copy beside it
+/// for that long, and for good if the process dies before the rename. It is
+/// created with the target's permission bits instead; the copy afterwards
+/// still sets the target's full mode, as in CC.
+fn temporary_file_mode(existing_permissions: Option<u32>, mode: Option<u32>) -> Option<u32> {
+    match existing_permissions {
+        Some(existing) => Some(existing & 0o777),
+        None => mode,
+    }
+}
+
+/// Maps to CC `writeFileSyncAndFlushDeprecated(...)` (`utils/file.ts:362-478`).
 ///
 /// The temporary file is placed beside the destination and atomically renamed.
 /// If that replacement fails, CC falls back to a flushed direct write. A direct
 /// symlink target is resolved first so rename does not replace the link itself.
+/// `mode` is CC's `options.mode`: a new file is created with it, an existing
+/// one keeps its permissions.
 pub fn write_file_sync_and_flush_deprecated(
     file_path: &std::path::Path,
     bytes: &[u8],
+    mode: Option<u32>,
 ) -> std::io::Result<()> {
     let fs = get_fs_implementation();
     let target_path = fs
@@ -137,7 +174,7 @@ pub fn write_file_sync_and_flush_deprecated(
             ));
         })
         .unwrap_or_else(|| file_path.to_path_buf());
-    write_file_sync_and_flush_to_target(&target_path, bytes)
+    write_file_sync_and_flush_to_target(&target_path, bytes, mode)
 }
 
 /// Security-preserving variant for a destination pinned by the caller after
@@ -146,6 +183,7 @@ pub fn write_file_sync_and_flush_deprecated(
 pub fn write_file_sync_and_flush_to_target(
     target_path: &std::path::Path,
     bytes: &[u8],
+    mode: Option<u32>,
 ) -> std::io::Result<()> {
     let fs = get_fs_implementation();
     // SECURITY DEVIATION: CC uses a predictable pid/timestamp name and opens
@@ -164,8 +202,14 @@ pub fn write_file_sync_and_flush_to_target(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+    // CC `file.ts:418-421`, `:464-467`: the mode only for a new file.
+    let creation_mode = mode.filter(|_| existing_permissions.is_none());
     let atomic_result = (|| {
-        sync_write_new(&temporary_path, bytes)?;
+        sync_write_new(
+            &temporary_path,
+            bytes,
+            temporary_file_mode(existing_permissions, mode),
+        )?;
         if let Some(permissions) = existing_permissions.clone() {
             #[cfg(unix)]
             {
@@ -190,7 +234,7 @@ pub fn write_file_sync_and_flush_to_target(
             "Atomic file write failed, falling back to direct write: {error}"
         ));
         let _ = fs.unlink_sync(&temporary_path);
-        return sync_write_no_follow(target_path, bytes);
+        return sync_write_no_follow(target_path, bytes, creation_mode);
     }
     Ok(())
 }
@@ -203,7 +247,7 @@ pub fn write_text_content(
     endings: LineEndingType,
 ) -> std::io::Result<()> {
     let text = text_with_line_endings(content, endings);
-    write_file_sync_and_flush_deprecated(path, &encode_text_content(&text, encoding))
+    write_file_sync_and_flush_deprecated(path, &encode_text_content(&text, encoding), None)
 }
 
 pub fn write_text_content_to_target(
@@ -213,7 +257,7 @@ pub fn write_text_content_to_target(
     endings: LineEndingType,
 ) -> std::io::Result<()> {
     let text = text_with_line_endings(content, endings);
-    write_file_sync_and_flush_to_target(target_path, &encode_text_content(&text, encoding))
+    write_file_sync_and_flush_to_target(target_path, &encode_text_content(&text, encoding), None)
 }
 
 fn text_with_line_endings(content: &str, endings: LineEndingType) -> String {
@@ -497,6 +541,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// CC's `options.mode` creates a new file with it, on the atomic path and
+    /// on the direct-write fallback, and leaves an existing file's
+    /// permissions alone (`file.ts:418-431`, `:464-467`). 0o640 is not what
+    /// the pinned umask gives a file created without a mode (0o644).
+    #[cfg(unix)]
+    #[test]
+    fn flushed_atomic_write_applies_options_mode_only_to_a_new_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        struct RestoreUmask(libc::mode_t);
+        impl Drop for RestoreUmask {
+            fn drop(&mut self) {
+                unsafe { libc::umask(self.0) };
+            }
+        }
+        let _umask = RestoreUmask(unsafe { libc::umask(0o022) });
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!(
+            "cometix-file-atomic-mode-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let created = root.join("created.json");
+        write_file_sync_and_flush_deprecated(&created, b"{}", Some(0o640)).unwrap();
+        assert_eq!(mode(&created), 0o640);
+        let fallback = root.join("fallback.json");
+        crate::utils::fs_operations::force_next_replace_file_atomic_failure_for_test();
+        write_file_sync_and_flush_deprecated(&fallback, b"{}", Some(0o640)).unwrap();
+        assert_eq!(std::fs::read_to_string(&fallback).unwrap(), "{}");
+        assert_eq!(mode(&fallback), 0o640);
+
+        let existing = root.join("existing.json");
+        std::fs::write(&existing, "old").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o604)).unwrap();
+        write_file_sync_and_flush_deprecated(&existing, b"kept", Some(0o640)).unwrap();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "kept");
+        assert_eq!(mode(&existing), 0o604);
+
+        // The temporary file is born with the target's permission bits, so
+        // a private target never has a readable copy beside it.
+        assert_eq!(temporary_file_mode(Some(0o100600), None), Some(0o600));
+        assert_eq!(
+            temporary_file_mode(Some(0o100600), Some(0o640)),
+            Some(0o600)
+        );
+        assert_eq!(temporary_file_mode(None, Some(0o640)), Some(0o640));
+        assert_eq!(temporary_file_mode(None, None), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn atomic_write_follows_dangling_direct_symlink_and_creates_target() {
@@ -536,7 +631,7 @@ mod tests {
         std::fs::write(&victim, "safe").unwrap();
         symlink(&victim, &hostile_temp).unwrap();
         assert_eq!(
-            sync_write_new(&hostile_temp, b"attacker")
+            sync_write_new(&hostile_temp, b"attacker", None)
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::AlreadyExists
@@ -546,7 +641,7 @@ mod tests {
         let hostile_target = root.join("target-link.txt");
         symlink(&victim, &hostile_target).unwrap();
         crate::utils::fs_operations::force_next_replace_file_atomic_failure_for_test();
-        assert!(write_file_sync_and_flush_to_target(&hostile_target, b"attacker").is_err());
+        assert!(write_file_sync_and_flush_to_target(&hostile_target, b"attacker", None).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "safe");
         let _ = std::fs::remove_dir_all(root);
     }
