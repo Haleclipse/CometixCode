@@ -699,7 +699,7 @@ mod tests {
     /// unowned Ctrl+C, as production does.
     #[test]
     fn no_conversations_message_exits_on_one_ctrl_c_or_ctrl_d() {
-        use futures::{FutureExt, StreamExt};
+        use futures::StreamExt;
         let exits = |c: char| {
             futures::executor::block_on(async move {
                 let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(c));
@@ -722,21 +722,15 @@ mod tests {
                             .with_ignore_ctrl_c(true),
                     ),
                 );
-                for _ in 0..20 {
-                    let next = crate::utils::race(frames.next().map(Some), async {
-                        futures_timer::Delay::new(std::time::Duration::from_millis(100)).await;
-                        None
-                    })
-                    .await;
-                    if matches!(next, Some(None)) {
-                        return true;
-                    }
-                }
-                false
+                // The key's exit ends the frames; a missed key leaves them
+                // open.
+                while frames.next().await.is_some() {}
             })
         };
-        assert!(exits('c'), "ctrl+c");
-        assert!(exits('d'), "ctrl+d");
+        eprintln!("waiting for ctrl+c to exit");
+        exits('c');
+        eprintln!("waiting for ctrl+d to exit");
+        exits('d');
     }
 
     /// Backported from CC 2.1.280 (`ResumeFailedMessage`): the message, the
@@ -775,7 +769,8 @@ mod tests {
             assert!(!text.contains("--resume"), "{unsafe_id:?} canvas=\n{text}");
         }
 
-        let ended = futures::executor::block_on(async {
+        // The message exits by itself, ending the frames.
+        futures::executor::block_on(async {
             let mut app = element! {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     ResumeFailedMessage(session_id: Some(id.to_string()))
@@ -784,19 +779,8 @@ mod tests {
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(futures::stream::pending()).with_size(100, 5),
             ));
-            crate::utils::race(
-                async {
-                    while frames.next().await.is_some() {}
-                    true
-                },
-                async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(5)).await;
-                    false
-                },
-            )
-            .await
+            while frames.next().await.is_some() {}
         });
-        assert!(ended, "the message exits by itself");
     }
 
     #[test]

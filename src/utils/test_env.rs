@@ -141,9 +141,13 @@ pub fn in_child_process(module: &str, test: &str, vars: &[(&str, Option<&str>)])
         return true;
     }
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    // The child's stderr goes straight to this test's, so what a hung child
+    // printed is there when the harness times the pair out; only stdout is
+    // read for the verdict.
     child
         .args(["--exact", &name, "--nocapture"])
-        .env(CHILD, &name);
+        .env(CHILD, &name)
+        .stderr(std::process::Stdio::inherit());
     for &(key, value) in vars {
         match value {
             Some(value) => child.env(key, value),
@@ -154,8 +158,7 @@ pub fn in_child_process(module: &str, test: &str, vars: &[(&str, Option<&str>)])
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
-        "{name}: {stdout} {}",
-        String::from_utf8_lossy(&output.stderr)
+        "{name}: {stdout} (its stderr is above)"
     );
     false
 }

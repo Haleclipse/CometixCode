@@ -496,9 +496,8 @@ mod tests {
         ContextWarning, ContextWarningSeverity, ContextWarningType,
     };
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -520,12 +519,19 @@ mod tests {
             .collect()
     }
 
+    /// The first frame, which already shows the diagnostics (they are read
+    /// while rendering), and how often `on_done` ran after `events`, sent on
+    /// that frame. `on_done` runs in a render that draws nothing new, so a key
+    /// that dismisses is awaited through it, not through a frame. The count
+    /// covers calls made in the render that made the first one; Doctor has no
+    /// timer or future that could call it later.
     fn render_doctor_canvas_after(events: Vec<TerminalEvent>) -> (Canvas, usize) {
         let close_count = Arc::new(Mutex::new(0usize));
         let close_for_handler = Arc::clone(&close_count);
+        let (closed, close_seen) = async_channel::unbounded::<()>();
         let current_theme = *theme::current();
 
-        let canvases = futures::executor::block_on(async move {
+        let canvas = futures::executor::block_on(async move {
             let mut app = element! {
                 ContextProvider(value: Context::owned(
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
@@ -534,36 +540,36 @@ mod tests {
                         Doctor(
                         on_done: move |_| {
                             *close_for_handler.lock().expect("close mutex") += 1;
+                            let _ = closed.try_send(());
                         },
                         )
                     }
                 }
             };
+            let (keys, key_events) = async_channel::unbounded();
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(events)).with_size(120, 36),
+                MockTerminalConfig::with_events(key_events).with_size(120, 36),
             ));
-            let mut canvases = Vec::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                canvases.push(canvas);
-                if canvases.len() >= 12 {
-                    break;
+            let first = render_loop
+                .next()
+                .await
+                .expect("mock render should produce a canvas");
+            if !events.is_empty() {
+                for event in events {
+                    keys.try_send(event).unwrap();
                 }
+                eprintln!("waiting for on_done");
+                crate::utils::race(
+                    async { while render_loop.next().await.is_some() {} },
+                    async {
+                        close_seen.recv().await.unwrap();
+                    },
+                )
+                .await;
             }
-            canvases
+            first
         });
 
-        let canvas = canvases
-            .last()
-            .expect("mock render should produce a canvas")
-            .clone();
         let close_count = *close_count.lock().expect("close mutex");
         (canvas, close_count)
     }

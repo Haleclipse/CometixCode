@@ -11602,6 +11602,12 @@ mod tests {
                 }
             }
         };
+        // The manager's callbacks land in the store, not necessarily on
+        // screen, so each store change re-checks as a frame does.
+        let (changed, store_changes) = async_channel::unbounded::<()>();
+        let unsubscribe = store.subscribe(Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
         futures::executor::block_on(async {
             let mut render = Box::pin(
                 app.mock_terminal_render_loop(
@@ -11609,17 +11615,9 @@ mod tests {
                         .with_size(100, 30),
                 ),
             );
-            let deadline = std::time::Instant::now() + Duration::from_secs(4);
             let mut last_canvas = String::new();
+            eprintln!("waiting for the manager's failed {name}");
             loop {
-                if let Some(canvas) = crate::utils::race(render.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    None
-                })
-                .await
-                {
-                    last_canvas = canvas.to_string();
-                }
                 let current = store.get();
                 if let Some(client) = current.mcp.clients.iter().find(|client| {
                     client.name() == name
@@ -11641,12 +11639,19 @@ mod tests {
                     );
                     break;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "ReplProps→into_element→manager never initialized its server; canvas={last_canvas}"
-                );
+                let frame = crate::utils::race(async { Some(render.next().await) }, async {
+                    store_changes.recv().await.ok();
+                    None
+                })
+                .await;
+                match frame {
+                    Some(Some(canvas)) => last_canvas = canvas.to_string(),
+                    Some(None) => panic!("the render loop ended; canvas={last_canvas}"),
+                    None => {}
+                }
             }
         });
+        unsubscribe.unsubscribe();
         crate::utils::plugins::plugin_loader::clear_plugin_cache(None);
         crate::utils::settings::settings_cache::reset_settings_cache();
     }
@@ -13001,16 +13006,8 @@ mod tests {
                 ContextProvider(value: Context::owned(probe.clone())) { ForkRestoreCommitHarness }
             };
             let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
-            for _ in 0..5 {
-                let next = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_secs(1)).await;
-                    None
-                })
-                .await;
-                if next.is_none() || probe.committed.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-            }
+            // Effects run in the update pass before the first frame is drawn.
+            frames.next().await.expect("first frame");
         });
         assert!(probe.committed.load(std::sync::atomic::Ordering::SeqCst));
     }
@@ -13135,17 +13132,8 @@ mod tests {
                 };
                 let mut frames =
                     Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
-                for _ in 0..5 {
-                    let next = crate::utils::race(frames.next(), async {
-                        futures_timer::Delay::new(Duration::from_secs(1)).await;
-                        None
-                    })
-                    .await;
-                    if next.is_none() || probe.committed.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                }
+                // Effects run in the update pass before the first frame is drawn.
+                frames.next().await.expect("first frame");
             });
             assert!(
                 probe.committed.load(std::sync::atomic::Ordering::SeqCst),
@@ -13219,33 +13207,19 @@ mod tests {
             snapshot: Arc::new(Mutex::new(None)),
             later_handles: Arc::default(),
         };
-        let text = futures::executor::block_on(async {
-            let mut app = element! {
+        let canvases = futures::executor::block_on(drive_repl_script(
+            element! {
                 ContextProvider(value: Context::owned(probe.clone())) { ReplHarness }
-            };
-            let mut frames = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(text_input_events(
-                        "/branch copied",
-                    )))
-                    .with_size(180, 40),
-                ),
-            );
-            let mut text = String::new();
-            for _ in 0..150 {
-                let next = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_secs(3)).await;
-                    None
-                })
-                .await;
-                let Some(frame) = next else { break };
-                text = canvas_lines(&frame).join("\n");
-                if text.contains("You are now in the branch.") {
-                    break;
-                }
             }
-            text
-        });
+            .into_any(),
+            vec![
+                script_step(&[], text_input_events("/branch copied")),
+                script_step(&["You are now in the branch."], Vec::new()),
+            ],
+            false,
+            Some((180, 40)),
+        ));
+        let text = canvas_lines(canvases.last().expect("branch frame")).join("\n");
         assert!(
             text.contains("You are now in the branch."),
             "canvas=\n{text}"
@@ -14066,6 +14040,7 @@ mod tests {
             let mut stage = 0;
             while let Some(frame) = frames.next().await {
                 let text = canvas_lines(&frame).join("\n");
+                let before = stage;
                 match stage {
                     0 => {
                         for event in typed_chars("!echo $((40+2))-held") {
@@ -14104,7 +14079,12 @@ mod tests {
                             .unwrap();
                         stage = 6;
                     }
-                    6 if crate::utils::message_queue_manager::get_command_queue_length() == 1 => {
+                    // Queuing clears what was typed meanwhile
+                    // (`handlePromptSubmit.ts:345-349`); the queue is
+                    // process state and can be seen before that render.
+                    6 if crate::utils::message_queue_manager::get_command_queue_length() == 1
+                        && !text.contains("781") =>
+                    {
                         seen.queued = crate::utils::message_queue_manager::get_command_queue()
                             .into_iter()
                             .map(|command| (command.mode, command.value))
@@ -14114,6 +14094,8 @@ mod tests {
                         }
                         stage = 7;
                     }
+                    // Step 6 already waited for `781` to clear, so this only
+                    // catches it coming back.
                     7 if text.contains("782") => {
                         seen.typed_while_waiting_kept = text.contains("781");
                         seen.progress_behind_queued = shown_shell();
@@ -14135,6 +14117,9 @@ mod tests {
                         break;
                     }
                     _ => {}
+                }
+                if stage != before {
+                    eprintln!("two submits while hooks wait: stage {stage}");
                 }
             }
         });
@@ -15862,13 +15847,8 @@ mod tests {
                 );
 
                 // `void closeOpenDiffs(ideClient)` runs detached.
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while !called("closeAllDiffTabs") {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("closeAllDiffTabs reaches the IDE client");
+                eprintln!("waiting for closeAllDiffTabs to reach the IDE client");
+                fixture.tool_called("closeAllDiffTabs").await;
                 // The tracker kept the IDE client.
                 crate::services::diagnostic_tracking::before_file_edited("/tmp/edited.rs").await;
                 assert!(called("getDiagnostics"));
@@ -17104,9 +17084,15 @@ mod tests {
     // MCPConnectionManager). The REPL used to return a separate tree for each
     // dialog, which unmounted the manager — aborting its connection work — and
     // remounted the whole transcript on the way in and again on the way out.
+    /// Each message moves [`ReplDialogRemountHarness`] to its next phase: the
+    /// dialog arrives, leaves, the app exits.
+    #[derive(Clone)]
+    struct DialogRemountAdvance(async_channel::Receiver<()>);
+
     #[component]
     fn ReplDialogRemountHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let mut system = hooks.use_context_mut::<SystemContext>();
+        let advance = hooks.use_context::<DialogRemountAdvance>().0.clone();
         let current_theme = *theme::current();
         let store = hooks.use_state(|| {
             crate::state::store::AppStore::new(
@@ -17118,7 +17104,7 @@ mod tests {
         let store_for_future = store.read().clone();
         let mut phase_for_future = phase;
         hooks.use_future(async move {
-            futures_timer::Delay::new(Duration::from_millis(300)).await;
+            let _ = advance.recv().await;
             store_for_future.replace_with(|app| {
                 app.elicitation =
                     std::sync::Arc::new(crate::state::app_state_store::ElicitationState {
@@ -17136,7 +17122,7 @@ mod tests {
                     });
             });
             phase_for_future.set(1);
-            futures_timer::Delay::new(Duration::from_millis(300)).await;
+            let _ = advance.recv().await;
             store_for_future.replace_with(|app| {
                 app.elicitation =
                     std::sync::Arc::new(crate::state::app_state_store::ElicitationState {
@@ -17144,7 +17130,7 @@ mod tests {
                     });
             });
             phase_for_future.set(2);
-            futures_timer::Delay::new(Duration::from_millis(300)).await;
+            let _ = advance.recv().await;
             phase_for_future.set(3);
         });
         if phase.get() == 3 {
@@ -17160,12 +17146,45 @@ mod tests {
     #[test]
     fn repl_dialog_coming_and_going_does_not_remount_the_mcp_connection_manager() {
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let canvases = futures::executor::block_on(
-            element!(ReplDialogRemountHarness)
-                .mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 30))
-                .collect::<Vec<_>>(),
-        );
-        let texts: Vec<String> = canvases.iter().map(|canvas| canvas.to_string()).collect();
+        let (advance, phases) = async_channel::unbounded();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(DialogRemountAdvance(phases))) {
+                ReplDialogRemountHarness
+            }
+        };
+        // Each phase moves on once the frame the previous one led to is on
+        // screen; the last one exits, ending the frames.
+        let texts = futures::executor::block_on(async {
+            let mut frames = Box::pin(
+                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(120, 30)),
+            );
+            let mut texts = Vec::new();
+            let mut sent = 0;
+            let phases = [
+                "the first frame",
+                "the dialog",
+                "the dialog gone",
+                "the exit",
+            ];
+            eprintln!("waiting for {}", phases[sent]);
+            while let Some(canvas) = frames.next().await {
+                let text = canvas.to_string();
+                let shown = text.contains("Authorize docs");
+                let next = match sent {
+                    0 => true,
+                    1 => shown,
+                    2 => !shown,
+                    _ => false,
+                };
+                texts.push(text);
+                if next {
+                    advance.try_send(()).unwrap();
+                    sent += 1;
+                    eprintln!("waiting for {}", phases[sent]);
+                }
+            }
+            texts
+        });
         assert!(
             texts.iter().any(|text| text.contains("Authorize docs")),
             "the elicitation dialog never rendered"
@@ -17998,27 +18017,24 @@ mod tests {
                     ContextProvider(value: Context::owned(observer.clone())) { ReplHarness }
                 }
             };
-            let events =
-                stream::iter(text_input_events("/plugins validate")).chain(stream::pending());
+            let (keys, events) = async_channel::unbounded();
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
+            frames.next().await.expect("the REPL renders");
+            for event in text_input_events("/plugins validate") {
+                keys.try_send(event).unwrap();
+            }
             let mut output = String::new();
-            let deadline = Instant::now() + Duration::from_secs(8);
-            while Instant::now() < deadline {
-                let frame = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(500)).await;
-                    None
-                })
-                .await;
-                if let Some(frame) = frame {
-                    output = frame.to_string();
-                }
-                if output.contains("Usage: /plugin validate")
-                    && !output.contains("Running validation...")
-                {
-                    break;
-                }
+            eprintln!("waiting for the usage with the composer back");
+            while !(output.contains("Usage: /plugin validate")
+                && !output.contains("Running validation..."))
+            {
+                output = frames
+                    .next()
+                    .await
+                    .unwrap_or_else(|| panic!("the render loop ended: {output}"))
+                    .to_string();
             }
             // Inspect the raw completion through the real retained history
             // before dropping the render-loop owner. Original Markdown omits
@@ -18110,22 +18126,25 @@ mod tests {
                         }
                     }
                 };
-                let events = stream::iter(text_input_events(command)).chain(stream::pending());
+                let (keys, events) = async_channel::unbounded();
                 let mut frames = Box::pin(app.mock_terminal_render_loop(
                     MockTerminalConfig::with_events(events).with_size(100, 40),
                 ));
-                let deadline = Instant::now() + Duration::from_secs(8);
+                frames.next().await.expect("the REPL renders");
+                for event in text_input_events(command) {
+                    keys.try_send(event).unwrap();
+                }
                 let mut output = String::new();
                 let mut raw_output = None;
-                while Instant::now() < deadline {
-                    if let Some(frame) = crate::utils::race(frames.next(), async {
-                        futures_timer::Delay::new(Duration::from_millis(100)).await;
-                        None
-                    })
-                    .await
-                    {
-                        output = frame.to_string();
-                    }
+                // The completion's history row renders, so the frame that
+                // shows the last of these changes re-checks them all.
+                eprintln!("{command}: waiting for the completion with the composer back");
+                loop {
+                    output = frames
+                        .next()
+                        .await
+                        .unwrap_or_else(|| panic!("{command}: the render loop ended: {output}"))
+                        .to_string();
                     if let Some(history) = *observer.history.lock().unwrap() {
                         raw_output = history
                             .read()
@@ -18211,24 +18230,14 @@ mod tests {
                 for event in text_input_events(command) {
                     keys.try_send(event).unwrap();
                 }
-                let deadline = Instant::now() + Duration::from_secs(8);
                 let mut output = String::new();
-                loop {
-                    assert!(
-                        Instant::now() < deadline,
-                        "waiting for {expected}: {output}"
-                    );
-                    let frame = crate::utils::race(frames.next(), async {
-                        futures_timer::Delay::new(Duration::from_millis(500)).await;
-                        None
-                    })
-                    .await;
-                    if let Some(frame) = frame {
-                        output = frame.to_string();
-                    }
-                    if output.contains(expected) && !output.contains("Running validation...") {
-                        break;
-                    }
+                while !(output.contains(expected) && !output.contains("Running validation...")) {
+                    eprintln!("waiting for {expected}");
+                    output = frames
+                        .next()
+                        .await
+                        .unwrap_or_else(|| panic!("waiting for {expected}: {output}"))
+                        .to_string();
                 }
                 assert_eq!(
                     code.load(std::sync::atomic::Ordering::SeqCst),
@@ -18237,37 +18246,22 @@ mod tests {
                 );
             }
             keys.try_send(ctrl_key('d')).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                assert!(
-                    Instant::now() < deadline,
-                    "first Ctrl-D did not show exit hint"
-                );
-                let frame = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if frame
-                    .is_some_and(|frame| frame.to_string().contains("Press Ctrl-D again to exit"))
-                {
+                let frame = frames
+                    .next()
+                    .await
+                    .expect("first Ctrl-D did not show exit hint");
+                if frame.to_string().contains("Press Ctrl-D again to exit") {
                     break;
                 }
             }
             assert_eq!(code.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // The second press must land inside the product's double-press
+            // window (`useDoublePress`, 800 ms of wall clock); that window
+            // is the one time limit left here.
             keys.try_send(ctrl_key('d')).unwrap();
-            let completed = crate::utils::race(
-                async {
-                    while frames.next().await.is_some() {}
-                    true
-                },
-                async {
-                    futures_timer::Delay::new(Duration::from_secs(3)).await;
-                    false
-                },
-            )
-            .await;
-            assert!(completed, "second Ctrl-D must end the actual render loop");
+            eprintln!("waiting for the second Ctrl-D to end the render loop");
+            while frames.next().await.is_some() {}
             assert_eq!(
                 code.load(std::sync::atomic::Ordering::SeqCst),
                 0,
@@ -18753,6 +18747,39 @@ mod tests {
         std::fs::write(&session_file, "")
             .expect("empty session fixture should be written before readonly resume");
         session_file
+    }
+
+    /// Makes a written session fixture `by` older: its message timestamps and
+    /// its file's mtime, where a listed session's `modified` comes from (CC
+    /// `sessionStorage.ts:4663` for a loaded log, `:5000` for a stat'd one).
+    /// Fixtures written one after another can share a millisecond, and then
+    /// which one lists first is chance.
+    fn age_resume_fixture(session_file: &std::path::Path, by: chrono::Duration) {
+        let aged = std::fs::read_to_string(session_file)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                if let Some(timestamp) = entry["timestamp"].as_str() {
+                    let older = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap() - by;
+                    entry["timestamp"] = json!(
+                        older
+                            .with_timezone(&chrono::Utc)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    );
+                }
+                format!("{entry}\n")
+            })
+            .collect::<String>();
+        std::fs::write(session_file, aged).unwrap();
+        let modified =
+            std::fs::metadata(session_file).unwrap().modified().unwrap() - by.to_std().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(session_file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
     }
 
     #[test]
@@ -20931,34 +20958,46 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(140, 35),
             ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(10));
-        tokio::pin!(deadline);
         let mut stage = 0;
         let mut text = String::new();
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                canvas = frames.next() => {
-                    let Some(canvas) = canvas else { break; };
-                    text = canvas_lines(&canvas).join("\n");
-                    let next = match stage {
-                        0 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Right)),
-                        1 if text.contains("Claude Code will always ask") => Some(key(KeyCode::Right)),
-                        2 if text.contains("Claude Code will always reject") => Some(key(KeyCode::Right)),
-                        // The original cwd row wraps once the path is long
-                        // (and its continuation can cover the next row, UI-038),
-                        // so the Workspace tab is told by its description and
-                        // the header-focus footer.
-                        3 if text.contains("Claude Code can read files in the workspace") && text.contains("←/→ tab switch") => Some(key(KeyCode::Down)),
-                        4 if text.contains("❯ 1. Add directory") => Some(key(KeyCode::Enter)),
-                        5 if text.contains("Enter the path to the directory:") => Some(TerminalEvent::Paste(directory.to_string_lossy().into_owned())),
-                        6 if text.chars().filter(|ch| !ch.is_whitespace() && !matches!(*ch, '│' | '┃' | '║')).collect::<String>().contains(directory.file_name().unwrap().to_str().unwrap()) => Some(key(KeyCode::Enter)),
-                        7 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Esc)),
-                        8 if text.contains("Added directory") && !text.contains("Permissions:") => { stage = 9; break; },
-                        _ => None,
-                    };
-                    if let Some(event) = next { keys.try_send(event).unwrap(); stage += 1; }
+        while let Some(canvas) = frames.next().await {
+            text = canvas_lines(&canvas).join("\n");
+            let next = match stage {
+                0 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Right)),
+                1 if text.contains("Claude Code will always ask") => Some(key(KeyCode::Right)),
+                2 if text.contains("Claude Code will always reject") => Some(key(KeyCode::Right)),
+                // The original cwd row wraps once the path is long
+                // (and its continuation can cover the next row, UI-038),
+                // so the Workspace tab is told by its description and
+                // the header-focus footer.
+                3 if text.contains("Claude Code can read files in the workspace")
+                    && text.contains("←/→ tab switch") =>
+                {
+                    Some(key(KeyCode::Down))
                 }
+                4 if text.contains("❯ 1. Add directory") => Some(key(KeyCode::Enter)),
+                5 if text.contains("Enter the path to the directory:") => Some(
+                    TerminalEvent::Paste(directory.to_string_lossy().into_owned()),
+                ),
+                6 if text
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace() && !matches!(*ch, '│' | '┃' | '║'))
+                    .collect::<String>()
+                    .contains(directory.file_name().unwrap().to_str().unwrap()) =>
+                {
+                    Some(key(KeyCode::Enter))
+                }
+                7 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Esc)),
+                8 if text.contains("Added directory") && !text.contains("Permissions:") => {
+                    stage = 9;
+                    break;
+                }
+                _ => None,
+            };
+            if let Some(event) = next {
+                keys.try_send(event).unwrap();
+                stage += 1;
+                eprintln!("permissions workspace add: stage {stage}");
             }
         }
         assert_eq!(
@@ -25436,48 +25475,71 @@ mod tests {
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(160, 40),
             ));
-            let deadline = futures_timer::Delay::new(Duration::from_secs(15));
-            tokio::pin!(deadline);
             let mut stage = 0;
             let mut text = String::new();
             let mut initial_rows = 0;
             let mut initial_model_messages = Vec::new();
-            loop {
-                tokio::select! {
-                    _ = &mut deadline => break,
-                    canvas = frames.next() => {
-                        let Some(canvas) = canvas else { break; };
-                        text = canvas_lines(&canvas).join("\n");
-                        let notification_present = {
-                            let state = store.get();
-                            state.notifications.current.iter().chain(state.notifications.queue.iter())
-                                .any(|notification| notification.key == "immediate-permissions")
-                        };
-                        let next = match stage {
-                            0 => {
-                                let snapshot = probe.snapshot.lock().unwrap();
-                                let snapshot = snapshot.as_ref().unwrap();
-                                assert_eq!(snapshot.query_id.as_deref(), Some(query_id.as_str()));
-                                initial_rows = snapshot.rows.len();
-                                initial_model_messages = snapshot.model_messages.clone();
-                                Some(ctrl_key('y'))
-                            },
-                            1 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Right)),
-                            2 if text.contains("Claude Code will always ask") => Some(key(KeyCode::Right)),
-                            3 if text.contains("Claude Code will always reject") => Some(key(KeyCode::Right)),
-                            4 if text.contains("Claude Code can read files in the workspace") && text.contains("←/→ tab switch") => Some(key(KeyCode::Down)),
-                            5 if text.contains("❯ 1. Add directory") => Some(key(KeyCode::Enter)),
-                            6 if text.contains("Enter the path to the directory:") => Some(TerminalEvent::Paste(directory.to_string_lossy().into_owned())),
-                            7 if text.chars().filter(|ch| !ch.is_whitespace() && !matches!(*ch, '│' | '┃' | '║')).collect::<String>().contains(directory.file_name().unwrap().to_str().unwrap()) => Some(key(KeyCode::Enter)),
-                            8 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Esc)),
-                            9 if notification_present && !probe.snapshot.lock().unwrap().as_ref().unwrap().local_command_open => {
-                                stage = 10;
-                                break;
-                            },
-                            _ => None,
-                        };
-                        if let Some(event) = next { keys.try_send(event).unwrap(); stage += 1; }
+            while let Some(canvas) = frames.next().await {
+                text = canvas_lines(&canvas).join("\n");
+                let notification_present = {
+                    let state = store.get();
+                    state
+                        .notifications
+                        .current
+                        .iter()
+                        .chain(state.notifications.queue.iter())
+                        .any(|notification| notification.key == "immediate-permissions")
+                };
+                let next = match stage {
+                    0 => {
+                        let snapshot = probe.snapshot.lock().unwrap();
+                        let snapshot = snapshot.as_ref().unwrap();
+                        assert_eq!(snapshot.query_id.as_deref(), Some(query_id.as_str()));
+                        initial_rows = snapshot.rows.len();
+                        initial_model_messages = snapshot.model_messages.clone();
+                        Some(ctrl_key('y'))
                     }
+                    1 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Right)),
+                    2 if text.contains("Claude Code will always ask") => Some(key(KeyCode::Right)),
+                    3 if text.contains("Claude Code will always reject") => {
+                        Some(key(KeyCode::Right))
+                    }
+                    4 if text.contains("Claude Code can read files in the workspace")
+                        && text.contains("←/→ tab switch") =>
+                    {
+                        Some(key(KeyCode::Down))
+                    }
+                    5 if text.contains("❯ 1. Add directory") => Some(key(KeyCode::Enter)),
+                    6 if text.contains("Enter the path to the directory:") => Some(
+                        TerminalEvent::Paste(directory.to_string_lossy().into_owned()),
+                    ),
+                    7 if text
+                        .chars()
+                        .filter(|ch| !ch.is_whitespace() && !matches!(*ch, '│' | '┃' | '║'))
+                        .collect::<String>()
+                        .contains(directory.file_name().unwrap().to_str().unwrap()) =>
+                    {
+                        Some(key(KeyCode::Enter))
+                    }
+                    8 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Esc)),
+                    9 if notification_present
+                        && !probe
+                            .snapshot
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .local_command_open =>
+                    {
+                        stage = 10;
+                        break;
+                    }
+                    _ => None,
+                };
+                if let Some(event) = next {
+                    keys.try_send(event).unwrap();
+                    stage += 1;
+                    eprintln!("permissions during a query: fullscreen={fullscreen} stage {stage}");
                 }
             }
             assert_eq!(
@@ -25593,39 +25655,47 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(120, 32),
             ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(10));
-        tokio::pin!(deadline);
         let mut stage = 0;
         let mut text = String::new();
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                canvas = frames.next() => {
-                    let Some(canvas) = canvas else { break; };
-                    text = canvas_lines(&canvas).join("\n");
-                    let event = match stage {
-                        0 => {
-                            for event in text_input_events("/permissions") { keys.try_send(event).unwrap(); }
-                            stage = 1; None
-                        }
-                        1 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Down)),
-                        2 if text.contains("❯ 1. Add a new rule") => Some(key(KeyCode::Enter)),
-                        // The empty submit changes nothing on screen, and an
-                        // unchanged canvas yields no frame to wait for, so
-                        // the Esc goes right behind it. Their order cannot
-                        // matter: the empty submit is a no-op either way.
-                        3 if text.contains("Add allow permission rule")
-                            && text.contains("Enter permission rule") =>
-                        {
-                            keys.try_send(key(KeyCode::Enter)).unwrap();
-                            Some(key(KeyCode::Esc))
-                        }
-                        4 if text.contains("Claude Code won't ask") && !text.contains("Add allow permission rule") => Some(key(KeyCode::Esc)),
-                        5 if text.contains("Permissions dialog dismissed") && !text.contains("Claude Code won't ask") => { stage = 6; break; }
-                        _ => None,
-                    };
-                    if let Some(event) = event { keys.try_send(event).unwrap(); stage += 1; }
+        while let Some(canvas) = frames.next().await {
+            text = canvas_lines(&canvas).join("\n");
+            let event = match stage {
+                0 => {
+                    for event in text_input_events("/permissions") {
+                        keys.try_send(event).unwrap();
+                    }
+                    stage = 1;
+                    None
                 }
+                1 if text.contains("Claude Code won't ask") => Some(key(KeyCode::Down)),
+                2 if text.contains("❯ 1. Add a new rule") => Some(key(KeyCode::Enter)),
+                // The empty submit changes nothing on screen, and an
+                // unchanged canvas yields no frame to wait for, so
+                // the Esc goes right behind it. Their order cannot
+                // matter: the empty submit is a no-op either way.
+                3 if text.contains("Add allow permission rule")
+                    && text.contains("Enter permission rule") =>
+                {
+                    keys.try_send(key(KeyCode::Enter)).unwrap();
+                    Some(key(KeyCode::Esc))
+                }
+                4 if text.contains("Claude Code won't ask")
+                    && !text.contains("Add allow permission rule") =>
+                {
+                    Some(key(KeyCode::Esc))
+                }
+                5 if text.contains("Permissions dialog dismissed")
+                    && !text.contains("Claude Code won't ask") =>
+                {
+                    stage = 6;
+                    break;
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                keys.try_send(event).unwrap();
+                stage += 1;
+                eprintln!("permissions rule input cancel: stage {stage}");
             }
         }
         assert_eq!(
@@ -25700,50 +25770,51 @@ mod tests {
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(160, 40),
             ));
-            let deadline = futures_timer::Delay::new(Duration::from_secs(15));
-            tokio::pin!(deadline);
             let mut stage = 0;
             let mut text = String::new();
-            loop {
-                tokio::select! {
-                    _ = &mut deadline => break,
-                    canvas = frames.next() => {
-                        let Some(canvas) = canvas else { break; };
-                        text = canvas_lines(&canvas).join("\n");
-                        match stage {
-                            0 => {
-                                if start_active {
-                                    keys.try_send(ctrl_key('y')).unwrap();
-                                } else {
-                                    for event in text_input_events("/allowed-tools") {
-                                        keys.try_send(event).unwrap();
-                                    }
-                                }
-                                stage = 1;
+            while let Some(canvas) = frames.next().await {
+                let before = stage;
+                text = canvas_lines(&canvas).join("\n");
+                match stage {
+                    0 => {
+                        if start_active {
+                            keys.try_send(ctrl_key('y')).unwrap();
+                        } else {
+                            for event in text_input_events("/allowed-tools") {
+                                keys.try_send(event).unwrap();
                             }
-                            1 if text.contains(command) && text.contains("Recently denied") => {
-                                keys.try_send(key(KeyCode::Char('r'))).unwrap(); stage = 2;
+                        }
+                        stage = 1;
+                    }
+                    1 if text.contains(command) && text.contains("Recently denied") => {
+                        keys.try_send(key(KeyCode::Char('r'))).unwrap();
+                        stage = 2;
+                    }
+                    2 if text.contains("(retry)") => {
+                        keys.try_send(key(KeyCode::Esc)).unwrap();
+                        stage = 3;
+                    }
+                    3 => {
+                        let snapshot = probe.snapshot.lock().unwrap();
+                        if let Some(snapshot) = snapshot.as_ref() {
+                            let granted = snapshot.model_messages.iter().any(|message| {
+                                matches!(message, Message::User(user) if user.content.iter().any(|content| matches!(content,
+                                    UserContent::MetaText(text) if text.contains("Permission granted for:")
+                                )))
+                            });
+                            if !snapshot.local_command_open
+                                && snapshot.query_id.as_deref() == Some(query_id.as_str())
+                                && granted
+                            {
+                                stage = 4;
+                                break;
                             }
-                            2 if text.contains("(retry)") => {
-                                keys.try_send(key(KeyCode::Esc)).unwrap(); stage = 3;
-                            }
-                            3 => {
-                                let snapshot = probe.snapshot.lock().unwrap();
-                                if let Some(snapshot) = snapshot.as_ref() {
-                                    if !snapshot.local_command_open
-                                        && snapshot.query_id.as_deref() == Some(query_id.as_str())
-                                        && snapshot.model_messages.iter().any(|message| matches!(message,
-                                            Message::User(user) if user.content.iter().any(|content| matches!(content,
-                                                UserContent::MetaText(text) if text.contains("Permission granted for:")
-                                            ))
-                                        )) {
-                                        stage = 4; break;
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
+                    _ => {}
+                }
+                if stage != before {
+                    eprintln!("permissions retry: immediate={start_active} stage {stage}");
                 }
             }
             assert_eq!(
@@ -26232,7 +26303,7 @@ mod tests {
             "ambiguous title first assistant reply",
             Some(&custom_title),
         );
-        std::thread::sleep(Duration::from_millis(20));
+        age_resume_fixture(&first_file, chrono::Duration::minutes(1));
         let second_session_id = Uuid::new_v4().to_string();
         let second_file = write_resume_fixture_with_custom_title(
             &project_path,
@@ -26406,7 +26477,7 @@ mod tests {
             older_prompt,
             "remaining resume option assistant reply",
         );
-        std::thread::sleep(Duration::from_millis(20));
+        age_resume_fixture(&older_file, chrono::Duration::minutes(1));
         let current_session_id = Uuid::new_v4().to_string();
         let current_prompt = "restored current session prompt";
         let current_file = write_resume_fixture(
@@ -26518,7 +26589,7 @@ mod tests {
             "current project resume prompt",
             "current project assistant reply",
         );
-        std::thread::sleep(Duration::from_millis(20));
+        age_resume_fixture(&current_file, chrono::Duration::minutes(1));
         let other_project = std::env::temp_dir()
             .join(format!("cometix-cross-project-{}", Uuid::new_v4()))
             .display()
@@ -26664,6 +26735,8 @@ mod tests {
     /// raw output remain in the real iocraft service and retained REPL writer.
     struct ResumeClipboardCompletionBackend {
         input: Arc<std::sync::Mutex<Option<String>>>,
+        /// Signalled once the copy has started.
+        started: async_channel::Sender<()>,
         finished: Arc<std::sync::atomic::AtomicBool>,
         completion: std::sync::Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
     }
@@ -26680,6 +26753,7 @@ mod tests {
             assert!(args == ["load-buffer", "-w", "-"] || args == ["load-buffer", "-"]);
             assert_eq!(timeout, Duration::from_secs(2));
             *self.input.lock().unwrap() = Some(input.to_string());
+            let _ = self.started.try_send(());
             let completion = self
                 .completion
                 .lock()
@@ -26746,24 +26820,26 @@ mod tests {
             let clipboard_input = Arc::new(std::sync::Mutex::new(None));
             let clipboard_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (release_clipboard, clipboard_completion) = futures::channel::oneshot::channel();
+            let (clipboard_started, clipboard_start) = async_channel::unbounded();
             let backend = Arc::new(ResumeClipboardCompletionBackend {
                 input: clipboard_input.clone(),
+                started: clipboard_started,
                 finished: clipboard_finished.clone(),
                 completion: std::sync::Mutex::new(Some(clipboard_completion)),
             });
             let project = resume::current_project_path();
             let session = Uuid::new_v4().to_string();
-            if empty_session {
-                write_empty_resume_fixture(&project, &session);
+            let session_file = if empty_session {
+                write_empty_resume_fixture(&project, &session)
             } else {
                 write_resume_fixture(
                     &project,
                     &session,
                     "same-project restore target",
                     "restored-before-late-clipboard",
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
+                )
+            };
+            age_resume_fixture(&session_file, chrono::Duration::minutes(1));
             let cross_session = Uuid::new_v4().to_string();
             let (callback_returned, callback_return) = futures::channel::oneshot::channel();
             let callback_observer = ClipboardCallbackObserver {
@@ -26777,7 +26853,6 @@ mod tests {
                 "cross-project must not restore",
             );
             let frames = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-            let rendered_width = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             futures::executor::block_on(async {
                 let (sender, receiver) = async_channel::unbounded();
                 let app = element! { ReplHarness };
@@ -26789,54 +26864,54 @@ mod tests {
                 let mut output = Box::pin(app.mock_terminal_render_loop(
                     MockTerminalConfig::with_events(receiver).with_size(120, 40),
                 ));
+                // Every frame is kept for the checks at the end and handed to
+                // the driver, which reads them in order.
+                let (frame_tx, frame_rx) = async_channel::unbounded::<(String, usize)>();
                 let collect = async {
                     while let Some(frame) = output.next().await {
-                        frames.lock().unwrap().push(frame.to_string());
-                        rendered_width.store(frame.width(), std::sync::atomic::Ordering::SeqCst);
+                        let text = frame.to_string();
+                        frames.lock().unwrap().push(text.clone());
+                        let _ = frame_tx.try_send((text, frame.width()));
                     }
                 };
+                async fn frame_where(
+                    frames: &async_channel::Receiver<(String, usize)>,
+                    what: &str,
+                    want: impl Fn(&str, usize) -> bool,
+                ) {
+                    eprintln!("waiting for {what}");
+                    loop {
+                        let (text, width) = frames
+                            .recv()
+                            .await
+                            .unwrap_or_else(|_| panic!("the frames ended before {what}"));
+                        if want(&text, width) {
+                            return;
+                        }
+                    }
+                }
                 let drive = async {
                     for event in text_input_events("/resume") {
                         sender.send(event).await.unwrap();
                     }
                     // Both picker loads run on worker threads (CC awaits
-                    // them), so gate each key on the view it targets instead
-                    // of a fixed sleep the load can outlast.
-                    for _ in 0..1500 {
-                        if frames
-                            .lock()
-                            .unwrap()
-                            .last()
-                            .is_some_and(|text| text.contains("Resume Session"))
-                        {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
+                    // them), so gate each key on the view it targets.
+                    frame_where(&frame_rx, "the resume picker", |text, _| {
+                        text.contains("Resume Session")
+                    })
+                    .await;
                     sender.send(ctrl_key('a')).await.unwrap();
                     // The all-projects reload has landed once the newest row —
                     // the other project's session — is listed and focused.
-                    for _ in 0..1500 {
-                        if frames.lock().unwrap().last().is_some_and(|text| {
-                            text.lines()
-                                .any(|line| line.trim() == "❯ newest cross-project target")
-                        }) {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
+                    frame_where(&frame_rx, "the focused cross-project row", |text, _| {
+                        text.lines()
+                            .any(|line| line.trim() == "❯ newest cross-project target")
+                    })
+                    .await;
                     sender.send(key(KeyCode::Enter)).await.unwrap();
-                    for _ in 0..100 {
-                        if clipboard_input.lock().unwrap().is_some() {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
-                    assert!(
-                        clipboard_input.lock().unwrap().is_some(),
-                        "cross-project copy did not start: {:?}",
-                        frames.lock().unwrap()
-                    );
+                    eprintln!("waiting for the cross-project copy to start");
+                    clipboard_start.recv().await.unwrap();
+                    assert!(clipboard_input.lock().unwrap().is_some());
                     // Keep the already rendered all-projects list. A filter
                     // toggle starts a separate async reload, so sleeping then
                     // pressing Enter does not prove which row was selected.
@@ -26849,21 +26924,10 @@ mod tests {
                     } else {
                         "❯ same-project restore target"
                     };
-                    for _ in 0..100 {
-                        if frames.lock().unwrap().last().is_some_and(|text| {
-                            text.lines().any(|line| line.trim() == expected_selection)
-                        }) {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
-                    assert!(
-                        frames.lock().unwrap().last().is_some_and(|text| {
-                            text.lines().any(|line| line.trim() == expected_selection)
-                        }),
-                        "same-project row was not focused before selection: {:?}",
-                        frames.lock().unwrap()
-                    );
+                    frame_where(&frame_rx, expected_selection, |text, _| {
+                        text.lines().any(|line| line.trim() == expected_selection)
+                    })
+                    .await;
                     assert!(
                         !clipboard_finished.load(std::sync::atomic::Ordering::SeqCst),
                         "clipboard must still be pending at same-project selection"
@@ -26875,46 +26939,17 @@ mod tests {
                     } else {
                         "restored-before-late-clipboard"
                     };
-                    for _ in 0..100 {
-                        if frames.lock().unwrap().last().is_some_and(|text| {
-                            text.contains(expected) && !text.contains("Resume Session")
-                        }) {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
-                    assert!(
-                        frames
-                            .lock()
-                            .unwrap()
-                            .last()
-                            .is_some_and(|text| text.contains(expected)),
-                        "restore did not finish: {:?}",
-                        frames.lock().unwrap()
-                    );
+                    frame_where(&frame_rx, "the finished restore", |text, _| {
+                        text.contains(expected) && !text.contains("Resume Session")
+                    })
+                    .await;
                     for event in text_input_events("/export") {
                         sender.send(event).await.unwrap();
                     }
-                    for _ in 0..100 {
-                        if frames
-                            .lock()
-                            .unwrap()
-                            .last()
-                            .is_some_and(|text| text.contains("Export Conversation"))
-                        {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
-                    assert!(
-                        frames
-                            .lock()
-                            .unwrap()
-                            .last()
-                            .is_some_and(|text| text.contains("Export Conversation")),
-                        "new export did not mount: {:?}",
-                        frames.lock().unwrap()
-                    );
+                    frame_where(&frame_rx, "the export panel", |text, _| {
+                        text.contains("Export Conversation")
+                    })
+                    .await;
                     // CC resume.tsx:155-174 resolves the old copy after this
                     // newer local-command panel has mounted. Prove the ordering
                     // instead of allowing the fixture's timeout to settle early.
@@ -26925,32 +26960,17 @@ mod tests {
                     release_clipboard
                         .send(())
                         .expect("clipboard is waiting for explicit completion");
-                    crate::utils::race(
-                        async {
-                            callback_return
-                                .await
-                                .expect("matching late callback returned");
-                        },
-                        async {
-                            futures_timer::Delay::new(Duration::from_secs(2)).await;
-                            panic!("late callback did not return after writer ACK");
-                        },
-                    )
-                    .await;
+                    eprintln!("waiting for the late callback");
+                    callback_return
+                        .await
+                        .expect("matching late callback returned");
                     // Verify a frame rendered after the callback, so a broken
                     // late callback cannot mutate State behind a stale canvas.
                     sender.send(TerminalEvent::Resize(121, 40)).await.unwrap();
-                    for _ in 0..200 {
-                        if rendered_width.load(std::sync::atomic::Ordering::SeqCst) == 121 {
-                            break;
-                        }
-                        futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    }
-                    assert_eq!(
-                        rendered_width.load(std::sync::atomic::Ordering::SeqCst),
-                        121,
-                        "post-callback frame must render before negative assertions"
-                    );
+                    frame_where(&frame_rx, "a frame after the callback", |_, width| {
+                        width == 121
+                    })
+                    .await;
                 };
                 crate::utils::race(collect, drive).await;
             });
@@ -27015,20 +27035,8 @@ mod tests {
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(140, 40),
             ));
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let Some(canvas) = crate::utils::race(frames.next(), async move {
-                    futures_timer::Delay::new(remaining).await;
-                    None
-                })
-                .await
-                else {
-                    break;
-                };
+            while let Some(canvas) = frames.next().await {
+                let before = stage;
                 text = canvas_lines(&canvas).join("\n");
                 if stage == 0 && text.contains('❯') {
                     store.replace_with(|state| {
@@ -27059,6 +27067,9 @@ mod tests {
                 } else if stage == 2 && text.contains("Second refreshed plugin command") {
                     stage = 3;
                     break;
+                }
+                if stage != before {
+                    eprintln!("plugin refresh: stage {stage}");
                 }
             }
         });
@@ -27229,16 +27240,16 @@ mod tests {
 
         let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
         let rendered = futures::executor::block_on(async {
-            let mut app = element!(ReplLogoHotPathHarness);
+            // Run to exit, so the counts below cover every frame drawn.
+            let mut app = element! {
+                ScriptExit {
+                    ReplLogoHotPathHarness
+                }
+            };
             let mut render_loop =
                 Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(event_rx)));
 
-            let first = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_secs(2)).await;
-                None
-            })
-            .await
-            .expect("initial REPL frame");
+            let first = render_loop.next().await.expect("initial REPL frame");
             assert!(first.to_string().contains("Cometix Code"));
 
             // The first frame may read startup/cached display inputs. From this
@@ -27249,31 +27260,43 @@ mod tests {
             crate::utils::suggestions::command_suggestions::reset_command_suggestion_probe();
             crate::utils::auth::reset_auth_io_probe();
 
-            let sender = std::thread::spawn(move || {
-                for event in [
+            // Each key goes once the frame its predecessor led to is drawn:
+            // the suggestions, a selection moved down and back up (no text
+            // changes, but the highlight does), then the dismissed list.
+            let suggestions_shown =
+                |text: &str| text.contains("/add-dir") && text.contains("/advisor");
+            let dismissed = |text: &str| !text.contains("/add-dir") && text.contains("❯ /");
+            let steps: [(TerminalEvent, &str, &dyn Fn(&str) -> bool); 4] = [
+                (
                     key(KeyCode::Char('/')),
-                    key(KeyCode::Down),
-                    key(KeyCode::Up),
-                    key(KeyCode::Esc),
-                ] {
-                    std::thread::sleep(Duration::from_millis(40));
-                    let _ = event_tx.unbounded_send(event);
-                }
-            });
-
+                    "the slash suggestions",
+                    &suggestions_shown,
+                ),
+                (key(KeyCode::Down), "a frame after Down", &|_: &str| true),
+                (key(KeyCode::Up), "a frame after Up", &|_: &str| true),
+                (key(KeyCode::Esc), "the dismissed suggestions", &dismissed),
+            ];
             let mut rendered = Vec::new();
-            while rendered.len() < 30 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(300)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
+            for (event, what, drawn) in steps {
+                let _ = event_tx.unbounded_send(event);
+                eprintln!("waiting for {what}");
+                loop {
+                    let canvas = render_loop
+                        .next()
+                        .await
+                        .unwrap_or_else(|| panic!("the render loop ended before {what}"));
+                    let text = canvas_lines(&canvas).join("\n");
+                    let done = drawn(&text);
+                    rendered.push(text);
+                    if done {
+                        break;
+                    }
+                }
+            }
+            let _ = event_tx.unbounded_send(key(SCRIPT_EXIT_KEY));
+            while let Some(canvas) = render_loop.next().await {
                 rendered.push(canvas_lines(&canvas).join("\n"));
             }
-            sender.join().expect("terminal event sender");
             rendered
         });
 
@@ -27585,8 +27608,12 @@ mod tests {
             None,
         )
         .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !recovered_plan_path.exists() && std::time::Instant::now() < deadline {
+        // The plan copy runs detached (`void copyPlanForResume`) with nothing
+        // to await, so its written content is the only sign it finished; the
+        // pause between looks decides nothing. The file exists before its
+        // content does (`tokio::fs::write` creates, then writes).
+        eprintln!("waiting for the recovered plan");
+        while std::fs::read_to_string(&recovered_plan_path).map_or(true, |plan| plan.is_empty()) {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(

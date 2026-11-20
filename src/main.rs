@@ -2128,7 +2128,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use futures::{StreamExt, stream};
     use std::fs;
-    use std::time::Duration;
 
     fn argv(args: &[&str]) -> Vec<String> {
         std::iter::once("cometix".to_string())
@@ -2331,6 +2330,22 @@ mod tests {
         }
     }
 
+    /// [`append_hook_marker_command`], then a `systemMessage` the REPL shows
+    /// as `SessionStart:<source> says: <message>` (`AttachmentMessage.tsx:
+    /// 421-425`). It is parsed once the hook has exited, so when it is on
+    /// screen the marker is complete.
+    fn append_hook_marker_and_say_command(path: &std::path::Path, message: &str) -> String {
+        let say = format!(r#"{{"systemMessage":"{message}"}}"#);
+        #[cfg(windows)]
+        {
+            format!("{} & echo {say}", append_hook_marker_command(path))
+        }
+        #[cfg(not(windows))]
+        {
+            format!("{}; printf '%s' '{say}'", append_hook_marker_command(path))
+        }
+    }
+
     #[test]
     fn live_setting_sources_flag_updates_the_allowed_source_boundary() {
         struct LiveFlagStateRestore {
@@ -2522,7 +2537,7 @@ mod tests {
                     "matcher": "resume",
                     "hooks": [{
                         "type": "command",
-                        "command": append_hook_marker_command(&marker_path),
+                        "command": append_hook_marker_and_say_command(&marker_path, "resume hook ran"),
                         "timeout": 5
                     }]
                 }, {
@@ -2624,44 +2639,61 @@ mod tests {
                 },
             )
         };
-        let events = vec![
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)),
-        ];
-        let frames = futures::executor::block_on(async {
-            // One Enter per onboarding step (theme, then security). They have
-            // to land in separate render passes: delivered inside the same one,
-            // the step that the first Enter advances to never mounts a handler
-            // for the second, and setup stalls on the security screen.
-            let events = stream::unfold(events.into_iter(), |mut events| async move {
-                let event = events.next()?;
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                Some((event, events))
-            });
+        futures::executor::block_on(async {
+            // One Enter per onboarding step (theme, then security), each sent
+            // once its step is on screen: delivered inside one render pass,
+            // the step the first Enter advances to never mounts a handler for
+            // the second, and setup stalls on the security screen.
+            let (keys, events) = async_channel::unbounded();
             let mut render_loop = Box::pin(after_setup.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(120, 30),
             ));
             let mut frames = Vec::new();
-            for _ in 0..24 {
-                if let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(500)).await;
-                    None
-                })
-                .await
-                {
-                    frames.push(canvas.to_string());
+            let mut steps = [
+                "Choose the text style that looks best with your terminal",
+                "Security notes:",
+            ]
+            .into_iter();
+            let mut waiting_for = steps.next();
+            let hook_says = "SessionStart:resume says: resume hook ran";
+            eprintln!("waiting for {waiting_for:?}");
+            loop {
+                let text = render_loop
+                    .next()
+                    .await
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "the render loop ended; frames=\n{}",
+                            frames.join("\n--- frame ---\n")
+                        )
+                    })
+                    .to_string();
+                let hook_ran = text.contains(hook_says);
+                if let Some(step) = waiting_for.filter(|step| text.contains(step)) {
+                    // Setup is not over until this Enter lands.
+                    assert!(
+                        !marker_path.exists(),
+                        "the resume hook ran during setup, at {step:?}"
+                    );
+                    keys.try_send(TerminalEvent::Key(KeyEvent::new(
+                        KeyEventKind::Press,
+                        KeyCode::Enter,
+                    )))
+                    .unwrap();
+                    waiting_for = steps.next();
+                    eprintln!("waiting for {:?}", waiting_for.unwrap_or(hook_says));
                 }
-                if marker_path.exists() {
+                frames.push(text);
+                if hook_ran {
                     break;
                 }
             }
-            frames
+            assert!(
+                waiting_for.is_none(),
+                "the resume hook's message came before setup finished; frames=\n{}",
+                frames.join("\n--- frame ---\n")
+            );
         });
-        assert!(
-            marker_path.exists(),
-            "resume hook did not run after setup; frames=\n{}",
-            frames.join("\n--- frame ---\n")
-        );
         assert_eq!(fs::read_to_string(&marker_path).unwrap().trim(), "start");
         assert!(
             !startup_marker.exists(),
@@ -2905,18 +2937,13 @@ mod tests {
                 MockTerminalConfig::with_events(stream::empty()).with_size(100, 30),
             ));
             let mut last = String::new();
-            for _ in 0..30 {
-                if let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(200)).await;
-                    None
-                })
-                .await
-                {
-                    last = canvas.to_string();
-                }
-                if last.contains("Resume Session") && last.contains("needle startup picker") {
-                    break;
-                }
+            eprintln!("waiting for the filtered resume picker");
+            while !(last.contains("Resume Session") && last.contains("needle startup picker")) {
+                last = render_loop
+                    .next()
+                    .await
+                    .unwrap_or_else(|| panic!("the render loop ended; canvas=\n{last}"))
+                    .to_string();
             }
             last
         });

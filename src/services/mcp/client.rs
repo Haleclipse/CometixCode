@@ -4070,6 +4070,8 @@ pub(crate) mod session_http_fixture {
         pub(crate) log: Arc<Mutex<Vec<String>>>,
         /// The `params` of each `tools/call` answered.
         pub(crate) tool_calls: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// Ticks once each `tools/call` is recorded in `tool_calls`.
+        tool_calls_seen: tokio::sync::watch::Sender<usize>,
         /// `tools/call` results by tool name; any other tool answers
         /// `ok:<session>`.
         pub(crate) tool_results: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
@@ -4097,10 +4099,12 @@ pub(crate) mod session_http_fixture {
             let log = Arc::new(Mutex::new(Vec::new()));
             let tool_calls = Arc::new(Mutex::new(Vec::new()));
             let tool_results = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let (tool_calls_seen, _) = tokio::sync::watch::channel(0usize);
             let task = tokio::spawn({
                 let log = log.clone();
                 let tool_calls = tool_calls.clone();
                 let tool_results = tool_results.clone();
+                let tool_calls_seen = tool_calls_seen.clone();
                 async move {
                     let mut sessions = 0;
                     loop {
@@ -4196,6 +4200,7 @@ pub(crate) mod session_http_fixture {
                             ("POST", "tools/call") => {
                                 let params = message["params"].clone();
                                 tool_calls.lock().unwrap().push(params.clone());
+                                tool_calls_seen.send_modify(|seen| *seen += 1);
                                 let preset = params["name"]
                                     .as_str()
                                     .and_then(|name| tool_results.lock().unwrap().get(name).cloned());
@@ -4223,6 +4228,7 @@ pub(crate) mod session_http_fixture {
                 url,
                 log,
                 tool_calls,
+                tool_calls_seen,
                 tool_results,
                 task,
             }
@@ -4262,6 +4268,18 @@ pub(crate) mod session_http_fixture {
 
         pub(crate) fn tool_calls(&self) -> Vec<serde_json::Value> {
             self.tool_calls.lock().unwrap().clone()
+        }
+
+        /// Returns once a `tools/call` for `tool` has been received (recorded
+        /// before its answer is written), for a call made by detached work the
+        /// caller cannot await.
+        pub(crate) async fn tool_called(&self, tool: &str) {
+            let called = || self.tool_calls().iter().any(|call| call["name"] == tool);
+            let _ = self
+                .tool_calls_seen
+                .subscribe()
+                .wait_for(|_| called())
+                .await;
         }
     }
 
