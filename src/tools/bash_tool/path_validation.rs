@@ -1564,7 +1564,7 @@ mod tests {
 
     #[test]
     fn compound_cd_write_and_mv_cp_flags_require_manual_approval() {
-        let cwd = std::env::current_dir().unwrap().display().to_string();
+        let cwd = crate::utils::cwd::get_cwd().display().to_string();
         let context = ToolPermissionContext::default();
         assert!(matches!(
             validate_command_paths(

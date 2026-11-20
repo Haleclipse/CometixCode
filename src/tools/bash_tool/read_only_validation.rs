@@ -1635,7 +1635,7 @@ mod tests {
             "pwd",
         ] {
             assert!(
-                check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 "expected allow: {command}"
             );
         }
@@ -1673,7 +1673,7 @@ mod tests {
             ("find .\t-name a", true),
             ("find . -name a\u{a0}b", false),
         ];
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         assert_eq!(
             cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
             cases
@@ -1779,7 +1779,7 @@ mod tests {
             ("rg a", true),
             ("git log 'a\nb'", true),
         ];
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         assert_eq!(
             cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
             cases
@@ -2249,7 +2249,7 @@ mod tests {
             ("pwd \"", false),
             ("hostname -f \u{85}", false),
         ];
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         assert_eq!(
             cases.map(|(command, _)| (command, check_read_only_constraints(command, &cwd))),
             cases
@@ -2351,7 +2351,7 @@ mod tests {
             ("cat foo\\", true),
         ] {
             assert_eq!(
-                check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 expected,
                 "CC 2.1.88 read-only differential for {command:?}"
             );
@@ -2402,7 +2402,7 @@ mod tests {
             "git remote add origin url",
         ] {
             assert!(
-                !check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                !check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 "expected callback/parser rejection: {command}"
             );
         }
@@ -2417,7 +2417,7 @@ mod tests {
             "git tag --list 'v*'",
         ] {
             assert!(
-                check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 "expected complete-map allow: {command}"
             );
         }
@@ -2434,7 +2434,7 @@ mod tests {
             "cat $FILE",
         ] {
             assert!(
-                !check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                !check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 "expected reject: {command}"
             );
         }
@@ -2463,7 +2463,7 @@ mod tests {
             "date -us 20260101",
         ] {
             assert!(
-                !check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                !check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 "expected reject: {command}"
             );
         }
@@ -2523,7 +2523,7 @@ mod tests {
             "   ",
         ] {
             assert!(
-                !check_read_only_constraints(command, &std::env::current_dir().unwrap()),
+                !check_read_only_constraints(command, &crate::utils::cwd::get_cwd()),
                 "expected reject: {command}"
             );
         }

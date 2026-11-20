@@ -2993,7 +2993,7 @@ mod tests {
                 &context,
                 false,
                 None,
-                &std::env::current_dir().unwrap()
+                &crate::utils::cwd::get_cwd()
             ),
             PermissionResult::Deny { decision_reason: PermissionDecisionReason::Rule { ref rule }, .. }
                 if rule.rule_behavior == PermissionBehavior::Deny
@@ -3004,7 +3004,7 @@ mod tests {
                 &context,
                 false,
                 None,
-                &std::env::current_dir().unwrap()
+                &crate::utils::cwd::get_cwd()
             ),
             PermissionResult::Allow { decision_reason: Some(PermissionDecisionReason::Rule { ref rule }), .. }
                 if rule.rule_behavior == PermissionBehavior::Allow
@@ -3188,7 +3188,7 @@ mod tests {
     #[test]
     fn ast_permission_path_checks_extracted_control_flow_without_legacy_resplit() {
         let context = ToolPermissionContext::default();
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         assert!(matches!(
             bash_tool_has_permission(
                 &serde_json::json!({ "command": "if true; then echo hi; fi" }),
@@ -3564,7 +3564,7 @@ mod tests {
             bash_tool_has_permission(
                 &serde_json::json!({ "command": "echo hi && cargo test" }),
                 &context,
-                &std::env::current_dir().unwrap()
+                &crate::utils::cwd::get_cwd()
             ),
             PermissionResult::Passthrough {
                 decision_reason: Some(PermissionDecisionReason::SubcommandResults { .. }),
@@ -3575,7 +3575,7 @@ mod tests {
             bash_tool_has_permission(
                 &serde_json::json!({ "command": "echo $(id)" }),
                 &context,
-                &std::env::current_dir().unwrap()
+                &crate::utils::cwd::get_cwd()
             ),
             PermissionResult::Ask { ref message, ref suggestions, .. }
                 if message == "Command contains $() command substitution" && suggestions.is_empty()
@@ -3844,7 +3844,7 @@ mod tests {
                 "rm -rf x",
             ),
         ];
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         for (command, behavior, rule, segment_start) in cases {
             assert!(
                 crate::utils::bash::commands::split_with_line_scan_heredocs(command)
@@ -3990,7 +3990,7 @@ mod tests {
                 .push(PermissionRuleValue::new("Bash", Some(content.to_string())));
             context
         };
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         // A deny may come from the subcommand's own check (`x ||` splits), as
         // `subcommandResults` around the rule.
         let shape = |result: PermissionResult| match result {
@@ -4118,7 +4118,7 @@ mod tests {
             .map(|step| format!("echo x{step} # note {step}\n"))
             .chain(["git push origin".to_string()])
             .collect::<String>();
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         let shape = |result: PermissionResult| match result {
             PermissionResult::Deny {
                 decision_reason: PermissionDecisionReason::Rule { rule },

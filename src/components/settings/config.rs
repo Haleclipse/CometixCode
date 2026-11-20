@@ -2791,7 +2791,13 @@ mod tests {
         // credentials, and these pin the rest of what it reads.
         let _model_env = IsolatedModelOptions::clear_model_env();
 
-        let cwd = std::env::current_dir().expect("test should know current directory");
+        // Project and local settings live under the original cwd (CC
+        // `getSettingsFilePathForSource`), so the project is pinned here and
+        // its files are the ones watched; a settings file of `{}`, as the
+        // harness project has.
+        let project =
+            crate::utils::test_env::TempProjectDir::with_files(&[(".claude/settings.json", "{}")]);
+        let cwd = project.path().to_path_buf();
         let snapshots = vec![
             PathSnapshot::capture(config_home.join(".claude.json")),
             PathSnapshot::capture(config_home.join(".config.json")),

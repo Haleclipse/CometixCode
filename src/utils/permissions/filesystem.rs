@@ -2593,7 +2593,7 @@ mod tests {
 
     #[test]
     fn explicit_deny_wins_over_accept_edits() {
-        let root = std::env::current_dir().unwrap();
+        let root = crate::utils::cwd::get_cwd();
         let path = root.join("blocked.txt");
         let mut context = context_with_rule(
             PermissionBehavior::Deny,
@@ -2644,7 +2644,7 @@ mod tests {
                 &candidate,
                 &serde_json::json!({"file_path": &candidate}),
                 &context,
-                &std::env::current_dir().unwrap(),
+                &crate::utils::cwd::get_cwd(),
             );
             assert!(
                 matches!(result, PermissionResult::Deny { .. }),
@@ -2999,7 +2999,7 @@ mod tests {
 
     #[test]
     fn default_write_asks_with_accept_edits_suggestion() {
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         let path = cwd.join("new-write.txt");
         let result = check_write_permission_for_tool(
             &path.display().to_string(),

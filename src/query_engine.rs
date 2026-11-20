@@ -3770,7 +3770,11 @@ mod tests {
     #[tokio::test]
     async fn submit_message_matches_official_set_cwd_from_process_cwd() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // A directory of its own for the process cwd the ask starts from,
+        // not this repository; the project pin below still wins.
+        let process_dir = crate::utils::test_env::TempProjectDir::with_files(&[]);
         let _settings = IsolatedProjectSettings::pin();
+        let _process_cwd = crate::utils::test_env::ProcessCwd::set(process_dir.path());
         let left_by_previous_ask = std::env::temp_dir().join("cometix-headless-previous-cd");
         crate::bootstrap::state::set_cwd_state(&left_by_previous_ask);
         let store = crate::state::store::AppStore::new(

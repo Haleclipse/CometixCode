@@ -53,7 +53,11 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let previous = crate::bootstrap::state::get_is_interactive();
         let _restore = InteractiveRestore(previous);
-        let cwd = std::env::current_dir().unwrap();
+        // A project with no commands or skills of its own: the process cwd is
+        // this repository, whose `.claude/commands` and skills (and its
+        // ancestors') the loader would read.
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+        let cwd = project.path().to_path_buf();
 
         crate::bootstrap::state::set_is_interactive(true);
         let interactive = crate::commands::get_commands(&cwd)

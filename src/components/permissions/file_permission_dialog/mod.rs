@@ -898,7 +898,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_permission_dialog_enter_and_escape_dispatch_choices() {
-        let path = std::env::current_dir().unwrap().join("src/main.rs");
+        let path = crate::utils::cwd::get_cwd().join("src/main.rs");
         let selected = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(Mutex::new(0usize));
         let selected_clone = selected.clone();

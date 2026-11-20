@@ -320,6 +320,26 @@ impl Drop for TempProjectDir {
     }
 }
 
+/// Moves the process cwd to `dir` and back on drop — for code that resolves a
+/// relative path against the process cwd, as Node's `path.resolve` resolves it
+/// against `process.cwd()`. Declare it after the directory it enters, so it is
+/// restored before that directory goes; hold [`TEST_ENV_LOCK`] while it lives.
+pub struct ProcessCwd(std::path::PathBuf);
+
+impl ProcessCwd {
+    pub fn set(dir: impl AsRef<std::path::Path>) -> Self {
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        Self(previous)
+    }
+}
+
+impl Drop for ProcessCwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 /// The model env variables [`IsolatedModelOptions`] clears.
 const MODEL_OPTIONS_ENV: &[&str] = &[
     "ANTHROPIC_MODEL",

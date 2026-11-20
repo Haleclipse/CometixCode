@@ -545,7 +545,7 @@ mod tests {
 
     #[test]
     fn validate_path_blocks_shell_expansion_tilde_variants_unc_and_write_globs() {
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         for (raw, reason) in [
             (
                 "//server/share",
@@ -651,7 +651,7 @@ mod tests {
             PermissionRuleSource::Session,
             vec![PermissionRuleValue::new("Edit", Some("src/**".to_string()))],
         );
-        let cwd = std::env::current_dir().unwrap();
+        let cwd = crate::utils::cwd::get_cwd();
         let path = cwd.join("src/main.rs").display().to_string();
         let rule = matching_rule_for_input(
             &path,

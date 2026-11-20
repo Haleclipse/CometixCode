@@ -10092,7 +10092,9 @@ mod tests {
         let allowed = allowed
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
-        let entries = std::fs::read_dir("src/query")
+        let entries = std::fs::read_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query"),
+        )
             .expect("query module directory should exist")
             .map(|entry| entry.expect("query dir entry should be readable"))
             .collect::<Vec<_>>();

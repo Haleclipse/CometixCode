@@ -313,8 +313,10 @@ pub fn glob(
 
         // DEVIATION(SAFETY): for an absolute target outside process cwd,
         // ripgrep instead matches against a target-prefixed spelling. Add the
-        // anchored equivalent as a second exclusion so neither invocation
-        // context can expose a Read-denied file.
+        // anchored equivalent as a second exclusion so a target that is the
+        // process cwd and one outside it both exclude a Read-denied file. A
+        // target in a subdirectory of the process cwd is matched by neither
+        // spelling, as in CC (docs/CLEANUP_BACKLOG.md, C2-1d).
         let anchored = ripgrep_read_deny_pattern(&pattern, &search_dir);
         if anchored != pattern {
             arguments.push("--glob".to_string());
@@ -442,51 +444,67 @@ mod tests {
         );
     }
 
+    /// Ripgrep matches a `--glob` against paths as it prints them, relative to
+    /// its own process cwd: for a target that is that cwd only the
+    /// root-relative spelling (CC's) excludes, while a target not under it
+    /// comes out target-prefixed and only the anchored spelling
+    /// (`ripgrep_read_deny_pattern`, the DEVIATION(SAFETY) above) excludes;
+    /// neither reaches a target in a subdirectory of the cwd. Each half first
+    /// shows the files are found without the denial, then that one spelling
+    /// alone does not exclude, so the empty result is the other's doing.
     #[test]
     fn read_deny_spellings_cover_cwd_and_outside_absolute_targets() {
-        let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let cwd_pattern = "/src/utils/**";
-        let cwd_args = vec![
-            "--files".to_string(),
-            "--hidden".to_string(),
-            "--no-ignore".to_string(),
-            "--glob".to_string(),
-            "src/utils/**".to_string(),
-            "--glob".to_string(),
-            format!("!{cwd_pattern}"),
-            "--glob".to_string(),
-            format!("!{}", ripgrep_read_deny_pattern(cwd_pattern, &cwd)),
-        ];
-        assert!(
-            crate::utils::ripgrep::rip_grep(&cwd_args, &cwd, &AbortController::default(),)
-                .unwrap()
-                .is_empty()
-        );
-
-        let outside = std::env::temp_dir().join(format!(
-            "cometix-deny-target-{}",
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let files = |args: &[&str], target: &Path| {
+            let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            crate::utils::ripgrep::rip_grep(&args, target, &AbortController::default()).unwrap()
+        };
+        let root = std::env::temp_dir().join(format!(
+            "cometix-deny-spellings-{}",
             uuid::Uuid::new_v4().simple()
         ));
+
+        std::fs::create_dir_all(root.join("cwd/src/utils/nested")).unwrap();
+        std::fs::write(root.join("cwd/src/utils/a.rs"), "").unwrap();
+        std::fs::write(root.join("cwd/src/utils/nested/b.rs"), "").unwrap();
+        {
+            let _process_cwd = crate::utils::test_env::ProcessCwd::set(root.join("cwd"));
+            // Spelled as the OS reports the process cwd (macOS temp paths go
+            // through the `/var` symlink), or ripgrep sees a target elsewhere.
+            let cwd = std::env::current_dir().unwrap();
+            let listing = ["--files", "--hidden", "--no-ignore", "--glob", "src/utils/**"];
+            assert_eq!(files(&listing, &cwd).len(), 2);
+            let cwd_pattern = "/src/utils/**";
+            let relative = format!("!{cwd_pattern}");
+            let anchored = format!("!{}", ripgrep_read_deny_pattern(cwd_pattern, &cwd));
+            let anchored_only = [&listing[..], &["--glob", &anchored]].concat();
+            assert_eq!(
+                files(&anchored_only, &cwd).len(),
+                2,
+                "the anchored spelling does not reach a cwd-relative path"
+            );
+            let denied = [&listing[..], &["--glob", &relative, "--glob", &anchored]].concat();
+            assert!(files(&denied, &cwd).is_empty());
+        }
+
+        // The process cwd is elsewhere again.
+        let outside = root.join("outside");
         std::fs::create_dir_all(outside.join("blocked")).unwrap();
         std::fs::write(outside.join("blocked/secret.txt"), "secret").unwrap();
+        let listing = ["--files", "--hidden", "--no-ignore", "--glob", "**/*"];
+        assert_eq!(files(&listing, &outside).len(), 1);
         let outside_pattern = "/blocked/**";
-        let outside_args = vec![
-            "--files".to_string(),
-            "--hidden".to_string(),
-            "--no-ignore".to_string(),
-            "--glob".to_string(),
-            "blocked/**".to_string(),
-            "--glob".to_string(),
-            format!("!{outside_pattern}"),
-            "--glob".to_string(),
-            format!("!{}", ripgrep_read_deny_pattern(outside_pattern, &outside)),
-        ];
-        assert!(
-            crate::utils::ripgrep::rip_grep(&outside_args, &outside, &AbortController::default(),)
-                .unwrap()
-                .is_empty()
+        let relative = format!("!{outside_pattern}");
+        let anchored = format!("!{}", ripgrep_read_deny_pattern(outside_pattern, &outside));
+        let relative_only = [&listing[..], &["--glob", &relative]].concat();
+        assert_eq!(
+            files(&relative_only, &outside).len(),
+            1,
+            "the root-relative spelling does not reach a target-prefixed path"
         );
-        let _ = std::fs::remove_dir_all(outside);
+        let denied = [&listing[..], &["--glob", &relative, "--glob", &anchored]].concat();
+        assert!(files(&denied, &outside).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

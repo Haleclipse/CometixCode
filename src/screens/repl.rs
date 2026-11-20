@@ -18184,6 +18184,11 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let code = Arc::new(std::sync::atomic::AtomicI32::new(9));
+        let not_json = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-plugin-validate-{}.toml",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::write(&not_json, "[package]\nname = \"fixture\"\n").unwrap();
         futures::executor::block_on(async {
             let mut app = element! {
                 ContextProvider(value: Context::owned(code.clone())) { ReplHarness }
@@ -18198,7 +18203,7 @@ mod tests {
                 .expect("real REPL and KeybindingRuntime mounted");
             // A real existing non-JSON local file produces a validation result
             // failure; no external model, synthetic completion or service mock.
-            let invalid = format!("/plugin validate {}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
+            let invalid = format!("/plugin validate {}", not_json.display());
             for (command, expected) in [
                 (invalid.as_str(), "Validation failed"),
                 ("/plugins validate", "Usage: /plugin validate"),
@@ -18275,6 +18280,7 @@ mod tests {
                 crate::utils::graceful_shutdown::RenderExit::GracefulShutdown("prompt_input_exit")
             );
         });
+        let _ = std::fs::remove_file(not_json);
     }
 
     /// An exit that does not go through `handleExit` leaves `renderAndRun`'s

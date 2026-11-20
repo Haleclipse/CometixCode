@@ -4042,7 +4042,9 @@ mod tests {
         // CC FileWriteTool/UI.tsx:59 resolves the relative wire filePath using
         // process cwd, then displays it relative to session cwd. Pin both for
         // this fixture's intentionally bare filename expectation.
-        let _cwd = PinnedProjectDir::at(std::env::current_dir().unwrap());
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+        let _process_cwd = crate::utils::test_env::ProcessCwd::set(project.path());
         let entries = vec![
             json!({
                 "type": "assistant",
