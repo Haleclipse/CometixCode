@@ -234,14 +234,13 @@ mod tests {
 
     #[tokio::test]
     async fn permission_rule_input_matches_official_empty_typing_submit_and_escape() {
-        use futures::{StreamExt, stream};
+        use crate::utils::test_render::{KeyBatch, play_keys_async};
         use std::sync::{Arc, Mutex};
-        use std::time::Duration;
         let submitted = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(Mutex::new(0));
         let outputs = submitted.clone();
         let cancellations = cancelled.clone();
-        let mut app = input_test_providers(
+        let app = input_test_providers(
             element! {
                 PermissionRuleInput(rule_behavior: Some(PermissionBehavior::Ask),
                     on_submit: move |value| outputs.lock().unwrap().push(value),
@@ -251,31 +250,19 @@ mod tests {
             .into_any(),
         );
         let key = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
-        let events = stream::iter(vec![
-            key(KeyCode::Enter),
-            key(KeyCode::Char('n')),
-            key(KeyCode::Backspace),
-            TerminalEvent::Paste("  Bash(ls:*)  ".to_string()),
-            key(KeyCode::Enter),
-            key(KeyCode::Esc),
-        ])
-        .then(|event| async move {
-            futures_timer::Delay::new(Duration::from_millis(20)).await;
-            event
-        })
-        .chain(stream::pending());
-        let mut frames =
-            Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 18),
-            ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(1));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                frame = frames.next() => { if frame.is_none() || *cancelled.lock().unwrap() != 0 { break; } }
-            }
-        }
+        play_keys_async(
+            app,
+            (100, 18),
+            KeyBatch::each(vec![
+                key(KeyCode::Enter),
+                key(KeyCode::Char('n')),
+                key(KeyCode::Backspace),
+                TerminalEvent::Paste("  Bash(ls:*)  ".to_string()),
+                key(KeyCode::Enter),
+                key(KeyCode::Esc),
+            ]),
+        )
+        .await;
         assert_eq!(*cancelled.lock().unwrap(), 1);
         assert_eq!(
             *submitted.lock().unwrap(),
@@ -346,11 +333,7 @@ mod tests {
             }
             false
         };
-        let done = crate::utils::race(exercise, async {
-            futures_timer::Delay::new(std::time::Duration::from_secs(3)).await;
-            false
-        })
-        .await;
+        let done = exercise.await;
         assert!(done, "source pending exit footer: {last}");
     }
 }

@@ -907,32 +907,21 @@ mod tests {
         runtime: crate::keybindings::keybinding_context::KeybindingRuntime,
     ) {
         // The dialogs answer through keybindings (their Select's, and the
-        // dispatcher's app:interrupt), so they run under a runtime.
-        let mut app = element! {
+        // dispatcher's app:interrupt), so they run under a runtime. A Ctrl+C
+        // no dialog takes leaves the loop running (`play_keys` ignores the
+        // framework's Ctrl+C exit, as production does).
+        let app = element! {
             ContextProvider(value: Context::owned(runtime)) {
                 #(vec![app])
             }
         }
         .into_any();
-        // `ignore_ctrl_c`, as production does (CC `exitOnCtrlC: false`): a
-        // Ctrl+C no dialog takes must leave the loop running, not end it.
-        let mut render_loop = Box::pin(
-            app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(futures::stream::iter(events))
-                    .with_size(120, 30)
-                    .with_ignore_ctrl_c(true),
-            ),
-        );
-        for _ in 0..10 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
-            }
-        }
+        crate::utils::test_render::play_keys_async(
+            app,
+            (120, 30),
+            crate::utils::test_render::KeyBatch::each(events),
+        )
+        .await;
     }
 
     /// Maps to: CC `components/permissions/PermissionRequest.tsx:196-231` — the
@@ -1502,7 +1491,8 @@ mod tests {
         let mut frames = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(futures::stream::pending()).with_size(140, 40),
         ));
-        let text = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        eprintln!("waiting for the delegated preview's async read");
+        let text = async {
             while let Some(frame) = frames.next().await {
                 let text = frame.to_string();
                 if text.contains("hello new") {
@@ -1510,9 +1500,8 @@ mod tests {
                 }
             }
             panic!("Sed permission delegation ended before the async preview completed");
-        })
-        .await
-        .expect("delegated Sed preview must complete");
+        }
+        .await;
         let _ = std::fs::remove_file(&path);
 
         assert!(text.contains("Edit file"), "canvas=\n{text}");

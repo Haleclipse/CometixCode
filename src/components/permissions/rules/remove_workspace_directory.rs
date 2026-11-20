@@ -184,8 +184,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_workspace_directory_matches_official_context_before_notification() {
-        use futures::StreamExt;
-        use std::time::Duration;
+        use crate::utils::test_render::{KeyBatch, play_keys_async};
         let context = apply_permission_update(
             &ToolPermissionContext::default(),
             &PermissionUpdate::AddDirectories {
@@ -196,7 +195,7 @@ mod tests {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let updates = events.clone();
         let removals = events.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                 RemoveWorkspaceDirectory(
@@ -211,32 +210,20 @@ mod tests {
                 }
             }
         };
-        let (sender, keys) = async_channel::unbounded();
-        let mut renders = Box::pin(
-            app.mock_terminal_render_loop(MockTerminalConfig::with_events(keys).with_size(100, 20)),
-        );
-        let deadline = futures_timer::Delay::new(Duration::from_secs(1));
-        tokio::pin!(deadline);
-        let mut submitted = false;
-        let mut last_canvas = String::new();
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                canvas = renders.next() => {
-                    let Some(canvas) = canvas else { break; };
-                    last_canvas = canvas.to_string();
-                    if !submitted && last_canvas.contains("❯ 1. Yes") {
-                        sender.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter))).await.unwrap();
-                        submitted = true;
-                    }
-                    if events.lock().unwrap().len() == 2 { break; }
-                }
-            }
-        }
-        assert!(
-            submitted,
-            "Yes was not selectable; last canvas:\n{last_canvas}"
-        );
+        // Enter goes once Yes is focused, then the run ends on the exit key.
+        let played = play_keys_async(
+            app.into_any(),
+            (100, 20),
+            vec![KeyBatch::after(
+                "❯ 1. Yes",
+                vec![TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::Enter,
+                ))],
+            )],
+        )
+        .await;
+        let last_canvas = played.frames.last().unwrap().to_string();
         assert_eq!(
             *events.lock().unwrap(),
             vec!["set", "remove"],

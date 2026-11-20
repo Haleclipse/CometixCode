@@ -313,10 +313,9 @@ pub fn WebFetchPermissionRequest<'a>(
 mod tests {
     use super::*;
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -550,43 +549,36 @@ mod tests {
         let selected = Arc::new(Mutex::new(Vec::new()));
         let selected_for_handler = Arc::clone(&selected);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    WebFetchPermissionRequest(
-                        request: Some(web_fetch_request()),
-                        show_always_allow_options: true,
-                        on_select: move |value| {
-                            selected_for_handler.lock().expect("selected mutex").push(value);
-                        },
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                        key(KeyCode::Esc),
-                    ]))
-                    .with_size(120, 30),
-                ),
-            );
-            for _ in 0..10 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                WebFetchPermissionRequest(
+                    request: Some(web_fetch_request()),
+                    show_always_allow_options: true,
+                    on_select: move |value| {
+                        selected_for_handler.lock().expect("selected mutex").push(value);
+                    },
+                )
             }
-        });
+        };
+        play_keys(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![
+                key(KeyCode::Down),
+                key(KeyCode::Enter),
+                key(KeyCode::Esc),
+            ]),
+        );
 
+        // Down reaches the domain option (CC WebFetchPermissionRequest.tsx:
+        // 52-80), Enter dispatches it, Esc dispatches `no`; the dialog stays
+        // mounted here, where a parent would close it on the first.
         assert_eq!(
             selected.lock().expect("selected mutex").as_slice(),
-            &[WebFetchPermissionOptionValue::No]
+            &[
+                WebFetchPermissionOptionValue::YesDontAskAgainDomain,
+                WebFetchPermissionOptionValue::No
+            ]
         );
     }
 }

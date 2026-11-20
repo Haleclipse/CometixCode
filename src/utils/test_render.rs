@@ -161,9 +161,15 @@ pub(crate) async fn play_keys_async(
         }
     };
     let (keys, events) = async_channel::unbounded();
-    let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-        MockTerminalConfig::with_events(events).with_size(size.0, size.1),
-    ));
+    // `ignore_ctrl_c`, as production runs (CC `exitOnCtrlC: false`): a
+    // Ctrl+C nothing takes leaves the loop running instead of ending it.
+    let mut render_loop = Box::pin(
+        app.mock_terminal_render_loop(
+            MockTerminalConfig::with_events(events)
+                .with_size(size.0, size.1)
+                .with_ignore_ctrl_c(true),
+        ),
+    );
     let mut frames: Vec<Canvas> = Vec::new();
     let mut settled = Vec::new();
     let mut sent = 0usize;

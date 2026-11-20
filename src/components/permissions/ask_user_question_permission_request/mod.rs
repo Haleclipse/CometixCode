@@ -548,7 +548,6 @@ pub fn AskUserQuestionPermissionRequest(
 mod tests {
     use super::*;
     use crate::utils::theme;
-    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -635,8 +634,8 @@ mod tests {
     }
 
     /// The dialog under the keybinding runtime, theme and AppState it mounts
-    /// with (the Other input's TextInput reads AppState), and a line
-    /// counting key presses (so each read produces a frame).
+    /// with (the Other input's TextInput reads AppState), and the registered
+    /// overlays (`play_keys` adds the key count that makes each read draw).
     #[component]
     fn AskHarness(props: &AskHarnessProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let bindings = props.bindings.clone();
@@ -664,7 +663,6 @@ mod tests {
                                         clipboard_image_override: clipboard_image_override.clone(),
                                         on_select: move |response| responses.lock().unwrap().push(response),
                                     )
-                                    KeyEcho
                                     OverlayProbe
                                 }
                             }
@@ -687,25 +685,15 @@ mod tests {
         element! { Text(content: format!("overlays=[{overlays}]")) }
     }
 
-    #[component]
-    fn KeyEcho(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut keys = hooks.use_state(|| 0usize);
-        hooks.use_terminal_events(move |event| {
-            if matches!(event, TerminalEvent::Key(key) if key.kind == KeyEventKind::Press) {
-                keys.set(keys.get() + 1);
-            }
-        });
-        element! { Text(content: format!("keys={} pressed", keys.get())) }
-    }
-
     struct Run {
         responses: Vec<PermissionPromptResponse>,
         last: String,
     }
 
     /// Sends each batch in one go once the previous one has a frame (and,
-    /// when given, the frame shows `wait_for`), then an unbound F12 to
-    /// settle. Panics when a frame takes over ten seconds.
+    /// when the previous batch names one, the frame shows its marker), then
+    /// an unbound F12 to settle. Ctrl+C is a dialog key here; `play_keys`
+    /// leaves iocraft's own Ctrl+C exit off.
     fn drive(harness: AskHarnessProps, batches: Vec<(Vec<KeyEvent>, &'static str)>) -> Run {
         // The notes and Other inputs' TextInput raises notifications (its
         // double-Esc hint), whose timers run on the process runtime.
@@ -715,53 +703,31 @@ mod tests {
             responses: Some(responses.clone()),
             ..harness
         };
-        let last = futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut app = element!(AskHarness(
-                input: harness.input,
-                bindings: harness.bindings,
-                clipboard_image_override: harness.clipboard_image_override,
-                responses: harness.responses,
-            ));
-            // Ctrl+C is a dialog key here, not iocraft's default exit.
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(events)
-                        .with_size(110, 40)
-                        .with_ignore_ctrl_c(true),
-                ),
-            );
-            let mut batches = batches;
-            batches.push((vec![key(KeyCode::F(12))], ""));
-            let mut next_batch = 0;
-            let mut sent = 0;
-            let mut wait_for = "";
-            let mut last = String::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(10)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    panic!("no frame after batch {next_batch}; last:\n{last}");
-                };
-                last = canvas.to_string();
-                if !last.contains(&format!("keys={sent} ")) || !last.contains(wait_for) {
-                    continue;
+        let app = element!(AskHarness(
+            input: harness.input,
+            bindings: harness.bindings,
+            clipboard_image_override: harness.clipboard_image_override,
+            responses: harness.responses,
+        ))
+        .into_any();
+        let mut batches = batches;
+        batches.push((vec![key(KeyCode::F(12))], ""));
+        // A batch's marker is waited for before the next batch goes.
+        let mut marker = "";
+        let batches = batches
+            .into_iter()
+            .map(|(keys, next_marker)| {
+                let wait_for = std::mem::replace(&mut marker, next_marker);
+                let keys = keys.into_iter().map(TerminalEvent::Key).collect();
+                if wait_for.is_empty() {
+                    crate::utils::test_render::KeyBatch::new(keys)
+                } else {
+                    crate::utils::test_render::KeyBatch::after(wait_for, keys)
                 }
-                let Some((batch, marker)) = batches.get(next_batch) else {
-                    break;
-                };
-                for event in batch {
-                    keys.send(TerminalEvent::Key(event.clone())).await.unwrap();
-                }
-                sent += batch.len();
-                wait_for = marker;
-                next_batch += 1;
-            }
-            last
-        });
+            })
+            .collect();
+        let played = crate::utils::test_render::play_keys(app, (110, 40), batches);
+        let last = played.settled.last().unwrap().to_string();
         Run {
             responses: responses.lock().unwrap().clone(),
             last,

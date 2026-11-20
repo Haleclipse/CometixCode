@@ -604,10 +604,9 @@ pub fn ExitPlanModePermissionRequest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -713,7 +712,7 @@ mod tests {
     async fn exit_plan_mode_escape_dispatches_no() {
         let selected = Arc::new(Mutex::new(Vec::new()));
         let selected_clone = selected.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ExitPlanModePermissionRequest(
                     request: Some(exit_request("Plan body")),
@@ -721,22 +720,12 @@ mod tests {
                 )
             }
         };
-        let mut render_loop = Box::pin(
-            app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                    .with_size(120, 30),
-            ),
-        );
-        for _ in 0..10 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
-            }
-        }
+        play_keys_async(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![key(KeyCode::Esc)]),
+        )
+        .await;
         assert_eq!(
             selected.lock().unwrap().as_slice(),
             &[ExitPlanModePermissionOptionValue::No]
@@ -747,7 +736,7 @@ mod tests {
     async fn plan_rejection_detail_carries_feedback_and_current_plan() {
         let details = Arc::new(Mutex::new(Vec::<ExitPlanModePermissionSelection>::new()));
         let details_for_handler = Arc::clone(&details);
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ExitPlanModePermissionRequest(
                     request: Some(exit_request("Plan body")),
@@ -763,19 +752,7 @@ mod tests {
             key(KeyCode::Char('v')),
             key(KeyCode::Enter),
         ];
-        let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-            MockTerminalConfig::with_events(stream::iter(events)).with_size(120, 30),
-        ));
-        for _ in 0..14 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
-            }
-        }
+        play_keys_async(app.into_any(), (120, 30), KeyBatch::each(events)).await;
         let details = details.lock().unwrap();
         assert_eq!(details.len(), 1);
         assert_eq!(details[0].value, ExitPlanModePermissionOptionValue::No);
@@ -788,7 +765,6 @@ mod tests {
     async fn plan_rejection_image_paste_reaches_permission_response() {
         let details = Arc::new(Mutex::new(Vec::<ExitPlanModePermissionSelection>::new()));
         let details_for_handler = Arc::clone(&details);
-        let details_for_loop = Arc::clone(&details);
         let child = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ExitPlanModePermissionRequest(
@@ -803,32 +779,17 @@ mod tests {
             }
         }
         .into_any();
-        let mut app = crate::keybindings::keybinding_provider_setup::test_keybinding_root(child);
-        let events = vec![
+        let app = crate::keybindings::keybinding_provider_setup::test_keybinding_root(child);
+        // The clipboard is read on a thread and the image attaches a render
+        // later (CC `select-input-option.tsx:150-166` awaits it too), so
+        // Enter waits for its reference to show.
+        let mut batches = KeyBatch::each(vec![
             key(KeyCode::Down),
             key(KeyCode::Down),
             modified_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
-            key(KeyCode::Enter),
-        ];
-        let paced = stream::unfold(events.into_iter(), |mut events| async move {
-            let event = std::iter::Iterator::next(&mut events)?;
-            futures_timer::Delay::new(Duration::from_millis(50)).await;
-            Some((event, events))
-        });
-        let mut render_loop =
-            Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(paced).with_size(120, 30),
-            ));
-        for _ in 0..24 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(150)).await;
-                None
-            })
-            .await;
-            if next.is_none() || !details_for_loop.lock().unwrap().is_empty() {
-                break;
-            }
-        }
+        ]);
+        batches.push(KeyBatch::after("[Image #0]", vec![key(KeyCode::Enter)]));
+        play_keys_async(app, (120, 30), batches).await;
 
         let detail = details.lock().unwrap().first().cloned().expect("selection");
         assert_eq!(detail.value, ExitPlanModePermissionOptionValue::No);

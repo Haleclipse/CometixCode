@@ -569,10 +569,9 @@ mod tests {
         PermissionBehavior, PermissionMode, PermissionUpdateDestination,
     };
     use crate::utils::test_env::{PinnedProjectDir, TempProjectDir};
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -903,7 +902,7 @@ mod tests {
         let cancelled = Arc::new(Mutex::new(0usize));
         let selected_clone = selected.clone();
         let cancelled_clone = cancelled.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
@@ -918,22 +917,12 @@ mod tests {
                 }
             }
         };
-        let mut render_loop = Box::pin(
-            app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                    .with_size(120, 30),
-            ),
-        );
-        for _ in 0..10 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
-            }
-        }
+        play_keys_async(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![key(KeyCode::Esc)]),
+        )
+        .await;
         assert_eq!(
             selected.lock().unwrap().as_slice(),
             &[FilePermissionOptionValue::No]

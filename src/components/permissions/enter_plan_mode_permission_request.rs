@@ -202,10 +202,9 @@ pub fn EnterPlanModePermissionRequest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -241,29 +240,19 @@ mod tests {
     async fn enter_plan_mode_escape_dispatches_no() {
         let selected = Arc::new(Mutex::new(Vec::new()));
         let selected_clone = selected.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 EnterPlanModePermissionRequest(
                     on_select: move |value| selected_clone.lock().unwrap().push(value),
                 )
             }
         };
-        let mut render_loop = Box::pin(
-            app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                    .with_size(120, 30),
-            ),
-        );
-        for _ in 0..10 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
-            }
-        }
+        play_keys_async(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![key(KeyCode::Esc)]),
+        )
+        .await;
         assert_eq!(
             selected.lock().unwrap().as_slice(),
             &[EnterPlanModePermissionOptionValue::No]

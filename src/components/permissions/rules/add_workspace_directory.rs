@@ -589,7 +589,6 @@ mod tests {
 
     async fn submission_lifetime_case(cancel_child: bool) {
         use futures::StreamExt;
-        use std::time::Duration;
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("cc-submit-lifetime-{}", uuid::Uuid::new_v4()));
@@ -614,9 +613,11 @@ mod tests {
         keys.send(TerminalEvent::Paste(format!("{path}/")))
             .await
             .unwrap();
-        let mut stage = "waiting for complete pasted path";
-        let mut last_text = String::new();
+        eprintln!(
+            "submission lifetime (cancel_child={cancel_child}): waiting for complete pasted path"
+        );
         let exercise = async {
+            let mut last_text;
             let mut submitted = false;
             let captured_context = loop {
                 tokio::select! {
@@ -632,7 +633,7 @@ mod tests {
                         if !submitted && joined.contains(root.file_name().unwrap().to_str().unwrap()) {
                             keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter))).await.unwrap();
                             submitted = true;
-                            stage = "waiting for validation start";
+                            eprintln!("submission lifetime: waiting for validation start");
                         }
                     }
                 }
@@ -641,11 +642,14 @@ mod tests {
                 Arc::ptr_eq(&captured_context, &initial_context),
                 "validate must use submission context"
             );
-            stage = if cancel_child {
-                "waiting for child unmount"
-            } else {
-                "waiting for callback replacement"
-            };
+            eprintln!(
+                "submission lifetime: {}",
+                if cancel_child {
+                    "waiting for child unmount"
+                } else {
+                    "waiting for callback replacement"
+                }
+            );
             if cancel_child {
                 keys.send(TerminalEvent::Key(KeyEvent::new(
                     KeyEventKind::Press,
@@ -675,7 +679,9 @@ mod tests {
                     break;
                 }
             }
-            stage = "waiting for captured callback after validation release";
+            eprintln!(
+                "submission lifetime: waiting for captured callback after validation release"
+            );
             release_tx.send(()).await.unwrap();
             let (generation, selection) = result_rx.recv().await.unwrap();
             assert_eq!(
@@ -691,18 +697,11 @@ mod tests {
                 }
             );
         };
-        let outcome = tokio::select! {
-            _ = exercise => Some(()),
-            _ = futures_timer::Delay::new(Duration::from_secs(3)) => None,
-        };
+        exercise.await;
         drop(frames);
         SUBMISSION_BARRIERS.lock().unwrap().remove(&path);
         let _ = release_tx.try_send(());
         std::fs::remove_dir_all(root).unwrap();
-        assert!(
-            outcome.is_some(),
-            "submission lifecycle regression timed out: cancel_child={cancel_child}; stage={stage}; last canvas=\n{last_text}"
-        );
     }
 
     #[tokio::test]
@@ -769,7 +768,6 @@ mod tests {
     #[tokio::test]
     async fn add_workspace_directory_matches_official_suggestion_keys_and_selected_path_submit() {
         use futures::StreamExt;
-        use std::time::Duration;
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!("cc-add-dir-input-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("target-a")).unwrap();
@@ -804,14 +802,12 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 18),
             ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(3));
-        tokio::pin!(deadline);
         let mut stage = 0;
         let mut expected_path = None;
         let mut started_paths = Vec::new();
+        eprintln!("suggestion keys: waiting for both suggestions");
         loop {
             tokio::select! {
-                _ = &mut deadline => break,
                 started = started_rx.recv() => {
                     started_paths.push(started.unwrap().0);
                     if started_paths.len() == 2 {
@@ -836,10 +832,12 @@ mod tests {
                             expected_path = Some(root.join(rows[1].0.trim_end_matches('/')).to_string_lossy().into_owned());
                             keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Down))).await.unwrap();
                             stage = 1;
+                            eprintln!("suggestion keys: waiting for the second row selected");
                         } else if stage == 1 && rows[1].1 {
                             assert!(!rows[0].1, "Down must deselect the first actual row");
                             keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter))).await.unwrap();
                             stage = 2;
+                            eprintln!("suggestion keys: waiting for the submission");
                         }
                     }
                     if !selected.lock().unwrap().is_empty() { break; }

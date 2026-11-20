@@ -486,15 +486,18 @@ mod tests {
         let result = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
         assert_eq!(result, 0);
 
-        let started = std::time::Instant::now();
+        // The preview reads the notebook on a thread of its own, so the first
+        // frame is the pending fallback. A render reading it in place would
+        // draw the read's outcome instead, and one opening it blocking would
+        // never return, as nothing opens the FIFO for writing.
         // The children thunk is `Fn`, so it cannot move `path` out; it also
         // must not borrow it, since the thunk outlives this statement.
         let path_for_tree = path.display().to_string();
         let text = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                // Reads `settings.syntax_highlighting_disabled`. This test is a
-                // timing assertion (the FIFO must not block the render), so the
-                // AppState value is irrelevant — defaults are the fixture.
+                // Reads `settings.syntax_highlighting_disabled`. The FIFO must
+                // not block the render, so the AppState value is irrelevant —
+                // defaults are the fixture.
                 crate::state::app_state::AppStateProvider(
                     children: crate::state::app_state::ProviderChildren::new(move || element! {
                         NotebookEditToolDiff(
@@ -512,13 +515,11 @@ mod tests {
         }
         .render(Some(100))
         .to_string();
-        assert!(started.elapsed() < std::time::Duration::from_millis(250));
         assert!(
             text.trim().is_empty(),
             "pending fallback should be null: {text:?}"
         );
 
-        std::thread::sleep(std::time::Duration::from_millis(10));
         let _ = std::fs::remove_file(path);
     }
 

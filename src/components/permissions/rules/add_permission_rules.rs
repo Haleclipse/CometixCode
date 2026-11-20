@@ -320,7 +320,6 @@ mod tests {
      {
         use crate::types::permissions::PermissionRuleSource;
         use futures::StreamExt;
-        use std::time::Duration;
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!("cc-rule-save-{}", uuid::Uuid::new_v4()));
         let workdir = root.join("workspace");
@@ -372,18 +371,14 @@ mod tests {
                 setter_entered.try_send(()).unwrap();
                 // Hold the synchronous source segment in a real callback while
                 // the retained UI processes a burst; no production delay seam.
-                waiting
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap();
+                waiting.lock().unwrap().recv().unwrap();
             });
         let callback: Arc<dyn Fn(AddPermissionRulesOutcome) + Send + Sync> =
             Arc::new(move |outcome| {
                 result_order.lock().unwrap().push("notify");
                 let _ = completed.try_send(outcome);
             });
-        let mut app = element! {
+        let dialog = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                 ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                     AddPermissionRules(rule_values: vec![PermissionRuleValue::new("Bash", Some("ls:*".to_string()))],
@@ -391,46 +386,60 @@ mod tests {
                         on_cancel: move |_| { cancel_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); })
                 }
             }
+        }
+        .into_any();
+        // The echo below shows when the burst has been handled, so the
+        // setter is released only after the UI took every key. The dialog
+        // sits in a full-width row, as `play_keys` mounts an app.
+        let mut app = element! {
+            View(flex_direction: FlexDirection::Column, width: 100pct) {
+                View(width: 100pct) {
+                    #(dialog)
+                }
+                crate::utils::test_render::KeyCountEcho
+            }
         };
         let (keys, events) = async_channel::unbounded();
         let mut frames =
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(120, 24),
             ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(3));
-        tokio::pin!(deadline);
-        let burst_keys = keys.clone();
-        let burst = async move {
-            entered.recv().await.unwrap();
-            for code in [KeyCode::Char('2'), KeyCode::Enter, KeyCode::Esc] {
-                burst_keys
-                    .send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)))
-                    .await
-                    .unwrap();
-            }
-            futures_timer::Delay::new(Duration::from_millis(50)).await;
-            release.send(()).unwrap();
-        };
-        tokio::pin!(burst);
-        let mut burst_finished = false;
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
         let mut sent = false;
+        let mut burst_sent = false;
+        let mut released = false;
+        eprintln!("waiting for the destination list");
         let outcome = loop {
             tokio::select! {
-                _ = &mut deadline => break None,
-                _ = &mut burst, if !burst_finished => { burst_finished = true; },
+                Ok(()) = entered.recv(), if !burst_sent => {
+                    for code in [KeyCode::Char('2'), KeyCode::Enter, KeyCode::Esc] {
+                        keys.send(press(code)).await.unwrap();
+                    }
+                    burst_sent = true;
+                    eprintln!("setter entered; waiting for the burst to be handled");
+                },
                 result = results.recv() => break result.ok(),
                 frame = frames.next() => {
                     let Some(frame) = frame else { break None; };
-                    if !sent && frame.to_string().contains("❯ 1. Project settings (local)") {
-                        keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter))).await.unwrap(); sent = true;
+                    let text = frame.to_string();
+                    if !sent && text.contains("❯ 1. Project settings (local)") {
+                        keys.send(press(KeyCode::Enter)).await.unwrap();
+                        sent = true;
+                        eprintln!("saving; waiting for the setter");
+                    }
+                    // The Enter and the burst's three keys.
+                    if burst_sent && !released && text.contains("keys=4 ") {
+                        release.send(()).unwrap();
+                        released = true;
+                        eprintln!("burst handled; setter released");
                     }
                 }
             }
         };
         let outcome = outcome.expect("source save callback did not complete");
         assert!(
-            burst_finished,
-            "the repeated-input burst must finish before notification"
+            released,
+            "the repeated-input burst must be handled before notification"
         );
         assert_eq!(
             cancelled.load(std::sync::atomic::Ordering::SeqCst),
@@ -463,38 +472,29 @@ mod tests {
 
     #[tokio::test]
     async fn add_permission_rules_matches_official_dialog_escape_without_save() {
-        use futures::{StreamExt, stream};
-        use std::time::Duration;
+        use crate::utils::test_render::{KeyBatch, play_keys_async};
         let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancelled = cancellations.clone();
         let setter: Arc<dyn Fn(Arc<ToolPermissionContext>) + Send + Sync> =
             Arc::new(|_| panic!("cancel must not set permissions"));
         let callback: Arc<dyn Fn(AddPermissionRulesOutcome) + Send + Sync> =
             Arc::new(|_| panic!("cancel must not report saved rules"));
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                 ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                     AddPermissionRules(on_cancel: move |_| { cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }, set_tool_permission_context: Some(setter), on_add_rules: Some(callback))
                 }
             }
         };
-        let events = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(20)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc))
-        })
-        .chain(stream::pending());
-        let mut frames =
-            Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 20),
-            ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(1));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                frame = frames.next() => { if frame.is_none() || cancellations.load(std::sync::atomic::Ordering::SeqCst) != 0 { break; } }
-            }
-        }
+        play_keys_async(
+            app.into_any(),
+            (100, 20),
+            KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Esc,
+            ))]),
+        )
+        .await;
         assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

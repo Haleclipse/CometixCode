@@ -271,7 +271,6 @@ mod tests {
     use crate::utils::theme;
     use futures::StreamExt;
     use std::sync::Mutex;
-    use std::time::Duration;
 
     fn denial(display: &str) -> AutoModeDenial {
         AutoModeDenial {
@@ -472,14 +471,10 @@ mod tests {
                 }
                 false
             };
-            let completed = crate::utils::race(drive, async {
-                futures_timer::Delay::new(Duration::from_secs(5)).await;
-                false
-            })
-            .await;
+            let completed = drive.await;
             assert!(
                 completed,
-                "wrapped denial test timeout, canvas=\n{last_text}"
+                "the frames ended before the wrapped denial, canvas=\n{last_text}"
             );
         });
     }
@@ -538,6 +533,7 @@ mod tests {
                 assert!(headers.lock().unwrap().contains(&false));
                 for (key, approved, retry) in cases {
                     stage = format!("submit {key:?}, expect approved={approved:?} retry={retry:?}");
+                    eprintln!("{stage}");
                     let count = snapshots.lock().unwrap().len();
                     sender
                         .send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key)))
@@ -560,6 +556,7 @@ mod tests {
                 }
                 // A new callback alone retriggers the source effect.
                 stage = "replace callback via F2".to_string();
+                eprintln!("{stage}");
                 let count = snapshots.lock().unwrap().len();
                 sender
                     .send(TerminalEvent::Key(KeyEvent::new(
@@ -583,10 +580,12 @@ mod tests {
                     .await
                     .unwrap();
                 stage = "focus header via F3".to_string();
+                eprintln!("{stage}");
                 while !headers.lock().unwrap().last().copied().unwrap_or(false) {
                     last_text = render.next().await.expect("header canvas").to_string();
                 }
                 stage = "retry while header focused".to_string();
+                eprintln!("{stage}");
                 let count = snapshots.lock().unwrap().len();
                 sender
                     .send(TerminalEvent::Key(KeyEvent::new(
@@ -613,6 +612,7 @@ mod tests {
                     .await
                     .unwrap();
                 stage = "return to content via F3".to_string();
+                eprintln!("{stage}");
                 while headers.lock().unwrap().last().copied().unwrap_or(true) {
                     last_text = render
                         .next()
@@ -628,6 +628,7 @@ mod tests {
                     .await
                     .unwrap();
                 stage = "Down focus second row".to_string();
+                eprintln!("{stage}");
                 while !last_text
                     .lines()
                     .any(|line| line.contains("❯ 2.") && line.contains("command-one"))
@@ -647,6 +648,7 @@ mod tests {
                     .await
                     .unwrap();
                 stage = "retry second focused row".to_string();
+                eprintln!("{stage}");
                 while snapshots.lock().unwrap().len() == count {
                     last_text = render
                         .next()
@@ -662,14 +664,10 @@ mod tests {
                 assert_eq!(snapshot.retry.iter().copied().collect::<Vec<_>>(), vec![1]);
                 true
             };
-            let completed = crate::utils::race(drive, async {
-                futures_timer::Delay::new(Duration::from_secs(5)).await;
-                false
-            })
-            .await;
+            let completed = drive.await;
             assert!(
                 completed,
-                "denials key test timeout at {stage}, canvas=\n{last_text}"
+                "denials key test stopped at {stage}, canvas=\n{last_text}"
             );
         });
     }
@@ -720,14 +718,10 @@ mod tests {
                 assert!(!last_text.contains("concurrent-command"));
                 true
             };
-            let completed = crate::utils::race(drive, async {
-                futures_timer::Delay::new(Duration::from_secs(5)).await;
-                false
-            })
-            .await;
+            let completed = drive.await;
             assert!(
                 completed,
-                "mount snapshot test timeout, canvas=\n{last_text}"
+                "mount snapshot test stopped, canvas=\n{last_text}"
             );
         });
     }

@@ -339,7 +339,8 @@ mod tests {
         let mut frames = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(futures::stream::pending()).with_size(140, 40),
         ));
-        let text = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        eprintln!("waiting for the preview's async read");
+        let text = async {
             while let Some(frame) = frames.next().await {
                 let text = frame.to_string();
                 if text.contains("hello new") {
@@ -347,9 +348,8 @@ mod tests {
                 }
             }
             panic!("Sed preview renderer ended before the async read completed");
-        })
-        .await
-        .expect("Sed preview must complete");
+        }
+        .await;
         let _ = std::fs::remove_file(&path);
 
         assert!(text.contains("Edit file"), "canvas=\n{text}");

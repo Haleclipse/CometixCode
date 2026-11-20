@@ -273,9 +273,8 @@ pub fn PermissionExplainerContent(
 mod tests {
     use super::*;
     use crate::utils::permissions::permission_explainer::PermissionExplanation;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
 
     #[component]
     fn ExplanationHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -343,35 +342,14 @@ mod tests {
 
     #[test]
     fn confirm_toggle_explanation_dispatches_through_shared_runtime() {
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(ExplanationRoot);
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key({
-                        let mut event = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('e'));
-                        event.modifiers = KeyModifiers::CONTROL;
-                        event
-                    })]))
-                    .with_size(40, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("visible") {
-                    break;
-                }
-            }
-            last
-        });
+        let mut ctrl_e = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('e'));
+        ctrl_e.modifiers = KeyModifiers::CONTROL;
+        let played = play_keys(
+            element!(ExplanationRoot).into_any(),
+            (40, 4),
+            KeyBatch::each(vec![TerminalEvent::Key(ctrl_e)]),
+        );
+        let text = played.frames.last().expect("a frame").to_string();
         assert!(text.contains("visible"), "canvas=\n{text}");
     }
 

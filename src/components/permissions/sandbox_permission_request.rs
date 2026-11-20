@@ -204,10 +204,9 @@ pub fn SandboxPermissionRequest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -311,7 +310,7 @@ mod tests {
     async fn sandbox_permission_request_escape_emits_official_cancel_response() {
         let responses = Arc::new(Mutex::new(Vec::new()));
         let responses_clone = Arc::clone(&responses);
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 SandboxPermissionRequest(
                     host_pattern: Some(NetworkHostPattern::new("api.example.com")),
@@ -322,22 +321,12 @@ mod tests {
                 )
             }
         };
-        let mut render_loop = Box::pin(
-            app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(vec![key(KeyCode::Esc)]))
-                    .with_size(120, 30),
-            ),
-        );
-        for _ in 0..10 {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(100)).await;
-                None
-            })
-            .await;
-            if next.is_none() {
-                break;
-            }
-        }
+        play_keys_async(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![key(KeyCode::Esc)]),
+        )
+        .await;
 
         let responses = responses.lock().unwrap().clone();
         assert_eq!(

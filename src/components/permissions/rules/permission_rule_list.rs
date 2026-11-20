@@ -1189,6 +1189,24 @@ mod tests {
     use crate::utils::theme;
     use std::collections::HashMap;
 
+    /// The next frame, or `None` once the render loop ends or `on_exit` has
+    /// signalled `exited`: the list exits from a render that draws nothing
+    /// new, so the exit is awaited as its own event.
+    async fn next_frame_or_exit<S>(
+        renders: &mut S,
+        exited: &async_channel::Receiver<()>,
+    ) -> Option<Canvas>
+    where
+        S: futures::Stream<Item = Canvas> + Unpin,
+    {
+        use futures::StreamExt as _;
+        crate::utils::race(renders.next(), async {
+            let _ = exited.recv().await;
+            None
+        })
+        .await
+    }
+
     fn context() -> ToolPermissionContext {
         let mut allow = HashMap::new();
         allow.insert(
@@ -1347,8 +1365,6 @@ mod tests {
     async fn workspace_add_remove_lifecycle_matches_official_callbacks_and_exit() {
         let _diagnostic = EnvVarGuard::set("COMETIX_PERMISSION_CANCEL_DIAGNOSTIC", "1");
         chalk::set_stdout_level(3);
-        use futures::StreamExt;
-        use std::time::Duration;
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("cc-permissions-workspace-{}", uuid::Uuid::new_v4()));
@@ -1359,12 +1375,16 @@ mod tests {
         let store = crate::state::store::AppStore::new(Default::default(), None);
         let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = exits.clone();
+        let (exit_tx, exited) = async_channel::unbounded();
         let mut app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 WorkspaceLifecycleRoot {
                     FocusScope(handle_keys: false) {
                         ContextProvider(value: Context::owned(store.clone())) {
-                            PermissionRuleList(initial_tab: Some(RulesTabType::Workspace), on_exit: move |result| observed.lock().unwrap().push(result))
+                            PermissionRuleList(initial_tab: Some(RulesTabType::Workspace), on_exit: move |result| {
+                                observed.lock().unwrap().push(result);
+                                let _ = exit_tx.try_send(());
+                            })
                         }
                     }
                 }
@@ -1399,37 +1419,50 @@ mod tests {
         let mut renders = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(receiver).with_size(130, 25),
         ));
-        let started = std::time::Instant::now();
-        let deadline = futures_timer::Delay::new(Duration::from_secs(4));
-        tokio::pin!(deadline);
         let mut step = 0;
         let mut saw_added = false;
         let mut last_canvas = String::new();
-        loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    eprintln!("workspace deadline step={step} elapsed={:?}", started.elapsed());
-                    break;
-                },
-                canvas = renders.next() => {
-                    let Some(canvas) = canvas else { break; };
-                    let text = canvas.to_string();
-                    last_canvas = text.clone();
-                    eprintln!("workspace step={step} elapsed={:?} exits={} canvas={text:?}", started.elapsed(), exits.lock().unwrap().len());
-                    saw_added |= store.get().tool_permission_context.additional_working_directories.contains_key(&path);
-                    if let Some((needle, keys)) = steps.get(step) {
-                        let observed = if step == 6 {
-                            text.chars().filter(|character| !character.is_whitespace() && !matches!(*character, '│' | '┃' | '║')).collect::<String>().contains(needle)
-                        } else { text.contains(needle) };
-                        if observed {
-                            if step < 13 { assert!(exits.lock().unwrap().is_empty(), "child cancel escaped parent at step {step}"); }
-                            eprintln!("workspace send step={step} elapsed={:?} keys={keys:?}", started.elapsed());
-                            for key in keys { sender.send(key.clone()).await.unwrap(); }
-                            step += 1;
-                        }
+        eprintln!("workspace: waiting for {:?}", steps[0].0);
+        while let Some(canvas) = next_frame_or_exit(&mut renders, &exited).await {
+            let text = canvas.to_string();
+            last_canvas = text.clone();
+            saw_added |= store
+                .get()
+                .tool_permission_context
+                .additional_working_directories
+                .contains_key(&path);
+            if let Some((needle, keys)) = steps.get(step) {
+                let observed = if step == 6 {
+                    text.chars()
+                        .filter(|character| {
+                            !character.is_whitespace() && !matches!(*character, '│' | '┃' | '║')
+                        })
+                        .collect::<String>()
+                        .contains(needle)
+                } else {
+                    text.contains(needle)
+                };
+                if observed {
+                    if step < 13 {
+                        assert!(
+                            exits.lock().unwrap().is_empty(),
+                            "child cancel escaped parent at step {step}"
+                        );
                     }
-                    if !exits.lock().unwrap().is_empty() { break; }
+                    for key in keys {
+                        sender.send(key.clone()).await.unwrap();
+                    }
+                    step += 1;
+                    match steps.get(step) {
+                        Some((next, _)) => {
+                            eprintln!("workspace: step {step}, waiting for {next:?}")
+                        }
+                        None => eprintln!("workspace: waiting for the exit"),
+                    }
                 }
+            }
+            if !exits.lock().unwrap().is_empty() {
+                break;
             }
         }
         assert_eq!(
@@ -1469,42 +1502,27 @@ mod tests {
 
     #[tokio::test]
     async fn permissions_workspace_route_cancel_matches_official_parent_exit() {
-        use futures::{StreamExt, stream};
-        use std::time::Duration;
+        use crate::utils::test_render::{KeyBatch, play_keys_async};
         let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = exits.clone();
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                     PermissionRuleList(on_exit: move |result| observed.lock().unwrap().push(result))
                 }
             }
         };
-        let keys = stream::iter([
+        let keys = [
             KeyCode::Right,
             KeyCode::Right,
             KeyCode::Right,
             KeyCode::Down,
             KeyCode::Esc,
-        ])
-        .then(|code| async move {
-            futures_timer::Delay::new(Duration::from_millis(20)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-        })
-        .chain(stream::pending());
-        let mut renders = Box::pin(
-            app.mock_terminal_render_loop(MockTerminalConfig::with_events(keys).with_size(120, 20)),
-        );
-        let deadline = futures_timer::Delay::new(Duration::from_secs(1));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                canvas = renders.next() => {
-                    if canvas.is_none() || !exits.lock().unwrap().is_empty() { break; }
-                }
-            }
-        }
+        ]
+        .into_iter()
+        .map(|code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)))
+        .collect();
+        play_keys_async(app.into_any(), (120, 20), KeyBatch::each(keys)).await;
         assert_eq!(
             *exits.lock().unwrap(),
             vec![LocalCommandUiDone {
@@ -1573,8 +1591,6 @@ mod tests {
         // The component reads the chalk stdout singleton (as CC reads the chalk
         // import); pin it like JS tests pin `chalk.level`.
         chalk::set_stdout_level(3);
-        use futures::StreamExt;
-        use std::time::Duration;
         for source in [
             PermissionRuleSource::Session,
             PermissionRuleSource::FlagSettings,
@@ -1589,11 +1605,15 @@ mod tests {
             let store = crate::state::store::AppStore::new(initial, None);
             let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
             let observed = exits.clone();
+            let (exit_tx, exited) = async_channel::unbounded();
             let mut app = element! {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                         ContextProvider(value: Context::owned(store.clone())) {
-                            PermissionRuleList(on_exit: move |result| observed.lock().unwrap().push(result))
+                            PermissionRuleList(on_exit: move |result| {
+                                observed.lock().unwrap().push(result);
+                                let _ = exit_tx.try_send(());
+                            })
                         }
                     }
                 }
@@ -1610,28 +1630,27 @@ mod tests {
             let mut renders = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(receiver).with_size(120, 25),
             ));
-            let deadline = futures_timer::Delay::new(Duration::from_secs(3));
-            tokio::pin!(deadline);
             let mut step = 0;
             let mut last_canvas = String::new();
-            loop {
-                tokio::select! {
-                    _ = &mut deadline => break,
-                    canvas = renders.next() => {
-                        let Some(canvas) = canvas else { break; };
-                        last_canvas = canvas.to_string();
-                        if let Some((needle, code)) = steps.get(step) {
-                            if last_canvas.contains(needle) {
-                                if step == 4 {
-                                    assert_eq!(get_allow_rules(&store.get().tool_permission_context).is_empty(), source == PermissionRuleSource::Session,
-                                        "live setter must precede remount; source={source:?}; canvas=\n{last_canvas}");
-                                }
-                                sender.send(key(*code)).await.unwrap();
-                                step += 1;
-                            }
+            eprintln!("rule delete ({source:?}): waiting for {:?}", steps[0].0);
+            while let Some(canvas) = next_frame_or_exit(&mut renders, &exited).await {
+                last_canvas = canvas.to_string();
+                if let Some((needle, code)) = steps.get(step) {
+                    if last_canvas.contains(needle) {
+                        if step == 4 {
+                            assert_eq!(
+                                get_allow_rules(&store.get().tool_permission_context).is_empty(),
+                                source == PermissionRuleSource::Session,
+                                "live setter must precede remount; source={source:?}; canvas=\n{last_canvas}"
+                            );
                         }
-                        if !exits.lock().unwrap().is_empty() { break; }
+                        sender.send(key(*code)).await.unwrap();
+                        step += 1;
+                        eprintln!("rule delete ({source:?}): step {step}");
                     }
+                }
+                if !exits.lock().unwrap().is_empty() {
+                    break;
                 }
             }
             assert_eq!(
@@ -1651,14 +1670,16 @@ mod tests {
 
     #[tokio::test]
     async fn permissions_numeric_input_preserves_official_dom_search_after_details_cancel() {
-        use futures::StreamExt;
-        use std::time::Duration;
         let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = exits.clone();
+        let (exit_tx, exited) = async_channel::unbounded();
         let mut app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                    PermissionRuleList(context: context(), on_exit: move |result| observed.lock().unwrap().push(result))
+                    PermissionRuleList(context: context(), on_exit: move |result| {
+                        observed.lock().unwrap().push(result);
+                        let _ = exit_tx.try_send(());
+                    })
                 }
             }
         };
@@ -1674,30 +1695,48 @@ mod tests {
         let mut renders = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(receiver).with_size(120, 25),
         ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(3));
-        tokio::pin!(deadline);
         let mut step = 0;
         let mut last_canvas = String::new();
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                canvas = renders.next() => {
-                    let Some(canvas) = canvas else { break; };
-                    last_canvas = canvas.to_string();
-                    if let Some((needle, code)) = steps.get(step) {
-                        if last_canvas.contains(needle) {
-                            if step == 3 {
-                                assert!(last_canvas.contains("⌕ 2"), "source numeric DOM query must survive details; canvas=\n{last_canvas}");
-                                assert!(!last_canvas.contains("Add a new rule…"), "nonempty search filters add option");
-                            }
-                            if step == 4 { assert!(last_canvas.contains("Type to filter"), "first Esc only clears query"); }
-                            if step < 5 { assert!(exits.lock().unwrap().is_empty(), "Esc must not escape child/search"); }
-                            sender.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, *code))).await.unwrap();
-                            step += 1;
-                        }
+        eprintln!("numeric input: waiting for {:?}", steps[0].0);
+        while let Some(canvas) = next_frame_or_exit(&mut renders, &exited).await {
+            last_canvas = canvas.to_string();
+            if let Some((needle, code)) = steps.get(step) {
+                if last_canvas.contains(needle) {
+                    if step == 3 {
+                        assert!(
+                            last_canvas.contains("⌕ 2"),
+                            "source numeric DOM query must survive details; canvas=\n{last_canvas}"
+                        );
+                        assert!(
+                            !last_canvas.contains("Add a new rule…"),
+                            "nonempty search filters add option"
+                        );
                     }
-                    if !exits.lock().unwrap().is_empty() { break; }
+                    if step == 4 {
+                        assert!(
+                            last_canvas.contains("Type to filter"),
+                            "first Esc only clears query"
+                        );
+                    }
+                    if step < 5 {
+                        assert!(
+                            exits.lock().unwrap().is_empty(),
+                            "Esc must not escape child/search"
+                        );
+                    }
+                    sender
+                        .send(TerminalEvent::Key(KeyEvent::new(
+                            KeyEventKind::Press,
+                            *code,
+                        )))
+                        .await
+                        .unwrap();
+                    step += 1;
+                    eprintln!("numeric input: step {step}");
                 }
+            }
+            if !exits.lock().unwrap().is_empty() {
+                break;
             }
         }
         assert_eq!(step, steps.len(), "phase={step}; canvas=\n{last_canvas}");

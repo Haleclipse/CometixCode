@@ -376,7 +376,6 @@ pub fn PermissionPrompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
 
     type Selections = Arc<Mutex<Vec<PermissionPromptSelection>>>;
@@ -399,7 +398,8 @@ mod tests {
     }
 
     /// The prompt under the runtime, theme and AppState it mounts with, and a
-    /// line with the key count, escape count and registered overlays.
+    /// line with the escape count and registered overlays (`play_keys` adds
+    /// the key count).
     #[component]
     fn PromptHarness(
         props: &PromptHarnessProps,
@@ -438,18 +438,12 @@ mod tests {
 
     #[component]
     fn Probe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut keys = hooks.use_state(|| 0usize);
-        hooks.use_terminal_events(move |event| {
-            if matches!(event, TerminalEvent::Key(key) if key.kind == KeyEventKind::Press) {
-                keys.set(keys.get() + 1);
-            }
-        });
         let (escapes, overlays) = crate::state::app_state::use_app_state(&mut hooks, |state| {
             let mut overlays = state.active_overlays.iter().cloned().collect::<Vec<_>>();
             overlays.sort();
             (state.attribution.escape_count, overlays.join(","))
         });
-        element! { Text(content: format!("keys={} escapes={escapes} overlays=[{overlays}]", keys.get())) }
+        element! { Text(content: format!("escapes={escapes} overlays=[{overlays}]")) }
     }
 
     struct Run {
@@ -471,45 +465,25 @@ mod tests {
         let selections: Selections = Arc::default();
         let cancels = Arc::new(Mutex::new(0usize));
         let (recorded, counted) = (selections.clone(), cancels.clone());
-        let frames = futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut app =
-                element!(PromptHarness(selections: Some(recorded), cancels: Some(counted)));
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 20),
-            ));
-            let mut groups = groups;
-            groups.push(vec![KeyEvent::new(KeyEventKind::Press, KeyCode::F(12))]);
-            let mut groups = groups.into_iter();
-            let mut sent = 0;
-            let mut frames = Vec::new();
-            let mut last = String::new();
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(10)).await;
-                    None
+        let mut groups = groups;
+        groups.push(vec![KeyEvent::new(KeyEventKind::Press, KeyCode::F(12))]);
+        let played = crate::utils::test_render::play_keys(
+            element!(PromptHarness(selections: Some(recorded), cancels: Some(counted))).into_any(),
+            (100, 20),
+            groups
+                .into_iter()
+                .map(|group| {
+                    crate::utils::test_render::KeyBatch::new(
+                        group.into_iter().map(TerminalEvent::Key).collect(),
+                    )
                 })
-                .await;
-                let Some(canvas) = next else {
-                    panic!("no frame after key {sent}; last:\n{last}");
-                };
-                last = canvas.to_string();
-                if !last.contains(&format!("keys={sent} ")) {
-                    continue;
-                }
-                if sent > 0 {
-                    frames.push(last.clone());
-                }
-                let Some(group) = groups.next() else {
-                    break;
-                };
-                for key in group {
-                    keys.send(TerminalEvent::Key(key)).await.unwrap();
-                    sent += 1;
-                }
-            }
-            frames
-        });
+                .collect(),
+        );
+        // The frame each group settled on, after the mount one.
+        let frames = played.settled[1..]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         Run {
             selections: selections.lock().unwrap().clone(),
             cancels: *cancels.lock().unwrap(),

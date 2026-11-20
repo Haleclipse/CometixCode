@@ -573,10 +573,10 @@ mod tests {
         PermissionRuleValue, PermissionUpdateDestination,
     };
     use crate::utils::permissions::permission_explainer::{PermissionExplanation, RiskLevel};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -943,43 +943,33 @@ mod tests {
         let selected = Arc::new(Mutex::new(Vec::new()));
         let selected_for_handler = Arc::clone(&selected);
 
-        futures::executor::block_on(async move {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        PowerShellPermissionRequest(
-                        request: Some(powershell_request("Get-Process", "List processes")),
-                        on_select: move |value| {
-                            selected_for_handler.lock().expect("selected mutex").push(value);
-                        },
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        key(KeyCode::Down),
-                        key(KeyCode::Enter),
-                        key(KeyCode::Esc),
-                    ]))
-                    .with_size(120, 30),
-                ),
-            );
-            for _ in 0..10 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                if next.is_none() {
-                    break;
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    PowerShellPermissionRequest(
+                    request: Some(powershell_request("Get-Process", "List processes")),
+                    on_select: move |value| {
+                        selected_for_handler.lock().expect("selected mutex").push(value);
+                    },
+                    )
                 }
             }
-        });
+        };
+        play_keys(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![
+                key(KeyCode::Down),
+                key(KeyCode::Enter),
+                key(KeyCode::Esc),
+            ]),
+        );
 
+        // With no suggestions the options are Yes and No: Down reaches No,
+        // Enter dispatches it, Esc dispatches it again; the dialog stays
+        // mounted here, where a parent would close it on the first.
         assert_eq!(
             selected
                 .lock()
@@ -987,7 +977,10 @@ mod tests {
                 .iter()
                 .map(|selection| selection.value)
                 .collect::<Vec<_>>(),
-            vec![PowerShellToolUseOptionValue::No]
+            vec![
+                PowerShellToolUseOptionValue::No,
+                PowerShellToolUseOptionValue::No
+            ]
         );
     }
 }
