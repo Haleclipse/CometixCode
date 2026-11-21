@@ -1095,10 +1095,7 @@ mod tests {
         };
         use crate::services::mcp::mcp_connection_manager::McpConnectionManager;
         use futures::StreamExt;
-        use std::{
-            sync::{Arc, Mutex},
-            time::Duration,
-        };
+        use std::sync::{Arc, Mutex};
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _env = TEST_ENV_LOCK.lock().unwrap();
         let home =
@@ -1153,18 +1150,17 @@ mod tests {
                 "No plugin errors",
                 "Discover plugins",
             ] {
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let frame = frames.next().await.unwrap().to_string();
-                        let ready = frame.contains(expected) && !frame.contains("Loading");
-                        history.push(frame);
-                        if ready {
-                            break;
-                        }
+                // Each wait reads frames until its view shows; one that never
+                // shows leaves the test to the harness timeout.
+                eprintln!("plugin settings: waiting for {expected:?}");
+                loop {
+                    let frame = frames.next().await.unwrap().to_string();
+                    let ready = frame.contains(expected) && !frame.contains("Loading");
+                    history.push(frame);
+                    if ready {
+                        break;
                     }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("missing {expected}; frames={history:?}"));
+                }
                 assert!(completed.lock().unwrap().is_empty(), "{history:?}");
                 if history.last().unwrap().contains("Discover plugins")
                     && history.iter().any(|f| f.contains("No plugin errors"))
@@ -1191,25 +1187,22 @@ mod tests {
                     .unwrap();
                 }
             }
-            tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let frame = frames.next().await.unwrap().to_string();
-                    let ready = frame.contains(&format!("⌕ {query}"))
-                        && frame.contains("Alpha")
-                        && frame.contains("Beta")
-                        && frame.contains("Zulu");
-                    history.push(frame);
-                    assert!(
-                        completed.lock().unwrap().is_empty(),
-                        "search cancelled: {history:?}"
-                    );
-                    if ready {
-                        break;
-                    }
+            eprintln!("plugin settings: waiting for the search {query:?}");
+            loop {
+                let frame = frames.next().await.unwrap().to_string();
+                let ready = frame.contains(&format!("⌕ {query}"))
+                    && frame.contains("Alpha")
+                    && frame.contains("Beta")
+                    && frame.contains("Zulu");
+                history.push(frame);
+                assert!(
+                    completed.lock().unwrap().is_empty(),
+                    "search cancelled: {history:?}"
+                );
+                if ready {
+                    break;
                 }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("text burst failed: {history:?}"));
+            }
             // Actual component oracle: Esc clears; Enter leaves search; a second
             // Enter enters details. This also catches a stale Errors cancel hook.
             for (key, expected) in [
@@ -1220,22 +1213,19 @@ mod tests {
                 keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key)))
                     .await
                     .unwrap();
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let frame = frames.next().await.unwrap().to_string();
-                        let ready = frame.contains(expected);
-                        history.push(frame);
-                        assert!(
-                            completed.lock().unwrap().is_empty(),
-                            "unexpected completion: {history:?}"
-                        );
-                        if ready {
-                            break;
-                        }
+                eprintln!("plugin settings: waiting for {expected:?}");
+                loop {
+                    let frame = frames.next().await.unwrap().to_string();
+                    let ready = frame.contains(expected);
+                    history.push(frame);
+                    assert!(
+                        completed.lock().unwrap().is_empty(),
+                        "unexpected completion: {history:?}"
+                    );
+                    if ready {
+                        break;
                     }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("missing {expected}: {history:?}"));
+                }
             }
         }
         std::fs::remove_dir_all(home).unwrap();
@@ -1279,11 +1269,7 @@ mod tests {
                     .with_size(100, 30),
             ),
         );
-        let first = tokio::time::timeout(std::time::Duration::from_secs(2), frames.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .to_string();
+        let first = frames.next().await.unwrap().to_string();
         assert!(first.contains("Alpha"), "{first}");
         let accept = || {
             runtime.observe_keystroke(&parse_keystroke("ctrl+x"));
@@ -1300,15 +1286,10 @@ mod tests {
             *calls.lock().unwrap(),
             vec![Some("Alpha".into()), Some("Alpha".into())]
         );
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if frames.next().await.unwrap().to_string().contains("Beta") {
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
+        // A store change that never redraws leaves the test to the harness
+        // timeout.
+        eprintln!("plugin errors: waiting for the Beta error to show");
+        while !frames.next().await.unwrap().to_string().contains("Beta") {}
         accept();
         assert_eq!(
             *calls.lock().unwrap(),
@@ -1504,7 +1485,6 @@ mod tests {
             Arc,
             atomic::{AtomicI32, Ordering},
         };
-        use std::time::Duration;
         crate::utils::process_runtime::initialize_test_process_runtime();
         for args in ["help", "-h", "--help"] {
             let code = Arc::new(AtomicI32::new(9));
@@ -1540,10 +1520,7 @@ mod tests {
                         .with_size(100, 45),
                 ),
             );
-            let first = tokio::time::timeout(Duration::from_secs(2), frames.next())
-                .await
-                .unwrap()
-                .unwrap();
+            let first = frames.next().await.unwrap();
             let lines = first
                 .to_string()
                 .lines()
@@ -1598,13 +1575,10 @@ mod tests {
                     assert!(first.resolved_text_style(0, y).unwrap().dim);
                 }
             }
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(2), completed.recv())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                None
-            );
+            // A help that never completes leaves the test to the harness
+            // timeout.
+            eprintln!("plugin {args}: waiting for the completion");
+            assert_eq!(completed.recv().await.unwrap(), None);
             assert!(completed.try_recv().is_err());
             assert_eq!(code.load(Ordering::SeqCst), 9);
         }
@@ -1617,7 +1591,6 @@ mod tests {
             Arc,
             atomic::{AtomicI32, Ordering},
         };
-        use std::time::Duration;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let (release, pending) = tokio::sync::oneshot::channel();
         let pending = Arc::new(std::sync::Mutex::new(Some(pending)));
@@ -1646,44 +1619,57 @@ mod tests {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
+            // The key count below the view is the render barrier for Esc:
+            // the frame showing it counted also draws whatever Esc did.
             let mut app = element! {
                 ContextProvider(value: Context::owned(code.clone())) {
                     ContextProvider(value: Context::owned(fixture)) {
                         ContextProvider(value: Context::owned(store)) {
                             ContextProvider(value: Context::owned(runtime)) {
-                                FocusScope(handle_keys: false) {
-                                    PluginSettings(args: Some("marketplace list".to_string()), on_complete: callback)
+                                View(flex_direction: FlexDirection::Column, width: 100pct) {
+                                    View(width: 100pct) {
+                                        FocusScope(handle_keys: false) {
+                                            PluginSettings(args: Some("marketplace list".to_string()), on_complete: callback)
+                                        }
+                                    }
+                                    crate::utils::test_render::KeyCountEcho
                                 }
                             }
                         }
                     }
                 }
             };
+            let view = |frame: &str| {
+                frame
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|line| !line.is_empty() && !line.starts_with("keys="))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            };
             let (keys, events) = async_channel::unbounded();
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(80, 5),
             ));
-            let first = tokio::time::timeout(Duration::from_secs(2), frames.next())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(first.to_string().trim(), "Loading marketplaces...");
-            tokio::time::timeout(Duration::from_secs(2), starting.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let first = frames.next().await.unwrap().to_string();
+            assert_eq!(view(&first), ["Loading marketplaces..."], "{first}");
+            // A load that never starts leaves the test to the harness timeout.
+            eprintln!("marketplace list: waiting for the load to start");
+            starting.recv().await.unwrap();
             keys.send(TerminalEvent::Key(KeyEvent::new(
                 KeyEventKind::Press,
                 KeyCode::Esc,
             )))
             .await
             .unwrap();
-            keys.send(TerminalEvent::Resize(79, 5)).await.unwrap();
-            let after = tokio::time::timeout(Duration::from_secs(2), frames.next())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(after.to_string().trim(), "Loading marketplaces...");
+            eprintln!("marketplace list: waiting for the frame showing Esc handled");
+            let after = loop {
+                let frame = frames.next().await.unwrap().to_string();
+                if frame.contains("keys=1 ") {
+                    break frame;
+                }
+            };
+            assert_eq!(view(&after), ["Loading marketplaces..."], "{after}");
             assert!(completed.try_recv().is_err());
             assert_eq!(code.load(Ordering::SeqCst), 9);
             drop(frames);
@@ -1695,11 +1681,11 @@ mod tests {
                 .unwrap()
                 .clone()))
             .unwrap();
+        // The late completion still arrives after the unmount; one that never
+        // does leaves the test to the harness timeout.
+        eprintln!("marketplace list: waiting for the late completion");
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), completed.recv())
-                .await
-                .unwrap()
-                .unwrap(),
+            completed.recv().await.unwrap(),
             Some("Configured marketplaces:\n  • late".to_string())
         );
         assert_eq!(code.load(Ordering::SeqCst), 9);
@@ -1728,7 +1714,6 @@ mod tests {
     async fn marketplace_callback_identity_restarts_load_and_keeps_both_late_completions() {
         use futures::StreamExt;
         use std::sync::Arc;
-        use std::time::Duration;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let (start, started) = async_channel::unbounded();
         let fixture = MarketplaceConfigFixture(Arc::new(move || {
@@ -1776,14 +1761,11 @@ mod tests {
                         .with_size(80, 5),
                 ),
             );
-            tokio::time::timeout(Duration::from_secs(2), frames.next())
-                .await
-                .unwrap()
-                .unwrap();
-            old = tokio::time::timeout(Duration::from_secs(2), started.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            frames.next().await.unwrap();
+            // Each load start below is waited for alone; one that never comes
+            // leaves the test to the harness timeout.
+            eprintln!("marketplace callback: waiting for the first load to start");
+            old = started.recv().await.unwrap();
             control.0.lock().unwrap().as_mut().unwrap().set(true);
             // Commit the new callback through the live render loop, but use
             // the real loader start as the effect barrier. iocraft render.rs
@@ -1791,18 +1773,15 @@ mod tests {
             // yields written canvases, so this identical loading view need not
             // emit a second frame. Source MarketplaceList likewise requires
             // another load on callback change, not another visible paint.
-            new = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    tokio::select! {
-                        frame = frames.next() => {
-                            assert!(frame.is_some(), "live owner exited before second effect");
-                        }
-                        result = started.recv() => break result.unwrap(),
+            eprintln!("marketplace callback: waiting for the new callback's load to start");
+            new = loop {
+                tokio::select! {
+                    frame = frames.next() => {
+                        assert!(frame.is_some(), "live owner exited before second effect");
                     }
+                    result = started.recv() => break result.unwrap(),
                 }
-            })
-            .await
-            .expect("new callback must start a second real marketplace load");
+            };
             assert!(completed.try_recv().is_err());
             drop(frames);
             drop(app);
@@ -1814,11 +1793,9 @@ mod tests {
             .unwrap()
             .clone()))
             .unwrap();
+        eprintln!("marketplace callback: waiting for the new load's completion");
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), completed.recv())
-                .await
-                .unwrap()
-                .unwrap(),
+            completed.recv().await.unwrap(),
             ("new", Some("Configured marketplaces:\n  • new".into()))
         );
         old.send(Ok(serde_json::json!({"old":{}})
@@ -1826,11 +1803,9 @@ mod tests {
             .unwrap()
             .clone()))
             .unwrap();
+        eprintln!("marketplace callback: waiting for the old load's completion");
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), completed.recv())
-                .await
-                .unwrap()
-                .unwrap(),
+            completed.recv().await.unwrap(),
             ("old", Some("Configured marketplaces:\n  • old".into()))
         );
     }

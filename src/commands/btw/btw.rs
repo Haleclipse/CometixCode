@@ -441,7 +441,6 @@ mod tests {
     use super::*;
     use crate::types::message::{AssistantContent, AssistantMessage};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use futures::{StreamExt, stream};
 
     struct CacheSafeParamsRestore(Option<CacheSafeParams>);
 
@@ -641,10 +640,8 @@ mod tests {
 
     #[component]
     fn DismissHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
         let dismissed = hooks.use_state(|| false);
         if dismissed.get() {
-            system.exit();
             return element!(Text(content: "dismissed".to_string())).into_any();
         }
         let mut dismissed_for_done = dismissed;
@@ -660,24 +657,17 @@ mod tests {
         .into_any()
     }
 
-    fn render_dismiss_key(event: KeyEvent) -> Vec<String> {
-        futures::executor::block_on(async {
-            let mut app = element!(DismissHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(event)])),
-            ));
-            let mut outputs = Vec::new();
-            while outputs.len() < 5 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                outputs.push(canvas.to_string());
-            }
-            outputs
-        })
+    /// The frame after `event`, played in one read.
+    fn render_dismiss_key(event: KeyEvent) -> String {
+        crate::utils::test_render::play_keys(
+            element!(DismissHarness).into_any(),
+            (80, 24),
+            crate::utils::test_render::KeyBatch::all_at_once(vec![TerminalEvent::Key(event)]),
+        )
+        .settled
+        .last()
+        .expect("a frame")
+        .to_string()
     }
 
     #[test]
@@ -698,12 +688,10 @@ mod tests {
         ];
 
         for (label, event) in cases {
-            let outputs = render_dismiss_key(event);
+            let canvas = render_dismiss_key(event);
             assert!(
-                outputs
-                    .last()
-                    .is_some_and(|canvas| canvas.contains("dismissed")),
-                "{label} should dismiss /btw through its local owner: {outputs:#?}"
+                canvas.contains("dismissed"),
+                "{label} should dismiss /btw through its local owner: {canvas}"
             );
         }
     }
@@ -726,29 +714,17 @@ mod tests {
 
     #[test]
     fn btw_down_arrow_scrolls_the_inner_main_screen_viewport_three_lines() {
-        let events = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(10)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Down))
-        });
-        let canvases = futures::executor::block_on(async {
-            let mut app = element!(ScrollHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(40, 18),
-            ));
-            let mut canvases = Vec::new();
-            while canvases.len() < 5 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                canvases.push(canvas);
-            }
-            canvases
-        });
-        let before = canvases.first().map(Canvas::to_string).unwrap_or_default();
-        let after = canvases.last().map(Canvas::to_string).unwrap_or_default();
+        // Down goes once the mount frame is drawn.
+        let played = crate::utils::test_render::play_keys(
+            element!(ScrollHarness).into_any(),
+            (40, 18),
+            crate::utils::test_render::KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Down,
+            ))]),
+        );
+        let before = played.settled[0].to_string();
+        let after = played.settled[1].to_string();
         assert!(before.contains("row-00"), "before={before}");
         assert!(after.contains("row-03"), "after={after}");
         assert!(!after.contains("row-00"), "after={after}");

@@ -1056,6 +1056,8 @@ mod tests {
         stdout: Option<StdoutHandle>,
         filename: String,
         result: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        /// Told once the result is set.
+        done: Option<async_channel::Sender<()>>,
     }
 
     #[component]
@@ -1067,15 +1069,20 @@ mod tests {
         let stdout = props.stdout.clone().expect("parent owns clipboard output");
         let result = props.result.clone();
         let filename = props.filename.clone();
+        let done = props.done.clone();
         let copy = hooks.use_async_handler(move |(): ()| {
             let stdout = stdout.clone();
             let result = result.clone();
             let filename = filename.clone();
+            let done = done.clone();
             async move {
                 let output = copy_or_write_to_file(&stdout, "😀\ncopy fixture", &filename)
                     .await
                     .unwrap();
                 *result.lock().unwrap() = Some(output);
+                if let Some(done) = done {
+                    let _ = done.try_send(());
+                }
             }
         });
         if !started.get() {
@@ -1089,7 +1096,11 @@ mod tests {
     struct CopyUnmountHarnessProps {
         filename: String,
         result: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-        drop_observer: bool,
+        done: Option<async_channel::Sender<()>>,
+        /// Drops the observer when it delivers.
+        unmount: Option<async_channel::Receiver<()>>,
+        /// Told from the render that drops the observer.
+        unmounted: Option<async_channel::Sender<()>>,
     }
 
     #[component]
@@ -1099,16 +1110,19 @@ mod tests {
     ) -> impl Into<AnyElement<'static>> {
         let (stdout, _) = hooks.use_output();
         let mut mounted = hooks.use_state(|| true);
-        let drop_observer = props.drop_observer;
+        let unmount = props.unmount.clone();
         hooks.use_future(async move {
-            if drop_observer {
-                futures_timer::Delay::new(std::time::Duration::from_millis(30)).await;
+            if let Some(unmount) = unmount {
+                let _ = unmount.recv().await;
                 mounted.set(false);
             }
         });
         if mounted.get() {
-            element! { CopyAwaitHarness(stdout: Some(stdout), filename: props.filename.clone(), result: props.result.clone()) }.into_any()
+            element! { CopyAwaitHarness(stdout: Some(stdout), filename: props.filename.clone(), result: props.result.clone(), done: props.done.clone()) }.into_any()
         } else {
+            if let Some(unmounted) = &props.unmounted {
+                let _ = unmounted.try_send(());
+            }
             element! { Text(content: "copy parent after unmount") }.into_any()
         }
     }
@@ -1154,25 +1168,16 @@ mod tests {
                 }
             };
             let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
-            crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_secs(2)).await;
-                None
-            })
-            .await
-            .expect("output owner mounted");
+            frames.next().await.expect("output owner mounted");
         }
         let stdout = output.lock().unwrap().clone().unwrap();
         let filename = format!("copy-failed-{}.txt", uuid::Uuid::new_v4());
-        let error = crate::utils::race(
-            async { Some(copy_or_write_to_file(&stdout, "not written", &filename).await) },
-            async {
-                futures_timer::Delay::new(std::time::Duration::from_secs(2)).await;
-                None
-            },
-        )
-        .await
-        .expect("unmounted output must reject promptly")
-        .unwrap_err();
+        // An unmounted output rejects the copy; one that waits instead leaves
+        // the test to the harness timeout.
+        eprintln!("copy: waiting for the unmounted output to reject the copy");
+        let error = copy_or_write_to_file(&stdout, "not written", &filename)
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         assert!(!copy_dir().unwrap().join(filename).exists());
     }
@@ -1184,7 +1189,6 @@ mod tests {
     #[tokio::test]
     async fn copy_clipboard_matches_official_file_fallback_and_feedback() {
         use futures::StreamExt;
-        use std::os::unix::fs::PermissionsExt;
         if !in_child_process(
             module_path!(),
             "copy_clipboard_matches_official_file_fallback_and_feedback",
@@ -1199,16 +1203,27 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("cometix-copy-clipboard-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
-        let tool = directory.join("tmux");
-        std::fs::write(&tool, "#!/bin/sh\n/bin/cat >/dev/null\n/bin/sleep 0.25\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _path = EnvVarGuard::set("PATH", &directory);
         // Keep `copy_dir()` off the real per-uid temp root.
         let _tmp = EnvVarGuard::set("CLAUDE_CODE_TMPDIR", &directory);
         for drop_observer in [false, true] {
+            // The fake tmux holds the copy until the test releases it, so the
+            // observer is dropped while the copy is in flight by construction.
+            let clipboard = std::sync::Arc::new(
+                crate::utils::test_env::HeldTmuxClipboard::install("copy-fallback", false),
+            );
             let filename = format!("copy-fixture-{}.txt", uuid::Uuid::new_v4());
+            let path = copy_dir().unwrap().join(&filename);
             let result = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let app = element! { CopyUnmountHarness(filename: filename.clone(), result: result.clone(), drop_observer) };
+            let (done, done_rx) = async_channel::unbounded();
+            let (unmount_tx, unmount) = async_channel::unbounded();
+            let (unmounted, unmounted_rx) = async_channel::unbounded();
+            let app = element! { CopyUnmountHarness(
+                filename: filename.clone(),
+                result: result.clone(),
+                done: Some(done),
+                unmount: drop_observer.then_some(unmount),
+                unmounted: Some(unmounted),
+            ) };
             let mut app = element! {
                 ContextProvider(value: Context::owned(iocraft::Clipboard::new(std::sync::Arc::new(crate::utils::exec_file_no_throw::ExecFileClipboardBackend)))) {
                     #(app)
@@ -1217,24 +1232,46 @@ mod tests {
             let mut output = Box::pin(
                 app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 20)),
             );
+            // The render loop runs throughout: the copy writes its control
+            // sequence through the parent's output before the file.
             let collect = async { while output.next().await.is_some() {} };
+            let release = |clipboard: std::sync::Arc<crate::utils::test_env::HeldTmuxClipboard>| {
+                tokio::task::spawn_blocking(move || clipboard.release())
+            };
             let wait = async {
                 if drop_observer {
-                    futures_timer::Delay::new(std::time::Duration::from_millis(650)).await;
-                    return;
-                }
-                for _ in 0..100 {
-                    if result.lock().unwrap().is_some() {
-                        return;
+                    // The fixture holds the copy no longer than the test, and
+                    // leaves no handle to wait on: it is polled for.
+                    eprintln!("copy fallback: waiting for the copy to reach the fixture");
+                    while !clipboard.started() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
-                    futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
+                    unmount_tx.send(()).await.unwrap();
+                    eprintln!("copy fallback: waiting for the observer to unmount");
+                    unmounted_rx.recv().await.unwrap();
+                    eprintln!("copy fallback: releasing the fixture");
+                    release(clipboard.clone()).await.unwrap();
+                    // The copy goes on after its observer, detached, and its
+                    // file is the only trace; a copy that stopped leaves the
+                    // test to the harness timeout.
+                    eprintln!("copy fallback: waiting for the detached copy's file");
+                    while tokio::fs::read_to_string(&path).await.ok().as_deref()
+                        != Some("😀\ncopy fixture")
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } else {
+                    // Release waits for the fixture to reach its read.
+                    eprintln!("copy fallback: releasing the fixture");
+                    release(clipboard.clone()).await.unwrap();
+                    eprintln!("copy fallback: waiting for the copy's result");
+                    done_rx.recv().await.unwrap();
                 }
             };
             crate::utils::race(collect, wait).await;
             drop(output);
             // Parent output remains mounted while the child observer is
             // dropped, so acknowledged raw precedes the real file effect.
-            let path = copy_dir().unwrap().join(&filename);
             if drop_observer {
                 assert_eq!(*result.lock().unwrap(), None);
             } else {

@@ -5086,21 +5086,6 @@ mod tests {
         (can_use_tool, asks)
     }
 
-    /// Wall-clock ceiling for "the actor must terminate", not a latency
-    /// assertion.
-    ///
-    /// These three sites used a bare 1s. That is a budget for REAL WORK — the
-    /// actor drives compaction, tool execution and a mock stream — and `just
-    /// test` runs up to 16 test processes at once, so under load the actor
-    /// simply had not finished when the timeout fired. The failure then looked
-    /// like a logic bug ("actor should finish") while the machine was merely
-    /// busy, which is why these two sat in the known-failures list.
-    ///
-    /// 30s keeps the guard against a genuine hang — the tests it covers finish
-    /// in ~0.3s unloaded — without encoding an assumption about how much CPU
-    /// the run has to itself.
-    const QUERY_ACTOR_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
     fn queued(value: &str, mode: &str) -> crate::utils::message_queue_manager::QueuedCommand {
         crate::utils::message_queue_manager::QueuedCommand::new(value, mode)
     }
@@ -8407,6 +8392,8 @@ mod tests {
         // Lets `call_model` prove both tasks were polled at least once before
         // the turn continues, so the control is not merely never-scheduled.
         let (started_tx, started_rx) = async_channel::unbounded::<()>();
+        // Told once the process-runtime task has run to its end.
+        let (detached_done_tx, detached_done_rx) = async_channel::unbounded::<()>();
 
         #[derive(Clone)]
         struct DetachedSpawnDeps {
@@ -8415,6 +8402,7 @@ mod tests {
             release: async_channel::Receiver<()>,
             started_tx: async_channel::Sender<()>,
             started_rx: async_channel::Receiver<()>,
+            detached_done: async_channel::Sender<()>,
         }
 
         impl crate::query::deps::QueryDeps for DetachedSpawnDeps {
@@ -8429,6 +8417,7 @@ mod tests {
                 let started_for_detached = self.started_tx.clone();
                 let started_for_ambient = self.started_tx.clone();
                 let started_rx = self.started_rx.clone();
+                let detached_done = self.detached_done.clone();
                 Box::pin(async move {
                     // What the fix does: CC `void` semantics, process-lifetime.
                     let process_handle =
@@ -8438,6 +8427,7 @@ mod tests {
                         let _ = started_for_detached.send(()).await;
                         let _ = release_for_detached.recv().await;
                         detached_finished.store(true, Ordering::SeqCst);
+                        let _ = detached_done.send(()).await;
                     });
                     // What the bug did: bind the detached work to this turn.
                     let ambient_handle =
@@ -8500,6 +8490,7 @@ mod tests {
                 release: release_rx,
                 started_tx,
                 started_rx,
+                detached_done: detached_done_tx,
             },
         );
 
@@ -8507,16 +8498,14 @@ mod tests {
         // (`shutdown_timeout` — async tasks are cancelled at shutdown start,
         // before the send), so past this point the parent turn's runtime is
         // definitively gone.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // An actor that never reaches its terminal state leaves the test to
+        // the harness timeout.
+        eprintln!("detached spawn: waiting for the query actor's terminal event");
         let mut saw_terminal = false;
-        while std::time::Instant::now() < deadline {
-            match handle.events.recv_blocking() {
-                Ok(QueryEvent::Terminal(_)) => {
-                    saw_terminal = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => break,
+        while let Ok(event) = handle.events.recv_blocking() {
+            if matches!(event, QueryEvent::Terminal(_)) {
+                saw_terminal = true;
+                break;
             }
         }
         assert!(saw_terminal, "query actor must reach a terminal state");
@@ -8524,15 +8513,15 @@ mod tests {
         // Both tasks were alive before the drop; only lifetime decides now.
         release_tx.close();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !detached_finished.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            detached_finished.load(Ordering::SeqCst),
-            "work detached onto the process runtime must still run after the \
-             per-query runtime is dropped — this is CC's `void promise` lifetime"
-        );
+        // Work detached onto the process runtime must still run after the
+        // per-query runtime is dropped — this is CC's `void promise` lifetime.
+        // Work that died with it drops its sender, which fails the wait at
+        // once.
+        eprintln!("detached spawn: waiting for the process-runtime task to finish");
+        detached_done_rx
+            .recv_blocking()
+            .expect("the process-runtime task ended without finishing");
+        assert!(detached_finished.load(Ordering::SeqCst));
         assert!(
             !ambient_finished.load(Ordering::SeqCst),
             "control: work spawned via Handle::try_current() dies with the \
@@ -8873,7 +8862,9 @@ mod tests {
                         ))
                         .await
                         .ok();
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        // Holds the stream open until the turn is aborted.
+                        std::future::pending::<()>().await;
+                        drop(tx);
                     });
                     Ok(rx)
                 })
@@ -8906,6 +8897,9 @@ mod tests {
             command_rx,
         ));
 
+        // The model stream stays open until the abort, so a turn that does
+        // not take the abort leaves the test to the harness timeout.
+        eprintln!("tool use abort: waiting for the streamed tool use");
         loop {
             match event_rx.recv().await.unwrap() {
                 QueryEvent::Message(message)
@@ -8918,6 +8912,7 @@ mod tests {
             }
         }
         command_tx.send(QueryCommand::Abort).await.unwrap();
+        eprintln!("tool use abort: waiting for the aborted turn to end");
         let terminal = actor.await.unwrap();
 
         assert_eq!(terminal.reason, "aborted_streaming");
@@ -11595,8 +11590,8 @@ mod tests {
         // call (a login shell sourcing the host rc files) and is outside the
         // permission-before-drain ordering measured here.
         crate::utils::shell::get_shell_config().unwrap();
-        // Only reached when an awaited event never arrives.
-        const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+        // Each wait below is for its event alone; one that never arrives
+        // leaves the test to the harness timeout.
 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -11620,19 +11615,16 @@ mod tests {
                     Ask(PendingAsk),
                     Event(QueryEvent),
                 }
+                eprintln!("streaming permission: waiting for the permitted tool's result");
                 while !saw_tool_result_before_final_assistant {
-                    let next = tokio::time::timeout(EVENT_BUDGET, async {
-                        tokio::select! {
-                            ask = asks.recv() => Next::Ask(
-                                ask.expect("ask channel closed before streaming permission completed"),
-                            ),
-                            event = event_rx.recv() => Next::Event(
-                                event.expect("event channel closed before streaming permission completed"),
-                            ),
-                        }
-                    })
-                    .await
-                    .expect("timed out waiting for streaming permission event");
+                    let next = tokio::select! {
+                        ask = asks.recv() => Next::Ask(
+                            ask.expect("ask channel closed before streaming permission completed"),
+                        ),
+                        event = event_rx.recv() => Next::Event(
+                            event.expect("event channel closed before streaming permission completed"),
+                        ),
+                    };
 
                     let event = match next {
                         Next::Ask((request, answer)) => {
@@ -11667,10 +11659,8 @@ mod tests {
                 }
 
                 finish_first_stream.notify_one();
-                let terminal = tokio::time::timeout(EVENT_BUDGET, actor)
-                    .await
-                    .expect("timed out waiting for query actor")
-                    .expect("query actor join failed");
+                eprintln!("streaming permission: waiting for the query actor to finish");
+                let terminal = actor.await.expect("query actor join failed");
                 assert_eq!(terminal.reason, "completed");
 
                 assert!(
@@ -13608,12 +13598,10 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(
-                    QUERY_ACTOR_TEST_TIMEOUT,
-                    run_query_actor(params, deps, event_tx, command_rx),
-                )
-                .await
-                .expect("preallowed query actor should not block on permission")
+                // An actor that blocks on permission leaves the test to the
+                // harness timeout.
+                eprintln!("preallowed query: waiting for the actor to finish");
+                run_query_actor(params, deps, event_tx, command_rx).await
             });
 
         assert_eq!(terminal.reason, "completed");
@@ -15225,12 +15213,8 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(
-                    QUERY_ACTOR_TEST_TIMEOUT,
-                    run_query_actor(params, deps, event_tx, command_rx),
-                )
-                .await
-                .expect("tool continuation actor should finish")
+                eprintln!("tool continuation: waiting for the actor to finish");
+                run_query_actor(params, deps, event_tx, command_rx).await
             });
 
         assert_eq!(terminal.reason, "completed");
@@ -15376,21 +15360,18 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(
-                    QUERY_ACTOR_TEST_TIMEOUT,
-                    run_query_actor(
-                        params,
-                        BriefContinuationDeps {
-                            calls,
-                            seen_messages: seen_messages.clone(),
-                            seen_tools: seen_tools.clone(),
-                        },
-                        event_tx,
-                        command_rx,
-                    ),
+                eprintln!("brief continuation: waiting for the actor to finish");
+                run_query_actor(
+                    params,
+                    BriefContinuationDeps {
+                        calls,
+                        seen_messages: seen_messages.clone(),
+                        seen_tools: seen_tools.clone(),
+                    },
+                    event_tx,
+                    command_rx,
                 )
                 .await
-                .expect("brief continuation actor should finish")
             });
         crate::utils::process_env::remove("CLAUDE_CODE_BRIEF");
 
@@ -16289,23 +16270,22 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    let mut events = Vec::new();
-                    loop {
-                        let event = handle
-                            .events
-                            .recv()
-                            .await
-                            .expect("query event channel should remain open");
-                        let terminal = matches!(&event, QueryEvent::Terminal(terminal) if terminal.reason == "completed");
-                        events.push(event);
-                        if terminal {
-                            break events;
-                        }
+                // A query that never finishes leaves the test to the harness
+                // timeout.
+                eprintln!("structured output: waiting for the query to complete");
+                let mut events = Vec::new();
+                loop {
+                    let event = handle
+                        .events
+                        .recv()
+                        .await
+                        .expect("query event channel should remain open");
+                    let terminal = matches!(&event, QueryEvent::Terminal(terminal) if terminal.reason == "completed");
+                    events.push(event);
+                    if terminal {
+                        break events;
                     }
-                })
-                .await
-                .expect("structured output query should finish")
+                }
             });
         assert_eq!(prompts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
@@ -16658,7 +16638,10 @@ mod permission_request_resolution_tests {
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
         let mut events = Vec::new();
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // The serial actor must complete without a permission dialog; one that
+        // waits on a dialog leaves the test to the harness timeout.
+        eprintln!("serial permission hook: waiting for the actor to complete");
+        let terminal = {
             let actor = run_query_actor(params, deps, event_tx, command_rx);
             tokio::pin!(actor);
             loop {
@@ -16669,9 +16652,7 @@ mod permission_request_resolution_tests {
                     }
                 }
             }
-        })
-        .await
-        .expect("serial actor must complete without a permission dialog");
+        };
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }

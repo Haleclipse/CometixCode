@@ -69,7 +69,6 @@ mod tests {
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
     use futures::{StreamExt, stream};
     use std::fs;
-    use std::time::Duration;
 
     #[test]
     fn launch_resume_chooser_survives_loading_to_non_empty_selector_and_cancel() {
@@ -154,32 +153,32 @@ mod tests {
                 }
             }
         };
-        let events = stream::once(async {
-            futures_timer::Delay::new(Duration::from_millis(200)).await;
-            TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc))
-        });
+        let (keys, events) = async_channel::unbounded();
         let mut render_loop =
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
-        let frames = futures::executor::block_on(async {
-            let mut frames = Vec::new();
-            for _ in 0..24 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(500)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                frames.push(canvas.to_string());
-            }
-            frames
+        futures::executor::block_on(async {
+            // Loading must reach a non-empty selector before Esc cancels; one
+            // that never does leaves the test to the harness timeout.
+            eprintln!("resume chooser: waiting for the loaded selector");
+            while !render_loop
+                .next()
+                .await
+                .expect("the chooser ended before its selector loaded")
+                .to_string()
+                .contains("non-empty resume selector fixture")
+            {}
+            keys.send(TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Esc,
+            )))
+            .await
+            .unwrap();
+            // Cancel exits (CC `process.exit(1)`), which ends the render loop.
+            eprintln!("resume chooser: waiting for Esc to cancel");
+            while render_loop.next().await.is_some() {}
         });
-        let text = frames.join("\n--- frame ---\n");
-        assert!(
-            text.contains("non-empty resume selector fixture"),
-            "loading must reach a non-empty selector before Esc cancels; canvases=\n{text}"
-        );
 
         std::env::set_current_dir(previous_cwd).unwrap();
         let _ = fs::remove_dir_all(root);
@@ -252,17 +251,7 @@ mod tests {
             ReplProps::default(),
         );
         let current_theme = *crate::utils::theme::current();
-        let events = stream::unfold(
-            vec![(KeyCode::End, 250u64), (KeyCode::Esc, 500u64)].into_iter(),
-            |mut events| async move {
-                let (code, delay_ms) = events.next()?;
-                futures_timer::Delay::new(Duration::from_millis(delay_ms)).await;
-                Some((
-                    TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)),
-                    events,
-                ))
-            },
-        );
+        let (keys, events) = async_channel::unbounded();
         let mut app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
@@ -276,24 +265,38 @@ mod tests {
             Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 30),
             ));
-        let frames = futures::executor::block_on(async {
-            let mut frames = Vec::new();
-            for _ in 0..48 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(250)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                frames.push(canvas.to_string());
-            }
-            frames
+        futures::executor::block_on(async {
+            // Each key goes once the list it acts on shows; End must trigger
+            // onLoadMore and append the remaining stat logs. A list that never
+            // shows leaves the test to the harness timeout.
+            let mut wait_for = async |needle: &str| {
+                eprintln!("resume chooser: waiting for {needle:?}");
+                while !render_loop
+                    .next()
+                    .await
+                    .expect("the chooser ended")
+                    .to_string()
+                    .contains(needle)
+                {}
+            };
+            wait_for("of 50)").await;
+            keys.send(TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::End,
+            )))
+            .await
+            .unwrap();
+            wait_for("of 65)").await;
+            keys.send(TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Esc,
+            )))
+            .await
+            .unwrap();
+            // Cancel exits, which ends the render loop.
+            eprintln!("resume chooser: waiting for Esc to cancel");
+            while render_loop.next().await.is_some() {}
         });
-        let text = frames.join("\n--- frame ---\n");
-        assert!(
-            text.contains("of 65)"),
-            "End must trigger onLoadMore and append the remaining stat logs; frames=\n{text}"
-        );
 
         std::env::set_current_dir(previous_cwd).unwrap();
         crate::utils::config::set_test_global_config(None);
@@ -358,31 +361,25 @@ mod tests {
         let mut render_loop = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(stream::empty()).with_size(100, 30),
         ));
-        let text = futures::executor::block_on(async {
-            let mut last = String::new();
-            for _ in 0..10 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(250)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                last = canvas.to_string();
-                if last.contains("No conversations found to resume.") {
+        futures::executor::block_on(async {
+            // No frame up to the picker's message may show the REPL; a message
+            // that never shows leaves the test to the harness timeout.
+            eprintln!("resume chooser: waiting for the empty picker's message");
+            loop {
+                let text = render_loop
+                    .next()
+                    .await
+                    .expect("the chooser ended")
+                    .to_string();
+                assert!(
+                    !text.contains("Cometix Code"),
+                    "REPL mounted early:\n{text}"
+                );
+                if text.contains("No conversations found to resume.") {
                     break;
                 }
             }
-            last
         });
-
-        assert!(
-            text.contains("No conversations found to resume."),
-            "canvas=\n{text}"
-        );
-        assert!(
-            !text.contains("Cometix Code"),
-            "REPL mounted early:\n{text}"
-        );
 
         std::env::set_current_dir(previous_cwd).unwrap();
         let _ = fs::remove_dir_all(cwd);

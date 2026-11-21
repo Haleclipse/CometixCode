@@ -271,7 +271,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mounted_parent_ignores_escape_and_validation_completes_after_unmount() {
         use futures::StreamExt;
-        use std::time::Duration;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let (release, pending) = tokio::sync::oneshot::channel();
         let pending = Arc::new(std::sync::Mutex::new(Some(pending)));
@@ -303,13 +302,20 @@ mod tests {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
+            // The key count below the view is the render barrier for Esc:
+            // the frame showing it counted also draws whatever Esc did.
             let mut app = element! {
                 ContextProvider(value: Context::owned(exit_code.clone())) {
                     ContextProvider(value: Context::owned(fixture)) {
                         ContextProvider(value: Context::owned(store)) {
                             ContextProvider(value: Context::owned(runtime)) {
-                                FocusScope(handle_keys: false) {
-                                    super::super::plugin_settings::PluginSettings(args: Some("validate pending".to_string()), on_complete: callback)
+                                View(flex_direction: FlexDirection::Column, width: 100pct) {
+                                    View(width: 100pct) {
+                                        FocusScope(handle_keys: false) {
+                                            super::super::plugin_settings::PluginSettings(args: Some("validate pending".to_string()), on_complete: callback)
+                                        }
+                                    }
+                                    crate::utils::test_render::KeyCountEcho
                                 }
                             }
                         }
@@ -320,27 +326,29 @@ mod tests {
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(80, 5),
             ));
-            let first = tokio::time::timeout(Duration::from_secs(2), frames.next())
-                .await
-                .unwrap()
-                .unwrap();
+            let first = frames.next().await.unwrap();
             assert!(first.to_string().contains("Running validation..."));
-            tokio::time::timeout(Duration::from_secs(2), starting.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            // A validation that never starts leaves the test to the harness
+            // timeout.
+            eprintln!("validate plugin: waiting for the validation to start");
+            starting.recv().await.unwrap();
             keys.send(TerminalEvent::Key(KeyEvent::new(
                 KeyEventKind::Press,
                 KeyCode::Esc,
             )))
             .await
             .unwrap();
-            keys.send(TerminalEvent::Resize(79, 5)).await.unwrap();
-            let after_escape = tokio::time::timeout(Duration::from_secs(2), frames.next())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(after_escape.to_string().contains("Running validation..."));
+            eprintln!("validate plugin: waiting for the frame showing Esc handled");
+            let after_escape = loop {
+                let frame = frames.next().await.unwrap().to_string();
+                if frame.contains("keys=1 ") {
+                    break frame;
+                }
+            };
+            assert!(
+                after_escape.contains("Running validation..."),
+                "{after_escape}"
+            );
             assert!(completed.try_recv().is_err());
             assert_eq!(exit_code.load(Ordering::SeqCst), 9);
             drop(frames);
@@ -348,10 +356,8 @@ mod tests {
             drop(keys);
         }
         release.send(Ok(successful_result())).unwrap();
-        let (code, output) = tokio::time::timeout(Duration::from_secs(2), completed.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("validate plugin: waiting for the late completion");
+        let (code, output) = completed.recv().await.unwrap();
         assert_eq!(code, 0);
         assert_eq!(
             output.as_deref(),

@@ -384,23 +384,32 @@ mod tests {
         let errors = Arc::new(AtomicUsize::new(0));
         let observed_done = done.clone();
         let observed_error = errors.clone();
+        // The error callback may come in a render that draws nothing new, so
+        // it is also signalled.
+        let (errored, error_signals) = async_channel::unbounded::<()>();
         let store = AppStore::new(AppState::default(), None);
         assert!(call("invalid\0path", &store).await.is_err());
         let mut app = element! {
             AddDirCommand(args: "invalid\0path".to_string(), app_store: Some(store),
                 on_done: move |_| { observed_done.fetch_add(1, Ordering::SeqCst); },
-                on_error: move |_| { observed_error.fetch_add(1, Ordering::SeqCst); },
+                on_error: move |_| {
+                    observed_error.fetch_add(1, Ordering::SeqCst);
+                    let _ = errored.try_send(());
+                },
             )
         };
         let mut frames = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(futures::stream::pending()).with_size(80, 10),
         ));
-        let timeout = futures_timer::Delay::new(std::time::Duration::from_secs(2)).fuse();
-        futures::pin_mut!(timeout);
-        loop {
+        // A command that never reports the error leaves the test to the
+        // harness timeout.
+        eprintln!("add-dir: waiting for the error callback");
+        while errors.load(Ordering::SeqCst) == 0 {
             futures::select! {
-                _ = timeout => break,
-                _ = frames.next().fuse() => if errors.load(Ordering::SeqCst) > 0 { break; },
+                _ = error_signals.recv().fuse() => {}
+                frame = frames.next().fuse() => {
+                    frame.expect("the command ended");
+                }
             }
         }
         assert_eq!(errors.load(Ordering::SeqCst), 1);

@@ -737,10 +737,10 @@ fn EmptyStateMessage(props: &EmptyStateMessageProps) -> impl Into<AnyElement<'st
 pub(super) mod tests {
     use super::super::plugin_details_helpers::PluginUiTestImports;
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use futures::StreamExt;
     use serde_json::Value;
     use serde_json::json;
-    use std::time::Duration;
 
     #[derive(Default, Props)]
     pub(crate) struct DiscoverKeybindingTestRootProps {
@@ -805,111 +805,73 @@ pub(super) mod tests {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
-            let mut app = element! {ContextProvider(value:Context::owned(*crate::utils::theme::current())) {
+            let app = element! {ContextProvider(value:Context::owned(*crate::utils::theme::current())) {
                 ContextProvider(value:Context::owned(fixture.clone())) {ContextProvider(value:Context::owned(store)) {
                     DiscoverKeybindingTestRoot(bindings:bindings) {FocusScope(handle_keys:false) {
                         DiscoverPlugins(set_view_state:move |view| {assert!(matches!(view, ParentViewState::Menu));calls.lock().unwrap().push(json!(["parent","menu"]));})
                     }}
                 }}
-            }};
-            let (keys, input) = async_channel::unbounded();
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(input).with_size(120, 30),
-            ));
-            tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    if frames.next().await.unwrap().to_string().contains("Alpha") {
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            for c in input_text.chars() {
-                keys.send(TerminalEvent::Key(KeyEvent::new(
-                    KeyEventKind::Press,
-                    KeyCode::Char(c),
-                )))
-                .await
-                .unwrap();
-            }
-            keys.send(TerminalEvent::Resize(119, 30)).await.unwrap();
-            let mut history = Vec::new();
-            tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let frame = frames.next().await.unwrap();
-                    let text = frame.to_string();
-                    let ready = frame.width() == 119
-                        && if cancelled {
-                            !fixture.events.lock().unwrap().is_empty()
-                        } else if searched {
-                            text.contains(&format!("⌕ {input_text}"))
-                        } else {
-                            text.contains("⌕ Search…") && text.contains("Alpha")
-                        };
-                    history.push(text);
-                    if ready {
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("input={input_text},mode={mode},frames={history:?}"));
-            assert_eq!(
-                !fixture.events.lock().unwrap().is_empty(),
-                cancelled,
-                "{history:?}"
-            );
-            if mode == "custom" && input_text == "frontendq" {
-                use crate::utils::cursor::kill_ring::{clear_kill_ring_for_tests, get_last_kill};
-                clear_kill_ring_for_tests();
-                let modified = |character, modifiers| {
-                    let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(character));
-                    key.modifiers = modifiers;
-                    TerminalEvent::Key(key)
-                };
+            }}
+            .into_any();
+            let modified = |character, modifiers| {
+                let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(character));
+                key.modifiers = modifiers;
+                TerminalEvent::Key(key)
+            };
+            // The text goes in one burst once the list shows.
+            let mut batches = vec![KeyBatch::after(
+                "Alpha",
+                input_text
+                    .chars()
+                    .map(|c| modified(c, KeyModifiers::NONE))
+                    .collect(),
+            )];
+            let kills = mode == "custom" && input_text == "frontendq";
+            if kills {
+                crate::utils::cursor::kill_ring::clear_kill_ring_for_tests();
                 // Source handleKeyDown resets kill accumulation before paste.
                 // A second kill must replace, rather than append to, the first.
-                for event in [
+                batches.push(KeyBatch::new(vec![
                     modified('a', KeyModifiers::CONTROL),
                     modified('k', KeyModifiers::CONTROL),
                     TerminalEvent::Paste("beta".into()),
                     modified('u', KeyModifiers::CONTROL),
-                    TerminalEvent::Resize(118, 30),
-                ] {
-                    keys.send(event).await.unwrap();
-                }
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let frame = frames.next().await.unwrap();
-                        if frame.width() == 118 && frame.to_string().contains("⌕ Search…") {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .unwrap();
-                assert_eq!(get_last_kill(), "beta");
+                ]));
                 // Paste after a yank ends yank-pop eligibility, too.
-                for event in [
+                batches.push(KeyBatch::new(vec![
                     modified('y', KeyModifiers::CONTROL),
                     TerminalEvent::Paste("Z".into()),
                     modified('y', KeyModifiers::ALT),
-                    TerminalEvent::Resize(117, 30),
-                ] {
-                    keys.send(event).await.unwrap();
-                }
-                tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let frame = frames.next().await.unwrap();
-                        if frame.width() == 117 && frame.to_string().contains("⌕ betaZ") {
-                            break;
-                        }
-                    }
-                })
+                ]));
+            }
+            // The view's state setters write at once and redraw on a later
+            // poll; the key count's frame redraws the whole tree in the same
+            // turn, so it shows every key's effect.
+            let settled = play_keys_async(app, (120, 30), batches)
                 .await
-                .unwrap();
-                assert!(fixture.events.lock().unwrap().is_empty());
+                .settled
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            let burst = &settled[1];
+            if searched {
+                assert!(burst.contains(&format!("⌕ {input_text}")), "{burst}");
+            } else if !cancelled {
+                assert!(
+                    burst.contains("⌕ Search…") && burst.contains("Alpha"),
+                    "{burst}"
+                );
+            }
+            assert_eq!(
+                !fixture.events.lock().unwrap().is_empty(),
+                cancelled,
+                "input={input_text},mode={mode}: {burst}"
+            );
+            if kills {
+                assert!(settled[2].contains("⌕ Search…"), "{}", settled[2]);
+                assert!(settled[3].contains("⌕ betaZ"), "{}", settled[3]);
+                // The yank inserted the second kill; yank-pop added nothing.
+                assert_eq!(crate::utils::cursor::kill_ring::get_last_kill(), "beta");
             }
         }
     }
@@ -936,27 +898,32 @@ pub(super) mod tests {
                     crate::state::app_state_store::AppState::default(),
                     None,
                 );
-                let mut app = element! {ContextProvider(value:Context::owned(*crate::utils::theme::current())) {
+                let app = element! {ContextProvider(value:Context::owned(*crate::utils::theme::current())) {
                     ContextProvider(value:Context::owned(fixture.clone())) {ContextProvider(value:Context::owned(store)) {
                         ContextProvider(value:Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                             FocusScope(handle_keys:false) {DiscoverPlugins(on_search_mode_change:move |active| changes.lock().unwrap().push(json!(["search",active])))}
                         }
                     }}
-                }};
-                let (keys, input) = async_channel::unbounded();
-                let mut frames = Box::pin(app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(input).with_size(120, 30),
-                ));
-                let initial = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let frame = frames.next().await.unwrap().to_string();
-                        if frame.contains("Alpha") {
-                            break frame;
-                        }
-                    }
-                })
-                .await
-                .unwrap();
+                }}
+                .into_any();
+                let event = if pasted {
+                    TerminalEvent::Paste(input_text.to_owned())
+                } else {
+                    TerminalEvent::Key(KeyEvent::new(
+                        KeyEventKind::Press,
+                        KeyCode::Char(input_text.chars().next().unwrap()),
+                    ))
+                };
+                // The view's state setters write at once and redraw on a later
+                // poll; the key count's frame redraws the whole tree in the
+                // same turn, so it shows the settled end state the oracle
+                // records.
+                let settled =
+                    play_keys_async(app, (120, 30), vec![KeyBatch::after("Alpha", vec![event])])
+                        .await
+                        .settled;
+                let initial = settled[0].to_string();
+                let after = settled[1].to_string();
                 let border_width = |frame: &str| {
                     frame
                         .lines()
@@ -967,35 +934,6 @@ pub(super) mod tests {
                         .count()
                 };
                 assert_eq!(border_width(&initial), 116, "{initial}");
-                let event = if pasted {
-                    TerminalEvent::Paste(input_text.to_owned())
-                } else {
-                    TerminalEvent::Key(KeyEvent::new(
-                        KeyEventKind::Press,
-                        KeyCode::Char(input_text.chars().next().unwrap()),
-                    ))
-                };
-                keys.send(event).await.unwrap();
-                keys.send(TerminalEvent::Resize(119, 30)).await.unwrap();
-                let mut after = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        let frame = frames.next().await.unwrap().to_string();
-                        if border_width(&frame) == 115 {
-                            break frame;
-                        }
-                    }
-                })
-                .await
-                .unwrap();
-                // The oracle records the settled end state. The resize and the
-                // key are independent changes that need not land in the same
-                // frame (a same-frame settled resize can precede the key's
-                // frame), so drain until the loop goes quiet before asserting.
-                while let Ok(Some(frame)) =
-                    tokio::time::timeout(Duration::from_millis(300), frames.next()).await
-                {
-                    after = frame.to_string();
-                }
                 let mut expected_events = case["events"]
                     .as_array()
                     .unwrap()
@@ -1059,30 +997,38 @@ pub(super) mod tests {
                 },
                 ..Default::default()
             };
-            let callback_events = fixture.events.clone();
+            // Each callback records its event and says so: a callback need not
+            // draw anything new.
+            let recorded = std::sync::Arc::new(tokio::sync::Notify::new());
+            let (callback_events, told) = (fixture.events.clone(), recorded.clone());
             let result = Handler::from(move |value: Option<String>| {
                 callback_events
                     .lock()
                     .unwrap()
-                    .push(json!(["result", value]))
+                    .push(json!(["result", value]));
+                told.notify_one();
             });
-            let callback_events = fixture.events.clone();
-            let complete =
-                Handler::from(move |()| callback_events.lock().unwrap().push(json!(["complete"])));
-            let callback_events = fixture.events.clone();
+            let (callback_events, told) = (fixture.events.clone(), recorded.clone());
+            let complete = Handler::from(move |()| {
+                callback_events.lock().unwrap().push(json!(["complete"]));
+                told.notify_one();
+            });
+            let (callback_events, told) = (fixture.events.clone(), recorded.clone());
             let parent = Handler::from(move |value: ParentViewState| {
                 assert!(matches!(value, ParentViewState::Menu));
                 callback_events
                     .lock()
                     .unwrap()
                     .push(json!(["parent",{"type":"menu"}]));
+                told.notify_one();
             });
-            let callback_events = fixture.events.clone();
+            let (callback_events, told) = (fixture.events.clone(), recorded.clone());
             let error = Handler::from(move |value: Option<String>| {
                 callback_events
                     .lock()
                     .unwrap()
-                    .push(json!(["error", value]))
+                    .push(json!(["error", value]));
+                told.notify_one();
             });
             let runtime =
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
@@ -1092,12 +1038,13 @@ pub(super) mod tests {
             );
             let target =
                 matches!(name, "discover-target" | "browse-details").then(|| "Alpha".to_string());
-            let callback_events = fixture.events.clone();
+            let (callback_events, told) = (fixture.events.clone(), recorded.clone());
             let search_changed = Handler::from(move |active: bool| {
                 callback_events
                     .lock()
                     .unwrap()
-                    .push(json!(["search", active]))
+                    .push(json!(["search", active]));
+                told.notify_one();
             });
             let mut app = element! {
                 ContextProvider(value:Context::owned(*crate::utils::theme::current())) {
@@ -1116,16 +1063,15 @@ pub(super) mod tests {
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(96, 60),
             ));
-            let initial = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let frame = frames.next().await.expect("mounted frame").to_string();
-                    if !frame.trim().is_empty() && !frame.contains("Loading…") {
-                        break frame;
-                    }
+            // Each wait below reads frames until its view shows; one that never
+            // shows leaves the test to the harness timeout.
+            eprintln!("discover {name}: waiting for the loaded view");
+            let initial = loop {
+                let frame = frames.next().await.expect("mounted frame").to_string();
+                if !frame.trim().is_empty() && !frame.contains("Loading…") {
+                    break frame;
                 }
-            })
-            .await
-            .unwrap();
+            };
             let expected_initial = case["initial"].as_str().unwrap();
             let fragments: Vec<&str> = match name {
                 "discover-list" | "discover-search" => vec![
@@ -1190,21 +1136,14 @@ pub(super) mod tests {
                 )))
                 .await
                 .unwrap();
-                tokio::time::timeout(Duration::from_secs(4), async {
-                    loop {
-                        if frames
-                            .next()
-                            .await
-                            .unwrap()
-                            .to_string()
-                            .contains("i to install")
-                        {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .unwrap();
+                eprintln!("discover {name}: waiting for the install hint");
+                while !frames
+                    .next()
+                    .await
+                    .unwrap()
+                    .to_string()
+                    .contains("i to install")
+                {}
                 keys.send(TerminalEvent::Key(KeyEvent::new(
                     KeyEventKind::Press,
                     KeyCode::Char('i'),
@@ -1227,24 +1166,20 @@ pub(super) mod tests {
                     keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key)))
                         .await
                         .unwrap();
-                    let frame = tokio::time::timeout(Duration::from_secs(4), async {
-                        loop {
-                            let frame = frames.next().await.unwrap().to_string();
-                            let ready = match step {
-                                0 => frame.contains("Zulu") && !frame.contains("Alpha"),
-                                1 => {
-                                    frame.contains("Alpha")
-                                        && fixture.events.lock().unwrap().len() == 1
-                                }
-                                _ => fixture.events.lock().unwrap().len() == 2,
-                            };
-                            if ready {
-                                break frame;
+                    eprintln!("discover {name}: waiting for search step {step}");
+                    let frame = loop {
+                        let frame = frames.next().await.unwrap().to_string();
+                        let ready = match step {
+                            0 => frame.contains("Zulu") && !frame.contains("Alpha"),
+                            1 => {
+                                frame.contains("Alpha") && fixture.events.lock().unwrap().len() == 1
                             }
+                            _ => fixture.events.lock().unwrap().len() == 2,
+                        };
+                        if ready {
+                            break frame;
                         }
-                    })
-                    .await
-                    .unwrap();
+                    };
                     assert!(frame.contains("Zulu"));
                     if step > 0 {
                         assert!(frame.contains("Alpha"));
@@ -1252,12 +1187,17 @@ pub(super) mod tests {
                 }
             }
             if name == "discover-list" || name == "discover-target" {
-                tokio::time::timeout(Duration::from_secs(4),async {
-                    loop {
-                        if fixture.events.lock().unwrap().len()>=case["events"].as_array().unwrap().len(){break;}
-                        tokio::select!{_ = frames.next()=>{},_ = tokio::time::sleep(Duration::from_millis(10))=>{}}
+                // Reading frames keeps the view handling the keys.
+                eprintln!("discover {name}: waiting for the callbacks");
+                let expected = case["events"].as_array().unwrap().len();
+                while fixture.events.lock().unwrap().len() < expected {
+                    tokio::select! {
+                        frame = frames.next() => {
+                            frame.expect("the view ended");
+                        }
+                        _ = recorded.notified() => {}
                     }
-                }).await.unwrap();
+                }
             }
             assert_eq!(
                 json!(*fixture.events.lock().unwrap()),

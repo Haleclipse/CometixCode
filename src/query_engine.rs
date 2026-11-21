@@ -4467,14 +4467,9 @@ mod sdk_mapper_tests {
                 user_specified_model: None,
                 commands: headless_commands_for_tests(),
             });
-            let result = runtime.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    engine.submit_message("/cost".into(), None),
-                )
-                .await
-                .expect("first local query kept its event loop running")
-            });
+            // A first query that stalls its event loop hangs this child, and
+            // the parent test with it, until the harness timeout.
+            let result = runtime.block_on(engine.submit_message("/cost".into(), None));
             // A non-querying local command ends in a success result
             // (`QueryEngine.ts:556-639`); this fixture never reaches a model
             // call, and does not alter that.
@@ -4527,30 +4522,19 @@ mod sdk_mapper_tests {
             "---\nname: reviewer\ndescription: Never execute\n---\nFixture",
         )
         .unwrap();
-        let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+        let child=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","query_engine::sdk_mapper_tests::first_local_query_without_sdk_initialize_keeps_process_executor_live","--nocapture"])
-            .env(CHILD,&root).current_dir(&root).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "first local query deadlocked: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+            .env(CHILD,&root).current_dir(&root).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit()).spawn().unwrap();
+        // A deadlocked first query never exits and leaves the test to the
+        // harness timeout, the child's stderr passing through so what it
+        // reached still shows; reading stdout while waiting keeps a chatty
+        // child from blocking on a full pipe.
+        eprintln!("first local query: waiting for the child test");
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }

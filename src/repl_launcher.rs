@@ -39,13 +39,10 @@ mod tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
     use futures::{StreamExt, stream};
     use std::fs;
-    use std::time::Duration;
 
-    async fn drive_launch(
-        repl_props: ReplProps,
-        events: Vec<TerminalEvent>,
-        max_frames: usize,
-    ) -> String {
+    /// Mounts the launched REPL and reads frames until one shows `needle`; a
+    /// frame that never shows it leaves the test to the harness timeout.
+    async fn drive_launch(repl_props: ReplProps, needle: &str) {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_cwd = std::env::current_dir().unwrap();
         let isolated_cwd =
@@ -86,40 +83,36 @@ mod tests {
             }
         };
         let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-            MockTerminalConfig::with_events(stream::iter(events)).with_size(120, 30),
+            MockTerminalConfig::with_events(stream::pending()).with_size(120, 30),
         ));
-        let mut last = String::new();
-        for _ in 0..max_frames {
-            let next = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(150)).await;
-                None
-            })
-            .await;
-            let Some(canvas) = next else {
+        eprintln!("repl launcher: waiting for {needle:?}");
+        loop {
+            let canvas = render_loop
+                .next()
+                .await
+                .expect("the launched REPL ended")
+                .to_string();
+            if canvas.contains(needle) {
                 break;
-            };
-            last = canvas.to_string();
+            }
         }
 
         std::env::set_current_dir(previous_cwd).expect("restore launcher cwd");
         let _ = fs::remove_dir_all(isolated_cwd);
         crate::utils::config::set_test_global_config(None);
         crate::utils::process_env::remove("CLAUBBIT");
-        last
     }
 
     #[test]
     fn launch_repl_forwards_debug_prop_like_official() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let canvas = futures::executor::block_on(drive_launch(
+        futures::executor::block_on(drive_launch(
             ReplProps {
                 debug: true,
                 ..ReplProps::default()
             },
-            Vec::new(),
-            8,
+            "Debug mode",
         ));
-        assert!(canvas.contains("Debug mode"), "canvas=\n{canvas}");
     }
 }

@@ -200,6 +200,12 @@ impl HeldTmuxClipboard {
         std::fs::read_to_string(self.dir.join("input")).unwrap()
     }
 
+    /// Whether a copy has reached the fixture, which then holds it until
+    /// [`Self::release`].
+    pub fn started(&self) -> bool {
+        self.dir.join("input").exists()
+    }
+
     pub fn finished(&self) -> bool {
         self.dir.join("finished").exists()
     }

@@ -2010,8 +2010,11 @@ mod tests {
             },
         };
         let events = Arc::new(Mutex::new(Vec::<String>::new()));
-        let changes = events.clone();
-        let exits = events.clone();
+        // Each callback records its event and says so: a callback need not
+        // draw anything new.
+        let recorded = Arc::new(tokio::sync::Notify::new());
+        let (changes, change_told) = (events.clone(), recorded.clone());
+        let (exits, exit_told) = (events.clone(), recorded.clone());
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -2022,27 +2025,56 @@ mod tests {
         // supplied, so this mounted manager cannot start transports.
         use crate::services::mcp::mcp_connection_manager::McpConnectionManager;
         let mcp_store = store.clone();
-        let mut app = element! {ContextProvider(value:Context::owned(*crate::utils::theme::current())){ContextProvider(value:Context::owned(fixture)){ContextProvider(value:Context::owned(store)){ContextProvider(value:Context::owned(runtime)){McpConnectionManager(app_store:Some(mcp_store)){FocusScope(handle_keys:false){ManagePlugins(on_search_mode_change:move|active|changes.lock().unwrap().push(format!("search:{active}")),set_view_state:move|view|{assert!(matches!(view,ParentViewState::Menu));exits.lock().unwrap().push("menu".into());})}}}}}}};
+        let mut app = element! {ContextProvider(value:Context::owned(*crate::utils::theme::current())){ContextProvider(value:Context::owned(fixture)){ContextProvider(value:Context::owned(store)){ContextProvider(value:Context::owned(runtime)){McpConnectionManager(app_store:Some(mcp_store)){FocusScope(handle_keys:false){ManagePlugins(on_search_mode_change:move|active|{changes.lock().unwrap().push(format!("search:{active}"));change_told.notify_one();},set_view_state:move|view|{assert!(matches!(view,ParentViewState::Menu));exits.lock().unwrap().push("menu".into());exit_told.notify_one();})}}}}}}};
         let (keys, input) = async_channel::unbounded();
         let mut frames = Box::pin(
             app.mock_terminal_render_loop(MockTerminalConfig::with_events(input).with_size(96, 35)),
         );
+        // Each step waits on frames or callbacks for its state, then sends
+        // its key; a step that never comes leaves the test to the harness
+        // timeout.
+        let has_event = |name: &str| events.lock().unwrap().iter().any(|event| event == name);
         let mut last = String::new();
-        let deadline = futures_timer::Delay::new(std::time::Duration::from_secs(5));
-        tokio::pin!(deadline);
         let mut step = 0usize;
+        eprintln!("manage plugins: step 0");
         loop {
             tokio::select! {
-                _=&mut deadline=>panic!("Manage fixture timeout at step {step}: {last}"),
-                frame=frames.next()=>{last=frame.expect("live Manage frame").to_string();let ready=match step{0=>last.contains("Alpha")&&last.contains("Zulu"),1=>last.contains("Zulu")&&!last.contains("Alpha"),2=>last.contains("Alpha")&&last.contains("Zulu"),3=>events.lock().unwrap().iter().any(|value|value=="search:false"),4=>last.contains("Alpha @ builtin")&&last.contains("Disable plugin"),5=>last.contains("Alpha")&&last.contains("Zulu")&&!last.contains("Scope:"),_=>false};
-                    if !ready{continue;}let key=match step{0=>{assert!(last.find("Alpha").unwrap()<last.find("Zulu").unwrap());
-                        // ManagePlugins.tsx:2695-2702: the search box is `terminalWidth - 4` wide inside a plain row Box.
-                        let search_top=last.lines().find(|line|line.contains('╭')).expect("search box");
-                        assert_eq!(search_top.trim().chars().count(),92,"{last}");
-                        KeyCode::Char('z')},1|2=>KeyCode::Esc,3=>KeyCode::Enter,4|5=>KeyCode::Esc,_=>unreachable!()};step+=1;keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press,key))).await.unwrap();
-                },
-                _=futures_timer::Delay::new(std::time::Duration::from_millis(5)),if step==6=>{if events.lock().unwrap().iter().any(|event|event=="menu"){break;}}
+                frame = frames.next() => last = frame.expect("live Manage frame").to_string(),
+                _ = recorded.notified() => {}
             }
+            let ready = match step {
+                0 => last.contains("Alpha") && last.contains("Zulu"),
+                1 => last.contains("Zulu") && !last.contains("Alpha"),
+                2 => last.contains("Alpha") && last.contains("Zulu"),
+                3 => has_event("search:false"),
+                4 => last.contains("Alpha @ builtin") && last.contains("Disable plugin"),
+                5 => last.contains("Alpha") && last.contains("Zulu") && !last.contains("Scope:"),
+                _ => has_event("menu"),
+            };
+            if !ready {
+                continue;
+            }
+            let key = match step {
+                0 => {
+                    assert!(last.find("Alpha").unwrap() < last.find("Zulu").unwrap());
+                    // ManagePlugins.tsx:2695-2702: the search box is `terminalWidth - 4` wide inside a plain row Box.
+                    let search_top = last
+                        .lines()
+                        .find(|line| line.contains('╭'))
+                        .expect("search box");
+                    assert_eq!(search_top.trim().chars().count(), 92, "{last}");
+                    KeyCode::Char('z')
+                }
+                1 | 2 => KeyCode::Esc,
+                3 => KeyCode::Enter,
+                4 | 5 => KeyCode::Esc,
+                _ => break,
+            };
+            step += 1;
+            eprintln!("manage plugins: step {step}");
+            keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key)))
+                .await
+                .unwrap();
         }
         assert_eq!(
             *events.lock().unwrap(),

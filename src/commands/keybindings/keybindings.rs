@@ -279,10 +279,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn fake_editor_reload_updates_same_runtime_and_dispatches_new_binding() {
-        use futures::{StreamExt, stream};
+        use futures::StreamExt;
         use iocraft::prelude::*;
         use std::os::unix::fs::PermissionsExt;
-        use std::time::Duration;
 
         struct RemoveScript(PathBuf);
         impl Drop for RemoveScript {
@@ -327,7 +326,7 @@ JSON
         let runtime =
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
         let editor_runtime = runtime.clone();
-        let ready_text = futures::executor::block_on(async move {
+        futures::executor::block_on(async move {
             let mut app = element! {
                 ContextProvider(value: Context::owned(editor_runtime)) {
                     LiveReloadEditorHarness
@@ -336,56 +335,37 @@ JSON
             let mut render_loop = Box::pin(
                 app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(30, 4)),
             );
-            let mut last = String::new();
-            for _ in 0..24 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(200)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("ready=true") {
-                    break;
-                }
-            }
-            last
+            // The editor round trip reloads the bindings, then the harness
+            // shows it; one that never does leaves the test to the harness
+            // timeout.
+            eprintln!("keybindings: waiting for the editor round trip");
+            while !render_loop
+                .next()
+                .await
+                .expect("the harness ended")
+                .to_string()
+                .contains("ready=true")
+            {}
         });
-        assert!(ready_text.contains("ready=true"), "canvas=\n{ready_text}");
 
         let dispatch_runtime = runtime.clone();
-        let fired_text = futures::executor::block_on(async move {
-            let events = stream::iter(vec![TerminalEvent::Key(KeyEvent::new(
-                KeyEventKind::Press,
-                KeyCode::F(3),
-            ))]);
-            let mut app = element! {
-                ContextProvider(value: Context::owned(dispatch_runtime)) {
-                    LiveReloadDispatchHarness
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(30, 4),
-            ));
-            let mut last = String::new();
-            for _ in 0..12 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("fired=true") {
-                    break;
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(dispatch_runtime)) {
+                LiveReloadDispatchHarness
             }
-            last
-        });
+        }
+        .into_any();
+        let fired_text = crate::utils::test_render::play_keys(
+            app,
+            (30, 4),
+            crate::utils::test_render::KeyBatch::all_at_once(vec![TerminalEvent::Key(
+                KeyEvent::new(KeyEventKind::Press, KeyCode::F(3)),
+            )]),
+        )
+        .settled
+        .last()
+        .expect("a frame")
+        .to_string();
         assert!(
             fired_text.contains("fired=true"),
             "edited binding did not dispatch through the same runtime; canvas=\n{fired_text}"

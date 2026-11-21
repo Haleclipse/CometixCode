@@ -604,8 +604,7 @@ fn ManageMarketplacesKeyHints(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
-    use std::time::Duration;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mounted_marketplace_pending_cancel_remove_cancel_and_details() {
@@ -614,7 +613,7 @@ mod tests {
             plugins: vec![serde_json::json!({"name":"sample","source":"./sample"})],
             ..Default::default()
         };
-        let mut app = element! {
+        let app = element! {
             ContextProvider(value:Context::owned(*crate::utils::theme::current())) {
                 ContextProvider(value:Context::owned(fixture)) {
                     ContextProvider(value:Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
@@ -622,27 +621,11 @@ mod tests {
                     }
                 }
             }
-        };
-        let (keys, events) = async_channel::unbounded();
-        let mut frames =
-            Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 40),
-            ));
-        let initial = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                let frame = frames.next().await.unwrap().to_string();
-                if frame.contains("market") && !frame.contains("Loading marketplaces") {
-                    break frame;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert!(initial.contains("Manage marketplaces"));
-        assert!(initial.contains("1 available"));
+        }
+        .into_any();
         // Same source handlers exercised by manage-oracle.ts; no imported
         // mutation is invoked, so this mounted test cannot touch user settings.
-        for (key, expected, absent) in [
+        let steps = [
             (KeyCode::Down, "market", "Pending changes:"),
             (KeyCode::Char('u'), "Pending changes:", "[REMOVE]"),
             (KeyCode::Esc, "Add Marketplace", "Pending changes:"),
@@ -659,22 +642,33 @@ mod tests {
             ),
             (KeyCode::Enter, "Browse plugins (1)", "Manage marketplaces"),
             (KeyCode::Esc, "Manage marketplaces", "Browse plugins (1)"),
-        ] {
-            keys.send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key)))
-                .await
-                .unwrap();
-            let frame = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let frame = frames.next().await.unwrap().to_string();
-                    if frame.contains(expected) && !frame.contains(absent) {
-                        break frame;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert!(frame.contains(expected));
+        ];
+        // Each key goes once the view the previous one led to shows (the
+        // first once the marketplaces have loaded); the last step's view is
+        // waited for by an empty batch.
+        let shows = |expected: &'static str, absent: &'static str| {
+            move |frame: &str| frame.contains(expected) && !frame.contains(absent)
+        };
+        let mut batches = Vec::new();
+        let mut waiting: (&'static str, Box<dyn Fn(&str) -> bool>) = (
+            "the loaded marketplaces",
+            Box::new(shows("market", "Loading marketplaces")),
+        );
+        for (key, expected, absent) in steps {
+            let (describe, holds) =
+                std::mem::replace(&mut waiting, (expected, Box::new(shows(expected, absent))));
+            batches.push(KeyBatch::until(
+                describe,
+                holds,
+                vec![TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key))],
+            ));
         }
+        let (describe, holds) = waiting;
+        batches.push(KeyBatch::until(describe, holds, Vec::new()));
+        let played = play_keys_async(app, (100, 40), batches).await;
+        let initial = played.settled[0].to_string();
+        assert!(initial.contains("Manage marketplaces"), "{initial}");
+        assert!(initial.contains("1 available"), "{initial}");
     }
 
     #[test]

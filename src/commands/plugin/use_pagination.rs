@@ -156,9 +156,7 @@ pub fn use_pagination(hooks: &mut Hooks, options: UsePaginationOptions) -> UsePa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     // Actual Bun + original React/Ink/usePagination oracle, 2026-09-13:
     // research/proof/plugin-pagination-0913/{oracle.ts,bun-oracle.json}.
@@ -273,32 +271,17 @@ mod tests {
     #[test]
     fn pagination_retained_ref_memo_and_all_results_match_official_bun() {
         let results = Arc::new(Mutex::new(Vec::new()));
-        futures::executor::block_on(async {
-            let mut app = element! { PaginationProbe(results: results.clone()) };
-            let events = stream::iter(1..OPTIONS.len())
-                .then(|_| async {
-                    futures_timer::Delay::new(Duration::from_millis(10)).await;
-                    TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter))
-                })
-                .chain(stream::pending());
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(40, 3),
-            ));
-            loop {
-                let frame = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(Duration::from_secs(2)).await;
-                    None
-                })
-                .await;
-                assert!(
-                    frame.is_some(),
-                    "pagination fixture did not advance through all renders"
-                );
-                if results.lock().unwrap().len() == OPTIONS.len() {
-                    break;
-                }
-            }
-        });
+        // One Enter per handled frame, each moving the probe to its next
+        // option; the probe records a result per step as it renders.
+        crate::utils::test_render::play_keys(
+            element! { PaginationProbe(results: results.clone()) }.into_any(),
+            (40, 3),
+            crate::utils::test_render::KeyBatch::each(
+                (1..OPTIONS.len())
+                    .map(|_| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)))
+                    .collect(),
+            ),
+        );
         let results = results.lock().unwrap();
         assert_eq!(results.len(), OPTIONS.len());
         let items: Vec<_> = (0..20).collect();
