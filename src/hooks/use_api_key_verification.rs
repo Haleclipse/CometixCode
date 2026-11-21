@@ -336,32 +336,22 @@ mod tests {
         managed_key.primary_api_key = Some("managed-key".to_string());
         let _guard = CanonicalAuthStateGuard::new(managed_key);
 
-        let rendered = futures::executor::block_on(async {
+        // The reverify settles after mount, and the frame showing its error
+        // state is the verdict; one that never shows leaves the test to the
+        // harness timeout.
+        futures::executor::block_on(async {
             let mut app = element!(ApiKeyVerificationHarness(reverify_on_mount: true));
             let mut render_loop = Box::pin(
                 app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 2)),
             );
-            let mut last = String::new();
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(std::time::Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("error|verifyApiKey stubbed") {
-                    break;
-                }
-            }
-            last
+            eprintln!("api key verification: waiting for the error state");
+            while !render_loop
+                .next()
+                .await
+                .expect("the harness ended")
+                .to_string()
+                .contains("error|verifyApiKey stubbed")
+            {}
         });
-
-        assert!(
-            rendered.contains("error|verifyApiKey stubbed"),
-            "canvas=\n{rendered}"
-        );
     }
 }

@@ -126,8 +126,7 @@ fn register_command_keybinding_handlers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
+    use crate::utils::test_render::{KeyBatch, play_keys};
 
     #[derive(Default, Props)]
     struct CommandKeybindingHarnessProps {
@@ -154,65 +153,35 @@ mod tests {
         element! { Text(content: submitted.read().clone()) }
     }
 
-    #[test]
-    fn command_binding_handler_projects_dynamic_action_to_slash_submit_text() {
+    /// `CommandKeybindingHarness` played one Ctrl+J, read to the end of the
+    /// run.
+    fn after_ctrl_j(active: bool) -> crate::utils::test_render::Played {
         let mut event = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('j'));
         event.modifiers = KeyModifiers::CONTROL;
-        // mock_terminal_render_loop does not end when the event stream ends.
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(CommandKeybindingHarness(active: true));
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(event)]))
-                        .with_size(30, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..16 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("/cost") {
-                    break;
-                }
-            }
-            last
-        });
-        assert!(text.contains("/cost"), "canvas=\n{text}");
+        play_keys(
+            element!(CommandKeybindingHarness(active)).into_any(),
+            (30, 4),
+            KeyBatch::all_at_once(vec![TerminalEvent::Key(event)]),
+        )
+    }
+
+    #[test]
+    fn command_binding_handler_projects_dynamic_action_to_slash_submit_text() {
+        let played = after_ctrl_j(true);
+        let settled = played.settled.last().expect("a frame").to_string();
+        assert!(settled.contains("/cost"), "canvas=\n{settled}");
     }
 
     #[test]
     fn command_binding_is_disabled_while_modal_overlay_is_active() {
-        let mut event = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('j'));
-        event.modifiers = KeyModifiers::CONTROL;
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(CommandKeybindingHarness(active: false));
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(event)]))
-                        .with_size(30, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-            }
-            last
-        });
-        assert!(!text.contains("/cost"), "canvas=\n{text}");
+        let frames = after_ctrl_j(false)
+            .frames
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(
+            frames.iter().all(|frame| !frame.contains("/cost")),
+            "{frames:#?}"
+        );
     }
 }

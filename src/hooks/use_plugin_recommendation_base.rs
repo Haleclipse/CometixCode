@@ -134,9 +134,9 @@ mod tests {
                 .unwrap()
                 .push(worker);
         });
-        ready
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
+        // A worker that dies before starting drops the sender and fails this
+        // at once.
+        ready.recv().expect("the worker started");
         drop(parent);
         assert!(!completed.load(std::sync::atomic::Ordering::Acquire));
         release.send(()).unwrap();

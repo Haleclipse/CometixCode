@@ -182,6 +182,7 @@ mod tests {
             )
         };
         let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+        eprintln!("teammate notifications: waiting for the spawn notice");
         loop {
             let text = frames.next().await.expect("the harness ended").to_string();
             if text.contains("spawned") {
@@ -199,6 +200,11 @@ mod tests {
                 }
             }
         });
+        // The shutdown notice joins the spawn notice while that one is still
+        // shown: both last 5 s (product time, CC
+        // useTeammateShutdownNotification.ts:27,44), well past the frame or
+        // two between them.
+        eprintln!("teammate notifications: waiting for the shutdown notice");
         loop {
             let text = frames.next().await.expect("the harness ended").to_string();
             if text.contains("shut down") {

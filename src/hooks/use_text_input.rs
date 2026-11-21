@@ -687,8 +687,7 @@ fn is_yank_key(code: &KeyCode, modifiers: &KeyModifiers) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
+    use crate::utils::test_render::{KeyBatch, play_keys};
 
     fn input_test_store() -> crate::state::store::AppStore {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -708,12 +707,6 @@ mod tests {
     ) -> impl Into<AnyElement<'static>> {
         let value = hooks.use_state(|| "x".to_string());
         let cursor_offset = hooks.use_state(|| 1usize);
-        let mut ready = hooks.use_state(|| false);
-        hooks.use_propagated_terminal_events(move |event| {
-            if matches!(event.event(), TerminalEvent::Key(key) if key.code == KeyCode::F(24)) {
-                ready.set(true);
-            }
-        });
         let cleared = hooks.use_state(Vec::<String>::new);
         let original_value = value.read().clone();
         let _input = use_text_input(
@@ -742,7 +735,7 @@ mod tests {
                 preceding_keybinding_contexts: Vec::new(),
             },
         );
-        element! { Text(content: format!("ready={} value={:?} cleared={:?}", ready.get(), value.read().as_str(), cleared.read().as_slice())) }
+        element! { Text(content: format!("value={:?} cleared={:?}", value.read().as_str(), cleared.read().as_slice())) }
     }
 
     #[test]
@@ -752,7 +745,7 @@ mod tests {
         let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
         let esc = || press(KeyCode::Esc);
         for escape_event_passthrough in [false, true] {
-            for (disabled, mut events, expected) in [
+            for (disabled, events, expected) in [
                 (
                     false,
                     vec![esc(), press(KeyCode::Left), esc()],
@@ -778,36 +771,20 @@ mod tests {
                 ),
                 (true, vec![esc(), esc()], "value=\"x\" cleared=[]"),
             ] {
-                events.push(press(KeyCode::F(24)));
-                let text = futures::executor::block_on(async {
-                    let mut app = element! {
-                        ContextProvider(value: Context::owned(input_test_store())) {
-                            ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                                FocusScope(handle_keys: false) { EscapeEditingProbe(disabled, escape_event_passthrough) }
-                            }
-                        }
-                    };
-                    let events = stream::iter(events).chain(stream::pending());
-                    let mut frames = Box::pin(app.mock_terminal_render_loop(
-                        MockTerminalConfig::with_events(events).with_size(90, 3),
-                    ));
-                    let mut last = String::new();
-                    for _ in 0..10 {
-                        let Some(frame) = crate::utils::race(frames.next(), async {
-                            futures_timer::Delay::new(Duration::from_millis(200)).await;
-                            None
-                        })
-                        .await
-                        else {
-                            break;
-                        };
-                        last = frame.to_string();
-                        if last.contains("ready=true") {
-                            break;
+                // One terminal read, inside the double-press window (800 ms,
+                // product time: CC useDoublePress.ts:6). `cleared` is a count
+                // and `cleared=[]` a negative, so they are read on the exit
+                // frame, after every render the keys led to.
+                let app = element! {
+                    ContextProvider(value: Context::owned(input_test_store())) {
+                        ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                            FocusScope(handle_keys: false) { EscapeEditingProbe(disabled, escape_event_passthrough) }
                         }
                     }
-                    last
-                });
+                }
+                .into_any();
+                let played = play_keys(app, (90, 3), KeyBatch::all_at_once(events));
+                let text = played.frames.last().expect("a frame").to_string();
                 assert!(
                     text.contains(expected),
                     "passthrough={escape_event_passthrough}; expected {expected}; frame={text}"
@@ -867,41 +844,22 @@ mod tests {
             TerminalEvent::Key(key)
         };
         for cancel_passthrough in [false, true] {
-            // No end marker: any further key would clear the pending hint.
-            let events = vec![press(KeyCode::Char('c'), KeyModifiers::CONTROL)];
-            let text = futures::executor::block_on(async {
-                let mut app = element! {
-                    ContextProvider(value: Context::owned(input_test_store())) {
-                        ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
-                            FocusScope(handle_keys: false) { CtrlCProbe(cancel_passthrough) }
-                        }
-                    }
-                };
-                let events = stream::iter(events).chain(stream::pending());
-                let mut frames = Box::pin(
-                    app.mock_terminal_render_loop(
-                        MockTerminalConfig::with_events(events)
-                            .with_size(90, 3)
-                            .with_ignore_ctrl_c(true),
-                    ),
-                );
-                let mut last = String::new();
-                for _ in 0..10 {
-                    let Some(frame) = crate::utils::race(frames.next(), async {
-                        futures_timer::Delay::new(Duration::from_millis(200)).await;
-                        None
-                    })
-                    .await
-                    else {
-                        break;
-                    };
-                    last = frame.to_string();
-                    if last.contains("value=\"\"") {
-                        break;
+            // The settled frame is read before the run's exit key, which
+            // would clear the pending hint.
+            let app = element! {
+                ContextProvider(value: Context::owned(input_test_store())) {
+                    ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                        FocusScope(handle_keys: false) { CtrlCProbe(cancel_passthrough) }
                     }
                 }
-                last
-            });
+            }
+            .into_any();
+            let played = play_keys(
+                app,
+                (90, 3),
+                KeyBatch::all_at_once(vec![press(KeyCode::Char('c'), KeyModifiers::CONTROL)]),
+            );
+            let text = played.settled.last().expect("a frame").to_string();
             assert!(
                 text.contains("value=\"\" hint=Press Ctrl-C again to exit"),
                 "cancel_passthrough={cancel_passthrough}; frame={text}"
@@ -913,14 +871,6 @@ mod tests {
     fn IdleExitActionChild(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let value = hooks.use_state(String::new);
         let cursor_offset = hooks.use_state(|| 0usize);
-        // F24 marks the end of a key batch: it always changes the canvas, so
-        // the test gets a frame after each batch whatever the input did.
-        let mut marks = hooks.use_state(|| 0usize);
-        hooks.use_propagated_terminal_events(move |event| {
-            if matches!(event.event(), TerminalEvent::Key(key) if key.code == KeyCode::F(24)) {
-                marks.set(marks.get() + 1);
-            }
-        });
         let input = use_text_input(
             &mut hooks,
             UseTextInputOptions {
@@ -947,7 +897,7 @@ mod tests {
         } else {
             input.exit_hint().unwrap_or("waiting")
         };
-        element! { Text(content: format!("{status} mark={}", marks.get())) }
+        element! { Text(content: status.to_string()) }
     }
 
     #[component]
@@ -993,52 +943,30 @@ mod tests {
         // CC useTextInput registers no keybinding: an `app:exit` remap (F6
         // here) reaches only a screen that mounts useExitOnCtrlCD, and a bare
         // input has none, while empty-input Ctrl-D is its hardcoded
-        // `handleEmptyCtrlD` double press (useTextInput.ts:155-175).
-        // Frame-driven and hang-free: each batch ends with the F24 mark, whose
-        // frame is awaited whether or not the batch changed anything else.
+        // `handleEmptyCtrlD` double press (useTextInput.ts:155-175). Each
+        // pair is one terminal read, inside the double-press window (800 ms,
+        // product time: CC useDoublePress.ts:6). The exit latches, so the
+        // frame after the F6 pair shows any exit it caused although another
+        // pair follows.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let (after_remap, after_ctrl_d) = futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut app = element! { ContextProvider(value: Context::owned(input_test_store())) { FocusScope(handle_keys: false) { IdleExitActionHarness } } };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(40, 5),
-            ));
-            let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
-            let mut ctrl_d = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('d'));
-            ctrl_d.modifiers = KeyModifiers::CONTROL;
-            let mut stage = 0;
-            let mut after_remap = String::new();
-            let mut last = String::new();
-            while let Some(canvas) = render_loop.next().await {
-                last = canvas.to_string();
-                match stage {
-                    0 if last.contains("mark=0") => {
-                        for event in [
-                            press(KeyCode::F(6)),
-                            press(KeyCode::F(6)),
-                            press(KeyCode::F(24)),
-                        ] {
-                            keys.send(event).await.unwrap();
-                        }
-                        stage = 1;
-                    }
-                    1 if last.contains("mark=1") => {
-                        after_remap = last.clone();
-                        for event in [
-                            TerminalEvent::Key(ctrl_d.clone()),
-                            TerminalEvent::Key(ctrl_d.clone()),
-                            press(KeyCode::F(24)),
-                        ] {
-                            keys.send(event).await.unwrap();
-                        }
-                        stage = 2;
-                    }
-                    2 if last.contains("mark=2") => break,
-                    _ => {}
-                }
-            }
-            (after_remap, last)
-        });
+        let press = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
+        let mut ctrl_d = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('d'));
+        ctrl_d.modifiers = KeyModifiers::CONTROL;
+        let app = element! { ContextProvider(value: Context::owned(input_test_store())) { FocusScope(handle_keys: false) { IdleExitActionHarness } } }
+            .into_any();
+        let played = play_keys(
+            app,
+            (40, 5),
+            vec![
+                KeyBatch::new(vec![press(KeyCode::F(6)), press(KeyCode::F(6))]),
+                KeyBatch::new(vec![
+                    TerminalEvent::Key(ctrl_d.clone()),
+                    TerminalEvent::Key(ctrl_d),
+                ]),
+            ],
+        );
+        let after_remap = played.settled[1].to_string();
+        let after_ctrl_d = played.settled[2].to_string();
 
         assert!(
             !after_remap.contains("exited"),

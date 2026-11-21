@@ -239,17 +239,16 @@ mod tests {
         let mut frames = Box::pin(
             app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 2)),
         );
-        // The guard only stops a hang; the frame decides.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let frame = frames.next().await.expect("the probe ended").to_string();
-                if frame.contains("rules=1 stop_hooks=1") {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the effect set up the teammate hooks");
+        // Hooks the effect never sets up leave the test to the harness
+        // timeout.
+        eprintln!("swarm initialization: waiting for the teammate hooks");
+        while !frames
+            .next()
+            .await
+            .expect("the probe ended")
+            .to_string()
+            .contains("rules=1 stop_hooks=1")
+        {}
 
         clear_dynamic_team_context();
         clear_all_session_hooks();
@@ -312,17 +311,15 @@ mod tests {
         let mut frames = Box::pin(
             app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 2)),
         );
-        // The guard only stops a hang; the frame decides.
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let frame = frames.next().await.expect("the probe ended").to_string();
-                if !frame.contains("team=none") && frame.contains("team=") {
-                    break frame;
-                }
+        // A team context the effect never sets leaves the test to the harness
+        // timeout.
+        eprintln!("swarm initialization: waiting for the team context");
+        let frame = loop {
+            let frame = frames.next().await.expect("the probe ended").to_string();
+            if !frame.contains("team=none") && frame.contains("team=") {
+                break frame;
             }
-        })
-        .await
-        .expect("the effect set the team context");
+        };
         clear_all_session_hooks();
         let _ = std::fs::remove_dir_all(root);
         frame

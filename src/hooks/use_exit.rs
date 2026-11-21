@@ -222,7 +222,7 @@ fn intern(text: String) -> &'static str {
 mod tests {
     use super::*;
     use crate::keybindings::parser::{parse_chord, parse_keystroke};
-    use futures::StreamExt;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -261,24 +261,21 @@ mod tests {
             })
         };
         let state = use_exit_on_ctrl_cd_with_keybindings_on_exit(&mut hooks, true, Some(on_exit));
-        let mut keys = hooks.use_state(|| 0usize);
-        hooks.use_terminal_events(move |event| {
-            if matches!(event, TerminalEvent::Key(key) if key.kind == KeyEventKind::Press) {
-                keys.set(keys.get() + 1);
-            }
-        });
         element! {
             Text(content: format!(
-                "keys={} exits={} hint={}",
-                keys.get(),
+                "exits={} hint={}",
                 exits.load(Ordering::SeqCst),
                 state.hint().unwrap_or("none"),
             ))
         }
     }
 
-    /// One key per frame under the default bindings plus F6 for `app:exit`;
-    /// returns the frame after the last key.
+    /// One key per frame under the default bindings plus F6 for `app:exit`,
+    /// all inside the double-press window (800 ms, product time: CC
+    /// useDoublePress.ts:6); returns the frame after the last key. `on_exit`
+    /// runs from the probe's render body and bumps an atomic, so a render
+    /// after the double press could exit again: the run's exit key renders
+    /// the whole tree once more, and its frame must show no more exits.
     fn settle(keys_in_order: Vec<KeyEvent>) -> String {
         let mut bindings = crate::keybindings::default_bindings::default_bindings();
         bindings.push(crate::keybindings::types::ParsedBinding {
@@ -286,42 +283,31 @@ mod tests {
             action: Some("app:exit".to_string()),
             context: ContextName::Global,
         });
-        futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut app = element! {
-                ContextProvider(value: Context::owned(KeybindingRuntime::new(bindings))) {
-                    ExitProbe(exits: Some(Arc::new(AtomicUsize::new(0))))
-                }
-            };
-            let mut frames = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(events)
-                        .with_size(80, 3)
-                        .with_ignore_ctrl_c(true),
-                ),
-            );
-            let mut sent = 0;
-            let mut last = String::new();
-            loop {
-                let next = crate::utils::race(frames.next(), async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(10)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    panic!("no frame after key {sent}; last:\n{last}");
-                };
-                last = canvas.to_string();
-                if !last.contains(&format!("keys={sent} ")) {
-                    continue;
-                }
-                let Some(key) = keys_in_order.get(sent) else {
-                    break last;
-                };
-                keys.send(TerminalEvent::Key(key.clone())).await.unwrap();
-                sent += 1;
+        let app = element! {
+            ContextProvider(value: Context::owned(KeybindingRuntime::new(bindings))) {
+                ExitProbe(exits: Some(Arc::new(AtomicUsize::new(0))))
             }
-        })
+        }
+        .into_any();
+        let played = play_keys(
+            app,
+            (80, 3),
+            KeyBatch::each(keys_in_order.into_iter().map(TerminalEvent::Key).collect()),
+        );
+        let settled = played.settled.last().expect("a frame").to_string();
+        let last = played.frames.last().expect("a frame").to_string();
+        let exits = |frame: &str| {
+            frame
+                .split_once("exits=")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .map(str::to_string)
+        };
+        assert_eq!(
+            exits(&last),
+            exits(&settled),
+            "exited again after the last key:\n{last}"
+        );
+        settled
     }
 
     #[test]

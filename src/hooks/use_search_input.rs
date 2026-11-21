@@ -449,6 +449,7 @@ pub fn use_search_input(hooks: &mut Hooks, initial_query: &str) -> SearchInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys_async};
 
     #[test]
     fn ctrl_alt_word_boundaries_matches_official_cursor_delegation() {
@@ -509,45 +510,28 @@ mod tests {
         // CC useSearchInput.ts:253-288,319-324 delegates Ctrl+K/U to Cursor;
         // Alt+D deletes the next word without replacing the previous kill.
         use crate::utils::cursor::kill_ring::clear_kill_ring_for_tests;
-        use futures::StreamExt;
         clear_kill_ring_for_tests();
-        let (sender, receiver) = async_channel::unbounded();
-        let mut app = element! { SearchEditingHarness };
-        let mut renders =
-            Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(receiver).with_size(80, 8),
-            ));
-        let steps = [
-            ("alpha↵beta↵gamma|8", Some(('k', KeyModifiers::CONTROL))),
-            ("alpha↵be↵gamma|8", Some(('y', KeyModifiers::CONTROL))),
-            ("alpha↵beta↵gamma|10", Some(('u', KeyModifiers::CONTROL))),
-            ("alpha↵↵gamma|6", Some(('d', KeyModifiers::ALT))),
-            ("alpha↵gamma|6", Some(('y', KeyModifiers::CONTROL))),
-            ("alpha↵betagamma|10", None),
-        ];
-        let mut step = 0;
-        let deadline = futures_timer::Delay::new(std::time::Duration::from_secs(4));
-        tokio::pin!(deadline);
-        let mut last = String::new();
-        loop {
-            tokio::select! {
-                _ = &mut deadline => break,
-                canvas = renders.next() => {
-                    let Some(canvas) = canvas else { break; };
-                    last = canvas.to_string();
-                    if last.contains(steps[step].0) {
-                        if let Some((character, modifiers)) = steps[step].1 {
-                            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(character));
-                            key.modifiers = modifiers;
-                            sender.send(TerminalEvent::Key(key)).await.unwrap();
-                            step += 1;
-                        } else { break; }
-                    }
-                }
-            }
-        }
-        assert_eq!(step, steps.len() - 1, "stopped at {step}: {last}");
-        assert!(last.contains(steps.last().unwrap().0), "{last}");
+        let key = |character, modifiers| {
+            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(character));
+            key.modifiers = modifiers;
+            TerminalEvent::Key(key)
+        };
+        // Each key goes once the state before it shows (the first once the
+        // mount effect has placed the cursor).
+        let played = play_keys_async(
+            element! { SearchEditingHarness }.into_any(),
+            (80, 8),
+            vec![
+                KeyBatch::after("alpha↵beta↵gamma|8", vec![key('k', KeyModifiers::CONTROL)]),
+                KeyBatch::after("alpha↵be↵gamma|8", vec![key('y', KeyModifiers::CONTROL)]),
+                KeyBatch::after("alpha↵beta↵gamma|10", vec![key('u', KeyModifiers::CONTROL)]),
+                KeyBatch::after("alpha↵↵gamma|6", vec![key('d', KeyModifiers::ALT)]),
+                KeyBatch::after("alpha↵gamma|6", vec![key('y', KeyModifiers::CONTROL)]),
+            ],
+        )
+        .await;
+        let last = played.settled.last().expect("a frame").to_string();
+        assert!(last.contains("alpha↵betagamma|10"), "{last}");
         assert_eq!(get_last_kill(), "beta");
     }
 
@@ -586,7 +570,6 @@ mod tests {
     #[tokio::test]
     async fn real_key_dispatch_matches_bun_search_with_accepted_icu78_differences() {
         use crate::utils::cursor::kill_ring::clear_kill_ring_for_tests;
-        use futures::StreamExt;
         let key = |code, modifiers| {
             let mut key = KeyEvent::new(KeyEventKind::Press, code);
             key.modifiers = modifiers;
@@ -737,7 +720,7 @@ mod tests {
         let mut differences = Vec::new();
         for (initial, steps) in cases {
             clear_kill_ring_for_tests();
-            let mut app = element! {
+            let app = element! {
                 ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                     ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
                         ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
@@ -745,42 +728,27 @@ mod tests {
                         }
                     }
                 }
-            };
-            let (sender, receiver) = async_channel::unbounded();
-            let mut renders = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(receiver).with_size(120, 8),
-            ));
-            renders.next().await.expect("initial focused render");
-            for (step, (event, query, offset, kill)) in steps.into_iter().enumerate() {
-                sender.send(event).await.unwrap();
-                let expected = format!("{query:?}|{offset}|{kill:?}|{}", step + 1);
-                let deadline = futures_timer::Delay::new(std::time::Duration::from_secs(3));
-                tokio::pin!(deadline);
-                let mut actual = None;
-                let mut last = String::new();
-                loop {
-                    tokio::select! {
-                        _ = &mut deadline => break,
-                        canvas = renders.next() => {
-                            let Some(canvas) = canvas else { break; };
-                            last = canvas.to_string();
-                            // Wait for the actual key acknowledgement, not for
-                            // the expected state: a parity mismatch must not
-                            // prevent the remaining source sequence from running.
-                            let processed = format!("|{}", step + 1);
-                            if let Some(line) = last.lines().map(str::trim_end).find(|line| line.ends_with(&processed)) {
-                                actual = Some(line.to_owned());
-                                break;
-                            }
-                        }
-                    }
-                }
-                let Some(actual) = actual else {
-                    differences.push(format!(
-                        "initial={initial:?}, step={step}: key not acknowledged, expected={expected}, canvas={last}"
-                    ));
-                    break;
-                };
+            }
+            .into_any();
+            let (events, expected): (Vec<_>, Vec<_>) = steps
+                .into_iter()
+                .enumerate()
+                .map(|(step, (event, query, offset, kill))| {
+                    (event, format!("{query:?}|{offset}|{kill:?}|{}", step + 1))
+                })
+                .unzip();
+            // One event per handled frame. The probe's count of the events
+            // the input took is compared too, so a key it does not take shows
+            // as a difference, and a parity mismatch does not stop the
+            // remaining source sequence.
+            let played = play_keys_async(app, (120, 8), KeyBatch::each(events)).await;
+            for (step, expected) in expected.iter().enumerate() {
+                let frame = played.settled[step + 1].to_string();
+                let actual = frame
+                    .lines()
+                    .map(str::trim_end)
+                    .find(|line| !line.is_empty() && !line.starts_with("keys="))
+                    .unwrap_or_default();
                 if actual != expected {
                     differences.push(format!(
                         "initial={initial:?}, step={step}: actual={actual}, Bun oracle / accepted ICU78 expectation={expected}"

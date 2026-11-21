@@ -370,8 +370,7 @@ pub fn use_keybindings<IsActive>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
+    use crate::utils::test_render::{KeyBatch, play_keys};
 
     #[component]
     fn MissingProviderHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -444,99 +443,55 @@ mod tests {
     use crate::keybindings::parser::parse_keystroke;
     use crate::keybindings::resolver::resolve_key_with_chord_state as resolve;
 
+    /// `app` played `keys` in one terminal read, read to the end of the run.
+    fn played(app: AnyElement<'static>, keys: Vec<KeyEvent>) -> crate::utils::test_render::Played {
+        play_keys(
+            app,
+            (20, 4),
+            KeyBatch::all_at_once(keys.into_iter().map(TerminalEvent::Key).collect()),
+        )
+    }
+
     #[test]
     fn optional_provider_is_a_no_op_instead_of_creating_private_defaults() {
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(MissingProviderHarness);
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(
-                        KeyEvent::new(KeyEventKind::Press, KeyCode::Enter),
-                    )]))
-                    .with_size(20, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..8 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-            }
-            last
-        });
-        assert!(text.contains("waiting"), "canvas=\n{text}");
+        let frames = played(
+            element!(MissingProviderHarness).into_any(),
+            vec![KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)],
+        )
+        .frames
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        assert!(
+            frames.iter().all(|frame| frame.contains("waiting")),
+            "{frames:#?}"
+        );
     }
 
     #[test]
     fn use_keybindings_dispatches_dynamic_action_maps() {
-        // mock_terminal_render_loop does not end when the event stream ends;
-        // race each frame against a short delay (same as sibling tests).
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(MultiHandlerHarness);
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![TerminalEvent::Key(
-                        KeyEvent::new(KeyEventKind::Press, KeyCode::Enter),
-                    )]))
-                    .with_size(20, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..16 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("multi-fired") {
-                    break;
-                }
-            }
-            last
-        });
-        assert!(text.contains("multi-fired"), "canvas=\n{text}");
+        let played = played(
+            element!(MultiHandlerHarness).into_any(),
+            vec![KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)],
+        );
+        let settled = played.settled.last().expect("a frame").to_string();
+        assert!(settled.contains("multi-fired"), "canvas=\n{settled}");
     }
 
     #[test]
     fn use_keybinding_registers_live_chord_completion_handler() {
+        // Both keys in one read, inside the chord timeout (product time: CC
+        // KeybindingProviderSetup.tsx:38).
         let mut ctrl_x = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('x'));
         ctrl_x.modifiers = KeyModifiers::CONTROL;
         let mut ctrl_e = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('e'));
         ctrl_e.modifiers = KeyModifiers::CONTROL;
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(ChordHandlerHarness);
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        TerminalEvent::Key(ctrl_x),
-                        TerminalEvent::Key(ctrl_e),
-                    ]))
-                    .with_size(20, 4),
-                ),
-            );
-            let mut last = None;
-            loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                last = Some(canvas.to_string());
-            }
-            last.unwrap_or_default()
-        });
-        assert!(text.contains("fired"), "canvas=\n{text}");
+        let played = played(
+            element!(ChordHandlerHarness).into_any(),
+            vec![ctrl_x, ctrl_e],
+        );
+        let settled = played.settled.last().expect("a frame").to_string();
+        assert!(settled.contains("fired"), "canvas=\n{settled}");
     }
 
     /// The hook body is exercised through iocraft's event loop in component

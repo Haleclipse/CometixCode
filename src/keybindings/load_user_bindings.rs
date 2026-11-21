@@ -489,15 +489,13 @@ mod tests {
         // CC: the watcher emits to every `subscribeToKeybindingChanges`
         // subscriber (loadUserBindings.ts:424-437).
         let (_subscription, mut changes) = subscribe_to_keybinding_changes();
+        // Each change comes once the write has been stable for 500 ms
+        // (product time, CC loadUserBindings.ts:51,390); one that never comes
+        // leaves the test to the harness timeout.
         let mut next_change = |what: &str| -> KeybindingsLoadResult {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                if let Ok(result) = changes.try_recv() {
-                    return result;
-                }
-                assert!(Instant::now() < deadline, "{what}");
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            eprintln!("keybindings watcher: waiting until {what}");
+            futures::executor::block_on(futures::StreamExt::next(&mut changes))
+                .unwrap_or_else(|| panic!("the change subscription ended before {what}"))
         };
         let watcher =
             initialize_keybinding_watcher().expect("existing config directory should be watched");

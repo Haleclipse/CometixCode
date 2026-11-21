@@ -880,6 +880,9 @@ mod tests {
     fn notification_timeout_matches_official_same_key_reset_and_recreated_content() {
         // context/notifications.tsx:95-128 replaces the timer even when key
         // and text are identical; callback compares key, never text identity.
+        // That the first timer no longer fires can only be told by time: the
+        // sleeps below are this test's subject, registered for a controllable
+        // clock (docs/CLEANUP_BACKLOG.md, C2-5).
         let (store, mut writer) = notifications_writer(NotificationsState::default());
         let notification = Notification::text(
             "escape-again-to-clear",
@@ -901,14 +904,16 @@ mod tests {
             notifications.current.as_mut().unwrap().text = "re-created content".into();
             app.notifications = Arc::new(notifications);
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while writer.state().current.is_some() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        // The second timer expires the re-created content by key; one that
+        // never does leaves the test to the harness timeout.
+        let (changed, changes) = std::sync::mpsc::channel::<()>();
+        let _listener = store.subscribe(Arc::new(move || {
+            let _ = changed.send(());
+        }));
+        eprintln!("notifications: waiting for the timer to expire the re-created content");
+        while writer.state().current.is_some() {
+            changes.recv().expect("the store subscription ended");
         }
-        assert!(
-            writer.state().current.is_none(),
-            "source timer expires re-created content by key"
-        );
     }
 
     #[test]

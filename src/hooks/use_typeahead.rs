@@ -1992,8 +1992,20 @@ pub fn use_typeahead(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
+    use crate::utils::test_render::{KeyBatch, play_keys};
+
+    /// `app` played `codes` one per handled frame: every frame it drew, read
+    /// to the end of the run, and the frame after the last key.
+    fn lifecycle_frames(app: AnyElement<'static>, codes: &[KeyCode]) -> (Vec<String>, String) {
+        let keys = codes
+            .iter()
+            .map(|code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, *code)))
+            .collect();
+        let played = play_keys(app, (100, 4), KeyBatch::each(keys));
+        let settled = played.settled.last().expect("a frame").to_string();
+        let frames = played.frames.iter().map(ToString::to_string).collect();
+        (frames, settled)
+    }
 
     #[component]
     fn SuppressionLifecycle(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -2049,29 +2061,10 @@ mod tests {
         // regeneration reset selection even when the input remains "/".
         // Drive the canonical hook directly: PromptInput's existing Ctrl-R
         // picker takes priority over its separate inline history-search hook.
-        let canvases = futures::executor::block_on(async {
-            let events = stream::iter([KeyCode::Down, KeyCode::F(2), KeyCode::F(3)]).then(
-                |code| async move {
-                    futures_timer::Delay::new(Duration::from_millis(40)).await;
-                    TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-                },
-            );
-            let mut app = element!(SuppressionLifecycle);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 4),
-            ));
-            let mut canvases = Vec::new();
-            while let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(250)).await;
-                None
-            })
-            .await
-            {
-                canvases.push(canvas.to_string());
-                assert!(canvases.len() < 20, "unexpected render loop");
-            }
-            canvases
-        });
+        let (canvases, settled) = lifecycle_frames(
+            element!(SuppressionLifecycle).into_any(),
+            &[KeyCode::Down, KeyCode::F(2), KeyCode::F(3)],
+        );
         assert!(
             canvases.iter().any(|s| s.contains("count=2 selected=1")),
             "{canvases:?}"
@@ -2083,11 +2076,8 @@ mod tests {
             "{canvases:?}"
         );
         assert!(
-            canvases
-                .last()
-                .unwrap()
-                .contains("suppressed=false count=2 selected=0 accept=Some(\"/help \")"),
-            "{canvases:?}"
+            settled.contains("suppressed=false count=2 selected=0 accept=Some(\"/help \")"),
+            "{settled}"
         );
     }
 
@@ -2207,27 +2197,10 @@ mod tests {
         // `fetchFileSuggestions` (:587,:600) reset it to `undefined`. Leaking
         // the memo to every producer sizes file and directory rows by the
         // command column, so a path is truncated to a slash command's width.
-        let canvases = futures::executor::block_on(async {
-            let events = stream::iter([KeyCode::F(2)]).then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(40)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            });
-            let mut app = element!(MaxColumnWidthLifecycle);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 4),
-            ));
-            let mut canvases = Vec::new();
-            while let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(250)).await;
-                None
-            })
-            .await
-            {
-                canvases.push(canvas.to_string());
-                assert!(canvases.len() < 20, "unexpected render loop");
-            }
-            canvases
-        });
+        let (canvases, settled) = lifecycle_frames(
+            element!(MaxColumnWidthLifecycle).into_any(),
+            &[KeyCode::F(2)],
+        );
         // "help" is four characters; the memo adds the source's `+ 6`.
         assert!(
             canvases
@@ -2235,12 +2208,7 @@ mod tests {
                 .is_some_and(|canvas| canvas.contains("kind=Command width=Some(10)")),
             "{canvases:?}"
         );
-        assert!(
-            canvases
-                .last()
-                .is_some_and(|canvas| canvas.contains("width=None")),
-            "{canvases:?}"
-        );
+        assert!(settled.contains("width=None"), "{settled}");
     }
 
     #[component]
@@ -2288,27 +2256,10 @@ mod tests {
     fn clear_suggestions_drops_every_producer_type_like_official() {
         // CC useTypeahead.tsx:554-563: `clearSuggestions` resets rows and type
         // unconditionally; it is not scoped to `suggestionType === 'file'`.
-        let canvases = futures::executor::block_on(async {
-            let events = stream::iter([KeyCode::F(2)]).then(|code| async move {
-                futures_timer::Delay::new(Duration::from_millis(40)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-            });
-            let mut app = element!(ClearSuggestionsLifecycle);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 4),
-            ));
-            let mut canvases = Vec::new();
-            while let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(250)).await;
-                None
-            })
-            .await
-            {
-                canvases.push(canvas.to_string());
-                assert!(canvases.len() < 20, "unexpected render loop");
-            }
-            canvases
-        });
+        let (canvases, settled) = lifecycle_frames(
+            element!(ClearSuggestionsLifecycle).into_any(),
+            &[KeyCode::F(2)],
+        );
         assert!(
             canvases
                 .first()
@@ -2316,10 +2267,8 @@ mod tests {
             "{canvases:?}"
         );
         assert!(
-            canvases
-                .last()
-                .is_some_and(|s| s.contains("kind=None items=0 revision=8")),
-            "{canvases:?}"
+            settled.contains("kind=None items=0 revision=8"),
+            "{settled}"
         );
     }
 

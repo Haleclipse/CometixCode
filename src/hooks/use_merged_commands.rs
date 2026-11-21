@@ -53,7 +53,7 @@ pub fn use_merged_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use iocraft::prelude::*;
 
     #[component]
@@ -103,29 +103,19 @@ mod tests {
 
     #[test]
     fn merged_commands_matches_official_new_array_identity_when_body_changes() {
-        let canvases = futures::executor::block_on(async {
-            let events = stream::once(async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::F(2)))
-            });
-            let mut app = element!(RefreshedCommandBody);
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(50, 4),
-            ));
-            let mut canvases = Vec::new();
-            while let Some(canvas) = crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_secs(2)).await;
-                None
-            })
-            .await
-            {
-                canvases.push(canvas.to_string());
-                if canvases.last().unwrap().contains("new body") {
-                    break;
-                }
-            }
-            canvases
-        });
+        // F2 goes once the mount frame, drawing the old body, is drawn.
+        let canvases = play_keys(
+            element!(RefreshedCommandBody).into_any(),
+            (50, 4),
+            KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::F(2),
+            ))]),
+        )
+        .frames
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
         assert!(
             canvases.iter().any(|text| text.contains("old body")),
             "{canvases:?}"

@@ -180,8 +180,8 @@ pub fn GlobalKeybindingHandlers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{StreamExt, stream};
-    use std::time::Duration;
+    use crate::utils::test_render::{KeyBatch, play_keys};
+    use futures::StreamExt;
 
     #[component]
     fn GlobalActionsHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
@@ -222,39 +222,16 @@ mod tests {
         ctrl_shift_o.modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         let mut ctrl_l = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('l'));
         ctrl_l.modifiers = KeyModifiers::CONTROL;
-        // mock_terminal_render_loop does not end when the event stream ends.
-        let text = futures::executor::block_on(async move {
-            let mut app = element!(GlobalActionsHarness);
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(vec![
-                        TerminalEvent::Key(ctrl_t),
-                        TerminalEvent::Key(ctrl_shift_o),
-                        TerminalEvent::Key(ctrl_l),
-                    ]))
-                    .with_size(60, 4),
-                ),
-            );
-            let mut last = String::new();
-            for _ in 0..24 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                last = canvas.to_string();
-                if last.contains("view=Tasks")
-                    && last.contains("preview=true")
-                    && last.contains("redraw=1")
-                {
-                    break;
-                }
-            }
-            last
-        });
+        let played = play_keys(
+            element!(GlobalActionsHarness).into_any(),
+            (60, 4),
+            KeyBatch::all_at_once(vec![
+                TerminalEvent::Key(ctrl_t),
+                TerminalEvent::Key(ctrl_shift_o),
+                TerminalEvent::Key(ctrl_l),
+            ]),
+        );
+        let text = played.settled.last().expect("a frame").to_string();
         assert!(text.contains("view=Tasks"), "canvas=\n{text}");
         assert!(text.contains("preview=true"), "canvas=\n{text}");
         assert!(text.contains("redraw=1"), "canvas=\n{text}");
@@ -266,47 +243,31 @@ mod tests {
         ctrl_o.modifiers = KeyModifiers::CONTROL;
         let mut ctrl_e = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('e'));
         ctrl_e.modifiers = KeyModifiers::CONTROL;
-        let events = stream::unfold(
-            vec![
+        let settled = play_keys(
+            element!(GlobalActionsHarness).into_any(),
+            (70, 4),
+            KeyBatch::each(vec![
                 TerminalEvent::Key(ctrl_o),
                 TerminalEvent::Key(ctrl_e),
                 TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc)),
-            ]
-            .into_iter(),
-            |mut events| async move {
-                let event = events.next()?;
-                futures_timer::Delay::new(Duration::from_millis(20)).await;
-                Some((event, events))
-            },
-        );
-        let frames = futures::executor::block_on(async move {
-            let mut app = element!(GlobalActionsHarness);
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(70, 4),
-            ));
-            let mut frames = Vec::new();
-            for _ in 0..24 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    break;
-                };
-                frames.push(canvas.to_string());
-            }
-            frames
-        });
+            ]),
+        )
+        .settled
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+        // `settled[0]` is the mount frame; the frame after key k (counting
+        // from zero: Ctrl+O, Ctrl+E, Esc) is `settled[k + 1]`.
         assert!(
-            frames
-                .iter()
-                .any(|frame| frame.contains("screen=Transcript;all=true")),
-            "frames=\n{}",
-            frames.join("\n---\n")
+            settled[2].contains("screen=Transcript;all=true"),
+            "after Ctrl+E:\n{}",
+            settled[2]
         );
-        let last = frames.last().expect("final frame");
-        assert!(last.contains("screen=Prompt;all=false"), "canvas=\n{last}");
+        assert!(
+            settled[3].contains("screen=Prompt;all=false"),
+            "after Esc:\n{}",
+            settled[3]
+        );
     }
 
     #[derive(Default, Props)]

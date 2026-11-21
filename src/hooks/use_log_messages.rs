@@ -285,22 +285,18 @@ mod tests {
                     messages.first().map(|m| m.uuid()).unwrap_or("empty")
                 );
                 tx.send(messages).await.unwrap();
-                let mut seen = false;
-                for _ in 0..10 {
-                    let frame = crate::utils::race(frames.next(), async {
-                        futures_timer::Delay::new(std::time::Duration::from_millis(150)).await;
-                        None
-                    })
-                    .await;
-                    let Some(frame) = frame else {
-                        break;
-                    };
-                    if frame.to_string().contains(&marker) {
-                        seen = true;
-                        break;
-                    }
-                }
-                assert!(seen, "retained hook must render {tail}");
+                // The effect records in the render that draws the marker
+                // (iocraft runs `use_effect` in `post_component_update`, before
+                // the frame), so a flush after it sees the writes. A marker
+                // that never shows leaves the test to the harness timeout.
+                eprintln!("log messages: waiting for {marker:?}");
+                while !frames
+                    .next()
+                    .await
+                    .unwrap_or_else(|| panic!("the harness ended before {tail}"))
+                    .to_string()
+                    .contains(&marker)
+                {}
                 if tail == c.uuid() || tail == d.uuid() {
                     storage::flush_session_storage().await.unwrap();
                     storage::clear_session_metadata();
@@ -325,12 +321,7 @@ mod tests {
                     }
                 }
             }
-            // Poll once more so the final render's effects are settled.
-            let _ = crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(50)).await;
-                None
-            })
-            .await;
+            // The last marker's render already ran its effect.
             storage::flush_session_storage().await.unwrap();
         });
         let path = fixture.as_path().join(format!("{session_id}.jsonl"));

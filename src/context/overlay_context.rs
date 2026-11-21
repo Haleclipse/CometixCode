@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn a_keyed_replacement_keeps_the_overlay_through_the_swap() {
         let store = AppStore::new(AppState::default(), None);
-        let (settled, active) = futures::executor::block_on({
+        let active = futures::executor::block_on({
             let store = store.clone();
             async move {
                 let probe = store.clone();
@@ -254,21 +254,21 @@ mod tests {
                         .with_size(40, 5),
                     ),
                 );
-                loop {
-                    let next = crate::utils::race(render_loop.next(), async {
-                        futures_timer::Delay::new(std::time::Duration::from_secs(10)).await;
-                        None
-                    })
-                    .await;
-                    let canvas = next.expect("a frame after the swap").to_string();
-                    if canvas.contains("generation=1") {
-                        // Read while the tree is still mounted.
-                        break (canvas, is_overlay_active(&probe));
-                    }
-                }
+                // The overlay state is read at the frame drawing generation 1,
+                // while the tree is still mounted, so the loop is written out;
+                // a swap that never draws leaves the test to the harness
+                // timeout.
+                eprintln!("overlay: waiting for generation 1");
+                while !render_loop
+                    .next()
+                    .await
+                    .expect("a frame after the swap")
+                    .to_string()
+                    .contains("generation=1")
+                {}
+                is_overlay_active(&probe)
             }
         });
-        assert!(settled.contains("generation=1"), "{settled}");
         // The old Holder is gone by the time generation 1 is on screen; its
         // Drop ran after the new Holder registered.
         assert!(active);
