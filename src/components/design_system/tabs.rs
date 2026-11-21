@@ -497,49 +497,43 @@ mod tests {
                 atomic::{AtomicUsize, Ordering},
             },
             task::Poll,
-            time::Duration,
         };
         // The mock renderer pushes every repaint into a separate canvas queue.
         // Polling it once is not an event completion barrier: focus/resize may
         // leave an older frame queued. Observe the source outcome, retaining all
-        // intermediate frames for a bounded, diagnostic failure.
+        // intermediate frames; each is printed, so an outcome that never comes
+        // shows on stderr when the harness times the test out.
         async fn observe<S: Stream<Item = Canvas> + Unpin>(
             frames: &mut S,
             last: &mut (String, usize),
             history: &mut Vec<(String, usize)>,
             ready: impl Fn(&str, usize) -> bool,
         ) {
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                std::future::poll_fn(|cx| {
-                    loop {
-                        match Pin::new(&mut *frames).poll_next(cx) {
-                            Poll::Ready(Some(canvas)) => {
-                                *last = (canvas.to_string(), canvas.width());
-                                history.push(last.clone());
-                                if ready(&last.0, last.1) {
-                                    return Poll::Ready(());
-                                }
-                            }
-                            Poll::Ready(None) => panic!("renderer ended: {history:?}"),
-                            Poll::Pending => {
-                                // Controlled/disabled Tabs need not repaint after
-                                // Tab; source oracle records an empty after frame.
-                                return if ready(&last.0, last.1) {
-                                    Poll::Ready(())
-                                } else {
-                                    Poll::Pending
-                                };
+            std::future::poll_fn(|cx| {
+                loop {
+                    match Pin::new(&mut *frames).poll_next(cx) {
+                        Poll::Ready(Some(canvas)) => {
+                            *last = (canvas.to_string(), canvas.width());
+                            eprintln!("tabs frame {}:\n{}", history.len(), last.0);
+                            history.push(last.clone());
+                            if ready(&last.0, last.1) {
+                                return Poll::Ready(());
                             }
                         }
+                        Poll::Ready(None) => panic!("renderer ended: {history:?}"),
+                        Poll::Pending => {
+                            // Controlled/disabled Tabs need not repaint after
+                            // Tab; source oracle records an empty after frame.
+                            return if ready(&last.0, last.1) {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            };
+                        }
                     }
-                }),
-            )
+                }
+            })
             .await;
-            assert!(
-                result.is_ok(),
-                "Tabs did not reach source outcome; frames={history:?}"
-            );
         }
         let oracle: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/oracles/plugin-ui-complete-0914/tabs-oracle.json"

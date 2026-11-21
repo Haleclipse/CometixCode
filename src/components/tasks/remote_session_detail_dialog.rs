@@ -604,23 +604,16 @@ mod tests {
                 let mut frames = Box::pin(app.mock_terminal_render_loop(
                     MockTerminalConfig::with_events(rx).with_size(100, 30),
                 ));
+                // A needle that never shows leaves the test to the harness
+                // timeout, naming it on stderr.
                 let mut wait = async |needle: &str| -> String {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    let mut last = String::new();
-                    while std::time::Instant::now() < deadline {
-                        let next = crate::utils::race(frames.next(), async {
-                            futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
-                            None
-                        })
-                        .await;
-                        if let Some(canvas) = next {
-                            last = canvas.to_string();
-                            if last.contains(needle) {
-                                return last;
-                            }
+                    eprintln!("remote detail: waiting for {needle:?}");
+                    loop {
+                        let last = frames.next().await.expect("the probe ended").to_string();
+                        if last.contains(needle) {
+                            return last;
                         }
                     }
-                    panic!("missing {needle:?}; final frame: {last}");
                 };
                 let send = |code, modifiers| {
                     let mut key = KeyEvent::new(KeyEventKind::Press, code);
@@ -677,19 +670,17 @@ mod tests {
                 let mut frames = Box::pin(app.mock_terminal_render_loop(
                     MockTerminalConfig::with_events(rx).with_size(100, 30),
                 ));
+                // A needle that never shows leaves the test to the harness
+                // timeout, naming it on stderr.
                 let mut wait = async |needle: &str| {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    while std::time::Instant::now() < deadline {
-                        let next = crate::utils::race(frames.next(), async {
-                            futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
-                            None
-                        })
-                        .await;
-                        if next.is_some_and(|canvas| canvas.to_string().contains(needle)) {
-                            return;
-                        }
-                    }
-                    panic!("missing {needle:?}");
+                    eprintln!("remote detail: waiting for {needle:?}");
+                    while !frames
+                        .next()
+                        .await
+                        .expect("the probe ended")
+                        .to_string()
+                        .contains(needle)
+                    {}
                 };
                 wait(title).await;
                 tx.try_send(TerminalEvent::Key(KeyEvent::new(

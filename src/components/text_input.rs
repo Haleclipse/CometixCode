@@ -222,6 +222,7 @@ mod tests {
             let mut last = String::new();
             let drive = async {
                 let mut sent = false;
+                eprintln!("escape-only ctrl+c: waiting for the mounted input");
                 while let Some(canvas) = frames.next().await {
                     last = canvas.to_string();
                     if !sent && last.contains("value=\"nonempty\";offset=8") {
@@ -229,17 +230,15 @@ mod tests {
                         key.modifiers = KeyModifiers::CONTROL;
                         keys.send(TerminalEvent::Key(key)).await.unwrap();
                         sent = true;
+                        eprintln!("escape-only ctrl+c: waiting for the cleared input");
                     } else if sent && last.contains("value=\"\";offset=0") {
                         return true;
                     }
                 }
                 false
             };
-            let completed = crate::utils::race(drive, async {
-                futures_timer::Delay::new(std::time::Duration::from_secs(3)).await;
-                false
-            })
-            .await;
+            // A state that never comes leaves the test to the harness timeout.
+            let completed = drive.await;
             assert!(completed, "Escape-only transport changed Ctrl+C: {last}");
         });
     }
@@ -352,6 +351,7 @@ mod tests {
                 let mut last = String::new();
                 let mut stage = 0;
                 let drive = async {
+                    eprintln!("escape source: stage 0");
                     while let Some(canvas) = frames.next().await {
                         last = canvas.to_string();
                         if stage == 0 && last.contains("mounted=true value=\"scout\"") {
@@ -362,6 +362,7 @@ mod tests {
                             .await
                             .unwrap();
                             stage = 1;
+                            eprintln!("escape source: stage 1");
                         } else if stage == 1 && store.get().notifications.current.is_some() {
                             let notification = store.get().notifications.current.clone().unwrap();
                             assert_eq!(notification.text, "Esc again to clear");
@@ -382,6 +383,7 @@ mod tests {
                                 .await
                                 .unwrap();
                                 stage = 2;
+                                eprintln!("escape source: stage 2");
                             }
                         } else if stage == 2 && trace.lock().unwrap().len() == 3 {
                             return true;
@@ -389,11 +391,9 @@ mod tests {
                     }
                     false
                 };
-                let completed = crate::utils::race(drive, async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(4)).await;
-                    false
-                })
-                .await;
+                // A stage that never completes leaves the test to the harness
+                // timeout.
+                let completed = drive.await;
                 assert!(
                     completed,
                     "parent_cancel={parent_cancel} stage={stage}: {last}"
@@ -405,11 +405,17 @@ mod tests {
                         store.get().notifications.current.is_some(),
                         "input unmount must not cancel provider notification timer"
                     );
-                    futures_timer::Delay::new(std::time::Duration::from_millis(1100)).await;
-                    assert!(
-                        store.get().notifications.current.is_none(),
-                        "provider timer must survive input unmount"
-                    );
+                    // The provider's timer (1 s, product time) clears it with
+                    // the input gone; a timer that died with the input never
+                    // does, which leaves the test to the harness timeout.
+                    let (changed, changes) = async_channel::unbounded::<()>();
+                    let _listener = store.subscribe(std::sync::Arc::new(move || {
+                        let _ = changed.try_send(());
+                    }));
+                    eprintln!("escape source: waiting for the provider timer to clear the hint");
+                    while store.get().notifications.current.is_some() {
+                        changes.recv().await.expect("the store subscription ended");
+                    }
                 } else {
                     assert_eq!(
                         *trace.lock().unwrap(),
@@ -513,7 +519,12 @@ mod tests {
                 let key_label = format!("key={key:?}");
                 let expected_label = format!("value={expected:?}");
                 let drive = async {
+                    let mut reported = None;
                     while let Some(canvas) = frames.next().await {
+                        if reported != Some(stage) {
+                            eprintln!("source offset {key:?}: stage {stage}");
+                            reported = Some(stage);
+                        }
                         last = canvas.to_string();
                         if stage == 0 && last.contains("value=\"e🙂\" byte=1") {
                             keys.send(TerminalEvent::Key(KeyEvent::new(
@@ -539,11 +550,9 @@ mod tests {
                     }
                     false
                 };
-                let completed = crate::utils::race(drive, async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(4)).await;
-                    false
-                })
-                .await;
+                // A stage that never completes leaves the test to the harness
+                // timeout.
+                let completed = drive.await;
                 assert!(
                     completed,
                     "source offset key={key:?} stage={stage} expected={expected:?}: {last}"
@@ -646,6 +655,7 @@ mod tests {
                 let mut stage = 0usize;
                 let mut last = String::new();
                 let exercise = async {
+                    eprintln!("focus {focus:?}: waiting for {:?}", expected[stage]);
                     while let Some(canvas) = frames.next().await {
                         last = canvas.to_string();
                         if !last.contains(&expected[stage]) {
@@ -678,14 +688,13 @@ mod tests {
                         .await
                         .unwrap();
                         stage += 1;
+                        eprintln!("focus {focus:?}: waiting for {:?}", expected[stage]);
                     }
                     false
                 };
-                let done = crate::utils::race(exercise, async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(3)).await;
-                    false
-                })
-                .await;
+                // A stage that never completes leaves the test to the harness
+                // timeout.
+                let done = exercise.await;
                 assert!(done, "focus={focus:?} stage={stage} last={last}");
             });
         }

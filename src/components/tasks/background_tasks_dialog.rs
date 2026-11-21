@@ -1155,6 +1155,8 @@ mod tests {
     struct DialogProbeProps {
         items: Vec<BackgroundTasksDialogItem>,
         cancellations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Told of each cancel, which draws nothing of its own.
+        cancelled: Option<async_channel::Sender<()>>,
         dones: std::sync::Arc<std::sync::Mutex<Vec<LocalCommandUiDone>>>,
     }
 
@@ -1164,6 +1166,7 @@ mod tests {
         let mut open = hooks.use_state(|| true);
         let mut items = hooks.use_state(|| props.items.clone());
         let cancellations = props.cancellations.clone();
+        let cancelled = props.cancelled.clone();
         crate::hooks::use_cancel_request::use_cancel_request(
             &mut hooks,
             crate::hooks::use_cancel_request::UseCancelRequestOptions {
@@ -1171,6 +1174,9 @@ mod tests {
                 can_cancel_running_task: || true,
                 on_cancel: move || {
                     cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(cancelled) = &cancelled {
+                        let _ = cancelled.try_send(());
+                    }
                 },
                 on_agents_killed: std::sync::Arc::new(|| {}),
                 is_context_blocked: false,
@@ -1239,22 +1245,15 @@ mod tests {
         S: futures::Stream<Item = Canvas> + Unpin,
     {
         use futures::StreamExt;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut last = String::new();
-        while std::time::Instant::now() < deadline {
-            let next = crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(std::time::Duration::from_millis(250)).await;
-                None
-            })
-            .await;
-            if let Some(canvas) = next {
-                last = canvas.to_string();
-                if last.contains(needle) {
-                    return last;
-                }
+        // A needle that never shows leaves the test to the harness timeout,
+        // naming it on stderr.
+        eprintln!("task dialog: waiting for {needle:?}");
+        loop {
+            let last = frames.next().await.expect("the probe ended").to_string();
+            if last.contains(needle) {
+                return last;
             }
         }
-        panic!("missing {needle}; final frame: {last}");
     }
 
     #[test]
@@ -1276,10 +1275,11 @@ mod tests {
                     items.push(shell_item("b"));
                 }
                 let (tx, rx) = async_channel::unbounded();
+                let (cancelled, cancels) = async_channel::unbounded();
                 let mut app = element! { ContextProvider(value: Context::owned(store.clone())) {
                     ContextProvider(value: Context::owned(runtime)) {
                         ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                            DialogProbe(items: items, cancellations: cancellations.clone(), dones: dones.clone())
+                            DialogProbe(items: items, cancellations: cancellations.clone(), cancelled: Some(cancelled), dones: dones.clone())
                         }
                     }
                 }};
@@ -1343,12 +1343,23 @@ mod tests {
                 );
                 assert!(!crate::context::overlay_context::is_overlay_active(&store));
                 send(KeyCode::Esc);
-                // Poll the real cancel hook after the dialog is unmounted.
-                let _ = crate::utils::race(futures::StreamExt::next(&mut frames), async {
-                    futures_timer::Delay::new(std::time::Duration::from_millis(100)).await;
-                    None
-                })
-                .await;
+                // The real cancel hook takes Esc once the dialog is gone; the
+                // cancel draws nothing, so the run waits on its signal while
+                // reading frames, which keeps the loop handling the key.
+                eprintln!("task dialog: waiting for the cancel hook to take Esc");
+                while cancellations.load(Ordering::SeqCst) == 0 {
+                    crate::utils::race(
+                        async {
+                            futures::StreamExt::next(&mut frames)
+                                .await
+                                .expect("the probe ended");
+                        },
+                        async {
+                            let _ = cancels.recv().await;
+                        },
+                    )
+                    .await;
+                }
                 assert_eq!(cancellations.load(Ordering::SeqCst), 1);
             }
         });

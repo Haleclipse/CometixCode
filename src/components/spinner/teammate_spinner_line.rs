@@ -640,13 +640,17 @@ mod tests {
             "canvas=\n{text}"
         );
 
+        // Without a past-tense verb the line takes one of the turn
+        // completion verbs. The task starts when the fixture is built, so
+        // its work time depends on how soon the render follows and is not
+        // checked here.
         let mut unnamed = teammate("unnamed");
         unnamed.is_idle = true;
         let text = render_line(unnamed, all_idle(), 120);
         assert!(
             TURN_COMPLETION_VERBS
                 .iter()
-                .any(|verb| text.contains(&format!("@unnamed: {verb} for 0s"))),
+                .any(|verb| text.contains(&format!("@unnamed: {verb} for "))),
             "canvas=\n{text}"
         );
     }

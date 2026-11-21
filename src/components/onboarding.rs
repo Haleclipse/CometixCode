@@ -643,7 +643,6 @@ mod tests {
     use crate::utils::theme;
     use futures::{StreamExt, stream};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -1200,6 +1199,9 @@ mod tests {
         let output = root.join("xdg/alacritty/alacritty.toml");
         let done_callback = done.clone();
         let callback_path = output.clone();
+        // The install settles before the step completes; the completion may
+        // draw nothing, so it is also signalled.
+        let (completed, completions) = async_channel::unbounded::<()>();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(async move {
             let mut app = element! {
@@ -1208,16 +1210,28 @@ mod tests {
                         Onboarding(
                             initial_step: Some(OnboardingStepId::TerminalSetup),
                             offer_terminal_setup: true,
-                            on_done: move |_| { done_callback.lock().unwrap().push(callback_path.exists()); },
+                            on_done: move |_| {
+                                done_callback.lock().unwrap().push(callback_path.exists());
+                                let _ = completed.try_send(());
+                            },
                         )
                     }
                 }
             };
             let events = stream::iter(keys.into_iter().map(key));
             let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::with_events(events).with_size(120,40)));
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            while let Ok(Some(_)) = tokio::time::timeout_at(deadline, frames.next()).await {
-                if !done.lock().unwrap().is_empty() { break; }
+            // Frames keep the step running until it completes; one that never
+            // completes leaves the test to the harness timeout.
+            while done.lock().unwrap().is_empty() {
+                crate::utils::race(
+                    async {
+                        frames.next().await.expect("the onboarding ended");
+                    },
+                    async {
+                        let _ = completions.recv().await;
+                    },
+                )
+                .await;
             }
             // The callback must execute exactly once for a single action.
             let observed = done.lock().unwrap();

@@ -1246,50 +1246,33 @@ mod tests {
     // shared clock. The startup screens used to mount a static
     // `SpinnerGlyph(frame: 0)` in its place, which never moved; this mounts
     // the real thing with no AppStateProvider, as main.rs's resume screen
-    // does, and expects the glyph to change over ~500ms.
-    #[component]
-    fn PlainSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
-        let done = hooks.use_state(|| false);
-        let mut done_for_future = done;
-        hooks.use_future(async move {
-            futures_timer::Delay::new(Duration::from_millis(500)).await;
-            done_for_future.set(true);
-        });
-        if done.get() {
-            system.exit();
-        }
-        element! {
+    // does, and reads frames until the glyph has changed. A spinner that
+    // never moves draws no new frame and leaves the test to the harness
+    // timeout.
+    #[test]
+    fn plain_spinner_animates_without_an_app_state_provider() {
+        use futures::StreamExt;
+        let mut app = element! {
             View(flex_direction: FlexDirection::Row) {
                 Spinner
                 Text(content: " Resuming conversation…")
             }
-        }
-    }
-
-    #[test]
-    fn plain_spinner_animates_without_an_app_state_provider() {
-        use futures::StreamExt;
-        let canvases: Vec<_> = futures::executor::block_on(
-            element!(PlainSpinnerHarness)
-                .mock_terminal_render_loop(MockTerminalConfig::default())
-                .collect(),
-        );
-        let glyphs: std::collections::BTreeSet<String> = canvases
-            .iter()
-            .filter_map(|canvas| {
-                canvas
+        };
+        futures::executor::block_on(async {
+            let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+            let mut glyphs = std::collections::BTreeSet::<String>::new();
+            while glyphs.len() < 2 {
+                let canvas = frames.next().await.expect("the spinner ended");
+                if let Some(glyph) = canvas
                     .to_string()
                     .lines()
                     .next()
                     .and_then(|line| line.trim_start().chars().next())
-                    .map(|glyph| glyph.to_string())
-            })
-            .collect();
-        assert!(
-            glyphs.len() >= 2,
-            "the plain spinner should advance through the official frames: {glyphs:?}"
-        );
+                {
+                    glyphs.insert(glyph.to_string());
+                }
+            }
+        });
     }
 
     #[test]
@@ -1799,7 +1782,7 @@ mod tests {
         let store = crate::state::store::AppStore::new(initial, None);
         let store_for_tree = store.clone();
 
-        let saw_verb_row = futures::executor::block_on(async move {
+        futures::executor::block_on(async move {
             let mut app = element! {
                 ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                     crate::state::app_state::AppStateProvider(
@@ -1815,27 +1798,23 @@ mod tests {
                 }
             };
             let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
-            let mut cleared = false;
-            for _ in 0..8 {
-                let Some(canvas) = frames.next().await else {
-                    break;
-                };
-                let text = canvas.to_string();
-                if !cleared {
-                    assert!(
-                        text.contains("✻ Idle · teammates running"),
-                        "canvas=\n{text}"
-                    );
-                    store.replace_with(|state| std::sync::Arc::make_mut(&mut state.tasks).clear());
-                    cleared = true;
-                } else if text.contains("Thinking…") {
-                    return true;
-                }
-            }
-            false
+            let first = frames.next().await.expect("the spinner ended").to_string();
+            assert!(
+                first.contains("✻ Idle · teammates running"),
+                "canvas=\n{first}"
+            );
+            store.replace_with(|state| std::sync::Arc::make_mut(&mut state.tasks).clear());
+            // The hook panic this guards against propagates out of the poll
+            // and fails the test at once; a verb row that never comes leaves
+            // the test to the harness timeout.
+            while !frames
+                .next()
+                .await
+                .expect("the verb row never replaced the idle row")
+                .to_string()
+                .contains("Thinking…")
+            {}
         });
-
-        assert!(saw_verb_row, "the verb row never replaced the idle row");
     }
 
     #[component]

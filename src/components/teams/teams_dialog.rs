@@ -1083,31 +1083,23 @@ mod tests {
     where
         S: futures::Stream<Item = Canvas> + Unpin,
     {
+        eprintln!("teams dialog: waiting for {needle:?}");
         wait_frame_with(frames, |frame| frame.contains(needle)).await
     }
 
-    /// The first frame `matches` accepts; the deadline only bounds a failure.
+    /// The first frame `matches` accepts. One that never comes leaves the
+    /// test to the harness timeout.
     async fn wait_frame_with<S>(frames: &mut S, matches: impl Fn(&str) -> bool) -> String
     where
         S: futures::Stream<Item = Canvas> + Unpin,
     {
         use futures::StreamExt;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut last = String::new();
-        while std::time::Instant::now() < deadline {
-            let next = crate::utils::race(frames.next(), async {
-                futures_timer::Delay::new(Duration::from_millis(250)).await;
-                None
-            })
-            .await;
-            if let Some(canvas) = next {
-                last = canvas.to_string();
-                if matches(&last) {
-                    return last;
-                }
+        loop {
+            let last = frames.next().await.expect("the dialog ended").to_string();
+            if matches(&last) {
+                return last;
             }
         }
-        panic!("no matching frame; final frame: {last}");
     }
 
     fn press(tx: &async_channel::Sender<TerminalEvent>, code: KeyCode, modifiers: KeyModifiers) {
@@ -1269,6 +1261,7 @@ mod tests {
             // Only the render after the kill pulls the selection back onto the
             // writer: a refresh in between shows one teammate and no pointer.
             let selected_writer = format!("{pointer} {next_symbol} @writer");
+            eprintln!("teams dialog: waiting for one teammate with {selected_writer:?}");
             let pruned = wait_frame_with(&mut frames, |frame| {
                 frame.contains("1 teammate") && frame.contains(&selected_writer)
             })
@@ -1311,13 +1304,14 @@ mod tests {
                     .teammates
                     .contains_key("writer@alpha")
             };
+            // A kill that never leaves the team context leaves the test to the
+            // harness timeout.
+            eprintln!("teams dialog: waiting for the kill to leave the team context");
             while writer_listed() {
-                let changed = crate::utils::race(async { changed_rx.recv().await.ok() }, async {
-                    futures_timer::Delay::new(Duration::from_secs(5)).await;
-                    None
-                })
-                .await;
-                assert!(changed.is_some(), "the kill never left the team context");
+                changed_rx
+                    .recv()
+                    .await
+                    .expect("the store subscription ended");
             }
         });
     }

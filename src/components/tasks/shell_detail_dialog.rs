@@ -27,7 +27,15 @@ async fn get_task_output(task_id: String) -> TaskOutputResult {
         if let Some(reader) = reader {
             let (sender, receiver) = futures::channel::oneshot::channel();
             let _ = reader.send(sender).await;
-            return receiver.await.unwrap_or_default();
+            // The test is told the result was taken; the dialog handles it
+            // before this poll returns.
+            return receiver
+                .await
+                .map(|(output, taken)| {
+                    let _ = taken.send(());
+                    output
+                })
+                .unwrap_or_default();
         }
     }
     crate::utils::fs_operations::tail_file(
@@ -305,7 +313,11 @@ pub fn ShellDetailDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    type ControlledRead = futures::channel::oneshot::Sender<TaskOutputResult>;
+    /// Answers one read, with what tells the test the dialog took it.
+    type ControlledRead = futures::channel::oneshot::Sender<(
+        TaskOutputResult,
+        futures::channel::oneshot::Sender<()>,
+    )>;
     pub(super) static OUTPUT_READERS: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, async_channel::Sender<ControlledRead>>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -317,42 +329,30 @@ mod tests {
     where
         S: futures::Stream<Item = Canvas> + Unpin,
     {
-        crate::utils::race(
-            async {
-                loop {
-                    futures::select! {
-                        request = requests.recv().fuse() => return request.unwrap(),
-                        _ = frames.next().fuse() => {},
-                    }
+        // The source interval (product time) starts each read; one that never
+        // starts leaves the test to the harness timeout.
+        eprintln!("shell detail: waiting for a read");
+        loop {
+            futures::select! {
+                request = requests.recv().fuse() => return request.unwrap(),
+                frame = frames.next().fuse() => {
+                    frame.expect("the dialog ended");
                 }
-            },
-            async {
-                futures_timer::Delay::new(std::time::Duration::from_secs(3)).await;
-                panic!("source interval did not start a read");
-            },
-        )
-        .await
+            }
+        }
     }
 
     async fn await_output<S>(frames: &mut S, needle: &str) -> String
     where
         S: futures::Stream<Item = Canvas> + Unpin,
     {
-        crate::utils::race(
-            async {
-                loop {
-                    let text = frames.next().await.unwrap().to_string();
-                    if text.contains(needle) {
-                        return text;
-                    }
-                }
-            },
-            async {
-                futures_timer::Delay::new(std::time::Duration::from_secs(3)).await;
-                panic!("deferred output never displayed {needle}");
-            },
-        )
-        .await
+        eprintln!("shell detail: waiting for {needle:?}");
+        loop {
+            let text = frames.next().await.unwrap().to_string();
+            if text.contains(needle) {
+                return text;
+            }
+        }
     }
 
     #[test]
@@ -364,38 +364,68 @@ mod tests {
                 let id = format!("controlled-output-{}", uuid::Uuid::new_v4());
                 let (tx, requests) = async_channel::unbounded();
                 OUTPUT_READERS.lock().unwrap().insert(id.clone(), tx);
+                let (keys, events) = async_channel::unbounded();
                 let mut app = element! { ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                    ShellDetailDialog(shell: Some(ShellDetailData { id: id.clone(), status: TaskStatus::Running, ..Default::default() }))
+                    View(flex_direction: FlexDirection::Column) {
+                        ShellDetailDialog(shell: Some(ShellDetailData { id: id.clone(), status: TaskStatus::Running, ..Default::default() }))
+                        crate::utils::test_render::KeyCountEcho
+                    }
                 }};
                 let mut frames = Box::pin(app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(futures::stream::pending()).with_size(100, 20),
+                    MockTerminalConfig::with_events(events).with_size(100, 30),
                 ));
                 let first = await_read(&mut frames, &requests).await;
                 let second = await_read(&mut frames, &requests).await;
-                let value = |text: &str| TaskOutputResult {
-                    content: text.into(),
-                    bytes_total: text.len() as u64,
+                let reply = |read: ControlledRead, text: &str| {
+                    let (taken, heard) = futures::channel::oneshot::channel();
+                    let output = TaskOutputResult {
+                        content: text.into(),
+                        bytes_total: text.len() as u64,
+                    };
+                    read.send((output, taken)).unwrap();
+                    heard
                 };
                 if latest_first {
-                    second.send(value("latest-output")).unwrap();
-                    let mut last = await_output(&mut frames, "latest-output").await;
-                    first.send(value("stale-output")).unwrap();
-                    let quiet =
-                        futures_timer::Delay::new(std::time::Duration::from_millis(100)).fuse();
-                    futures::pin_mut!(quiet);
+                    let _ = reply(second, "latest-output");
+                    let mut seen = vec![await_output(&mut frames, "latest-output").await];
+                    let mut taken = reply(first, "stale-output");
+                    // The dialog handles the stale result in the poll that
+                    // takes it, but what that sets is drawn on a later poll,
+                    // so hearing of it proves nothing drawn. A key sent after
+                    // that is drawn by a frame that also draws whatever the
+                    // handling set: the frames up to the key's show any
+                    // rollback.
+                    eprintln!("shell detail: waiting for the stale result to be taken");
                     loop {
                         futures::select! {
-                            _ = quiet => break,
-                            frame = frames.next().fuse() => if let Some(frame) = frame { last = frame.to_string(); },
+                            _ = taken => break,
+                            frame = frames.next().fuse() => seen.push(frame.expect("the dialog ended").to_string()),
                         }
                     }
+                    keys.try_send(TerminalEvent::Key(KeyEvent::new(
+                        KeyEventKind::Press,
+                        KeyCode::F(23),
+                    )))
+                    .unwrap();
+                    eprintln!("shell detail: waiting for the key's frame");
+                    loop {
+                        let frame = frames.next().await.expect("the dialog ended").to_string();
+                        seen.push(frame);
+                        if seen.last().unwrap().contains("keys=1 ") {
+                            break;
+                        }
+                    }
+                    let last = seen.last().unwrap();
                     assert!(last.contains("latest-output"), "{last}");
-                    assert!(!last.contains("stale-output"), "{last}");
+                    assert!(
+                        seen.iter().all(|frame| !frame.contains("stale-output")),
+                        "{seen:#?}"
+                    );
                 } else {
-                    first.send(value("initial-output")).unwrap();
+                    let _ = reply(first, "initial-output");
                     let initial = await_output(&mut frames, "initial-output").await;
                     assert!(!initial.contains("Loading output…"));
-                    second.send(value("latest-output")).unwrap();
+                    let _ = reply(second, "latest-output");
                     await_output(&mut frames, "latest-output").await;
                 }
                 drop(frames);

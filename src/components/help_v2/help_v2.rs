@@ -246,9 +246,9 @@ mod tests {
     }
 
     /// As [`drive`], returning the frame each batch settled on (the last is
-    /// the F12 one) and each `onClose` call. Panics if a frame takes over ten
-    /// seconds, or if the render loop ends (the app exited) before the last
-    /// batch settled.
+    /// the F12 one) and each `onClose` call. Panics if the render loop ends
+    /// (the app exited) before the last batch settled; a frame that never
+    /// comes leaves the test to the harness timeout.
     fn drive_frames(batches: Vec<Vec<KeyEvent>>) -> (Vec<String>, Vec<LocalCommandUiDone>) {
         let closes = Arc::new(Mutex::new(Vec::new()));
         let counted = closes.clone();
@@ -265,13 +265,8 @@ mod tests {
             let mut last = String::new();
             let mut settled = Vec::new();
             loop {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(std::time::Duration::from_secs(10)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else {
-                    panic!("no frame after batch {next_batch} (or the app exited); last:\n{last}");
+                let Some(canvas) = render_loop.next().await else {
+                    panic!("the app exited before batch {next_batch} settled; last:\n{last}");
                 };
                 last = canvas.to_string();
                 if !last.contains(&format!("keys={sent} ")) {
@@ -292,6 +287,7 @@ mod tests {
                 }
                 sent += batch.len();
                 next_batch += 1;
+                eprintln!("help: waiting for batch {next_batch} to settle (keys={sent})");
             }
             settled
         });

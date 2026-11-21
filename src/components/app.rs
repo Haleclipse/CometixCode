@@ -144,7 +144,6 @@ mod tests {
     use super::*;
     use futures::{StreamExt, stream};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     static APP_CHILD_MOUNTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -190,11 +189,10 @@ mod tests {
         assert!(first.to_string().contains("child marker false"));
 
         store.replace_with(|state| state.verbose = !state.verbose);
-        let second = futures::executor::block_on(crate::utils::race(render_loop.next(), async {
-            futures_timer::Delay::new(Duration::from_secs(1)).await;
-            None
-        }));
-        let second = second.expect("AppStore update should rerender App");
+        // An update that does not rerender leaves the test to the harness
+        // timeout.
+        let second = futures::executor::block_on(render_loop.next())
+            .expect("AppStore update should rerender App");
         assert!(second.to_string().contains("child marker true"));
         assert_eq!(APP_CHILD_MOUNTS.load(Ordering::SeqCst), 1);
     }

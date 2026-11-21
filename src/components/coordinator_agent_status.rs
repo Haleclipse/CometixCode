@@ -630,23 +630,16 @@ mod tests {
             Box::pin(panel.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(100, 10),
             ));
-        let first = frames.next().await.expect("the panel ended").to_string();
-        assert!(first.contains("working aexpired"), "{first}");
-        // The tick is a 1s interval; the timeout only guards against a
-        // panel that never evicts.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while store.get().tasks.contains_key("aexpired") {
-                frames.next().await.expect("the panel ended");
-            }
-        })
-        .await
-        .expect("the tick evicts the expired task");
-        loop {
-            let frame = frames.next().await.expect("the panel ended").to_string();
-            if !frame.contains("working aexpired") {
-                assert!(frame.contains("working arunning"), "{frame}");
-                break;
-            }
+        let mut frame = frames.next().await.expect("the panel ended").to_string();
+        assert!(frame.contains("working aexpired"), "{frame}");
+        // The panel evicts on its first 1 s tick (product time), and the
+        // eviction redraws. The other ticks draw nothing new: the running
+        // task's elapsed time, days long, shows no seconds. A panel that
+        // never evicts leaves the test to the harness timeout.
+        while frame.contains("working aexpired") {
+            frame = frames.next().await.expect("the panel ended").to_string();
         }
+        assert!(!store.get().tasks.contains_key("aexpired"));
+        assert!(frame.contains("working arunning"), "{frame}");
     }
 }

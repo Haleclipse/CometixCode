@@ -1921,42 +1921,32 @@ mod tests {
             .collect::<Vec<_>>();
         let current_theme = *crate::utils::theme::current();
 
-        let frames = futures::executor::block_on(async move {
-            let event_stream = stream::pending::<TerminalEvent>();
-            let mut app = element! {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    LogSelector(
-                        logs: logs,
-                        max_height: 20usize,
-                        force_width: Some(80usize),
-                        on_cancel: move |_| {},
-                        on_select: move |_| {},
-                        show_all_projects: false,
-                        is_loading: true,
-                        on_load_more: move |count: usize| {
-                            count_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
-                            requested_for_handler.store(count, AtomicOrdering::SeqCst);
-                        },
-                        on_toggle_all_projects: move |_| {},
-                    )
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(event_stream).with_size(80, 24),
-            ));
-            let mut frames = Vec::new();
-            for _ in 0..2 {
-                if let Some(canvas) = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_secs(1)).await;
-                    None
-                })
-                .await
-                {
-                    frames.push(canvas_text(&canvas));
-                }
+        let app = element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                LogSelector(
+                    logs: logs,
+                    max_height: 20usize,
+                    force_width: Some(80usize),
+                    on_cancel: move |_| {},
+                    on_select: move |_| {},
+                    show_all_projects: false,
+                    is_loading: true,
+                    on_load_more: move |count: usize| {
+                        count_for_handler.fetch_add(1, AtomicOrdering::SeqCst);
+                        requested_for_handler.store(count, AtomicOrdering::SeqCst);
+                    },
+                    on_toggle_all_projects: move |_| {},
+                )
             }
-            frames
-        });
+        }
+        .into_any();
+        // No keys: the run mounts, settles and exits, and the count covers
+        // every render up to the exit.
+        let frames = crate::utils::test_render::play_keys(app, (80, 24), Vec::new())
+            .frames
+            .iter()
+            .map(canvas_text)
+            .collect::<Vec<_>>();
 
         assert_eq!(call_count.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(requested.load(AtomicOrdering::SeqCst), 9);
@@ -1995,12 +1985,10 @@ mod tests {
             let mut render_loop = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(event_stream).with_size(80, 24),
             ));
-            crate::utils::race(render_loop.next(), async {
-                futures_timer::Delay::new(Duration::from_secs(1)).await;
-                None
-            })
-            .await
-            .expect("LogSelector should render its first frame")
+            render_loop
+                .next()
+                .await
+                .expect("LogSelector should render its first frame")
         });
         let text = canvas_text(&canvas);
 
@@ -2903,49 +2891,76 @@ mod tests {
         let mut frames = Box::pin(app.mock_terminal_render_loop(
             MockTerminalConfig::with_events(receiver).with_size(180, 32),
         ));
-        let deadline = futures_timer::Delay::new(Duration::from_secs(5));
-        tokio::pin!(deadline);
+        // Each step waits for the frame it acts on; a flow that stalls leaves
+        // the test to the harness timeout, with the step it reached on
+        // stderr.
         let mut step = 0usize;
-        let mut last = String::new();
+        eprintln!("log search: step 0");
         loop {
-            tokio::select! {
-                _ = &mut deadline => panic!("LogSelector source flow stalled at {step}:\n{last}"),
-                canvas = frames.next() => {
-                    last = canvas_text(&canvas.expect("LogSelector must stay mounted"));
-                    let search_line = last.lines().find(|line| line.contains('⌕')).unwrap_or_default();
-                    match step {
-                        0 if last.contains("unrelated peer conversation") => {
-                            sender.send(press(KeyCode::Char('/'))).await.unwrap();
-                            step = 1;
-                        }
-                        1 if last.contains(search_footer_text()) => {
-                            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Backspace);
-                            key.modifiers = KeyModifiers::ALT;
-                            sender.send(TerminalEvent::Key(key)).await.unwrap();
-                            sender.send(TerminalEvent::Paste("needle".to_string())).await.unwrap();
-                            step = 2;
-                        }
-                        2 if search_line.contains("needle") && !last.contains("unrelated peer conversation") => {
-                            assert!(last.contains(search_footer_text()), "Meta+Backspace must not exit: {last}");
-                            assert!(last.contains("needle marker conversation"), "paste must filter real logs: {last}");
-                            sender.send(ctrl_char('c')).await.unwrap();
-                            sender.send(TerminalEvent::Paste(" marker".to_string())).await.unwrap();
-                            step = 3;
-                        }
-                        3 if search_line.contains("needle marker") => {
-                            assert!(last.contains(search_footer_text()), "Ctrl+C must preserve search mode: {last}");
-                            assert!(last.contains("peer-cancelled=0 selected=0"), "Ctrl+C must not commit/cancel: {last}");
-                            sender.send(ctrl_char('n')).await.unwrap();
-                            step = 4;
-                        }
-                        4 if !last.contains(search_footer_text()) && last.contains("Type to search") => {
-                            assert!(search_line.contains("needle marker"), "Ctrl+N must retain query: {last}");
-                            assert!(last.contains("peer-cancelled=0 selected=0"), "{last}");
-                            break;
-                        }
-                        _ => {}
-                    }
+            let canvas = frames.next().await;
+            let last = canvas_text(&canvas.expect("LogSelector must stay mounted"));
+            let search_line = last
+                .lines()
+                .find(|line| line.contains('⌕'))
+                .unwrap_or_default();
+            let reached = step;
+            match step {
+                0 if last.contains("unrelated peer conversation") => {
+                    sender.send(press(KeyCode::Char('/'))).await.unwrap();
+                    step = 1;
                 }
+                1 if last.contains(search_footer_text()) => {
+                    let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Backspace);
+                    key.modifiers = KeyModifiers::ALT;
+                    sender.send(TerminalEvent::Key(key)).await.unwrap();
+                    sender
+                        .send(TerminalEvent::Paste("needle".to_string()))
+                        .await
+                        .unwrap();
+                    step = 2;
+                }
+                2 if search_line.contains("needle")
+                    && !last.contains("unrelated peer conversation") =>
+                {
+                    assert!(
+                        last.contains(search_footer_text()),
+                        "Meta+Backspace must not exit: {last}"
+                    );
+                    assert!(
+                        last.contains("needle marker conversation"),
+                        "paste must filter real logs: {last}"
+                    );
+                    sender.send(ctrl_char('c')).await.unwrap();
+                    sender
+                        .send(TerminalEvent::Paste(" marker".to_string()))
+                        .await
+                        .unwrap();
+                    step = 3;
+                }
+                3 if search_line.contains("needle marker") => {
+                    assert!(
+                        last.contains(search_footer_text()),
+                        "Ctrl+C must preserve search mode: {last}"
+                    );
+                    assert!(
+                        last.contains("peer-cancelled=0 selected=0"),
+                        "Ctrl+C must not commit/cancel: {last}"
+                    );
+                    sender.send(ctrl_char('n')).await.unwrap();
+                    step = 4;
+                }
+                4 if !last.contains(search_footer_text()) && last.contains("Type to search") => {
+                    assert!(
+                        search_line.contains("needle marker"),
+                        "Ctrl+N must retain query: {last}"
+                    );
+                    assert!(last.contains("peer-cancelled=0 selected=0"), "{last}");
+                    break;
+                }
+                _ => {}
+            }
+            if step != reached {
+                eprintln!("log search: step {step}");
             }
         }
         assert_eq!(step, 4);

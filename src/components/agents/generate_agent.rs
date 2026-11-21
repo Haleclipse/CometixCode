@@ -402,8 +402,13 @@ mod tests {
 
     #[test]
     fn runtime_cancellation_drops_an_in_flight_backend() {
-        let runtime = AgentGeneratorRuntime::new(|_| {
-            Box::pin(async {
+        // The backend reports that it is running; the cancellation waits for
+        // that, so it lands while the backend is in flight.
+        let (started, running) = async_channel::unbounded::<()>();
+        let runtime = AgentGeneratorRuntime::new(move |_| {
+            let started = started.clone();
+            Box::pin(async move {
+                let _ = started.send(()).await;
                 futures::future::pending::<()>().await;
                 unreachable!()
             })
@@ -412,7 +417,7 @@ mod tests {
         let cancellation_for_task = cancellation.clone();
         let result = futures::executor::block_on(async move {
             let cancel = async move {
-                futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
+                let _ = running.recv().await;
                 cancellation_for_task.cancel();
             };
             let generate = runtime.generate_with_cancellation("agent".to_string(), cancellation);
