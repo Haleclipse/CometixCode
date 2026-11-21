@@ -731,12 +731,31 @@ mod tests {
 
         let task_id_for_kill = task_id.clone();
         let store_for_kill = store.clone();
-        let args = serde_json::json!({"task_id": task_id.clone(), "timeout": 1000});
+        // The longest wait TaskOutput takes: one that never yields keeps the
+        // kill below from running, which leaves the test to the harness
+        // timeout.
+        let args = serde_json::json!({"task_id": task_id.clone(), "timeout": 600_000});
         let abort = crate::tool::AbortController::default();
+        // The kill waits for TaskOutput's second state read: the lookup (CC
+        // `:249`), then the wait loop's first check, after which it sleeps
+        // (100 ms, product time), so the kill lands while it waits.
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = std::sync::Arc::new(tokio::sync::Notify::new());
+        let get_app_state = {
+            let (reads, read, store) = (reads.clone(), read.clone(), store.clone());
+            move || {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                read.notify_one();
+                store.get()
+            }
+        };
+        eprintln!("task output: waiting for TaskOutput to wait and yield to the kill");
         let (output, killed) = tokio::join!(
-            task_output_output(&args, || store.get(), Some(&store), &abort, None, None),
+            task_output_output(&args, get_app_state, Some(&store), &abort, None, None),
             async move {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                while reads.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    read.notified().await;
+                }
                 crate::tasks::local_agent_task::kill_async_agent(&task_id_for_kill, &store_for_kill)
             }
         );

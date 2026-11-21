@@ -4843,20 +4843,17 @@ mod tests {
             },
         );
 
-        // Bounded: a stuck actor must fail this test, never hang the gate.
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            while let Ok(event) = handle.events.recv().await {
-                let terminal = matches!(event, crate::query::QueryEvent::Terminal(_));
-                // The production consumer — the same call `run_agent`'s loop
-                // makes, on the same borrow, in the same place.
-                record_query_event_to_agent_transcript(&mut sidechain, &event);
-                if terminal {
-                    break;
-                }
+        // A stuck actor leaves the test to the harness timeout.
+        eprintln!("streamed turn: waiting for the query actor's terminal event");
+        while let Ok(event) = handle.events.recv().await {
+            let terminal = matches!(event, crate::query::QueryEvent::Terminal(_));
+            // The production consumer — the same call `run_agent`'s loop
+            // makes, on the same borrow, in the same place.
+            record_query_event_to_agent_transcript(&mut sidechain, &event);
+            if terminal {
+                break;
             }
-        })
-        .await
-        .expect("the query actor must terminate");
+        }
         sidechain.flush();
         flush_session_storage().await.unwrap();
 
@@ -5264,8 +5261,9 @@ mod input_contract_tests {
             .map(|(key, value)| EnvVarGuard::set(*key, value))
             .collect();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        // Answers the three agents' model requests; a request that never
+        // comes leaves the test to the harness timeout.
         fixture.server = Some(tokio::spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(45), async move {
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -5316,7 +5314,6 @@ mod input_contract_tests {
                     .collect::<String>();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
             }
-            }).await.expect("mock agent HTTP server deadline");
         }));
         for (agent_type, user_context, expected_claude, expected_git) in [
             (
@@ -5412,18 +5409,12 @@ mod input_contract_tests {
             };
             // The caller runs the agent under its cwd override, as
             // `wrap_with_cwd` does (`AgentTool.tsx:913-917`).
-            let outcome = tokio::time::timeout(
-                std::time::Duration::from_secs(15),
-                crate::utils::cwd::run_with_cwd_override(root.clone(), run_agent(input)),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(matches!(outcome, RunAgentOutcome::Completed(_)));
-            let body = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            eprintln!("agent context: running {agent_type}");
+            let outcome = crate::utils::cwd::run_with_cwd_override(root.clone(), run_agent(input))
                 .await
-                .expect("model request capture deadline")
-                .expect("model request");
+                .unwrap();
+            assert!(matches!(outcome, RunAgentOutcome::Completed(_)));
+            let body = rx.recv().await.expect("model request");
             let system = body["system"]
                 .as_array()
                 .unwrap()
@@ -5455,13 +5446,7 @@ mod input_contract_tests {
                 "{agent_type}: {body}"
             );
         }
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            fixture.server.as_mut().unwrap(),
-        )
-        .await
-        .expect("mock server completion deadline")
-        .unwrap();
+        fixture.server.as_mut().unwrap().await.unwrap();
     }
 
     /// CC `runAgent.ts:770-806`: the subagent's query yields its SubagentStop
@@ -5728,8 +5713,10 @@ mod input_contract_tests {
                 .build()
                 .unwrap();
             crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+            // A preparation that stalls the process loop hangs this child,
+            // and the parent test with it, until the harness timeout.
             runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                async {
                     // The context constructor also has an eager agent catalog;
                     // prepare it off-thread, then exercise the REAL run_agent
                     // None-tools branch again, not just this fixture setup.
@@ -5806,9 +5793,8 @@ mod input_contract_tests {
                         error.to_string().starts_with("Invalid regular expression:"),
                         "{error}"
                     );
-                })
-                .await
-                .expect("background preparation keeps its process loop running");
+                }
+                .await;
             });
             return;
         }
@@ -5844,32 +5830,21 @@ mod input_contract_tests {
             "---\nname: reviewer\ndescription: Local fixture\n---\nNever execute",
         )
         .unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tools::agent_tool::run_agent::input_contract_tests::background_agent_plugin_preparation_keeps_published_current_thread_live", "--nocapture"])
             .env(CHILD, &root).current_dir(&root)
-            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit())
             .spawn().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "background agent preparation deadlocked: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // A deadlocked preparation never exits and leaves the test to the
+        // harness timeout, the child's stderr passing through so what it
+        // reached still shows; reading stdout while waiting keeps a chatty
+        // child from blocking on a full pipe.
+        eprintln!("background agent preparation: waiting for the child test");
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }

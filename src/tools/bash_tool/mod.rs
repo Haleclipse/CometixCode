@@ -2278,8 +2278,12 @@ mod tests {
     fn foreground_timeout_maps_to_exit_143_without_abort_or_display_stderr() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        // A command that cannot end before the harness timeout, so only the
+        // 40 ms foreground timeout (product time) ends it; one left by a
+        // regression ends on its own.
+        eprintln!("bash timeout: waiting for the foreground timeout to end the command");
         let output = bash_output(
-            &serde_json::json!({"command": "sleep 1", "timeout": 40}),
+            &serde_json::json!({"command": "sleep 600", "timeout": 40}),
             &crate::tool::ToolUseContext::default(),
             None,
             None,
@@ -2375,22 +2379,51 @@ mod tests {
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
-        // Snapshot creation is a one-time provider cost and is outside the
-        // ShellCommand `exit` versus inherited-fd contract measured here.
         crate::utils::shell::get_shell_config().unwrap();
-        let started = std::time::Instant::now();
+        // The grandchild keeps the shell's output open until it reads a line
+        // from a FIFO the test holds open: read and write, so the open waits
+        // for no peer, and close-on-exec, so the shell does not inherit it. The
+        // line is written only after the call returns: a call that waited for
+        // the grandchild's descriptor would never return, and the harness
+        // timeout fails it. However the test process ends, the handle closes
+        // and the grandchild's read sees end of file, so none is left behind
+        // (the product's shell has its own process group, which the harness
+        // does not kill).
+        let release = root.join("release");
+        let fifo = std::ffi::CString::new(release.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut holder = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&release)
+                .unwrap()
+        };
+        eprintln!("bash file mode: waiting for the call to return on shell exit");
         let output = bash_output(
             &serde_json::json!({
-                "command": "(sleep 0.8; printf late) & printf early"
+                "command": format!(
+                    "(read -r unused < '{}'; printf late) & printf early",
+                    release.display()
+                )
             }),
             &crate::tool::ToolUseContext::default(),
             None,
             None,
         )
         .unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert_eq!(output.stdout, "early");
         assert_eq!(output.exit_code, Some(0));
+        // Let the grandchild finish. Unlinking first makes an open it has not
+        // reached yet fail at once rather than wait for a writer.
+        {
+            use std::io::Write as _;
+            holder.write_all(b"\n").unwrap();
+        }
+        let _ = std::fs::remove_file(&release);
+        drop(holder);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2415,10 +2448,33 @@ mod tests {
         let _tasks = TaskStateGuard(store.clone());
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let _ = crate::utils::shell::get_shell_config().expect("shell provider warms up");
-        let started = std::time::Instant::now();
+        // The command waits for a file the test creates only after the call
+        // returns, so it is the 20 ms foreground timeout that moves it to the
+        // background, and the call returns after the first progress race
+        // (2 s, product time: CC BashTool.tsx:115, :1320-1346): a call that
+        // waited for the command would never return, and the harness timeout
+        // fails it. The command's poll decides nothing. The product's shell
+        // has its own process group, which the harness does not kill, so on
+        // Unix the poll also ends once this test process is gone; Git Bash
+        // cannot see a Windows process ID (docs/WINDOWS_TEST_CHECKLIST.md).
+        let fixture = std::env::temp_dir().join(format!(
+            "cometix-bash-timeout-background-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&fixture).unwrap();
+        let release = fixture.join("release");
+        let orphan_guard = if cfg!(unix) {
+            format!(" || ! kill -0 {} 2>/dev/null", std::process::id())
+        } else {
+            String::new()
+        };
+        eprintln!("bash background: waiting for the foreground timeout to return");
         let output = bash_output(
             &serde_json::json!({
-                "command": "sleep 2.5; printf timeout-background-done",
+                "command": format!(
+                    "until [ -e '{}' ]{orphan_guard}; do sleep 0.01; done; printf timeout-background-done",
+                    release.display()
+                ),
                 "timeout": 20
             }),
             &context,
@@ -2426,22 +2482,27 @@ mod tests {
             None,
         )
         .expect("timed-out foreground command is backgrounded");
-        assert!(started.elapsed() < std::time::Duration::from_millis(2_400));
         let task_id = output
             .background_task_id
             .expect("timeout returns a background task ID");
         assert!(matches!(
             store.get().tasks.get(&task_id).map(|task| task.as_ref()),
-            Some(crate::tasks::types::TaskState::LocalShell(task)) if task.is_backgrounded
+            Some(crate::tasks::types::TaskState::LocalShell(task))
+                if task.is_backgrounded && task.status == "running"
         ));
+        std::fs::write(&release, "").unwrap();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline
-            && store.get().tasks.get(&task_id).is_some_and(|task| {
-                matches!(task.as_ref(), crate::tasks::types::TaskState::LocalShell(task) if task.status == "running")
-            })
-        {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        // A task that never leaves running leaves the test to the harness
+        // timeout.
+        let (changed, changes) = std::sync::mpsc::channel::<()>();
+        let _listener = store.subscribe(std::sync::Arc::new(move || {
+            let _ = changed.send(());
+        }));
+        eprintln!("bash background: waiting for {task_id} to finish");
+        while store.get().tasks.get(&task_id).is_some_and(|task| {
+            matches!(task.as_ref(), crate::tasks::types::TaskState::LocalShell(task) if task.status == "running")
+        }) {
+            changes.recv().expect("the store subscription ended");
         }
         let state = store.get();
         let snapshot = crate::tools::task_output_tool::get_task_output_data(
@@ -2459,6 +2520,7 @@ mod tests {
         crate::utils::message_queue_manager::dequeue_all_matching(|queued| {
             queued.value.contains(&task_id)
         });
+        let _ = std::fs::remove_dir_all(fixture);
     }
 
     #[test]

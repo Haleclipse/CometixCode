@@ -1657,9 +1657,10 @@ mod tests {
 
         assert!(crate::tasks::in_process_teammate_task::kill_in_process_teammate(&task_id, &store));
         assert!(controller.is_aborted());
-        tokio::time::timeout(std::time::Duration::from_secs(5), listener.aborted())
-            .await
-            .expect("the abort must wake a listener subscribed to this controller");
+        // The abort must wake a listener subscribed to this controller; one it
+        // does not wake leaves the test to the harness timeout.
+        eprintln!("teammate kill: waiting for the abort listener to wake");
+        listener.aborted().await;
     }
 
     #[test]

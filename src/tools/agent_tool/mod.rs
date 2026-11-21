@@ -3306,7 +3306,11 @@ mod tests {
     /// servers are still connecting. Deleting the poll fails the call outright;
     /// keeping the poll but scanning the entry read afterwards fails it just
     /// as hard, only slower — that read stays pending forever.
-    #[tokio::test]
+    ///
+    /// On a paused clock: the poll's `tokio::time::sleep` advances virtual
+    /// time by exactly its interval, so the elapsed time below counts the
+    /// sleeps the poll took, not the machine's speed.
+    #[tokio::test(start_paused = true)]
     async fn required_mcp_server_poll_rereads_state_and_admits_a_late_connection() {
         use crate::services::mcp::types::McpServerConnectionType;
         let agent = agent_requiring_mcp_servers(&["docs"]);
@@ -3323,17 +3327,17 @@ mod tests {
             McpServerConnectionType::Pending
         );
 
-        let writer = crate::state::app_state_store::McpWriter::new(store);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            writer.apply_server_update(mcp_server_fixture(
+        // The server connects after the entry state was taken, so the call
+        // starts from pending and only its re-read sees the connection.
+        crate::state::app_state_store::McpWriter::new(store).apply_server_update(
+            mcp_server_fixture(
                 "company-docs",
                 McpServerConnectionType::Connected,
                 &["search"],
-            ));
-        });
+            ),
+        );
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let result = validate_required_mcp_servers_for_agent_with_poll(
             &agent,
             &context,
@@ -3345,11 +3349,13 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         // CC sleeps BEFORE the first re-read (`:579` precedes `:580`), so the
-        // success cannot arrive earlier than one interval.
+        // success comes after one interval of virtual time: none if it read
+        // first, two if it slept twice.
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(100),
-            "poll returned before its first sleep elapsed: {:?}",
-            started.elapsed()
+            elapsed >= std::time::Duration::from_millis(100)
+                && elapsed < std::time::Duration::from_millis(200),
+            "the poll must sleep once before its first re-read: {elapsed:?}"
         );
     }
 
@@ -3370,34 +3376,27 @@ mod tests {
             mcp_server_fixture("jira-cloud", McpServerConnectionType::Pending, &[]),
         ]);
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        // The call starts from both pending; `company-docs` fails after.
+        let entry_state = context.get_app_state();
+        crate::state::app_state_store::McpWriter::new(store).apply_server_update(
+            mcp_server_fixture("company-docs", McpServerConnectionType::Failed, &[]),
+        );
 
-        let writer = crate::state::app_state_store::McpWriter::new(store);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            writer.apply_server_update(mcp_server_fixture(
-                "company-docs",
-                McpServerConnectionType::Failed,
-                &[],
-            ));
-        });
-
-        let started = std::time::Instant::now();
+        // A deadline far past the harness timeout: without the early exit the
+        // poll waits on `jira-cloud`, pending for good, and the test hangs
+        // until the harness fails it.
+        eprintln!("mcp poll: waiting for the failed server to end the poll");
         let error = validate_required_mcp_servers_for_agent_with_poll(
             &agent,
             &context,
-            &context.get_app_state(),
-            std::time::Duration::from_secs(4),
+            &entry_state,
+            std::time::Duration::from_secs(24 * 60 * 60),
             std::time::Duration::from_millis(50),
         )
         .await
         .unwrap_err();
-        let elapsed = started.elapsed();
 
         assert!(error.contains("Agent 'docs-reader' requires MCP servers matching: docs, jira"));
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "failed required server did not short-circuit the poll: {elapsed:?}"
-        );
     }
 
     /// CC `AgentTool.tsx:504-505` takes the candidate set from
@@ -6007,10 +6006,10 @@ mod tests {
         .map(|task| task.status)
     }
 
-    /// Watches `task_id` from a real OS thread until it leaves `running`, then
-    /// releases the stalled worktree closure and reports what it saw. The
-    /// release fires even on timeout so a regression fails the assertion
-    /// instead of hanging the suite.
+    /// Watches `task_id` from a real OS thread, on the store's change
+    /// notifications, until it leaves `running`, then releases the stalled
+    /// worktree closure and reports what it saw. A task that never leaves
+    /// `running` leaves the test to the harness timeout.
     fn observe_status_then_release(
         task_id: &str,
         context: &crate::tool::ToolUseContext,
@@ -6019,17 +6018,19 @@ mod tests {
         let task_id = task_id.to_string();
         let store = context.app_store.store_for_tasks().clone();
         std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut observed = None;
-            while std::time::Instant::now() < deadline {
+            let (changed, changes) = std::sync::mpsc::channel::<()>();
+            let _listener = store.subscribe(std::sync::Arc::new(move || {
+                let _ = changed.send(());
+            }));
+            eprintln!("agent lifecycle: waiting for {task_id} to leave running");
+            let observed = loop {
                 let status = crate::tasks::local_agent_task::get_local_agent_task(&task_id, &store)
                     .map(|task| task.status);
                 if status.as_deref() != Some("running") {
-                    observed = status;
-                    break;
+                    break status;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+                changes.recv().expect("the store subscription ended");
+            };
             let _ = release.send(());
             observed
         })
@@ -6422,23 +6423,28 @@ mod tests {
         let (release, stalled) = std::sync::mpsc::channel::<()>();
         let notifier_task_id = task_id.clone();
         let notifier_store = context.app_store.store_for_tasks().clone();
+        // TaskOutput's retrieval, on the store's change notifications: once
+        // the task leaves `running` it marks it notified, then releases the
+        // stalled worktree closure. A task that never leaves `running` leaves
+        // the test to the harness timeout.
         let notifier = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                let terminal = crate::tasks::local_agent_task::get_local_agent_task(
-                    &notifier_task_id,
-                    &notifier_store,
-                )
-                .is_some_and(|task| task.status != "running");
-                if terminal {
-                    crate::tasks::local_agent_task::mark_agent_task_notified(
-                        &notifier_task_id,
-                        &notifier_store,
-                    );
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            let (changed, changes) = std::sync::mpsc::channel::<()>();
+            let _listener = notifier_store.subscribe(std::sync::Arc::new(move || {
+                let _ = changed.send(());
+            }));
+            eprintln!("agent lifecycle: waiting for {notifier_task_id} to leave running");
+            while !crate::tasks::local_agent_task::get_local_agent_task(
+                &notifier_task_id,
+                &notifier_store,
+            )
+            .is_some_and(|task| task.status != "running")
+            {
+                changes.recv().expect("the store subscription ended");
             }
+            crate::tasks::local_agent_task::mark_agent_task_notified(
+                &notifier_task_id,
+                &notifier_store,
+            );
             let _ = release.send(());
         });
 

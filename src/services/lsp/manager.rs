@@ -127,11 +127,31 @@ pub async fn wait_for_initialization() {
         }
     };
     if let Some(mut receiver) = receiver {
+        #[cfg(test)]
+        INITIALIZATION_WAITER.notify_one();
         // `Err` = the sender was dropped without publishing, i.e. the detached
         // initialization task was destroyed. CC's promise settles either way.
         let _ = receiver.wait_for(|complete| *complete).await;
+        #[cfg(test)]
+        WAIT_ENDED_WHILE_PENDING.store(
+            get_initialization_status() == InitializationStatus::Pending,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 }
+
+/// Tells a test that a caller has started waiting on a pending
+/// initialization; the permit is kept for a test that asks after the fact.
+#[cfg(test)]
+pub(crate) static INITIALIZATION_WAITER: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Whether the last wait on a pending initialization returned with it still
+/// pending. The initialization settles its state before it publishes
+/// completion, so a wait that blocks until then never sees it pending.
+#[cfg(test)]
+pub(crate) static WAIT_ENDED_WHILE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Maps to: CC `initializeLspServerManager()`.
 pub fn initialize_lsp_server_manager() {

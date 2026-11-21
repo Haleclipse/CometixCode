@@ -3001,9 +3001,7 @@ trailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
                 .open(worker_path)
                 .and_then(|mut fifo| fifo.write_all(b"page"));
         });
-        writer_started_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("writer started");
+        writer_started_rx.recv().expect("writer started");
 
         let (reader_started_tx, reader_started_rx) = std::sync::mpsc::channel();
         let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel();
@@ -3012,15 +3010,18 @@ trailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
             let _ = reader_started_tx.send(());
             let _ = reader_done_tx.send(std::fs::read(reader_path));
         });
-        reader_started_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("reader started");
+        reader_started_rx.recv().expect("reader started");
 
+        // A writer scheduled only after the cleanup: it waits until the test
+        // lets it go, after the unwind. The cleanup gives up on it within its
+        // own bounds; a cleanup that waited for it would never return, and the
+        // harness timeout fails the test.
+        let (late_go_tx, late_go_rx) = std::sync::mpsc::channel::<()>();
         let (late_done_tx, late_done_rx) = std::sync::mpsc::channel();
         let late_worker = std::thread::spawn({
             let late_writer_fifo = late_writer_fifo.clone();
             move || {
-                std::thread::sleep(std::time::Duration::from_millis(750));
+                let _ = late_go_rx.recv();
                 let result = std::fs::OpenOptions::new()
                     .write(true)
                     .open(late_writer_fifo);
@@ -3037,23 +3038,24 @@ trailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
             workers: vec![worker, late_worker],
         };
         drop(read_task);
-        let started = std::time::Instant::now();
+        eprintln!("pdf fifo cleanup: waiting for the unwind cleanup to return");
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _restore = restore;
             panic!("exercise FIFO unwind cleanup");
         }));
         assert!(unwind.is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        late_go_tx.send(()).unwrap();
+        eprintln!("pdf fifo cleanup: waiting for the reader and the late writer to finish");
         assert_eq!(
             reader_done_rx
-                .recv_timeout(std::time::Duration::from_secs(1))
+                .recv()
                 .expect("reader cleanup")
                 .expect("reader result"),
             [0]
         );
         assert_eq!(
             late_done_rx
-                .recv_timeout(std::time::Duration::from_secs(1))
+                .recv()
                 .expect("late writer cleanup")
                 .expect_err("unlinked FIFO must reject a late writer")
                 .kind(),
@@ -3298,28 +3300,31 @@ PY\n\
                 .await
         });
         restore.read_task = Some(read_task.abort_handle());
-        let marker_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !prefix_marker.exists() && std::time::Instant::now() < marker_deadline {
+        // The fake pdftoppm, a separate process, leaves the prefix marker and
+        // the page FIFOs behind with no handle to wait on, so they are polled
+        // for, without a deadline; the interval decides nothing.
+        eprintln!("pdf pages: waiting for the fake pdftoppm's prefix marker");
+        while !prefix_marker.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let prefix = std::fs::read_to_string(&prefix_marker).expect("pdftoppm output prefix");
         let first_fifo = std::path::PathBuf::from(format!("{prefix}-01.jpg"));
         let second_fifo = std::path::PathBuf::from(format!("{prefix}-02.jpg"));
         restore.fifos = vec![first_fifo.clone(), second_fifo.clone()];
-        let fifo_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while (!first_fifo.exists() || !second_fifo.exists())
-            && std::time::Instant::now() < fifo_deadline
-        {
+        eprintln!("pdf pages: waiting for the page FIFOs");
+        while !first_fifo.exists() || !second_fifo.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(
-            first_fifo.exists() && second_fifo.exists(),
-            "FIFO creation timeout"
-        );
         let first_bytes = std::fs::read(&first_jpeg).expect("first bytes");
         let second_bytes = std::fs::read(&second_jpeg).expect("second bytes");
 
-        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        // Promise.all starts every page read before the first settles: the
+        // second page's write completes while the first page is still
+        // unwritten. A product reading the pages one after another blocks on
+        // the first and never takes the second, which leaves the test to the
+        // harness timeout. The writers report on oneshots so the waits yield
+        // to the read task on this runtime.
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
         restore.workers.push(std::thread::spawn({
             let second_bytes = second_bytes.clone();
             move || {
@@ -3330,28 +3335,13 @@ PY\n\
                 let _ = second_tx.send(result);
             }
         }));
-        let concurrent_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let second_completed_before_first = loop {
-            match second_rx.try_recv() {
-                Ok(result) => {
-                    result.expect("second page FIFO write");
-                    break true;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    panic!("second page writer disconnected")
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty)
-                    if std::time::Instant::now() >= concurrent_deadline =>
-                {
-                    break false;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }
-        };
+        eprintln!("pdf pages: waiting for the second page's write, the first unwritten");
+        second_rx
+            .await
+            .expect("second page writer")
+            .expect("second page FIFO write");
 
-        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         restore.workers.push(std::thread::spawn({
             let first_bytes = first_bytes.clone();
             move || {
@@ -3362,58 +3352,16 @@ PY\n\
                 let _ = first_tx.send(result);
             }
         }));
-        let first_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match first_rx.try_recv() {
-                Ok(result) => {
-                    result.expect("first page FIFO write");
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    panic!("first page writer disconnected")
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty)
-                    if std::time::Instant::now() >= first_deadline =>
-                {
-                    panic!("first page should settle within the fixture deadline")
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            }
-        }
-        if !second_completed_before_first {
-            let settlement_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            loop {
-                match second_rx.try_recv() {
-                    Ok(result) => {
-                        result.expect("second page FIFO write");
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        panic!("second page writer disconnected")
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                        if std::time::Instant::now() >= settlement_deadline =>
-                    {
-                        panic!("second page should settle after first")
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                }
-            }
-        }
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), read_task)
+        eprintln!("pdf pages: waiting for the first page's write");
+        first_rx
             .await
-            .expect("PDF page read timeout")
+            .expect("first page writer")
+            .expect("first page FIFO write");
+        let result = read_task
+            .await
             .expect("PDF page task")
             .expect("PDF page read");
         restore.read_task = None;
-        assert!(
-            second_completed_before_first,
-            "all Promise.all page reads must start before the first page settles"
-        );
         assert!(
             !pdfinfo_marker.exists(),
             "pages mode must enter extraction without a full-document page count"

@@ -868,6 +868,17 @@ mod tests {
         }
     }
 
+    /// Rewrites `path` with `content` and moves its mtime a second past what
+    /// the write left, as a later write would, without waiting on the clock
+    /// or the filesystem's timestamp resolution.
+    fn write_later(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(modified + std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn validation_rejects_fifo_without_opening_or_blocking_on_it() {
@@ -997,8 +1008,7 @@ mod tests {
             context.read_file_state.keys(),
             vec![path.display().to_string(), decoy.display().to_string()]
         );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        std::fs::write(&path, "raced\n").unwrap();
+        write_later(&path, "raced\n");
         let request = request(&path, "new\n");
         let result = FileWriteTool
             .call(&request.input, &request, &context, None, None, None)
@@ -1026,8 +1036,7 @@ mod tests {
         context
             .read_file_state
             .set_entry(read_state(&path, "same\n"));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        std::fs::write(&path, "same\n").unwrap();
+        write_later(&path, "same\n");
 
         let request = request(&path, "updated\n");
         let result = FileWriteTool

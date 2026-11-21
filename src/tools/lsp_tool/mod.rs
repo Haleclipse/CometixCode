@@ -823,17 +823,24 @@ mod tests {
             let context = crate::tool::ToolUseContext::default();
             tool.call(&args, &request, &context, None, None, None).await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !call.is_finished(),
-            "the tool must await waitForInitialization() while pending"
-        );
+        // The call reaches waitForInitialization() while initialization is
+        // held pending; a tool that does not wait never gets there, which
+        // leaves the test to the harness timeout.
+        eprintln!("lsp tool: waiting for the call to wait on the pending initialization");
+        crate::services::lsp::manager::INITIALIZATION_WAITER
+            .notified()
+            .await;
 
+        // Released only now, so a wait that returns before the initialization
+        // settles does so while it is still pending.
         let _ = release_sender.send(());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), call)
-            .await
-            .expect("the call must resolve once initialization settles")
-            .unwrap();
+        eprintln!("lsp tool: waiting for the call to return");
+        let result = call.await.unwrap();
+        assert!(
+            !crate::services::lsp::manager::WAIT_ENDED_WHILE_PENDING
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the tool must await waitForInitialization() until it settles"
+        );
         let crate::tool::ToolOutput::Lsp(output) = result.data else {
             panic!("LSP should return its official ToolOutput variant");
         };
