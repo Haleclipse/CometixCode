@@ -468,11 +468,11 @@ mod tests {
             wait_for_initialization().await;
             get_initialization_status()
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !waiter.is_finished(),
-            "waitForInitialization() must block while pending"
-        );
+        // The waiter is waiting on the pending initialization; whether it
+        // blocks until the load settles is what it records when it returns,
+        // checked below.
+        eprintln!("LSP manager: waiting for the waiter to wait on the pending initialization");
+        INITIALIZATION_WAITER.notified().await;
         assert_eq!(get_initialization_status(), InitializationStatus::Pending);
 
         // Consumer #2, the notification poll: CC's `'pending'` arm returns
@@ -488,11 +488,13 @@ mod tests {
         assert!(pending_poll.should_continue_polling);
 
         let _ = release_sender.send(());
-        let status_after_wait = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
-            .await
-            .expect("waiter must resolve once initialization settles")
-            .unwrap();
+        eprintln!("LSP manager: waiting for the waiter to return once initialization settles");
+        let status_after_wait = waiter.await.unwrap();
 
+        assert!(
+            !WAIT_ENDED_WHILE_PENDING.load(std::sync::atomic::Ordering::SeqCst),
+            "waitForInitialization() must block while pending"
+        );
         assert_eq!(status_after_wait, InitializationStatus::Success);
         assert_eq!(get_initialization_status(), InitializationStatus::Success);
         reset_manager();
@@ -564,10 +566,16 @@ mod tests {
             },
         )));
         assert_eq!(get_initialization_status(), InitializationStatus::Pending);
+        // A wait taken on the stale initialization, which ends when that
+        // initialization publishes completion, after its generation check.
+        let stale_settled = tokio::spawn(wait_for_initialization());
+        eprintln!("LSP manager: waiting for the waiter to wait on the stale initialization");
+        INITIALIZATION_WAITER.notified().await;
 
         reset_manager();
         let _ = release_sender.send(());
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        eprintln!("LSP manager: waiting for the stale initialization to settle");
+        stale_settled.await.unwrap();
 
         assert_eq!(
             get_initialization_status(),

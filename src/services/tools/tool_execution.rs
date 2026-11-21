@@ -6832,8 +6832,18 @@ mod tests {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(&target, "old").unwrap();
         let old_timestamp = crate::utils::file::get_file_modification_time(&target);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // A later write, its mtime moved a second on rather than waiting on
+        // the clock or the filesystem's timestamp resolution.
         std::fs::write(&target, "raced").unwrap();
+        let raced = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        let written = raced.metadata().unwrap().modified().unwrap();
+        raced
+            .set_modified(written + std::time::Duration::from_secs(1))
+            .unwrap();
+        drop(raced);
         let request = mock_permission_request_with_input(
             "perm-write-failed-dynamic",
             "toolu-write-failed-dynamic",
@@ -11746,16 +11756,19 @@ rl.on('line', line => {
     async fn local_tool_executor_times_out_bash_command() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
+        // A command that cannot end before the harness timeout, so only the
+        // 20 ms foreground timeout (product time) ends it; one left by a
+        // regression ends on its own.
         let request = mock_permission_request_with_input(
             "perm-bash-timeout".to_string(),
             "toolu_bash_timeout".to_string(),
             "Bash".to_string(),
-            "sleep 1".to_string(),
-            serde_json::json!({"command": "sleep 1", "timeout": 20}),
+            "sleep 600".to_string(),
+            serde_json::json!({"command": "sleep 600", "timeout": 20}),
             PermissionMode::Default,
         );
 
-        let started = std::time::Instant::now();
+        eprintln!("bash timeout: waiting for the foreground timeout to end the command");
         let message = LocalToolExecutor
             .result_after_permission(
                 &request,
@@ -11767,7 +11780,6 @@ rl.on('line', line => {
             .await
             .expect("bash timeout should produce a tool_result");
 
-        assert!(started.elapsed() < std::time::Duration::from_millis(800));
         match user_tool_result_block(&message) {
             Some(block) => {
                 assert_eq!(block.tool_use_id.0, "toolu_bash_timeout");
@@ -11886,9 +11898,12 @@ rl.on('line', line => {
             "toolu_task_output".to_string(),
             "TaskOutput".to_string(),
             task_id.clone(),
-            serde_json::json!({"task_id": task_id, "block": true, "timeout": 1000}),
+            // The longest wait the schema allows: the task's completion ends
+            // it, not a timeout racing the background command.
+            serde_json::json!({"task_id": task_id, "block": true, "timeout": 600000}),
             PermissionMode::Default,
         );
+        eprintln!("TaskOutput: waiting for the background task to complete");
         let output = LocalToolExecutor
             .result_after_permission(
                 &output_request,
@@ -11942,13 +11957,15 @@ rl.on('line', line => {
             None,
         );
         let context = crate::tool::ToolUseContext::default().with_app_store(store);
+        // Still running when it is stopped: thirty seconds is far past what
+        // the start and the stop take under any load the suite sees.
         let start_request = mock_permission_request_with_input(
             "perm-bash-stop-background".to_string(),
             "toolu_bash_stop_background".to_string(),
             "Bash".to_string(),
-            "sleep 5".to_string(),
+            "sleep 30".to_string(),
             serde_json::json!({
-                "command": "sleep 5",
+                "command": "sleep 30",
                 "description": "sleep briefly",
                 "run_in_background": true
             }),
@@ -12011,7 +12028,7 @@ rl.on('line', line => {
                     .expect("raw output should ride the row");
                 assert_eq!(
                     raw.get("command").and_then(serde_json::Value::as_str),
-                    Some("sleep 5")
+                    Some("sleep 30")
                 );
                 // The other required Output fields ride the wire too.
                 assert!(raw.get("message").is_some());
@@ -14764,10 +14781,10 @@ mod permission_request_hook_decision_tests {
                 let receiver = receiver.clone();
                 let loser = loser.clone();
                 Box::pin(async move {
-                    tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    // An executor that ran them one by one leaves the test to
+                    // the harness timeout.
+                    eprintln!("hook handshake: waiting for the winning hook to start");
+                    receiver.recv().await.unwrap();
                     json!({"hookSpecificOutput": {
                         "hookEventName": "PermissionRequest", "decision": loser
                     }})
@@ -14986,13 +15003,12 @@ mod pre_tool_hook_decision_tests {
                         let receiver = receiver.clone();
                         let output = second.clone();
                         Box::pin(async move {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                receiver.recv(),
-                            )
-                            .await
-                            .unwrap()
-                            .unwrap();
+                            // An executor that ran them one by one leaves the
+                            // test to the harness timeout.
+                            eprintln!(
+                                "hook handshake: waiting for the first-completing hook to start"
+                            );
+                            receiver.recv().await.unwrap();
                             output
                         })
                     }),

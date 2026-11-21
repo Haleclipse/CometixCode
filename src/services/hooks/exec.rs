@@ -487,10 +487,14 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn drains_large_stdout_and_stderr_concurrently() {
+        // The loop takes seconds under load, so the hook's timeout is set past
+        // any run: a deadlock in the draining leaves the test to the harness
+        // timeout instead of racing a product timer.
+        eprintln!("hook drain: waiting for the hook's 40000 lines");
         let result = exec_command_hook(
             "i=0; while [ $i -lt 20000 ]; do echo stdout; echo stderr >&2; i=$((i+1)); done",
             "{}",
-            Duration::from_secs(10),
+            Duration::from_secs(24 * 60 * 60),
             vec![],
             None,
             None,
@@ -542,24 +546,41 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    // The command is POSIX shell; Windows hooks run under `cmd`.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn abort_signal_cancels_hook_process() {
         let controller = crate::tool::AbortController::default();
         let abort = controller.clone();
+        let marker = std::env::temp_dir().join(format!(
+            "cometix-running-hook-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        // Aborted once the hook's process is running: the marker is what that
+        // process leaves, with nothing to wait on, so it is polled for.
+        let started = marker.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            eprintln!("hook abort: waiting for the hook's process to start");
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             abort.abort();
+            eprintln!("hook abort: aborted; waiting for the hook to return");
         });
+        // Only the abort can end the command within the harness timeout; one
+        // left by a regression ends on its own. `exec` makes the sleep the
+        // process the abort kills.
         let result = exec_command_hook(
-            "sleep 60",
+            &format!("touch '{}'; exec sleep 600", marker.display()),
             "{}",
-            Duration::from_secs(5),
+            Duration::from_secs(24 * 60 * 60),
             vec![],
             None,
             None,
             Some(&controller),
         )
         .await;
+        let _ = std::fs::remove_file(&marker);
         assert!(result.aborted);
         assert_eq!(result.stderr, "Hook cancelled");
     }

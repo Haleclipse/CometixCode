@@ -55,12 +55,18 @@ pub type AppStateRoot = Arc<AppState>;
 struct StoreTurn {
     owner: Mutex<TurnOwner>,
     released: Condvar,
+    /// Signalled whenever a thread starts waiting for the turn.
+    #[cfg(test)]
+    waiter_arrived: Condvar,
 }
 
 #[derive(Default)]
 struct TurnOwner {
     holder: Option<std::thread::ThreadId>,
     depth: u32,
+    /// The threads blocked waiting for the turn.
+    #[cfg(test)]
+    waiting: Vec<std::thread::ThreadId>,
 }
 
 /// RAII turn segment; dropping releases one nesting level (panic-safe: an
@@ -94,10 +100,19 @@ impl StoreTurn {
                     break;
                 }
                 Some(_) => {
+                    #[cfg(test)]
+                    {
+                        owner.waiting.push(me);
+                        self.waiter_arrived.notify_all();
+                    }
                     owner = self
                         .released
                         .wait(owner)
                         .unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(test)]
+                    if let Some(index) = owner.waiting.iter().position(|thread| *thread == me) {
+                        owner.waiting.remove(index);
+                    }
                 }
             }
         }
@@ -134,7 +149,24 @@ fn store_turn() -> &'static StoreTurn {
     TURN.get_or_init(|| StoreTurn {
         owner: Mutex::new(TurnOwner::default()),
         released: Condvar::new(),
+        #[cfg(test)]
+        waiter_arrived: Condvar::new(),
     })
+}
+
+/// Returns once `thread` is blocked waiting for the store turn, for a test
+/// that holds the turn and must know another thread has reached it. A thread
+/// that never gets there leaves the test to the harness timeout.
+#[cfg(test)]
+pub(crate) fn wait_until_store_turn_awaited_by(thread: std::thread::ThreadId) {
+    let turn = store_turn();
+    let mut owner = turn.owner.lock().unwrap_or_else(PoisonError::into_inner);
+    while !owner.waiting.contains(&thread) {
+        owner = turn
+            .waiter_arrived
+            .wait(owner)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// Enter the process-wide store turn for one synchronous public operation of

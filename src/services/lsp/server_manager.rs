@@ -660,7 +660,10 @@ mod tests {
             .open_file("src/main.rs", "fn main() {}".to_string())
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        eprintln!("LSP diagnostics: waiting for the fake server's diagnostic to be registered");
+        crate::services::lsp::diagnostic_registry::DIAGNOSTIC_REGISTERED
+            .notified()
+            .await;
 
         let delivered = crate::services::lsp::diagnostic_registry::check_for_lsp_diagnostics();
         assert_eq!(delivered.len(), 1);
@@ -793,12 +796,10 @@ mod tests {
             .save_file("src/main.rs")
             .await
             .expect("didSave is fire-and-forget");
-        for _ in 0..200 {
-            if manager.get_all_server_snapshots()["fake"].state == LspServerState::Error {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        eprintln!("LSP crash: waiting for the crash to be recorded");
+        crate::services::lsp::server_instance::CRASH_RECORDED
+            .notified()
+            .await;
 
         let snapshot = manager.get_all_server_snapshots();
         assert_eq!(
@@ -835,6 +836,9 @@ mod tests {
         }
 
         let script = write_fake_slow_lsp_server();
+        let gate = script.with_extension("gate");
+        let received = PathBuf::from(format!("{}.received", gate.display()));
+        let release = PathBuf::from(format!("{}.release", gate.display()));
         let mut extension_to_language = BTreeMap::new();
         extension_to_language.insert(".rs".to_string(), "rust".to_string());
         let manager = Arc::new(create_lsp_server_manager());
@@ -843,7 +847,7 @@ mod tests {
             ScopedLspServerConfig {
                 config: LspServerConfig {
                     command: "node".to_string(),
-                    args: vec![script.display().to_string()],
+                    args: vec![script.display().to_string(), gate.display().to_string()],
                     extension_to_language,
                     ..LspServerConfig::default()
                 },
@@ -866,11 +870,16 @@ mod tests {
             })
         };
 
-        // The fake server holds the hover for 300ms; sample the read side while
-        // it is outstanding.
+        // The fake server holds the hover until released; sample the read side
+        // once it has it. Its marker gives nothing to wait on, so it is polled
+        // for; a hover that never arrives leaves the test to the harness
+        // timeout.
+        eprintln!("LSP readers: waiting for the fake server to hold the hover");
+        while !received.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         let mut samples = 0;
         for _ in 0..10 {
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             assert!(
                 manager.is_file_open("src/main.rs"),
                 "openedFiles must stay visible during a request"
@@ -887,12 +896,19 @@ mod tests {
             samples += 1;
         }
         assert_eq!(samples, 10);
+        // The fixture still holds the hover: every sample was taken while the
+        // request was outstanding.
+        assert!(!in_flight.is_finished(), "the hover is still in flight");
 
+        fs::write(&release, "").unwrap();
+        eprintln!("LSP readers: waiting for the released hover");
         let hover = in_flight.await.unwrap().unwrap().expect("hover result");
         assert_eq!(hover["contents"], "slow");
 
         manager.shutdown().await.unwrap();
         let _ = fs::remove_file(script);
+        let _ = fs::remove_file(received);
+        let _ = fs::remove_file(release);
     }
 
     fn write_fake_lsp_server_script(prefix: &str, body: &str) -> PathBuf {
@@ -958,18 +974,29 @@ function handle(message) {{
         )
     }
 
-    /// Holds `textDocument/hover` for 300ms so the read side can be sampled
-    /// while a request is genuinely outstanding.
+    /// Holds `textDocument/hover` so the read side can be sampled while a
+    /// request is genuinely outstanding: on receiving it, the server creates
+    /// `<gate>.received` (the gate being its first argument), and answers
+    /// only once `<gate>.release` exists, polled for; it still ends with its
+    /// input.
     fn write_fake_slow_lsp_server() -> PathBuf {
         write_fake_lsp_server_script(
             "fake-slow-lsp",
             &format!(
                 r#"
+import fs from 'node:fs'
+const gate = process.argv[2]
 function handle(message) {{
   if (message.method === 'initialize') {{
     send({{ jsonrpc: '2.0', id: message.id, result: {{ capabilities: {{ hoverProvider: true }} }} }});
   }} else if (message.method === 'textDocument/hover') {{
-    setTimeout(() => send({{ jsonrpc: '2.0', id: message.id, result: {{ contents: 'slow' }} }}), 300);
+    fs.writeFileSync(gate + '.received', '');
+    const held = setInterval(() => {{
+      if (!fs.existsSync(gate + '.release')) return;
+      clearInterval(held);
+      send({{ jsonrpc: '2.0', id: message.id, result: {{ contents: 'slow' }} }});
+    }}, 10);
+    process.stdin.on('end', () => clearInterval(held));
   }} else if (message.method === 'shutdown') {{
     send({{ jsonrpc: '2.0', id: message.id, result: null }});
   }} else if (message.method === 'exit') {{

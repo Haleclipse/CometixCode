@@ -759,10 +759,13 @@ pub(crate) async fn emit_elicitation_requested(event: ElicitationRequestEvent) {
     // instead of a queue, so the event is dropped rather than kept unread.
     // Test builds queue it for `drain_mcp_connection_callback_observations`.
     #[cfg(test)]
-    test_observations()
-        .lock()
-        .await
-        .push_back(McpConnectionCallbackObservation::ElicitationRequested { event });
+    {
+        test_observations()
+            .lock()
+            .await
+            .push_back(McpConnectionCallbackObservation::ElicitationRequested { event });
+        TEST_OBSERVATION_QUEUED.notify_waiters();
+    }
 }
 
 /// Observation queue used only when App has not registered session hooks
@@ -782,10 +785,34 @@ fn test_observations() -> &'static AsyncMutex<VecDeque<McpConnectionCallbackObse
     TEST_OBSERVATIONS.get_or_init(|| AsyncMutex::new(VecDeque::new()))
 }
 
+/// Wakes the waiters of [`next_mcp_connection_callback_observations`] after
+/// each queued observation.
+#[cfg(test)]
+static TEST_OBSERVATION_QUEUED: LazyLock<tokio::sync::Notify> =
+    LazyLock::new(tokio::sync::Notify::new);
+
 /// Drain unhandled MCP session callback observations (tests without App hooks).
 #[cfg(test)]
 pub async fn drain_mcp_connection_callback_observations() -> Vec<McpConnectionCallbackObservation> {
     test_observations().lock().await.drain(..).collect()
+}
+
+/// Waits until at least one observation is queued, then drains the queue,
+/// for an observation made by work the test does not await. One that never
+/// comes leaves the test to the harness timeout.
+#[cfg(test)]
+pub async fn next_mcp_connection_callback_observations() -> Vec<McpConnectionCallbackObservation> {
+    loop {
+        let queued = TEST_OBSERVATION_QUEUED.notified();
+        tokio::pin!(queued);
+        // Registered before the drain, so a push after it still wakes this.
+        queued.as_mut().enable();
+        let observations = drain_mcp_connection_callback_observations().await;
+        if !observations.is_empty() {
+            return observations;
+        }
+        queued.await;
+    }
 }
 
 // Native setTimeout(resolve) + Promise transport for the source backoff await.
@@ -1100,6 +1127,21 @@ impl Drop for McpPendingUpdatesHook {
 static MCP_DISCOVERY_STARTS: LazyLock<std::sync::Mutex<Vec<(String, Option<u64>)>>> =
     LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
+/// One message per entry pushed to [`MCP_DISCOVERY_STARTS`], for a test that
+/// waits on the starts its render loop's effects make.
+#[cfg(test)]
+static MCP_DISCOVERY_STARTED: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    LazyLock::new(async_channel::unbounded);
+
+#[cfg(test)]
+fn record_mcp_discovery_start(session_id: &str, auth_version: Option<u64>) {
+    MCP_DISCOVERY_STARTS
+        .lock()
+        .unwrap()
+        .push((session_id.to_string(), auth_version));
+    let _ = MCP_DISCOVERY_STARTED.0.try_send(());
+}
+
 // Native carrier for React effect dependencies. Keep the actual Arc/store
 // alive: comparing a deep snapshot (or only a recycled pointer/hash) is not
 // Object.is(dynamicMcpConfig/setAppState).
@@ -1224,10 +1266,7 @@ async fn initialize_discovered_servers_as_pending(
     dependencies: McpDiscoveryDependencies,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
-    MCP_DISCOVERY_STARTS
-        .lock()
-        .unwrap()
-        .push((dependencies.session_id.clone(), None));
+    record_mcp_discovery_start(&dependencies.session_id, None);
     let (global, project) = mcp_discovery_config_context();
     let loaded = if dependencies.startup.strict || dependencies.startup.bare {
         super::config::McpConfigs::default()
@@ -1255,10 +1294,7 @@ async fn load_and_connect_mcp_configs(
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
-    MCP_DISCOVERY_STARTS
-        .lock()
-        .unwrap()
-        .push((dependencies.session_id.clone(), dependencies.auth_version));
+    record_mcp_discovery_start(&dependencies.session_id, dependencies.auth_version);
     let (global, project) = mcp_discovery_config_context();
     let strict = dependencies.startup.strict || dependencies.startup.bare;
     // User-authorized L2 (2026-09-15): retain the source two-phase flow with an
@@ -1727,18 +1763,14 @@ mod tests {
                         .with_size(30, 3),
                 ),
             );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            // Each step waits on the frames and on the discovery starts the
+            // effects record; a step that never comes leaves the test to the
+            // harness timeout.
+            let started = MCP_DISCOVERY_STARTED.1.clone();
             let mut step = 0;
+            let mut announced = None;
             let mut last_canvas = String::new();
             loop {
-                if let Some(canvas) = crate::utils::race(render.next(), async {
-                    futures_timer::Delay::new(std::time::Duration::from_millis(10)).await;
-                    None
-                })
-                .await
-                {
-                    last_canvas = canvas.to_string();
-                }
                 let starts = MCP_DISCOVERY_STARTS.lock().unwrap().clone();
                 match step {
                     0 if starts.len() == 2 => {
@@ -1796,10 +1828,21 @@ mod tests {
                     }
                     _ => {}
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "step={step}, starts={starts:?}, canvas={last_canvas:?}"
-                );
+                if announced != Some(step) {
+                    eprintln!("MCP discovery effect: waiting at step {step}");
+                    announced = Some(step);
+                }
+                let frame = crate::utils::race(
+                    async { Some(render.next().await.expect("the render loop ended")) },
+                    async {
+                        started.recv().await.expect("the discovery start signal");
+                        None
+                    },
+                )
+                .await;
+                if let Some(canvas) = frame {
+                    last_canvas = canvas.to_string();
+                }
             }
         });
     }
@@ -1965,9 +2008,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn connection_completions_match_official_batch_window_and_unmount_flush() {
-        crate::utils::process_runtime::initialize_test_process_runtime();
+        // The batch timer runs on this runtime's paused clock, so the window
+        // below is measured in its time, which only the timer moves.
+        crate::utils::process_runtime::set_process_runtime_handle(tokio::runtime::Handle::current());
         let mut app = crate::state::app_state_store::AppState::default();
         app.mcp = std::sync::Arc::new(McpState {
             clients: vec![
@@ -2012,10 +2057,16 @@ mod tests {
             ];
             started.sort();
             assert_eq!(started, ["fast", "slow"]);
-            let released_at = std::time::Instant::now();
+            let released_at = tokio::time::Instant::now();
             fast_tx.send(()).unwrap();
             let first = changed_rx.recv().await.unwrap();
-            assert!(released_at.elapsed() >= std::time::Duration::from_millis(MCP_BATCH_FLUSH_MS));
+            // One window of paused time: only the batch timer moves the clock.
+            let window = released_at.elapsed();
+            assert!(
+                window >= std::time::Duration::from_millis(MCP_BATCH_FLUSH_MS)
+                    && window < std::time::Duration::from_millis(2 * MCP_BATCH_FLUSH_MS),
+                "{window:?}"
+            );
             assert_eq!(
                 first.clients[0].connection_type(),
                 McpServerConnectionType::Pending
@@ -2031,11 +2082,10 @@ mod tests {
             );
             slow_tx.send(()).unwrap();
         };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(processing, observe);
-        })
-        .await
-        .expect("a blocked server must not hold back a completed server's flush");
+        // A blocked server holding back a completed server's flush leaves the
+        // test to the harness timeout.
+        eprintln!("MCP batch: waiting for the fast server's flush while the slow one is blocked");
+        tokio::join!(processing, observe);
         // Source cleanup cancels the pending timer and synchronously flushes.
         drop(owner);
         assert_eq!(
@@ -2060,6 +2110,10 @@ mod tests {
         );
         let writer = McpWriter::new(store.clone());
         let pending = McpPendingUpdates::new(writer.clone());
+        let (changed, changes) = async_channel::unbounded::<()>();
+        let _listener = store.subscribe(std::sync::Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
         // The source accumulates same-turn callbacks into one timer window.
         // Execute on the same process loop as the timer to retain JS ordering.
         let (completed, observed) = tokio::sync::oneshot::channel();
@@ -2074,13 +2128,8 @@ mod tests {
                 completed.send(()).unwrap();
             });
         observed.await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while store.revision() == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        eprintln!("MCP batch: waiting for the timer's flush");
+        changes.recv().await.expect("the store subscription ended");
         assert_eq!(store.revision(), 1);
         assert_eq!(
             writer
@@ -2105,31 +2154,25 @@ mod tests {
         let turn = crate::state::store::enter_store_turn_segment();
         pending.update_server(McpConnectionDiscovery::pending("old", &stdio_config("old")));
         let generation = pending.state.lock().unwrap().timer.as_ref().unwrap().0;
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
         let other = pending.clone();
         let worker = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
             other.flush_pending_updates(Some(generation));
             finished_tx.send(()).unwrap();
         });
-        started_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap();
-        assert!(
-            finished_rx
-                .recv_timeout(std::time::Duration::from_millis(30))
-                .is_err()
-        );
+        // The worker's flush is blocked on the turn this thread holds (the
+        // batch timer's may be too); what it did before blocking is done.
+        eprintln!("MCP flush: waiting for the worker to block on the store turn");
+        crate::state::store::wait_until_store_turn_awaited_by(worker.thread().id());
+        assert!(finished_rx.try_recv().is_err());
         // The old implementation drained this queue before blocking inside
         // McpWriter, allowing a newer flush to overtake the detached old batch.
         assert_eq!(pending.state.lock().unwrap().updates.len(), 1);
         assert!(pending.state.lock().unwrap().timer.is_some());
         pending.update_server(McpConnectionDiscovery::pending("new", &stdio_config("new")));
         drop(turn);
-        finished_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .unwrap();
+        eprintln!("MCP flush: waiting for the worker's flush");
+        finished_rx.recv().expect("the worker flushes");
         worker.join().unwrap();
         assert_eq!(store.revision(), 1);
         assert_eq!(
@@ -2201,8 +2244,11 @@ mod tests {
             );
             finished.send(()).unwrap();
         });
+        // A listener that deadlocks on reentry leaves the test to the harness
+        // timeout; a worker that panics ends the wait at once.
+        eprintln!("MCP cleanup: waiting for the reentrant flush to finish");
         observed
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv()
             .expect("flush listener must be able to reenter updateServer");
         worker.join().unwrap();
     }
@@ -2544,10 +2590,9 @@ mod tests {
             "clearTimeout must never resume the retry loop"
         );
         finish_connection.send(()).unwrap();
+        eprintln!("MCP reconnect: waiting for the started connection to finish");
         assert_eq!(
-            observed
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .unwrap(),
+            observed.recv().unwrap(),
             "connected",
             "already-started connection is independent of its earlier timer"
         );
@@ -3107,20 +3152,29 @@ mod tests {
         });
     }
 
+    /// The `log_mcp_debug` lines recorded so far, with a signal per line.
+    #[derive(Default)]
+    struct McpDebugLog {
+        lines: std::sync::Mutex<Vec<String>>,
+        logged: std::sync::Condvar,
+    }
+
     /// Records every `log_mcp_debug` line as `debug:<server>:<message>`.
-    fn record_mcp_debug_logs() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    fn record_mcp_debug_logs() -> std::sync::Arc<McpDebugLog> {
         use std::sync::Arc;
         crate::utils::log::_reset_error_log_for_testing();
-        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logs = Arc::new(McpDebugLog::default());
         let debug = logs.clone();
         crate::utils::log::attach_error_log_sink(crate::utils::log::ErrorLogSink {
             log_error: Arc::new(|_| Ok(())),
             log_mcp_error: Arc::new(|_, _| Ok(())),
             log_mcp_debug: Arc::new(move |server, message| {
                 debug
+                    .lines
                     .lock()
                     .unwrap()
                     .push(format!("debug:{server}:{message}"));
+                debug.logged.notify_all();
                 Ok(())
             }),
             get_errors_path: Arc::new(|| Ok(std::path::PathBuf::new())),
@@ -3130,15 +3184,16 @@ mod tests {
         logs
     }
 
-    fn wait_for_log(logs: &std::sync::Mutex<Vec<String>>, line: &str) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !logs.lock().unwrap().iter().any(|logged| logged == line) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "never logged {line:?}; logged {:#?}",
-                logs.lock().unwrap()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    /// Waits until `line` is logged; a line that never comes leaves the test
+    /// to the harness timeout, after the lines logged so far.
+    fn wait_for_log(logs: &McpDebugLog, line: &str) {
+        let mut lines = logs.lines.lock().unwrap();
+        eprintln!(
+            "MCP reconnect log: waiting for {line:?}; logged {:#?}",
+            *lines
+        );
+        while !lines.iter().any(|logged| logged == line) {
+            lines = logs.logged.wait(lines).unwrap();
         }
     }
 
@@ -3201,9 +3256,8 @@ mod tests {
 
             // Disabled while the first attempt is in flight: it still
             // completes, and the loop stops before the second.
-            first_accepted
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("the first attempt connects");
+            eprintln!("MCP reconnect log: waiting for the first attempt to connect");
+            first_accepted.recv().expect("the first attempt connects");
             set_mcp_server_enabled(name, false).unwrap();
             release.send(()).unwrap();
             wait_for_log(
@@ -3221,14 +3275,11 @@ mod tests {
                 "reconnection successful",
                 "Max reconnection attempts",
             ] {
+                let lines = logs.lines.lock().unwrap();
                 assert!(
-                    !logs
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|logged| logged.contains(absent)),
+                    !lines.iter().any(|logged| logged.contains(absent)),
                     "logged {absent:?}: {:#?}",
-                    logs.lock().unwrap()
+                    *lines
                 );
             }
 

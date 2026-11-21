@@ -75,7 +75,15 @@ pub fn register_pending_lsp_diagnostic(server_name: impl Into<String>, files: Ve
             attachment_sent: false,
         },
     );
+    #[cfg(test)]
+    DIAGNOSTIC_REGISTERED.notify_one();
 }
+
+/// Tells a test that a diagnostic was registered; the permit is kept for a
+/// test that asks after the fact.
+#[cfg(test)]
+pub(crate) static DIAGNOSTIC_REGISTERED: LazyLock<tokio::sync::Notify> =
+    LazyLock::new(tokio::sync::Notify::new);
 
 /// Maps to: CC `checkForLSPDiagnostics()`.
 pub fn check_for_lsp_diagnostics() -> Vec<LspDiagnosticDelivery> {

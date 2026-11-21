@@ -2191,16 +2191,13 @@ mod tests {
         let messages = vec![Message::User(crate::utils::messages::create_user_message(
             "summarize me".into(),
         ))];
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            stream_compact_summary_fallback(
-                &messages,
-                crate::utils::messages::create_user_message("summary request".into()),
-                &context,
-            ),
+        eprintln!("compact fallback: waiting for the streamed summary");
+        let response = stream_compact_summary_fallback(
+            &messages,
+            crate::utils::messages::create_user_message("summary request".into()),
+            &context,
         )
         .await
-        .unwrap()
         .unwrap();
         server.await.unwrap();
 
@@ -2273,16 +2270,13 @@ mod tests {
         let messages = vec![Message::User(crate::utils::messages::create_user_message(
             "summarize me".into(),
         ))];
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            stream_compact_summary_fallback(
-                &messages,
-                crate::utils::messages::create_user_message("summary request".into()),
-                &context,
-            ),
+        eprintln!("compact fallback: waiting for the API error response");
+        let response = stream_compact_summary_fallback(
+            &messages,
+            crate::utils::messages::create_user_message("summary request".into()),
+            &context,
         )
         .await
-        .unwrap()
         .expect("the API error is the response");
         server.await.unwrap();
 
@@ -2539,19 +2533,16 @@ mod tests {
         // CC compact.ts:847-850,1007-1044,1078-1098: cache prefix, kept order, boundary and summary metadata.
         for direction in [PartialCompactDirection::From, PartialCompactDirection::UpTo] {
             reported.clear();
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                partial_compact_conversation(
-                    all.clone(),
-                    2,
-                    &context,
-                    &cache,
-                    Some("KEEP_CONTEXT"),
-                    direction,
-                ),
+            eprintln!("partial compact: waiting for the {direction:?} summary");
+            let result = partial_compact_conversation(
+                all.clone(),
+                2,
+                &context,
+                &cache,
+                Some("KEEP_CONTEXT"),
+                direction,
             )
             .await
-            .unwrap()
             .unwrap();
             let kept = result.messages_to_keep.as_ref().unwrap();
             assert_eq!(
@@ -2616,19 +2607,16 @@ mod tests {
         }
         // The real model-response path must reject trimmed authentication text before returning a boundary.
         reported.clear();
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            partial_compact_conversation(
-                all,
-                2,
-                &context,
-                &cache,
-                None,
-                PartialCompactDirection::From,
-            ),
+        eprintln!("partial compact: waiting for the rejected summary");
+        let error = partial_compact_conversation(
+            all,
+            2,
+            &context,
+            &cache,
+            None,
+            PartialCompactDirection::From,
         )
         .await
-        .unwrap()
         .unwrap_err();
         assert_eq!(error, "Please run /login · API Error: invalid credentials");
         // A failure after the request still ends the progress (CC `finally`).

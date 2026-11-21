@@ -451,9 +451,6 @@ mod tests {
 
     /// Reads one HTTP/1.1 request, head and body.
     fn read_request(stream: &mut std::net::TcpStream) -> String {
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
         let mut request = Vec::new();
         let mut expected_length = None;
         loop {

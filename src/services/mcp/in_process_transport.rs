@@ -170,7 +170,6 @@ pub fn create_linked_transport_pair() -> (InProcessTransport, InProcessTransport
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     #[tokio::test]
     async fn in_process_transport_delivers_to_peer_onmessage_asynchronously() {
@@ -185,10 +184,8 @@ mod tests {
             .await
             .unwrap();
 
-        let message = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("in-process transport: waiting for the peer's onmessage");
+        let message = rx.recv().await.unwrap();
         assert_eq!(message["method"].as_str(), Some("ping"));
         assert!(!client.is_closed());
         assert!(!server.is_closed());

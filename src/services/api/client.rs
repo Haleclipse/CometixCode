@@ -1712,10 +1712,8 @@ mod tests {
             .models()
             .retrieve("model", None)
             .await;
-        let request = tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the fake server's request");
+        let request = server.await.unwrap();
         assert!(request.contains("\r\nx-client-request-id: "), "{request}");
     }
 
@@ -1811,10 +1809,8 @@ mod tests {
             .create_stream_with_response_and_options(&params, None)
             .await;
         let _ = messages.count_tokens(&count_params).await;
-        let requests = tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the fake server's requests");
+        let requests = server.await.unwrap();
         let [create, create_with_response, stream, count] = requests.as_slice() else {
             panic!("four requests expected: {requests:?}");
         };
@@ -2027,18 +2023,14 @@ mod tests {
             .messages()
             .create_with_options(&params, None)
             .await;
-        let token = tokio::time::timeout(std::time::Duration::from_secs(10), proxy_server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the proxy's token request");
+        let token = proxy_server.await.unwrap();
         assert!(
             token.starts_with("post http://oauth.invalid/token "),
             "{token}"
         );
-        let model = tokio::time::timeout(std::time::Duration::from_secs(10), api_server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the API server's request");
+        let model = api_server.await.unwrap();
         assert!(
             model.contains("\r\nauthorization: bearer proxied-token\r\n"),
             "{model}"
@@ -2106,10 +2098,8 @@ mod tests {
         .build()
         .unwrap();
         let _ = client.as_client().models().retrieve("model", None).await;
-        let request = tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the fake server's request");
+        let request = server.await.unwrap();
         assert!(
             request.starts_with("get /anthropic/v1/models/model"),
             "{request}"
@@ -2367,10 +2357,8 @@ mod tests {
             .messages()
             .create_with_options(&params, None)
             .await;
-        let request = tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the fake server's request");
+        let request = server.await.unwrap();
         assert!(
             request.starts_with("post /model/claude-test/invoke"),
             "{request}"
@@ -2434,10 +2422,8 @@ mod tests {
             .messages()
             .create_with_options(&params, None)
             .await;
-        let request = tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the fake server's request");
+        let request = server.await.unwrap();
         assert!(
             request.contains(&format!(
                 "\r\nauthorization: aws4-hmac-sha256 credential=akidexample/"
@@ -2770,10 +2756,8 @@ mod tests {
             .models()
             .retrieve("model", None)
             .await;
-        let request = tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
+        eprintln!("API client: waiting for the fake server's request");
+        let request = server.await.unwrap();
         assert!(
             request.starts_with("GET http://api.invalid/v1/models/model"),
             "{request}"

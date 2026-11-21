@@ -1386,7 +1386,7 @@ mod tests {
             "fixture must reach policy rather than fail schema"
         );
         let (resolve, extra) = futures::channel::oneshot::channel();
-        let (reached_sender, reached) = std::sync::mpsc::channel();
+        let (reached_sender, reached) = futures::channel::oneshot::channel();
         let load = get_claude_code_mcp_configs(&global, &project, &dynamic, async move {
             reached_sender.send(()).unwrap();
             extra.await.unwrap()
@@ -1395,23 +1395,17 @@ mod tests {
         futures::executor::block_on(async {
             // Drive real plugin/scopes loading until the actual late extra-target
             // await is reached, then ensure discovery cannot finish prematurely.
+            // A load that never reaches it leaves the test to the harness
+            // timeout.
+            eprintln!("MCP configs: waiting for the load to await the extra targets");
             let complete = crate::utils::race(
                 async {
                     let result = load.as_mut().await;
                     Some(result)
                 },
                 async {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-                    loop {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "actual extra-target await was not reached"
-                        );
-                        if reached.try_recv().is_ok() {
-                            return None;
-                        }
-                        futures_timer::Delay::new(std::time::Duration::from_millis(1)).await;
-                    }
+                    reached.await.expect("the extra-target future is polled");
+                    None
                 },
             )
             .await;

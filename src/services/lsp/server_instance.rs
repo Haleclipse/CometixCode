@@ -23,6 +23,12 @@ const MAX_RETRIES_FOR_TRANSIENT_ERRORS: u32 = 3;
 /// Maps to: CC `RETRY_BASE_DELAY_MS`.
 const RETRY_BASE_DELAY_MS: u64 = 500;
 
+/// Tells a test that a crash was recorded on an instance; the permit is kept
+/// for a test that asks after the fact.
+#[cfg(test)]
+pub(crate) static CRASH_RECORDED: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// The closure variables CC keeps per instance (`LSPServerInstance.ts:113-117`)
 /// and exposes through getters. They are readable while a request is in flight,
 /// so they live behind their own short-lived lock rather than inside whatever
@@ -66,6 +72,8 @@ impl LspServerInstance {
                 status.state = LspServerState::Error;
                 status.last_error = Some(error);
                 status.crash_recovery_count = status.crash_recovery_count.saturating_add(1);
+                #[cfg(test)]
+                CRASH_RECORDED.notify_one();
             })),
         );
         Self {

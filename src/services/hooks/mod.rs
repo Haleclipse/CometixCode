@@ -2254,7 +2254,6 @@ mod foundation_tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use serde_json::{Value, json};
     use std::sync::Arc;
-    use std::time::Duration;
 
     fn parsed(value: Value) -> HookResult {
         let parsing::ParsedHookOutput::Json(json) = parsing::parse_hook_output(&value.to_string())
@@ -2369,11 +2368,11 @@ mod foundation_tests {
             callback: Arc::new(move |_, _| {
                 let receiver = receiver.clone();
                 Box::pin(async move {
-                    // A sequential executor cannot complete this handshake.
-                    tokio::time::timeout(Duration::from_secs(2), receiver.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    // A sequential executor cannot complete this handshake;
+                    // nothing races a callback hook against its `timeout` on
+                    // this path, so it leaves the test to the harness timeout.
+                    eprintln!("hook handshake: waiting for the signaling hook to start");
+                    receiver.recv().await.unwrap();
                     json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
                         "permissionDecision": "deny", "permissionDecisionReason": "late deny"}})
                 })

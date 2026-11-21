@@ -1703,19 +1703,51 @@ mod tests {
         assert!(updates.iter().any(|update| update.tool_result.is_some()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn streaming_executor_aborts_running_sibling_after_bash_error() {
-        let first_command = "sleep 0.08; exit 2";
-        let second_command = "sleep 10";
+        // Two read-only commands, so both run at once. Each reads a FIFO the
+        // test holds open, read and write (the opens wait for no peer) and
+        // close-on-exec (the shells do not inherit it). The first fails only
+        // once the test writes its line, after both have started; the sibling
+        // reads a FIFO the test never writes, so only the abort ends it, and
+        // one left running leaves the test to the harness timeout. However the
+        // test process ends, the handles close and both reads see end of file,
+        // so neither is left behind (the product's shells have their own
+        // process groups, which the harness does not kill).
+        let root = std::env::temp_dir().join(format!(
+            "cometix-stream-sibling-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let hold_open = |path: &std::path::Path| {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        };
+        let gate = root.join("gate");
+        let hold = root.join("hold");
+        let mut gate_holder = hold_open(&gate);
+        let hold_holder = hold_open(&hold);
+        let first_command = format!("head -n 1 '{}'; false", gate.display());
+        let second_command = format!("cat '{}'", hold.display());
         let first_block = ToolUseBlock {
             id: crate::types::ids::ToolUseId("toolu_stream_bash_timeout".to_string()),
             name: "Bash".to_string(),
             input: serde_json::json!({ "command": first_command }),
         };
+        // The longest timeout the schema allows, past the harness timeout:
+        // Bash's two-minute default would end the sibling first.
         let second_block = ToolUseBlock {
             id: crate::types::ids::ToolUseId("toolu_stream_bash_sibling".to_string()),
             name: "Bash".to_string(),
-            input: serde_json::json!({ "command": second_command }),
+            input: serde_json::json!({ "command": second_command, "timeout": 600000 }),
         };
         let mut permission_context = ToolPermissionContext::default();
         permission_context.always_allow_rules.insert(
@@ -1727,15 +1759,21 @@ mod tests {
         let context = ToolUseContext::with_permission_context(permission_context);
         let mut executor = StreamingToolExecutor::new(context.tools.clone(), context);
 
-        let started = std::time::Instant::now();
         executor.add_tool(first_block.clone(), assistant_with_block(first_block));
         executor.add_tool(second_block.clone(), assistant_with_block(second_block));
+        // Both are executing: concurrency-safe tools start as they are added.
+        // The results alone cannot show the abort, as an executing sibling's
+        // result becomes the synthetic cancel whatever ended it.
+        {
+            use std::io::Write as _;
+            gate_holder.write_all(b"\n").unwrap();
+        }
+        eprintln!("streaming executor: waiting for the first error to abort the running sibling");
         let updates = executor.get_remaining_results();
+        drop(gate_holder);
+        drop(hold_holder);
+        let _ = std::fs::remove_dir_all(&root);
 
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(1_200),
-            "sibling command should be aborted before its own timeout"
-        );
         let tool_result_contents = updates
             .iter()
             .filter_map(|update| update.tool_result.as_ref())
@@ -1751,7 +1789,7 @@ mod tests {
         assert!(
             tool_result_contents
                 .iter()
-                .any(|content| content.contains("Exit code 2")),
+                .any(|content| content.contains("Exit code 1")),
             "tool results: {tool_result_contents:#?}"
         );
         assert!(
@@ -1918,10 +1956,11 @@ pub(crate) mod streaming_hook_decision_tests {
                 callback: Arc::new(move |_, _| {
                     let receiver = receiver.clone();
                     Box::pin(async move {
-                        tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
-                            .await
-                            .unwrap()
-                            .unwrap();
+                        // Only the winner's start releases this one; an
+                        // executor that ran them one by one leaves the test to
+                        // the harness timeout.
+                        eprintln!("hook handshake: waiting for the winning hook to start");
+                        receiver.recv().await.unwrap();
                         if !decide {
                             return json!({});
                         }
@@ -2365,10 +2404,11 @@ pub(crate) mod streaming_hook_decision_tests {
                 callback: Arc::new(move |_, _| {
                     let receiver = receiver.clone();
                     Box::pin(async move {
-                        tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
-                            .await
-                            .unwrap()
-                            .unwrap();
+                        // Only the deny's start releases this one; an executor
+                        // that ran them one by one leaves the test to the
+                        // harness timeout.
+                        eprintln!("hook handshake: waiting for the denying hook to start");
+                        receiver.recv().await.unwrap();
                         let mut output = json!({"hookSpecificOutput": {
                             "hookEventName": "PreToolUse", "permissionDecision": "allow"
                         }});

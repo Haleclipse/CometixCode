@@ -35,7 +35,9 @@ use serde_json::{Map, Value};
 /// ([`crate::services::mcp::use_manage_mcp_connections::OnConnectionAttemptHandlers`],
 /// which App registers): a tool call's URL elicitation queue push.
 #[cfg(test)]
-pub use crate::services::mcp::use_manage_mcp_connections::drain_mcp_connection_callback_observations;
+pub use crate::services::mcp::use_manage_mcp_connections::{
+    drain_mcp_connection_callback_observations, next_mcp_connection_callback_observations,
+};
 
 /// Maps to: CC `DEFAULT_MCP_TOOL_TIMEOUT_MS`.
 pub const DEFAULT_MCP_TOOL_TIMEOUT_MS: u64 = 100_000_000;
@@ -3966,9 +3968,11 @@ pub use runtime::{
 /// `initialize` and `tools/list` it answers to the file named by its first
 /// argument, followed for `initialize` by a `protocolVersion <requested>`
 /// line, and answers the Nth `tools/list` it gets with one tool, `lookup_N`.
-/// With `slow-first` as its second argument, the first `initialize` recorded
-/// in that file is answered half a second late; with `exit-on-initialize`, it
-/// exits instead of answering. Any tool call makes it exit, except one to
+/// With `hold-first` as its second argument, the first `initialize` recorded
+/// in that file is answered only once the file named by the first argument
+/// plus `.release` exists (`CountingFixture::release_first`), polled for; the
+/// process still ends with its input. With `exit-on-initialize`, it exits
+/// instead of answering. Any tool call makes it exit, except one to
 /// `complete`, which first sends `notifications/elicitation/complete` for
 /// `elicit-1`. With `resources`, it declares resources and records each
 /// `resources/read`: the first is answered with a one-minute `ttlMs` cache
@@ -3978,7 +3982,8 @@ pub(crate) const COUNTING_STDIO_FIXTURE: &str = r#"
 import fs from 'node:fs'
 import readline from 'node:readline'
 const counter = process.argv[2]
-const slowFirst = process.argv[3] === 'slow-first'
+const holdFirst = process.argv[3] === 'hold-first'
+const release = counter + '.release'
 const exitOnInitialize = process.argv[3] === 'exit-on-initialize'
 const resources = process.argv[3] === 'resources'
 const rl = readline.createInterface({ input: process.stdin })
@@ -4007,8 +4012,14 @@ rl.on('line', line => {
         serverInfo: { name: 'memo-fixture', version: '1.0.0' }
       }
     })
-    if (slowFirst && first) setTimeout(reply, 500)
-    else reply()
+    if (holdFirst && first) {
+      const held = setInterval(() => {
+        if (!fs.existsSync(release)) return
+        clearInterval(held)
+        reply()
+      }, 10)
+      rl.on('close', () => clearInterval(held))
+    } else reply()
   } else if (message.method === 'tools/list') {
     listCalls += 1
     fs.appendFileSync(counter, 'tools/list\n')
@@ -4346,16 +4357,31 @@ pub(crate) mod counting_fixture {
                 .count()
         }
 
-        /// Waits until `condition` holds; fails after five seconds.
+        /// Waits until `condition` holds. What its callers read gives nothing
+        /// to wait on (the log the fixture's processes write, the connection
+        /// memo, a client's closed flag), so it polls; the interval decides
+        /// nothing, and a condition that never holds leaves the test to the
+        /// harness timeout. A condition on the store's state uses
+        /// `until_state` instead.
         pub(crate) async fn until(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            eprintln!("MCP fixture: waiting for {what}");
             while !condition(self) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for {what}"
-                );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+        }
+
+        /// Lets a process started with `hold-first` answer the first
+        /// `initialize` it holds.
+        pub(crate) fn release_first(&self) {
+            std::fs::write(self.release_marker(), "").expect("write the release marker");
+        }
+
+        /// The file whose existence releases a held first `initialize`; the
+        /// fixture script derives the same path from the log's.
+        fn release_marker(&self) -> std::path::PathBuf {
+            let mut marker = self.log.clone().into_os_string();
+            marker.push(".release");
+            marker.into()
         }
     }
 
@@ -4583,11 +4609,10 @@ mod tests {
             slow_tx.send(()).unwrap();
             assert_eq!(observed.recv().await.unwrap(), ("completed", "z-slow"));
         };
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(scheduler, observer);
-        })
-        .await
-        .expect("completion observers must not await blocked peer servers");
+        // A completion that awaited a blocked peer never reaches the observer,
+        // which leaves the test to the harness timeout.
+        eprintln!("process_batched: waiting for each completion in release order");
+        tokio::join!(scheduler, observer);
     }
 
     /// CC `useIdeSelection` (`useIdeSelection.ts:59-150`): the IDE client
@@ -4675,11 +4700,8 @@ rl.on('line', line => {
             ide.notification("fixture/emit", serde_json::json!({}))
                 .await
                 .expect("the fixture is told to notify");
-            let delivered =
-                tokio::time::timeout(std::time::Duration::from_secs(5), selected.recv())
-                    .await
-                    .expect("the selection is delivered")
-                    .unwrap();
+            eprintln!("IDE selection: waiting for the fixture's selection");
+            let delivered = selected.recv().await.expect("the selection is delivered");
             assert_eq!(delivered, selection);
 
             // The IDE leaves: reset, and its handler is ignored from now on.
@@ -4746,9 +4768,6 @@ rl.on('line', line => {
         let address = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
             let mut request = Vec::new();
             let mut expected_length = None;
             loop {
@@ -6321,8 +6340,8 @@ rl.on('line', line => {
                     vec![accept],
                     crate::tool::HandleElicitationCallback::default(),
                 ));
-                tokio::task::yield_now().await;
-                let events = drain_mcp_connection_callback_observations().await;
+                eprintln!("URL elicitation: waiting for the accept request's event");
+                let events = next_mcp_connection_callback_observations().await;
                 let request_id = match events.as_slice() {
                     [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] => {
                         assert_eq!(event.server_name, SERVER_ACCEPT);
@@ -6355,8 +6374,8 @@ rl.on('line', line => {
                     vec![decline],
                     crate::tool::HandleElicitationCallback::default(),
                 ));
-                tokio::task::yield_now().await;
-                let events = drain_mcp_connection_callback_observations().await;
+                eprintln!("URL elicitation: waiting for the decline request's event");
+                let events = next_mcp_connection_callback_observations().await;
                 let request_id = match events.as_slice() {
                     [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] => event.request_id.clone(),
                     other => panic!("expected one URL elicitation event, got {other:?}"),
@@ -6507,28 +6526,19 @@ rl.on('line', line => {
                     )
                     .await
                 });
-                let request_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    loop {
-                        let observations = drain_mcp_connection_callback_observations().await;
-                        if observations.is_empty() {
-                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                            continue;
-                        }
-                        // Exactly one request: a duplicate or stray observation
-                        // must fail here rather than be drained away unseen.
-                        let [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] =
-                            observations.as_slice()
-                        else {
-                            panic!("expected exactly one elicitation request, got {observations:?}");
-                        };
-                        assert_eq!(event.server_name, SERVER);
-                        assert_eq!(event.request_id, "error-elicit-fixture-elicit");
-                        assert!(event.waiting_state.is_some());
-                        return event.request_id.clone();
-                    }
-                })
-                .await
-                .expect("URL elicitation event should be queued");
+                eprintln!("URL elicitation: waiting for the queued elicitation event");
+                let observations = next_mcp_connection_callback_observations().await;
+                // Exactly one request: a duplicate or stray observation must
+                // fail here rather than be drained away unseen.
+                let [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] =
+                    observations.as_slice()
+                else {
+                    panic!("expected exactly one elicitation request, got {observations:?}");
+                };
+                assert_eq!(event.server_name, SERVER);
+                assert_eq!(event.request_id, "error-elicit-fixture-elicit");
+                assert!(event.waiting_state.is_some());
+                let request_id = event.request_id.clone();
 
                 assert!(
                     crate::services::mcp::elicitation_handler::respond_to_mcp_elicitation(
@@ -6846,13 +6856,10 @@ rl.on('line', line => {
             // What the fixture answers a tool call with: the action of the
             // client's answer, or `error:<code>`.
             async fn call(client: &McpClient, tool: &str) -> Option<String> {
-                let value = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    runtime::call_mcp_tool(client, tool, Map::new(), None),
-                )
-                .await
-                .expect("the tool call returns")
-                .expect("tool call");
+                eprintln!("elicitation fixture: waiting for the {tool} call");
+                let value = runtime::call_mcp_tool(client, tool, Map::new(), None)
+                    .await
+                    .expect("tool call");
                 value["content"][0]["text"].as_str().map(str::to_owned)
             }
 
@@ -7080,10 +7087,11 @@ rl.on('line', line => {
             // The first `onclose` to run is the exited connection's. Any
             // other would have run when its own connection ended, which was
             // well before; `try_recv` then only sees nothing has run since.
-            let first = tokio::time::timeout(std::time::Duration::from_secs(5), closes.recv())
+            eprintln!("MCP onclose: waiting for the exited connection's onclose");
+            let first = closes
+                .recv()
                 .await
-                .expect("the exited connection runs its onclose")
-                .unwrap();
+                .expect("the exited connection runs its onclose");
             assert_eq!(first, "exiting");
             assert!(closes.try_recv().is_err());
             assert!(exiting.is_closed());
@@ -7116,9 +7124,8 @@ rl.on('line', line => {
                 None,
             );
             let writer = crate::state::app_state_store::McpWriter::new(store.clone());
-            let record_type = || {
-                store
-                    .get()
+            let record_type = |state: &crate::state::app_state_store::AppState| {
+                state
                     .mcp
                     .clients
                     .iter()
@@ -7145,11 +7152,12 @@ rl.on('line', line => {
 
             // Any tool call makes the fixture exit.
             let _ = runtime::call_mcp_tool(session, "lookup", Map::new(), None).await;
-            fixture
-                .until("the session's record to be marked failed", |_| {
-                    record_type() == Some(McpServerConnectionType::Failed)
-                })
-                .await;
+            until_state(
+                &store,
+                "the session's record to be marked failed",
+                |state| record_type(state) == Some(McpServerConnectionType::Failed),
+            )
+            .await;
 
             runtime::clear_server_cache(SERVER, None).await;
         });
@@ -7184,14 +7192,15 @@ rl.on('line', line => {
     /// `cleanup()`s it — here even when the clear's future is dropped: a JS
     /// promise runs on unawaited. Its waiters get it as connected; fetches
     /// through it come back empty. A connection made after the clear stays
-    /// open and memoized. The fixture answers the first `initialize` late.
+    /// open and memoized. The fixture holds the first `initialize` until the
+    /// second connection is made.
     #[test]
     fn a_connection_cleared_while_connecting_is_closed_once_made() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let fixture = counting_fixture::CountingFixture::new();
         block_on_with_process_runtime(async {
             const SERVER: &str = "slow-stdio-fixture";
-            let config = fixture.config(&["slow-first"]);
+            let config = fixture.config(&["hold-first"]);
             let first = tokio::spawn({
                 let config = config.clone();
                 async move { runtime::connect_to_server(SERVER, &config).await }
@@ -7203,8 +7212,17 @@ rl.on('line', line => {
                 .await;
 
             drop(runtime::clear_server_cache(SERVER, Some(&config)));
+            eprintln!("MCP cleared connection: waiting for the second connection");
             let second = runtime::connect_to_server(SERVER, &config).await;
             assert_eq!(second.connection_type(), McpServerConnectionType::Connected);
+            // The fixture still holds the first `initialize`: the clear and
+            // the second connection happened while the first was being made.
+            assert!(
+                !first.is_finished(),
+                "the first connection is still being made"
+            );
+            fixture.release_first();
+            eprintln!("MCP cleared connection: waiting for the released first connection");
             let first = first.await.unwrap();
 
             assert_eq!(first.connection_type(), McpServerConnectionType::Connected);
@@ -7537,20 +7555,23 @@ rl.on('line', line => {
         });
     }
 
-    /// Waits until `condition` holds of the store's state; fails after five
-    /// seconds.
+    /// Waits on the store's change notifications until `condition` holds of
+    /// its state; a state that never comes leaves the test to the harness
+    /// timeout.
     async fn until_state(
         store: &crate::state::store::AppStore,
         what: &str,
         condition: impl Fn(&crate::state::app_state_store::AppState) -> bool,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !condition(&store.get()) {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        let (changed, changes) = async_channel::unbounded::<()>();
+        // Subscribed before the first check, so no change is missed.
+        let _listener = store.subscribe(std::sync::Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
+        eprintln!("MCP store: waiting for {what}");
+        while !condition(&store.get()) {
+            changes.recv().await.expect("the store subscription ended");
+        }
     }
 
     /// CC registers a list_changed handler only for a list the server

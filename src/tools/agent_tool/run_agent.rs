@@ -3182,7 +3182,7 @@ mod tests {
             .block_on(async {
                 let config = crate::services::mcp::types::ScopedMcpServerConfig {
                     scope: ConfigScope::Dynamic,
-                    ..fixture.config(&["slow-first"])
+                    ..fixture.config(&["hold-first"])
                 };
                 let mut agent = AgentDefinition::new(
                     "custom",
@@ -3196,14 +3196,16 @@ mod tests {
                 let parent_state = crate::state::app_state_store::McpState::default();
                 let initializing = initialize_agent_mcp_servers(&agent, &parent_state.clients);
                 tokio::select! {
-                    _ = initializing => panic!("the fixture answers its first initialize late"),
+                    _ = initializing => panic!("the fixture holds its first initialize"),
                     _ = fixture.until("the first initialize", |fixture| {
                         fixture.count("initialize") == 1
                     }) => {}
                 }
 
-                // The connection still being made, as the memo hands it to
-                // any caller.
+                // The agent is gone; the connection is still being made.
+                fixture.release_first();
+                // The connection, as the memo hands it to any caller.
+                eprintln!("agent MCP: waiting for the released connection");
                 let made =
                     crate::services::mcp::client::connect_to_server("slow-inline", &config).await;
                 let made = &made.as_connected().expect("the connection is made").client;
