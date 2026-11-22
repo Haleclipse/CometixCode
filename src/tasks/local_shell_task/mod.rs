@@ -607,20 +607,61 @@ mod tests {
         assert!(!looks_like_prompt("building package 42%"));
     }
 
+    /// The command waits for a line on a FIFO the test holds open (read and
+    /// write, so the open waits for no peer; close-on-exec, so the shell does
+    /// not inherit it), written only after the backgrounding is checked, so
+    /// the command cannot end before Ctrl-B comes. One premise remains: the
+    /// 30 s timeout passed to `wrap_spawn` (no `on_timeout`, so it kills a
+    /// command still in the foreground) must not fire before
+    /// `background_all`, which runs a few lines after the spawn; once
+    /// backgrounded the timeout no longer applies. Once the shell has the
+    /// FIFO open, however the test ends the handle closes and the read sees
+    /// end of file; before that, the guard kills it on the panic path (the
+    /// shell has its own process group, which the harness does not kill).
+    /// The output check also rests on the shell command's 200 ms pipe drain
+    /// after exit, registered with C2-6d.
+    #[cfg(unix)]
     #[test]
     fn ctrl_b_backgrounds_registered_foreground_task_in_place() {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
         use std::process::{Command, Stdio};
+
+        struct KillIfLive(ShellCommand);
+        impl Drop for KillIfLive {
+            fn drop(&mut self) {
+                if matches!(
+                    self.0.status(),
+                    crate::utils::shell_command::ShellCommandStatus::Running
+                        | crate::utils::shell_command::ShellCommandStatus::Backgrounded
+                ) {
+                    self.0.kill();
+                }
+            }
+        }
 
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _writes = EnvGuard::writes("1");
+        let dir =
+            std::env::temp_dir().join(format!("cometix-ctrl-b-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let release = dir.join("release");
+        let fifo = std::ffi::CString::new(release.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&release)
+            .unwrap();
+        let command = format!("read -r _ < '{}'; printf ctrl-b-done", release.display());
         let task_id = crate::task::generate_task_id(crate::task::TaskType::LocalBash);
         let output = crate::utils::task::task_output::TaskOutput::new(&task_id, false);
         let mut process = Command::new("bash");
         process
-            .args(["-lc", "sleep .2; printf ctrl-b-done"])
+            .args(["-lc", &command])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             process.process_group(0);
@@ -633,10 +674,11 @@ mod tests {
             true,
             None,
         );
+        let _guard = KillIfLive(shell.clone());
         let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let id = register_foreground(
             LocalShellSpawnInput {
-                command: "sleep .2; printf ctrl-b-done".to_string(),
+                command: command.clone(),
                 description: "Ctrl-B task".to_string(),
                 shell_command: shell.clone(),
                 tool_use_id: Some("toolu_ctrl_b".to_string()),
@@ -654,13 +696,21 @@ mod tests {
         );
         assert!(shell.was_backgrounded_by_user());
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline
-            && task_state(&id, &store)
-                .is_some_and(|task| task.status == "running" || !task.notified)
+        // Subscribed before the release, so the completion's write is seen; a
+        // task that never completes and notifies leaves the test to the
+        // harness timeout.
+        let (changed, changes) = std::sync::mpsc::channel::<()>();
+        let _listener = store.subscribe(std::sync::Arc::new(move || {
+            let _ = changed.send(());
+        }));
+        holder.write_all(b"\n").unwrap();
+        eprintln!("ctrl-b: waiting for the backgrounded task to complete and notify");
+        while task_state(&id, &store).is_some_and(|task| task.status == "running" || !task.notified)
         {
-            std::thread::sleep(Duration::from_millis(10));
+            changes.recv().expect("the store subscription ended");
         }
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
         let task = task_state(&id, &store).expect("task retained");
         assert_eq!(task.status, "completed");
         assert!(task.notified);
@@ -684,7 +734,11 @@ mod tests {
         let output = crate::utils::task::task_output::TaskOutput::new(&task_id, false);
         let mut process = Command::new("bash");
         process
-            .args(["-lc", "sleep 5"])
+            // Still running when it is checked: thirty seconds is far past
+            // what the checks take under any load the suite sees. The 30 s
+            // timeout passed to `wrap_spawn` below is the same length, so
+            // the premise is whichever of the two ends the command first.
+            .args(["-lc", "sleep 30"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -702,7 +756,7 @@ mod tests {
         );
         let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
         let input = LocalShellSpawnInput {
-            command: "sleep 5".to_string(),
+            command: "sleep 30".to_string(),
             description: "sleep".to_string(),
             shell_command: shell.clone(),
             tool_use_id: None,

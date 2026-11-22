@@ -8639,19 +8639,19 @@ mod sdk_mapper_tests {
             crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
             // The launch loads the command table (cold plugins included) on
             // this executor; `initialize` then lists it.
+            // An initialize that stalls its event loop leaves the test to the
+            // harness timeout, which ends this child with the parent's group.
+            eprintln!("SDK initialize: waiting for the launch commands and the response");
             let response = runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    let commands = headless_launch_commands(
-                        &CliConfig::default(),
-                        &crate::state::app_state_store::McpState::default(),
-                    )
-                    .await
-                    .expect("launch commands");
-                    initialize_control_response(commands).await
-                })
+                let commands = headless_launch_commands(
+                    &CliConfig::default(),
+                    &crate::state::app_state_store::McpState::default(),
+                )
                 .await
-                .expect("SDK initialize kept its event loop running")
-                .expect("response worker")
+                .expect("launch commands");
+                initialize_control_response(commands)
+                    .await
+                    .expect("response worker")
             });
             assert!(
                 response["commands"]
@@ -8705,36 +8705,22 @@ mod sdk_mapper_tests {
             "---\nname: reviewer\ndescription: Local SDK agent fixture\n---\nNever execute",
         )
         .unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "cli::print::sdk_mapper_tests::sdk_initialize_cold_plugins_keeps_published_current_thread_executor_live", "--nocapture"])
             .env(CHILD, &root)
             .current_dir(&root)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
             .spawn().unwrap();
-        // An in-runtime timeout cannot interrupt a synchronously blocked loop.
-        // The external watchdog also bounds runtime shutdown if a worker stalls.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "SDK initialize deadlocked: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        // A child whose initialize deadlocks never exits: the harness timeout
+        // ends it with this test's process group, its stderr already passed
+        // through.
+        eprintln!("SDK initialize: waiting for the child run");
         let output = child.wait_with_output().unwrap();
         assert!(
             output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("1 passed"),

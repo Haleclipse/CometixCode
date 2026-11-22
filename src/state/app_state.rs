@@ -582,7 +582,6 @@ where
 //
 //   frame trace ≤ 1 frame
 //     - a_background_write_converges_within_one_frame
-//     - a_background_write_converges_to_the_canvas
 //   lossless wake
 //     - a_write_from_another_thread_always_reaches_the_subscription
 //     - a_write_that_changes_nothing_selected_schedules_no_frame
@@ -1075,6 +1074,29 @@ mod tests {
         );
     }
 
+    /// `StoreProbe` plus the number of times it has rendered.
+    ///
+    /// iocraft does not emit a canvas identical to the previous one, so a probe
+    /// that can only draw two states hides a render that showed the stale value
+    /// twice in a row. Drawing the render count makes every render its own
+    /// canvas, which is what lets a test count frames at all.
+    #[component]
+    fn CountingStoreProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let verbose = use_app_state(&mut hooks, |state| state.verbose);
+        let mut pass = hooks.use_ref(|| 0usize);
+        pass += 1;
+        let pass = pass.get();
+        element! { Text(content: format!("verbose={verbose} pass={pass}")) }
+    }
+
+    fn probe_pass(canvas: &str) -> usize {
+        canvas
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("pass="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no render count on the canvas:\n{canvas}"))
+    }
+
     /// Contract C clause 5, the convergence half: a write from a non-render
     /// thread must reach the terminal within ONE frame of the frame that
     /// observed it — not merely "eventually".
@@ -1084,11 +1106,18 @@ mod tests {
     /// about how many frames a value took to appear, and a hand-run trace
     /// cannot regress a future change. This can.
     ///
-    /// The bound is 1, measured rather than guessed: the write is joined
-    /// between two canvases, so it has fully landed before the render loop is
-    /// polled again and the very next canvas must show it. A looser bound would
-    /// let a regression to two frames pass silently, which is the difference
-    /// between evidence and decoration.
+    /// The bound is 1: the write is joined between two canvases, so it has
+    /// fully landed before the render loop is polled again and the very next
+    /// canvas must show it. `CountingStoreProbe` draws its render count, so a
+    /// render that still showed the old value would be a canvas of its own and
+    /// be counted; with a probe that only drew the value, iocraft would drop
+    /// that canvas as a repeat and any number of stale renders would pass.
+    /// A canvas whose count is not above the one read before the write comes
+    /// from a render that began before it, and is skipped.
+    ///
+    /// Every canvas is printed, so a write that never reaches the terminal
+    /// leaves the last one in the output when the harness timeout ends the
+    /// test.
     ///
     /// What this does NOT cover: a write landing in the MIDDLE of a render pass.
     /// That is `one_frame_projects_one_root_even_when_a_write_lands_mid_pass`,
@@ -1098,17 +1127,16 @@ mod tests {
     fn a_background_write_converges_within_one_frame() {
         use futures::stream::{self, StreamExt};
         use iocraft::prelude::*;
-        use std::time::Duration;
 
         let store = AppStore::new(AppState::default(), None);
         let store_for_tree = store.clone();
         let store_for_writer = store.clone();
 
-        let frames_after_write = futures::executor::block_on(async move {
+        let (frames_after_write, canvas) = futures::executor::block_on(async move {
             let mut app = element! {
                 AppStateProvider(
                     prebuilt_store: Some(store_for_tree),
-                    children: ProviderChildren::new(|| element!(StoreProbe).into_any()),
+                    children: ProviderChildren::new(|| element!(CountingStoreProbe).into_any()),
                 )
             };
             let mut render_loop = Box::pin(
@@ -1118,100 +1146,51 @@ mod tests {
                 ),
             );
 
-            let mut wrote = false;
+            let mut pass_at_write = None;
             let mut frames_after_write = 0usize;
-            for _ in 0..24 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(50)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                let text = canvas.to_string();
+            eprintln!("app state: waiting for the initial frame");
+            loop {
+                let text = render_loop
+                    .next()
+                    .await
+                    .expect("the render loop ended")
+                    .to_string();
+                eprintln!("app state: canvas\n{text}");
+                let pass = probe_pass(&text);
 
-                if !wrote {
+                let Some(written_after) = pass_at_write else {
                     if text.contains("verbose=false") {
+                        // Off the render thread, exactly like a tool execution.
                         let store = store_for_writer.clone();
                         std::thread::spawn(move || {
                             store.replace_with(|state| state.verbose = true)
                         })
                         .join()
                         .expect("writer thread");
-                        wrote = true;
+                        pass_at_write = Some(pass);
+                        eprintln!(
+                            "app state: wrote verbose=true off-thread; waiting for it on the canvas"
+                        );
                     }
                     continue;
-                }
+                };
 
+                if pass <= written_after {
+                    continue;
+                }
                 frames_after_write += 1;
                 if text.contains("verbose=true") {
-                    return Some(frames_after_write);
+                    return (frames_after_write, text);
                 }
             }
-            None
         });
 
-        let frames = frames_after_write.expect("the write never reached the canvas");
+        let frames = frames_after_write;
         assert!(
             frames <= 1,
             "cross-thread write took {frames} frames to converge; clause 5 allows exactly one \
-             frame after the write"
+             frame after the write; canvas=\n{canvas}"
         );
-    }
-
-    /// The same path without the frame accounting — kept because it fails with
-    /// a readable canvas dump when convergence breaks outright, where the
-    /// counting test only reports a number.
-    #[test]
-    fn a_background_write_converges_to_the_canvas() {
-        use futures::stream::{self, StreamExt};
-        use iocraft::prelude::*;
-        use std::time::Duration;
-
-        let store = AppStore::new(AppState::default(), None);
-        let store_for_tree = store.clone();
-        let store_for_writer = store.clone();
-
-        let text = futures::executor::block_on(async move {
-            let mut app = element! {
-                AppStateProvider(
-                    prebuilt_store: Some(store_for_tree),
-                    children: ProviderChildren::new(|| element!(StoreProbe).into_any()),
-                )
-            };
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(
-                    MockTerminalConfig::with_events(stream::iter(Vec::<TerminalEvent>::new()))
-                        .with_size(30, 3),
-                ),
-            );
-
-            let mut last = String::new();
-            let mut wrote = false;
-            for _ in 0..24 {
-                let next = crate::utils::race(render_loop.next(), async {
-                    futures_timer::Delay::new(Duration::from_millis(50)).await;
-                    None
-                })
-                .await;
-                let Some(canvas) = next else { break };
-                last = canvas.to_string();
-                if !wrote && last.contains("verbose=false") {
-                    // Off the render thread, exactly like a tool execution.
-                    let store = store_for_writer.clone();
-                    std::thread::spawn(move || store.replace_with(|state| state.verbose = true))
-                        .join()
-                        .expect("writer thread");
-                    wrote = true;
-                    continue;
-                }
-                if wrote && last.contains("verbose=true") {
-                    break;
-                }
-            }
-            last
-        });
-
-        assert!(text.contains("verbose=true"), "canvas=\n{text}");
     }
 
     /// The bridge contract without a render loop: a listener that bumps a

@@ -1721,50 +1721,98 @@ mod tests {
         SdkControlBridge,
         std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     ) {
+        let (bridge, captured, _emitted) = bridge_with_observed_outbound();
+        (bridge, captured)
+    }
+
+    /// [`bridge_with_captured_outbound`] that also hands every outbound
+    /// message to a channel, so a test standing in for the SDK host waits for
+    /// a request to go out, as the host does, instead of polling `pending`.
+    /// Every request parks its entry before it is emitted
+    /// ([`SdkControlBridge::register_pending`], then `emit`), so the entry is
+    /// there when the message arrives.
+    fn bridge_with_observed_outbound() -> (
+        SdkControlBridge,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        async_channel::Receiver<serde_json::Value>,
+    ) {
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = captured.clone();
+        let (emitted, observed) = async_channel::unbounded();
         let bridge = SdkControlBridge {
             pending: PendingControlResponses::default(),
             input_closed: std::sync::Arc::default(),
-            emit: std::sync::Arc::new(move |value| {
+            emit: std::sync::Arc::new(move |value: serde_json::Value| {
+                let _ = emitted.try_send(value.clone());
                 sink.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(value);
             }),
         };
-        (bridge, captured)
+        (bridge, captured, observed)
     }
 
-    /// Bound a race that is supposed to be resolved by a hook. With no SDK
+    /// The next outbound `control_request`, skipping anything else the bridge
+    /// emits (`control_cancel_request`). A request that never reaches `emit`
+    /// leaves the test to the harness timeout, after this line.
+    async fn next_outbound_control_request(
+        observed: &async_channel::Receiver<serde_json::Value>,
+    ) -> serde_json::Value {
+        eprintln!("structured io: waiting for the next outbound control_request");
+        loop {
+            let message = observed
+                .recv()
+                .await
+                .expect("the bridge's emit channel closed");
+            if message["type"] == "control_request" {
+                return message;
+            }
+        }
+    }
+
+    /// Takes the pending entry of the next outbound `control_request`, as the
+    /// SDK host does on reading it, so the test can answer it.
+    async fn next_control_request(
+        observed: &async_channel::Receiver<serde_json::Value>,
+        pending: &PendingControlResponses,
+    ) -> (String, async_channel::Sender<ControlResponseInput>) {
+        let message = next_outbound_control_request(observed).await;
+        let request_id = message["request_id"]
+            .as_str()
+            .expect("a control_request carries its request_id")
+            .to_string();
+        let sender = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&request_id)
+            .unwrap_or_else(|| panic!("{request_id} went out without a pending entry"));
+        (request_id, sender)
+    }
+
+    /// Awaits a race that is supposed to be resolved by a hook. With no SDK
     /// response in flight the loop in `request_sdk_tool_permission` polls
-    /// forever, so a hook that never runs would hang the suite instead of
-    /// failing it.
-    async fn race_timeout<F>(future: F) -> F::Output
+    /// forever, so a hook that never runs leaves the test to the harness
+    /// timeout, after this line.
+    async fn hook_race<F>(future: F) -> F::Output
     where
         F: std::future::Future,
     {
-        tokio::time::timeout(std::time::Duration::from_secs(10), future)
-            .await
-            .expect("a hook decision must resolve the race")
+        eprintln!("structured io: waiting for a hook decision to resolve the race");
+        future.await
     }
 
-    /// Bound a control request that stdin EOF is supposed to resolve. The bound
-    /// is the whole reason the close-tail tests below are regressions rather
-    /// than a wedged suite: on the shape they pin (no `close_input`, no
-    /// `inputClosed` guard) the parked `recv()` NEVER wakes, so an unbounded
-    /// await would hang `just test` instead of failing it. The assertions that
-    /// follow each call are about the decision CC produces, not about the
-    /// await having returned.
-    async fn eof_timeout<F>(future: F) -> F::Output
+    /// Awaits a control request that stdin EOF is supposed to resolve (CC
+    /// `cli/structuredIO.ts:254-260` / `:480-482`). On the shape the
+    /// close-tail tests below pin (no `close_input`, no `inputClosed` guard)
+    /// the parked `recv()` never wakes, which leaves the test to the harness
+    /// timeout, after this line. The assertions that follow each call are
+    /// about the decision CC produces, not about the await having returned.
+    async fn after_eof<F>(future: F) -> F::Output
     where
         F: std::future::Future,
     {
-        tokio::time::timeout(std::time::Duration::from_secs(10), future)
-            .await
-            .expect(
-                "stdin EOF must resolve the parked control request \
-                 (CC cli/structuredIO.ts:254-260 / :480-482)",
-            )
+        eprintln!("structured io: waiting for stdin EOF to resolve the parked control request");
+        future.await
     }
 
     /// Register a single Callback-type PermissionRequest hook returning the
@@ -1936,34 +1984,22 @@ mod tests {
             // A hook with no decision: executePermissionRequestHooksForSDK
             // resolves undefined and the race keeps awaiting the SDK.
             register_permission_request_hook(serde_json::json!({}));
-            let (bridge, outbound) = bridge_with_captured_outbound();
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
             let abort = crate::tool::AbortController::default();
             let pending = bridge.pending.clone();
             let responder = tokio::spawn(async move {
-                loop {
-                    let entry = {
-                        let mut pending = pending
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let key = pending.keys().next().cloned();
-                        key.and_then(|key| pending.remove(&key).map(|sender| (key, sender)))
-                    };
-                    if let Some((request_id, sender)) = entry {
-                        let _ = sender
-                            .send(ControlResponseInput {
-                                request_id,
-                                subtype: "success".to_string(),
-                                response: Some(serde_json::json!({
-                                    "behavior": "allow",
-                                    "updatedInput": {"command": "echo from-sdk"},
-                                })),
-                                error: None,
-                            })
-                            .await;
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
+                let (request_id, sender) = next_control_request(&observed, &pending).await;
+                let _ = sender
+                    .send(ControlResponseInput {
+                        request_id,
+                        subtype: "success".to_string(),
+                        response: Some(serde_json::json!({
+                            "behavior": "allow",
+                            "updatedInput": {"command": "echo from-sdk"},
+                        })),
+                        error: None,
+                    })
+                    .await;
             });
             let response = request_sdk_tool_permission(
                 &bridge,
@@ -2009,9 +2045,8 @@ mod tests {
     /// alone — the two process-level sources — so with no settings/registered
     /// PermissionRequest hook the `has_hooks` guard returned `None` at once and
     /// this deny never ran. The race then had no resolver left (the test sends
-    /// no SDK response), so it spun in its 25 ms poll loop forever; the
-    /// `race_timeout` below is what turns that into a failure instead of a
-    /// hung suite.
+    /// no SDK response), so it spun in its 25 ms poll loop forever, which
+    /// fails at the harness timeout after `hook_race`'s line.
     #[test]
     fn sdk_permission_race_runs_session_registered_hooks() {
         use crate::services::hooks::{HookCommand, HookEvent};
@@ -2045,7 +2080,7 @@ mod tests {
             let (bridge, outbound) = bridge_with_captured_outbound();
             let abort = crate::tool::AbortController::default();
             // No SDK response is ever delivered: only the hook can resolve.
-            let response = race_timeout(request_sdk_tool_permission(
+            let response = hook_race(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
                 &abort,
@@ -2110,7 +2145,7 @@ mod tests {
             );
             let (bridge, _outbound) = bridge_with_captured_outbound();
             let abort = crate::tool::AbortController::default();
-            let response = race_timeout(request_sdk_tool_permission(
+            let response = hook_race(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
                 &abort,
@@ -2143,25 +2178,14 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let bridge = SdkControlBridge::default();
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
 
             let respond_with = |bridge: &SdkControlBridge, response: ControlResponseInput| {
                 let pending = bridge.pending.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
-                    loop {
-                        let sender = {
-                            let mut pending = pending
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let key = pending.keys().next().cloned();
-                            key.and_then(|key| pending.remove(&key))
-                        };
-                        if let Some(sender) = sender {
-                            let _ = sender.send(response).await;
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
+                    let (_, sender) = next_control_request(&observed, &pending).await;
+                    let _ = sender.send(response).await;
                 })
             };
 
@@ -2249,24 +2273,13 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let bridge = SdkControlBridge::default();
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
             let respond_with = |bridge: &SdkControlBridge, response: ControlResponseInput| {
                 let pending = bridge.pending.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
-                    loop {
-                        let sender = {
-                            let mut pending = pending
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let key = pending.keys().next().cloned();
-                            key.and_then(|key| pending.remove(&key))
-                        };
-                        if let Some(sender) = sender {
-                            let _ = sender.send(response).await;
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
+                    let (_, sender) = next_control_request(&observed, &pending).await;
+                    let _ = sender.send(response).await;
                 })
             };
 
@@ -2335,8 +2348,9 @@ mod tests {
     /// called `json_line` directly. Production was identical (the default
     /// `emit` IS `json_line`), so nothing was observably wrong — but the two
     /// legs escaped the capture seam, which is why only the permission leg had
-    /// wire-level coverage. On the old shape this test FAILS rather than hangs:
-    /// the responder resolves the request either way and `outbound` is empty.
+    /// wire-level coverage. On the old shape the request never reaches the
+    /// sink the responder waits on, so this test hangs to the harness timeout
+    /// after `next_outbound_control_request`'s line.
     #[test]
     fn every_sdk_control_request_leaves_through_the_outbound_sink() {
         use crate::services::mcp::elicitation_handler::ElicitationRequestParams;
@@ -2346,31 +2360,20 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let (bridge, outbound) = bridge_with_captured_outbound();
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
             let respond_with = |bridge: &SdkControlBridge, response: serde_json::Value| {
                 let pending = bridge.pending.clone();
+                let observed = observed.clone();
                 tokio::spawn(async move {
-                    loop {
-                        let entry = {
-                            let mut pending = pending
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let key = pending.keys().next().cloned();
-                            key.and_then(|key| pending.remove(&key).map(|sender| (key, sender)))
-                        };
-                        if let Some((request_id, sender)) = entry {
-                            let _ = sender
-                                .send(ControlResponseInput {
-                                    request_id,
-                                    subtype: "success".to_string(),
-                                    response: Some(response),
-                                    error: None,
-                                })
-                                .await;
-                            break;
-                        }
-                        tokio::task::yield_now().await;
-                    }
+                    let (request_id, sender) = next_control_request(&observed, &pending).await;
+                    let _ = sender
+                        .send(ControlResponseInput {
+                            request_id,
+                            subtype: "success".to_string(),
+                            response: Some(response),
+                            error: None,
+                        })
+                        .await;
                 })
             };
 
@@ -2445,9 +2448,8 @@ mod tests {
     /// just returned at EOF — so each parked `Sender` kept its channel open and
     /// all three `recv()`s waited FOREVER. An SDK host that closed stdin with a
     /// permission request in flight hung the port where CC terminates it.
-    /// That failure mode is a hang, which is why the await is bounded: with
-    /// `close_input`'s body emptied (verified 2026-08-30) this test fails on
-    /// `eof_timeout`'s expect and the suite still finishes.
+    /// That failure mode is a hang: with `close_input`'s body emptied this
+    /// test fails at the harness timeout, after `after_eof`'s line.
     #[test]
     fn stdin_eof_frees_every_parked_control_request() {
         use crate::services::mcp::elicitation_handler::{
@@ -2461,33 +2463,26 @@ mod tests {
         runtime.block_on(async {
             crate::bootstrap::state::clear_registered_hooks();
             crate::utils::hooks::session_hooks::clear_all_session_hooks();
-            let (bridge, outbound) = bridge_with_captured_outbound();
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
             let abort = crate::tool::AbortController::default();
 
             // Stands in for the reader thread: close once all three requests
-            // have parked, which is what `run_stream_json`'s `sdk-stdin-reader`
-            // does when `next_stream_json_line` returns `None`.
+            // have gone out (each parks before it is emitted), which is what
+            // `run_stream_json`'s `sdk-stdin-reader` does when
+            // `next_stream_json_line` returns `None`.
             let closer = {
                 let bridge = bridge.clone();
                 tokio::spawn(async move {
-                    loop {
-                        let parked = bridge
-                            .pending
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .len();
-                        if parked == 3 {
-                            bridge.close_input();
-                            break;
-                        }
-                        tokio::task::yield_now().await;
+                    for _ in 0..3 {
+                        next_outbound_control_request(&observed).await;
                     }
+                    bridge.close_input();
                 })
             };
 
             let request = sdk_test_request();
             let app_store = crate::tool::AppStoreRef::default();
-            let (permission, hook, elicitation) = eof_timeout(async {
+            let (permission, hook, elicitation) = after_eof(async {
                 tokio::join!(
                     request_sdk_tool_permission(&bridge, &request, &abort, None, &app_store),
                     request_sdk_hook_callback(
@@ -2560,8 +2555,8 @@ mod tests {
     /// `run_stream_json` awaits a whole `ask()` turn, so a query keeps running
     /// — and keeps asking for permissions — after the reader thread has hit EOF
     /// and gone away. Old shape: each of these three parks on a map with no
-    /// remaining producer and never returns; `eof_timeout` is what makes that a
-    /// failure instead of a wedged suite.
+    /// remaining producer and never returns, which fails at the harness
+    /// timeout after `after_eof`'s line.
     #[test]
     fn control_requests_raised_after_stdin_eof_resolve_without_parking() {
         use crate::services::mcp::elicitation_handler::{
@@ -2578,7 +2573,7 @@ mod tests {
             let (bridge, outbound) = bridge_with_captured_outbound();
             bridge.close_input();
 
-            let permission = eof_timeout(request_sdk_tool_permission(
+            let permission = after_eof(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
                 &crate::tool::AbortController::default(),
@@ -2596,7 +2591,7 @@ mod tests {
                 "CC's guard throws `Stream closed`, not the close tail's message"
             );
 
-            let hook = eof_timeout(request_sdk_hook_callback(
+            let hook = after_eof(request_sdk_hook_callback(
                 &bridge,
                 "cb-1",
                 serde_json::json!({}),
@@ -2605,7 +2600,7 @@ mod tests {
             .await;
             assert_eq!(hook, serde_json::json!({}));
 
-            let elicitation = eof_timeout(request_sdk_elicitation(
+            let elicitation = after_eof(request_sdk_elicitation(
                 &bridge,
                 "docs-server",
                 ElicitationRequestParams::Url {

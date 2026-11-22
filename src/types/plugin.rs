@@ -671,9 +671,8 @@ mod tests {
                 .lsp_servers
                 .set(Some(serde_json::json!({})));
         });
-        published_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
+        eprintln!("plugin cache: waiting for the worker's partial publication");
+        published_rx.recv().unwrap();
         // Source partial completion is visible before the Promise.all finishes.
         let snapshot = cached.enabled[1].mcp_servers.snapshot().unwrap();
         assert_eq!(
