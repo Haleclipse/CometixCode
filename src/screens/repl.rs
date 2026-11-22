@@ -20500,22 +20500,18 @@ mod tests {
     }
 
     #[test]
-    fn config_save_enter_appends_change_summary_and_restores_prompt_without_writes() {
+    fn config_save_enter_appends_change_summary_and_restores_prompt() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
         // CC `Config.tsx:1740-1752`, `:1720`, `:2266-2280`: Enter leaves the
         // initial search mode, Space toggles the focused Auto-compact row,
-        // Enter saves. Each key waits for the mode it targets; a key that
-        // lands early is consumed by whatever is focused and every later key
-        // shifts by one. The script ends on the post-save summary, the only
-        // place the readonly note appears, and then exits, so the
-        // panel-cleared check covers every frame from the summary on.
-        let final_needles = [
-            "/config",
-            "Disabled auto-compact",
-            "UI-only preview; settings were not written",
-            "❯",
-        ];
+        // Enter closes with the summary (`:1293-1455`; the row already wrote
+        // the config, a dry run here). Each key waits for the mode it
+        // targets; a key that lands early is consumed by whatever is focused
+        // and every later key shifts by one. The script ends on the post-save
+        // summary and then exits, so the panel-cleared check covers every
+        // frame from the summary on.
+        let final_needles = ["/config", "Disabled auto-compact", "❯"];
         let rendered = script_frame_texts(&run_repl_script_to_exit(
             element!(ReplHarness).into_any(),
             vec![
@@ -20536,10 +20532,6 @@ mod tests {
         assert!(
             text.contains("Disabled auto-compact"),
             "config save should append an official-shaped change summary; canvas=\n{text}"
-        );
-        assert!(
-            text.contains("UI-only preview; settings were not written"),
-            "config save summary should preserve readonly/no-write semantics; canvas=\n{text}"
         );
         assert!(
             text.contains("❯"),

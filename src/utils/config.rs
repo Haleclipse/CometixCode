@@ -676,6 +676,13 @@ pub struct GlobalConfig {
     pub diff_tool: Option<String>,
     pub file_checkpointing_enabled: Option<bool>,
     pub terminal_progress_bar_enabled: Option<bool>,
+    /// Maps to CC `utils/config.ts:389` `GlobalConfig.showStatusInTerminalTab`.
+    pub show_status_in_terminal_tab: Option<bool>,
+    /// Maps to CC `utils/config.ts:392-394`, the three push-notification
+    /// toggles `/config` shows under KAIROS.
+    pub task_complete_notif_enabled: Option<bool>,
+    pub input_needed_notif_enabled: Option<bool>,
+    pub agent_push_notif_enabled: Option<bool>,
     pub spinner_tips_enabled: Option<bool>,
     pub prefers_reduced_motion: Option<bool>,
     pub thinking_enabled: Option<bool>,
@@ -898,6 +905,10 @@ impl Default for GlobalConfig {
             diff_tool: None,
             file_checkpointing_enabled: None,
             terminal_progress_bar_enabled: None,
+            show_status_in_terminal_tab: None,
+            task_complete_notif_enabled: None,
+            input_needed_notif_enabled: None,
+            agent_push_notif_enabled: None,
             spinner_tips_enabled: None,
             prefers_reduced_motion: None,
             thinking_enabled: None,
@@ -985,6 +996,12 @@ fn create_official_default_global_config() -> GlobalConfig {
     config.editor_mode = Some("normal".to_string());
     config.auto_compact_enabled = Some(true);
     config.show_turn_duration = Some(true);
+    config.queued_command_up_hint_count = Some(0);
+    config.diff_tool = Some("auto".to_string());
+    config.env = Some(IndexMap::new());
+    config.memory_usage_count = Some(0);
+    config.prompt_queue_use_count = Some(0);
+    config.respect_gitignore = Some(true);
     config.has_seen_tasks_hint = Some(false);
     config.has_used_stash = Some(false);
     config.has_used_background_task = Some(false);
@@ -1009,25 +1026,16 @@ fn create_official_default_global_config() -> GlobalConfig {
     config
 }
 
+/// The JSON form of [`create_official_default_global_config`]. CC has one
+/// factory, `createDefaultGlobalConfig()` (`config.ts:585-623`), for both the
+/// fallback when the file is missing and the defaults merged under a file
+/// that exists; deriving this from the struct keeps the two paths equal. (They
+/// used to differ: six fields lived only here, so a missing file read back
+/// without `diffTool` and `respectGitignore`.)
 fn create_official_default_global_config_value() -> anyhow::Result<serde_json::Value> {
-    let mut value = serde_json::to_value(create_official_default_global_config())?;
-    let Some(object) = value.as_object_mut() else {
-        return Ok(value);
-    };
-
-    // These fields are present in the TypeScript GlobalConfig default factory,
-    // but are not yet strongly modeled by this Rust port. Keeping them in the
-    // JSON-level default map lets save filtering match Claude Code without
-    // forcing every Rust callsite that constructs GlobalConfig to initialize a
-    // large set of fields it does not use.
-    object.insert("queuedCommandUpHintCount".to_string(), serde_json::json!(0));
-    object.insert("diffTool".to_string(), serde_json::json!("auto"));
-    object.insert("env".to_string(), serde_json::json!({}));
-    object.insert("memoryUsageCount".to_string(), serde_json::json!(0));
-    object.insert("promptQueueUseCount".to_string(), serde_json::json!(0));
-    object.insert("respectGitignore".to_string(), serde_json::json!(true));
-
-    Ok(value)
+    Ok(serde_json::to_value(
+        create_official_default_global_config(),
+    )?)
 }
 
 fn remove_null_object_fields_recursively(value: &mut serde_json::Value) {

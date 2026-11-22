@@ -98,6 +98,26 @@ fn auto_updates_channel_display(config: &GlobalConfig, settings: &SettingsJson) 
     }
 }
 
+/// CC `Config.tsx:1179-1184` and `:1314-1328`: whether the normalized
+/// `ANTHROPIC_API_KEY` is among `customApiKeyResponses.approved`. On
+/// homespace the key is preserved for child processes but ignored by Claude
+/// Code (`:1312-1316`), so it counts as absent.
+pub fn custom_api_key_approved(config: &GlobalConfig) -> bool {
+    use crate::utils::process_env::JsTruthy as _;
+    if crate::utils::env_utils::is_running_on_homespace() {
+        return false;
+    }
+    let Some(key) = crate::utils::process_env::var("ANTHROPIC_API_KEY").truthy() else {
+        return false;
+    };
+    let normalized = crate::utils::config::normalize_api_key_for_config(&key);
+    config
+        .custom_api_key_responses
+        .as_ref()
+        .and_then(|responses| responses.approved.as_ref())
+        .is_some_and(|approved| approved.contains(&normalized))
+}
+
 pub fn notification_channel_display(value: &str) -> String {
     match value.trim() {
         "auto" | "Auto" | "" => "Auto".to_string(),
@@ -115,7 +135,56 @@ pub fn notification_channel_display(value: &str) -> String {
     }
 }
 
-pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<SettingItem> {
+/// What `Config.tsx` builds its rows from on every render: the component's
+/// `globalConfig` and `settingsData` state (`:182-185`), the AppState slices
+/// it reads (`:205-211`), and its `currentOutputStyle`/`currentLanguage`
+/// state (`:186-193`).
+#[derive(Debug, Clone, Copy)]
+pub struct RowSources<'a> {
+    pub config: &'a GlobalConfig,
+    pub settings: &'a SettingsJson,
+    /// `useAppState(s => s.verbose)` (`:206`).
+    pub verbose: bool,
+    /// `useAppState(s => s.thinkingEnabled)` (`:207`), shown `?? true`.
+    pub thinking_enabled: Option<bool>,
+    /// `isFastModeEnabled() ? s.fastMode : false` (`:208-210`).
+    pub fast_mode: bool,
+    /// `useAppState(s => s.promptSuggestionEnabled)` (`:211`).
+    pub prompt_suggestion_enabled: bool,
+    /// `useAppState(s => s.mainLoopModel)` (`:205`).
+    pub main_loop_model: Option<&'a str>,
+    /// `currentOutputStyle` (`:186-188`).
+    pub output_style: &'a str,
+    /// `currentLanguage` (`:190-192`).
+    pub language: Option<&'a str>,
+}
+
+impl<'a> RowSources<'a> {
+    /// Rows for a config and settings alone, with AppState at its defaults
+    /// and the output style and language taken from the settings, as at a
+    /// fresh mount.
+    pub fn from_config_and_settings(config: &'a GlobalConfig, settings: &'a SettingsJson) -> Self {
+        Self {
+            config,
+            settings,
+            verbose: false,
+            thinking_enabled: None,
+            fast_mode: false,
+            prompt_suggestion_enabled: false,
+            main_loop_model: None,
+            output_style: settings
+                .output_style
+                .as_deref()
+                .filter(|style| !style.is_empty())
+                .unwrap_or(crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME),
+            language: settings.language.as_deref(),
+        }
+    }
+}
+
+pub fn build_items(sources: &RowSources<'_>) -> Vec<SettingItem> {
+    let config = sources.config;
+    let settings = sources.settings;
     vec![
         // ════════════════════════════════════════════════════
         // ════════════════════════════════════════════════════
@@ -161,7 +230,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "thinkingEnabled",
             label: "Thinking mode",
-            value: SettingValue::Bool(settings.always_thinking_enabled.unwrap_or(true)),
+            // CC `:416` `thinkingEnabled ?? true`, from AppState.
+            value: SettingValue::Bool(sources.thinking_enabled.unwrap_or(true)),
             search_text: "thinking extended",
             visible: true,
         },
@@ -169,15 +239,21 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "fastMode",
             label: "Fast mode (Opus 4.6 only)",
-            value: SettingValue::Bool(settings.fast_mode.unwrap_or(false)),
+            // CC `:432` `!!isFastMode`, from AppState.
+            value: SettingValue::Bool(sources.fast_mode),
             search_text: "fast mode speed opus",
-            visible: true,
+            // CC `:427`: the row exists only where fast mode is enabled and
+            // available (not on Bedrock/Vertex/Foundry or when an org turns
+            // it off); toggling it rewrites the main-loop model.
+            visible: crate::utils::fast_mode::is_fast_mode_enabled()
+                && crate::utils::fast_mode::is_fast_mode_available(),
         },
         // condition: tengu_chomp_inflection feature
         SettingItem {
             id: "promptSuggestionEnabled",
             label: "Prompt suggestions",
-            value: SettingValue::Bool(settings.prompt_suggestion_enabled.unwrap_or(false)),
+            // CC `:467`, from AppState.
+            value: SettingValue::Bool(sources.prompt_suggestion_enabled),
             search_text: "prompt suggestion inflection",
             visible: false,
         },
@@ -185,7 +261,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "speculationEnabled",
             label: "Speculative execution",
-            value: SettingValue::Bool(false),
+            // CC `:487` `globalConfig.speculationEnabled ?? true`.
+            value: SettingValue::Bool(config.speculation_enabled.unwrap_or(true)),
             search_text: "speculation speculative execution",
             visible: false, // ant-only
         },
@@ -194,12 +271,16 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
             label: "Rewind code (checkpoints)",
             value: SettingValue::Bool(config.file_checkpointing_enabled.unwrap_or(true)),
             search_text: "rewind checkpoint undo file",
-            visible: true,
+            // CC `:299-301`, `:508`.
+            visible: !crate::utils::env_utils::is_env_truthy(
+                crate::utils::process_env::var("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING").as_deref(),
+            ),
         },
         SettingItem {
             id: "verbose",
             label: "Verbose output",
-            value: SettingValue::Bool(config.verbose.unwrap_or(false)),
+            // CC `:534` `verbose`, from AppState.
+            value: SettingValue::Bool(sources.verbose),
             search_text: "verbose debug output log",
             visible: true,
         },
@@ -220,7 +301,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "terminalProgressBarEnabled",
             label: "Terminal progress bar",
-            value: SettingValue::Bool(config.terminal_progress_bar_enabled.unwrap_or(false)),
+            // CC default `terminalProgressBarEnabled: true` (`config.ts:616`).
+            value: SettingValue::Bool(config.terminal_progress_bar_enabled.unwrap_or(true)),
             search_text: "terminal progress bar osc",
             visible: true,
         },
@@ -228,14 +310,16 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "showStatusInTerminalTab",
             label: "Show status in terminal tab",
-            value: SettingValue::Bool(false),
+            // CC `:559` `?? false`.
+            value: SettingValue::Bool(config.show_status_in_terminal_tab.unwrap_or(false)),
             search_text: "status terminal tab sidebar",
             visible: false, // feature-gated
         },
         SettingItem {
             id: "showTurnDuration",
             label: "Show turn duration",
-            value: SettingValue::Bool(config.show_turn_duration.unwrap_or(false)),
+            // CC default `showTurnDuration: true` (`config.ts:595`).
+            value: SettingValue::Bool(config.show_turn_duration.unwrap_or(true)),
             search_text: "turn duration time",
             visible: true,
         },
@@ -272,7 +356,9 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "respectGitignore",
             label: "Respect .gitignore in file picker",
-            value: SettingValue::Bool(settings.respect_gitignore.unwrap_or(true)),
+            // CC `:688` `globalConfig.respectGitignore` — the global config,
+            // not the settings key the file picker also consults.
+            value: SettingValue::Bool(config.respect_gitignore.unwrap_or(true)),
             search_text: "gitignore ignore file filter picker",
             visible: true,
         },
@@ -287,7 +373,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "copyOnSelect",
             label: "Copy on select",
-            value: SettingValue::Bool(true),
+            // CC `:722` `?? true`.
+            value: SettingValue::Bool(config.copy_on_select.unwrap_or(true)),
             search_text: "copy select clipboard",
             visible: false,
         },
@@ -336,7 +423,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "taskCompleteNotifEnabled",
             label: "Push when idle",
-            value: SettingValue::Bool(false),
+            // CC `:796` `?? false`.
+            value: SettingValue::Bool(config.task_complete_notif_enabled.unwrap_or(false)),
             search_text: "push notification idle complete",
             visible: false, // feature-gated
         },
@@ -344,7 +432,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "inputNeededNotifEnabled",
             label: "Push when input needed",
-            value: SettingValue::Bool(false),
+            // CC `:812` `?? false`.
+            value: SettingValue::Bool(config.input_needed_notif_enabled.unwrap_or(false)),
             search_text: "push notification input needed",
             visible: false, // feature-gated
         },
@@ -352,24 +441,17 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "agentPushNotifEnabled",
             label: "Push when Claude decides",
-            value: SettingValue::Bool(false),
+            // CC `:828` `?? false`.
+            value: SettingValue::Bool(config.agent_push_notif_enabled.unwrap_or(false)),
             search_text: "push notification agent decides",
             visible: false, // feature-gated
         },
         SettingItem {
             id: "outputStyle",
             label: "Output style",
-            // CC `Config.tsx:186-188` `settingsData?.outputStyle ||
-            // DEFAULT_OUTPUT_STYLE_NAME`, shown as is (:846).
-            value: SettingValue::Display(
-                settings
-                    .output_style
-                    .clone()
-                    .filter(|style| !style.is_empty())
-                    .unwrap_or_else(|| {
-                        crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME.to_string()
-                    }),
-            ),
+            // CC `:846` `currentOutputStyle`, seeded from `settingsData?.outputStyle
+            // || DEFAULT_OUTPUT_STYLE_NAME` (`:186-188`), shown as is.
+            value: SettingValue::Display(sources.output_style.to_string()),
             search_text: "output style format",
             visible: true,
         },
@@ -377,9 +459,14 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "defaultView",
             label: "What you see by default",
+            // CC `:858-862`: unset shows as 'default', one of the options.
             value: {
-                let view = settings.default_view.as_deref().unwrap_or("transcript");
-                let options = vec!["transcript".to_string(), "chat".to_string()];
+                let view = settings.default_view.as_deref().unwrap_or("default");
+                let options = vec![
+                    "transcript".to_string(),
+                    "chat".to_string(),
+                    "default".to_string(),
+                ];
                 let current = options.iter().position(|o| o == view).unwrap_or(0);
                 SettingValue::Enum { options, current }
             },
@@ -389,12 +476,9 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "language",
             label: "Language",
+            // CC `:893` `currentLanguage ?? 'Default (English)'`.
             value: SettingValue::Display(
-                settings
-                    .language
-                    .as_deref()
-                    .unwrap_or("Default (English)")
-                    .to_string(),
+                sources.language.unwrap_or("Default (English)").to_string(),
             ),
             search_text: "language locale chinese japanese",
             visible: true,
@@ -422,10 +506,11 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "model",
             label: "Model",
+            // CC `:949` `mainLoopModel === null ? 'Default (recommended)' :
+            // mainLoopModel`, from AppState.
             value: SettingValue::Display(
-                settings
-                    .model
-                    .as_deref()
+                sources
+                    .main_loop_model
                     .unwrap_or("Default (recommended)")
                     .to_string(),
             ),
@@ -436,12 +521,13 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "diffTool",
             label: "Diff tool",
+            // CC `:958-959` `globalConfig.diffTool ?? 'auto'` over
+            // `['terminal', 'auto']`, the order a toggle cycles through.
             value: {
-                let options = vec!["auto".to_string(), "terminal".to_string()];
-                SettingValue::Enum {
-                    options,
-                    current: 0,
-                }
+                let tool = config.diff_tool.as_deref().unwrap_or("auto");
+                let options = vec!["terminal".to_string(), "auto".to_string()];
+                let current = options.iter().position(|o| o == tool).unwrap_or(1);
+                SettingValue::Enum { options, current }
             },
             search_text: "diff tool ide terminal",
             visible: false,
@@ -465,7 +551,8 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "claudeInChromeDefaultEnabled",
             label: "Claude in Chrome enabled by default",
-            value: SettingValue::Bool(true),
+            // CC `:1026` `?? true`.
+            value: SettingValue::Bool(config.claude_in_chrome_default_enabled.unwrap_or(true)),
             search_text: "chrome browser extension default",
             visible: true,
         },
@@ -473,16 +560,16 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "teammateMode",
             label: "Teammate mode",
+            // CC `:1053-1054` `globalConfig.teammateMode ?? 'auto'`.
             value: {
+                let mode = config.teammate_mode.as_deref().unwrap_or("auto");
                 let options = vec![
                     "auto".to_string(),
                     "tmux".to_string(),
                     "in-process".to_string(),
                 ];
-                SettingValue::Enum {
-                    options,
-                    current: 0,
-                }
+                let current = options.iter().position(|o| o == mode).unwrap_or(0);
+                SettingValue::Enum { options, current }
             },
             search_text: "teammate mode swarm agent tmux",
             visible: false, // condition: isAgentSwarmsEnabled()
@@ -499,16 +586,21 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "remoteControlAtStartup",
             label: "Enable Remote Control for all sessions",
+            // CC `:1097-1101`: unset shows as 'default', over
+            // `['true', 'false', 'default']`.
             value: {
+                let value = match config.remote_control_at_startup {
+                    None => "default",
+                    Some(true) => "true",
+                    Some(false) => "false",
+                };
                 let options = vec![
-                    "default".to_string(),
                     "true".to_string(),
                     "false".to_string(),
+                    "default".to_string(),
                 ];
-                SettingValue::Enum {
-                    options,
-                    current: 0,
-                }
+                let current = options.iter().position(|o| o == value).unwrap_or(2);
+                SettingValue::Enum { options, current }
             },
             search_text: "remote control bridge session",
             visible: false, // feature-gated (BRIDGE_MODE)
@@ -525,7 +617,9 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
         SettingItem {
             id: "apiKey",
             label: "Use custom API key",
-            value: SettingValue::Bool(false),
+            // CC `:1179-1184`: whether the normalized ANTHROPIC_API_KEY is in
+            // `customApiKeyResponses.approved`.
+            value: SettingValue::Bool(custom_api_key_approved(config)),
             search_text: "custom api key anthropic",
             visible: false,
         },
@@ -533,7 +627,9 @@ pub fn build_items(config: &GlobalConfig, settings: &SettingsJson) -> Vec<Settin
 }
 
 pub fn default_items() -> Vec<SettingItem> {
-    build_items(&GlobalConfig::default(), &SettingsJson::default())
+    let config = GlobalConfig::default();
+    let settings = SettingsJson::default();
+    build_items(&RowSources::from_config_and_settings(&config, &settings))
 }
 
 #[cfg(test)]
@@ -557,7 +653,8 @@ mod tests {
 
         let mut config = GlobalConfig::default();
         config.preferred_notif_channel = Some("kitty".to_string());
-        let row = build_items(&config, &SettingsJson::default())
+        let settings = SettingsJson::default();
+        let row = build_items(&RowSources::from_config_and_settings(&config, &settings))
             .into_iter()
             .find(|item| item.id == "notifChannel")
             .expect("notification channel row should exist");
@@ -596,7 +693,7 @@ mod tests {
         config.auto_updates = Some(false);
         assert_eq!(auto_updates_channel_display(&config, &settings), "disabled");
 
-        let row = build_items(&config, &settings)
+        let row = build_items(&RowSources::from_config_and_settings(&config, &settings))
             .into_iter()
             .find(|item| item.id == "autoUpdatesChannel")
             .expect("auto-update channel row should exist");
@@ -608,7 +705,7 @@ mod tests {
         let config = GlobalConfig::default();
         let mut settings = SettingsJson::default();
         let row = |settings: &SettingsJson| {
-            build_items(&config, settings)
+            build_items(&RowSources::from_config_and_settings(&config, settings))
                 .into_iter()
                 .find(|item| item.id == "streamingTextDisplay")
                 .expect("streaming text row should exist")

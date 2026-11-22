@@ -20,11 +20,7 @@ use crate::components::model_picker::{ModelEffortLevel, ModelPicker};
 use crate::components::output_style_picker::OutputStylePicker;
 use crate::components::theme_picker::ThemePicker;
 use crate::constants::product;
-use crate::context::notifications::use_notifications;
-use crate::context::notifications::{
-    Notification, NotificationColor, NotificationPriority, NotificationsWriter,
-};
-use crate::hooks::use_search_input::{SearchInput, use_search_input};
+use crate::hooks::use_search_input::use_search_input;
 use crate::utils::theme;
 use crate::utils::theme::ThemeSetting;
 use iocraft::prelude::*;
@@ -76,12 +72,6 @@ fn submenu_for_setting(id: &str) -> Option<SettingsSubmenu> {
     }
 }
 
-/// Maps to: CC `Config.tsx`:890-896 — the language row shows
-/// `currentLanguage ?? 'Default (English)'`.
-fn language_display_value(language: Option<&str>) -> String {
-    language.unwrap_or("Default (English)").to_string()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoUpdatesAction {
     Open(SettingsSubmenu),
@@ -102,23 +92,6 @@ fn auto_updates_action_for_item(item: &SettingItem) -> Option<AutoUpdatesAction>
     }
 }
 
-fn submenu_for_item(item: &SettingItem) -> Option<SettingsSubmenu> {
-    match auto_updates_action_for_item(item) {
-        Some(AutoUpdatesAction::Open(menu)) => Some(menu),
-        Some(AutoUpdatesAction::SetLatest) => None,
-        None => submenu_for_setting(item.id),
-    }
-}
-
-fn apply_runtime_display_settings(items: &mut [SettingItem], prefers_reduced_motion: bool) {
-    if let Some(item) = items
-        .iter_mut()
-        .find(|item| item.id == "prefersReducedMotion")
-    {
-        item.value = SettingValue::Bool(prefers_reduced_motion);
-    }
-}
-
 fn set_theme_row_value(items: &mut [SettingItem], setting: ThemeSetting) {
     if let Some(item) = items.iter_mut().find(|item| item.id == "theme") {
         item.value = SettingValue::Display(
@@ -127,130 +100,161 @@ fn set_theme_row_value(items: &mut [SettingItem], setting: ThemeSetting) {
     }
 }
 
-fn items_with_runtime_context(
-    settings_snapshot: Option<&crate::utils::settings::SettingsJson>,
-    prefers_reduced_motion: bool,
-) -> Vec<SettingItem> {
-    // Maps to: CC Config.tsx reading `useAppState(s => s.settings)` plus
-    // `getGlobalConfig()` cached direct reads for the initial item values.
-    let mut items = settings_snapshot
-        .map(|snapshot| items::build_items(&crate::utils::config::load_global_config(), snapshot))
-        .unwrap_or_else(items::default_items);
-    apply_runtime_display_settings(&mut items, prefers_reduced_motion);
-    items
-}
+/// Maps to: CC `Config.tsx:231` `changes`. A JS object keeps insertion order:
+/// `{ ...prev, [key]: value }` (`:446-456`, `:643`, `:677-680`, `:881`,
+/// `:1888-1891`) leaves an existing key where it was, while
+/// `onChangeMainModelConfig` deletes `model` before adding it back
+/// (`:328-331`), which moves it last. The summary prints each value through
+/// `String(value)`, so booleans are stored as `"true"`/`"false"`.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ConfigChanges(Vec<(String, String)>);
 
-fn preview_runtime_display_setting(
-    store: Option<crate::state::store::AppStore>,
-    item: &SettingItem,
-) {
-    if item.id != "prefersReducedMotion" {
-        return;
-    }
-    let SettingValue::Bool(value) = &item.value else {
-        return;
-    };
-    // In-memory preview writes the AppState settings snapshot (CC
-    // setAppState); the disk watcher never sees it, matching UI-only preview
-    // semantics.
-    if let Some(store) = store {
-        store.replace_with(|state| {
-            let mut settings = (*state.settings).clone();
-            settings.prefers_reduced_motion = Some(*value);
-            state.settings = std::sync::Arc::new(settings);
-        });
-    }
-}
-
-fn preview_streaming_text_display_setting(
-    store: Option<crate::state::store::AppStore>,
-    item: &SettingItem,
-) {
-    if item.id != "streamingTextDisplay" {
-        return;
-    }
-    let value = item.display_value();
-    // Same in-memory preview route as `prefersReducedMotion`: REPL reads the
-    // AppState settings snapshot, so the next stream uses the new mode.
-    if let Some(store) = store {
-        store.replace_with(|state| {
-            let mut settings = (*state.settings).clone();
-            settings.streaming_text_display = Some(value.clone());
-            state.settings = std::sync::Arc::new(settings);
-        });
-    }
-}
-
-fn preview_verbose_setting(store: Option<crate::state::store::AppStore>, item: &SettingItem) {
-    if item.id != "verbose" {
-        return;
-    }
-    let SettingValue::Bool(value) = &item.value else {
-        return;
-    };
-    // Maps to: CC Config preview via `setAppState` — verbose lives in AppState,
-    // not in a separate footer-context source of truth.
-    if let Some(store) = store {
-        store.replace_with(|state| state.verbose = *value);
-    }
-}
-
-fn preview_expand_display_setting(
-    store: Option<crate::state::store::AppStore>,
-    item: &SettingItem,
-) {
-    let SettingValue::Bool(value) = &item.value else {
-        return;
-    };
-    let Some(store) = store else {
-        return;
-    };
-    match item.id {
-        "expandThinking" => store.replace_with(|state| state.expand_thinking = *value),
-        "expandCollapsedReadSearch" => {
-            store.replace_with(|state| state.expand_collapsed_read_search = *value)
+impl ConfigChanges {
+    fn set(&mut self, key: &str, value: impl Into<String>) {
+        let value = value.into();
+        match self.0.iter_mut().find(|(existing, _)| existing == key) {
+            Some(entry) => entry.1 = value,
+            None => self.0.push((key.to_string(), value)),
         }
-        _ => {}
+    }
+
+    fn set_last(&mut self, key: &str, value: impl Into<String>) {
+        self.remove(key);
+        self.0.push((key.to_string(), value.into()));
+    }
+
+    fn remove(&mut self, key: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(existing, _)| existing != key);
+        self.0.len() != before
     }
 }
 
-fn preview_prompt_suggestion_setting(
+/// Maps to: CC `Config.tsx:246-262` `initialAppState`, the AppState fields
+/// Config may modify, snapshotted once at mount for `revertChanges`.
+#[derive(Clone)]
+struct InitialAppState {
+    main_loop_model: Option<String>,
+    main_loop_model_for_session: Option<String>,
+    verbose: bool,
+    thinking_enabled: Option<bool>,
+    fast_mode: bool,
+    prompt_suggestion_enabled: bool,
+    is_brief_only: bool,
+    repl_bridge_enabled: bool,
+    repl_bridge_outbound_only: bool,
+    settings: std::sync::Arc<crate::utils::settings::SettingsJson>,
+    // @cometix offset: the two expand rows drive AppState as well as the
+    // global config, so Escape restores them here too.
+    expand_thinking: bool,
+    expand_collapsed_read_search: bool,
+}
+
+impl InitialAppState {
+    fn capture(state: &crate::state::app_state_store::AppState) -> Self {
+        Self {
+            main_loop_model: state.main_loop_model.clone(),
+            main_loop_model_for_session: state.main_loop_model_for_session.clone(),
+            verbose: state.verbose,
+            thinking_enabled: state.thinking_enabled,
+            fast_mode: state.fast_mode,
+            prompt_suggestion_enabled: state.prompt_suggestion_enabled,
+            is_brief_only: state.is_brief_only,
+            repl_bridge_enabled: state.repl_bridge_enabled,
+            repl_bridge_outbound_only: state.repl_bridge_outbound_only,
+            settings: state.settings.clone(),
+            expand_thinking: state.expand_thinking,
+            expand_collapsed_read_search: state.expand_collapsed_read_search,
+        }
+    }
+}
+
+/// The state `Config.tsx` keeps for its rows and its Escape, gathered so key
+/// handlers and submenu callbacks reach the same values the render read.
+#[derive(Clone)]
+struct ConfigHandles {
+    /// CC `:182` `globalConfig`.
+    global_config: State<crate::utils::config::GlobalConfig>,
+    /// CC `:184` `settingsData`.
+    settings_data: State<crate::utils::settings::SettingsJson>,
+    /// CC `:186` `currentOutputStyle`.
+    current_output_style: State<String>,
+    /// CC `:190` `currentLanguage`.
+    current_language: State<Option<String>>,
+    /// CC `:231` `changes`.
+    changes: State<ConfigChanges>,
+    /// CC `:271` `isDirty`, a ref: setting it renders nothing.
+    is_dirty: Ref<bool>,
     store: Option<crate::state::store::AppStore>,
-    item: &SettingItem,
-) {
-    if item.id != "promptSuggestionEnabled" {
-        return;
-    }
-    let SettingValue::Bool(value) = &item.value else {
-        return;
-    };
-    // Maps to: CC Config `setAppState({ promptSuggestionEnabled })`.
-    if let Some(store) = store {
-        store.replace_with(|state| {
-            state.prompt_suggestion_enabled = *value;
-            let mut settings = (*state.settings).clone();
-            settings.prompt_suggestion_enabled = Some(*value);
-            state.settings = std::sync::Arc::new(settings);
-        });
-    }
+    theme_control: crate::components::design_system::theme_provider::ThemeContextValue,
 }
 
-fn notification_preview_for_value(value: &str) -> Option<Notification> {
-    if matches!(
-        value.trim(),
-        "Disabled" | "disabled" | "notifications_disabled"
-    ) {
-        return None;
+impl ConfigHandles {
+    /// Maps to: CC `Config.tsx:356-1246`, the `settingsItems` array rebuilt
+    /// from state on every render.
+    fn rows(&self) -> Vec<SettingItem> {
+        let app = self
+            .store
+            .as_ref()
+            .map(|store| store.get())
+            .unwrap_or_default();
+        let config = self.global_config.read();
+        let settings = self.settings_data.read();
+        let output_style = self.current_output_style.read();
+        let language = self.current_language.read();
+        let mut rows = items::build_items(&items::RowSources {
+            config: &config,
+            settings: &settings,
+            verbose: app.verbose,
+            thinking_enabled: app.thinking_enabled,
+            fast_mode: crate::utils::fast_mode::is_fast_mode_enabled() && app.fast_mode,
+            prompt_suggestion_enabled: app.prompt_suggestion_enabled,
+            main_loop_model: app.main_loop_model.as_deref(),
+            output_style: &output_style,
+            language: language.as_deref(),
+        });
+        // CC's Theme row shows the provider's `themeSetting` (`:757-761`).
+        set_theme_row_value(&mut rows, self.theme_control.theme_setting());
+        rows
     }
-    Some(
-        Notification::text(
-            "config-notification-preview",
-            format!("Notifications preview: {value}"),
-            NotificationPriority::Immediate,
-        )
-        .with_color(NotificationColor::Suggestion)
-        .with_timeout_ms(5_000),
-    )
+
+    /// CC `{ ...getGlobalConfig(), [key]: value }` handed to `setGlobalConfig`
+    /// after each `saveGlobalConfig`. The re-read is what CC does, and it has
+    /// consequences the summary depends on: a theme saved through `setTheme`
+    /// (which never calls `setGlobalConfig`) reaches this state only with the
+    /// next such update. With config writes disabled the re-read cannot see
+    /// this dialog's earlier changes either.
+    fn refresh_global_config(&self, update: impl FnOnce(&mut crate::utils::config::GlobalConfig)) {
+        let mut next = crate::utils::config::load_global_config();
+        update(&mut next);
+        let mut global_config = self.global_config;
+        global_config.set(next);
+    }
+
+    fn update_settings_data(&self, update: impl FnOnce(&mut crate::utils::settings::SettingsJson)) {
+        let mut settings_data = self.settings_data;
+        let mut next = settings_data.read().clone();
+        update(&mut next);
+        settings_data.set(next);
+    }
+
+    fn update_changes(&self, update: impl FnOnce(&mut ConfigChanges)) {
+        let mut changes = self.changes;
+        let mut next = changes.read().clone();
+        update(&mut next);
+        changes.set(next);
+    }
+
+    fn set_app_state(&self, update: impl FnOnce(&mut crate::state::app_state_store::AppState)) {
+        if let Some(store) = self.store.as_ref() {
+            store.replace_with(update);
+        }
+    }
+
+    fn mark_dirty(&self) {
+        let mut is_dirty = self.is_dirty;
+        is_dirty.set(true);
+    }
 }
 
 fn permission_mode_display(value: &str) -> String {
@@ -272,16 +276,6 @@ fn item_display_value(item: &SettingItem) -> String {
         permission_mode_display(&item.display_value())
     } else {
         item.display_value()
-    }
-}
-
-fn preview_notification_setting_selection(mut context: NotificationsWriter, item: &SettingItem) {
-    if item.id != "notifChannel" {
-        return;
-    }
-    match notification_preview_for_value(&item_display_value(item)) {
-        Some(notification) => context.add_notification(notification),
-        None => context.remove_notification("config-notification-preview"),
     }
 }
 
@@ -400,183 +394,779 @@ fn model_value_for_display(value: &str) -> String {
     }
 }
 
-fn apply_settings_submenu_selection(
-    items: &mut [SettingItem],
-    menu: SettingsSubmenu,
-    value: &str,
-) -> bool {
-    let Some(item) = items.iter_mut().find(|item| item.id == menu.setting_id()) else {
-        return false;
-    };
-    item.value = SettingValue::Display(value.to_string());
-    true
+fn enabled_label(enabled: bool) -> &'static str {
+    if enabled { "Enabled" } else { "Disabled" }
 }
 
-fn set_auto_updates_channel_latest(items: &mut [SettingItem], real_idx: usize) -> bool {
-    let Some(item) = items.get_mut(real_idx) else {
-        return false;
-    };
-    if item.id != "autoUpdatesChannel" {
-        return false;
+/// JS `${value}` of an optional string: `undefined` prints as such.
+fn js_template_string(value: Option<&str>) -> &str {
+    value.unwrap_or("undefined")
+}
+
+/// What CC's close summary compares besides `changes` (`Config.tsx:1311-1450`):
+/// the component's `globalConfig` against `initialConfig`, and the output
+/// style, language and auto-update channel against their mount-time values.
+struct CloseSummaryState<'a> {
+    changes: &'a ConfigChanges,
+    config: &'a crate::utils::config::GlobalConfig,
+    initial_config: &'a crate::utils::config::GlobalConfig,
+    output_style: &'a str,
+    initial_output_style: &'a str,
+    language: Option<&'a str>,
+    initial_language: Option<&'a str>,
+    auto_updates_channel: Option<&'a str>,
+    initial_auto_updates_channel: Option<&'a str>,
+}
+
+/// Maps to: CC `Config.tsx:1293-1455`, the lines `handleSaveAndClose` closes
+/// with: `changes` in insertion order, then a fixed list of comparisons. Rows
+/// that are in neither (tips, reduce motion, thinking, prompt suggestions,
+/// checkpoints, the PR footer, Chrome, teammate mode, push notifications, and
+/// the @cometix rows) change without a line.
+fn config_close_summary(state: &CloseSummaryState<'_>) -> Vec<String> {
+    let bold = |value: &str| chalk::Chalk::new().bold().apply(value);
+    let config = state.config;
+    let initial = state.initial_config;
+    let mut lines: Vec<String> = state
+        .changes
+        .0
+        .iter()
+        .map(|(key, value)| format!("Set {key} to {}", bold(value)))
+        .collect();
+    let initial_key = items::custom_api_key_approved(initial);
+    let current_key = items::custom_api_key_approved(config);
+    if initial_key != current_key {
+        lines.push(format!("{} custom API key", enabled_label(current_key)));
     }
-    item.value = SettingValue::Display("latest".to_string());
-    true
-}
-
-fn config_summary_label(item: &SettingItem) -> &'static str {
-    match item.id {
-        "autoCompactEnabled" => "auto-compact",
-        "spinnerTipsEnabled" => "tips",
-        "prefersReducedMotion" => "reduce motion",
-        "streamingTextDisplay" => "streaming text",
-        "thinkingEnabled" => "thinking mode",
-        "fastMode" => "fast mode",
-        "promptSuggestionEnabled" => "prompt suggestions",
-        "fileCheckpointingEnabled" => "rewind code (checkpoints)",
-        "verbose" => "verbose",
-        "expandThinking" => "expand thinking blocks",
-        "expandCollapsedReadSearch" => "expand read/search groups",
-        "terminalProgressBarEnabled" => "terminal progress bar",
-        "showStatusInTerminalTab" => "terminal tab status",
-        "showTurnDuration" => "turn duration",
-        "defaultPermissionMode" => "default permission mode",
-        "useAutoModeDuringPlan" => "auto mode in plan mode",
-        "respectGitignore" => "respect .gitignore in file picker",
-        "copyFullResponse" => "always copy full response",
-        "copyOnSelect" => "copy on select",
-        "autoUpdatesChannel" => "auto-update channel",
-        "theme" => "theme",
-        "model" => "model",
-        "notifChannel" => "notifications",
-        "outputStyle" => "output style",
-        "defaultView" => "default view",
-        "language" => "response language",
-        "editorMode" => "editor mode",
-        "prStatusFooterEnabled" => "PR status footer",
-        "diffTool" => "diff tool",
-        "autoConnectIde" => "auto-connect to IDE",
-        "autoInstallIdeExtension" => "auto-install IDE extension",
-        "remoteControl" => "Remote Control for all sessions",
-        _ => item.label,
-    }
-}
-
-fn format_config_change_line(item: &SettingItem, value: &str) -> String {
-    let label = config_summary_label(item);
-    match &item.value {
-        SettingValue::Bool(true) => format!("Enabled {label}"),
-        SettingValue::Bool(false) => format!("Disabled {label}"),
-        // CC `Config.tsx:1311`: `Set ${key} to ${chalk.bold(value)}`.
-        _ => format!("Set {label} to {}", chalk::Chalk::new().bold().apply(value)),
-    }
-}
-
-fn format_config_change_summary(
-    initial: &[SettingItem],
-    current: &[SettingItem],
-) -> Option<String> {
-    let mut lines = Vec::new();
-    for current_item in current.iter().filter(|item| item.visible) {
-        let Some(initial_item) = initial.iter().find(|item| item.id == current_item.id) else {
-            continue;
-        };
-        if current_item.display_value() == initial_item.display_value() {
-            continue;
-        }
-        lines.push(format_config_change_line(
-            current_item,
-            &item_display_value(current_item),
+    if config.theme != initial.theme {
+        lines.push(format!(
+            "Set theme to {}",
+            bold(js_template_string(config.theme.as_deref()))
         ));
     }
-    if lines.is_empty() {
-        return None;
+    if config.preferred_notif_channel != initial.preferred_notif_channel {
+        lines.push(format!(
+            "Set notifications to {}",
+            bold(js_template_string(
+                config.preferred_notif_channel.as_deref()
+            ))
+        ));
     }
-    lines.push("(UI-only preview; settings were not written)".to_string());
-    Some(lines.join("\n"))
-}
-
-fn revert_runtime_previews(
-    store: Option<crate::state::store::AppStore>,
-    notifications_context: NotificationsWriter,
-    initial_items: &[SettingItem],
-) {
-    if let Some(item) = initial_items
-        .iter()
-        .find(|item| item.id == "prefersReducedMotion")
-    {
-        preview_runtime_display_setting(store.clone(), item);
+    if state.output_style != state.initial_output_style {
+        lines.push(format!("Set output style to {}", bold(state.output_style)));
     }
-    if let Some(item) = initial_items
-        .iter()
-        .find(|item| item.id == "streamingTextDisplay")
-    {
-        preview_streaming_text_display_setting(store.clone(), item);
+    if state.language != state.initial_language {
+        lines.push(format!(
+            "Set response language to {}",
+            bold(state.language.unwrap_or("Default (English)"))
+        ));
     }
-    if let Some(item) = initial_items.iter().find(|item| item.id == "verbose") {
-        preview_verbose_setting(store.clone(), item);
+    if config.editor_mode != initial.editor_mode {
+        // `globalConfig.editorMode || 'emacs'`.
+        lines.push(format!(
+            "Set editor mode to {}",
+            bold(
+                config
+                    .editor_mode
+                    .as_deref()
+                    .filter(|mode| !mode.is_empty())
+                    .unwrap_or("emacs")
+            )
+        ));
     }
-    for id in ["expandThinking", "expandCollapsedReadSearch"] {
-        if let Some(item) = initial_items.iter().find(|item| item.id == id) {
-            preview_expand_display_setting(store.clone(), item);
+    if config.diff_tool != initial.diff_tool {
+        lines.push(format!(
+            "Set diff tool to {}",
+            bold(js_template_string(config.diff_tool.as_deref()))
+        ));
+    }
+    let toggles = [
+        (
+            config.auto_connect_ide,
+            initial.auto_connect_ide,
+            "auto-connect to IDE",
+        ),
+        (
+            config.auto_install_ide_extension,
+            initial.auto_install_ide_extension,
+            "auto-install IDE extension",
+        ),
+        (
+            config.auto_compact_enabled,
+            initial.auto_compact_enabled,
+            "auto-compact",
+        ),
+        (
+            config.respect_gitignore,
+            initial.respect_gitignore,
+            "respect .gitignore in file picker",
+        ),
+        (
+            config.copy_full_response,
+            initial.copy_full_response,
+            "always copy full response",
+        ),
+        (
+            config.copy_on_select,
+            initial.copy_on_select,
+            "copy on select",
+        ),
+        (
+            config.terminal_progress_bar_enabled,
+            initial.terminal_progress_bar_enabled,
+            "terminal progress bar",
+        ),
+        (
+            config.show_status_in_terminal_tab,
+            initial.show_status_in_terminal_tab,
+            "terminal tab status",
+        ),
+        (
+            config.show_turn_duration,
+            initial.show_turn_duration,
+            "turn duration",
+        ),
+    ];
+    for (current, initial, label) in toggles {
+        if current != initial {
+            lines.push(format!(
+                "{} {label}",
+                enabled_label(current.unwrap_or(false))
+            ));
         }
     }
-    if let Some(item) = initial_items
-        .iter()
-        .find(|item| item.id == "promptSuggestionEnabled")
-    {
-        preview_prompt_suggestion_setting(store, item);
+    if config.remote_control_at_startup != initial.remote_control_at_startup {
+        lines.push(match config.remote_control_at_startup {
+            None => "Reset Remote Control to default".to_string(),
+            Some(enabled) => format!("{} Remote Control for all sessions", enabled_label(enabled)),
+        });
     }
-    let mut notifications_context = notifications_context;
-    notifications_context.remove_notification("config-notification-preview");
+    if state.auto_updates_channel != state.initial_auto_updates_channel {
+        lines.push(format!(
+            "Set auto-update channel to {}",
+            bold(state.auto_updates_channel.unwrap_or("latest"))
+        ));
+    }
+    lines
 }
 
-fn activate_focused_config_item(
-    mut items: State<Vec<SettingItem>>,
-    selected: State<usize>,
-    search: SearchInput,
-    mut submenu: State<Option<SettingsSubmenu>>,
-    mut tabs_hidden_request: State<Option<bool>>,
-    runtime_display_context: Option<crate::state::store::AppStore>,
-    runtime_notifications_context: NotificationsWriter,
-) {
-    let query_lower = search.text().to_lowercase();
-    let visible_indices = items
-        .read()
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| item_matches_query(item, &query_lower))
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let Some(&real_idx) = visible_indices.get(selected.get()) else {
-        return;
+/// CC `Config.tsx:1487-1492`: the localSettings keys Config may touch. The
+/// @cometix `streamingTextDisplay` row is written beside
+/// `prefersReducedMotion`, so it is restored with it.
+const LOCAL_SETTINGS_REVERT_KEYS: &[&str] = &[
+    "spinnerTipsEnabled",
+    "prefersReducedMotion",
+    "defaultView",
+    "outputStyle",
+    "streamingTextDisplay",
+];
+
+/// CC `Config.tsx:1494-1510`: the userSettings keys Config may touch, apart
+/// from `useAutoModeDuringPlan` (TRANSCRIPT_CLASSIFIER only) and
+/// `permissions`, which are added separately.
+const USER_SETTINGS_REVERT_KEYS: &[&str] = &[
+    "alwaysThinkingEnabled",
+    "fastMode",
+    "promptSuggestionEnabled",
+    "autoUpdatesChannel",
+    "minimumVersion",
+    "language",
+    "syntaxHighlightingDisabled",
+];
+
+/// The `updateSettingsForSource` patch writing `keys` back to what `initial`
+/// held. A key `initial` lacked is `undefined` (L1: `Value::Null`), which
+/// deletes it (`settings.ts:483-486`).
+fn settings_restore_patch(
+    initial: Option<&crate::utils::settings::SettingsJson>,
+    keys: &[&str],
+) -> serde_json::Map<String, serde_json::Value> {
+    let value = initial.and_then(|settings| serde_json::to_value(settings).ok());
+    keys.iter()
+        .map(|key| {
+            let restored = value
+                .as_ref()
+                .and_then(|value| value.get(*key))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            ((*key).to_string(), restored)
+        })
+        .collect()
+}
+
+/// CC `Config.tsx:1511-1520`: the whole initial `permissions` (its arrays
+/// replace any that leaked in, `settings.ts:489-491`), with `defaultMode`
+/// always present so a missing one deletes the key.
+fn permissions_restore_value(
+    initial: Option<&crate::utils::settings::SettingsJson>,
+) -> serde_json::Value {
+    let Some(permissions) = initial.and_then(|settings| settings.permissions.as_ref()) else {
+        return serde_json::Value::Null;
     };
-    let current_item = items.read()[real_idx].clone();
-    if matches!(
-        auto_updates_action_for_item(&current_item),
-        Some(AutoUpdatesAction::SetLatest)
-    ) {
-        let mut all = items.read().clone();
-        set_auto_updates_channel_latest(&mut all, real_idx);
-        items.set(all);
+    let mut value = serde_json::to_value(permissions).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(map) = &mut value {
+        // The typed struct prints each absent key as null, which the patch
+        // would read as `undefined` and delete; CC's spread carries only the
+        // keys the snapshot had.
+        map.retain(|_, value| !value.is_null());
+        map.insert(
+            "defaultMode".to_string(),
+            permissions
+                .default_mode
+                .clone()
+                .map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+    }
+    value
+}
+
+/// The mount-time values `revertChanges` restores (`Config.tsx:183`,
+/// `:239-245`, `:248-268`).
+#[derive(Clone)]
+struct RevertSnapshot {
+    initial_config: crate::utils::config::GlobalConfig,
+    initial_local_settings: Option<crate::utils::settings::SettingsJson>,
+    initial_user_settings: Option<crate::utils::settings::SettingsJson>,
+    initial_app_state: Option<InitialAppState>,
+    initial_user_msg_opt_in: bool,
+    initial_theme_setting: ThemeSetting,
+}
+
+/// Maps to: CC `Config.tsx:1470-1555` `revertChanges`. Every change was
+/// already applied to disk and AppState, so cancelling writes the mount-time
+/// values back, in CC's order.
+fn revert_changes(handles: &ConfigHandles, snapshot: &RevertSnapshot) {
+    use crate::utils::settings::{SettingSource, update_settings_for_source};
+    // Theme first: `setTheme` saves the global config with a partial update,
+    // and the full snapshot must be the last write (`:1474-1479`).
+    if handles.theme_control.theme_setting() != snapshot.initial_theme_setting {
+        handles
+            .theme_control
+            .set_theme_setting(snapshot.initial_theme_setting);
+    }
+    // `saveGlobalConfig(() => initialConfig.current)` (`:1483`). CC's save
+    // always writes `projects: removeProjectHistory(current.projects)`
+    // (`config.ts:822-823`, `:861`), so the overwrite keeps whatever the
+    // project entries hold on disk now — a trust or MCP approval written
+    // while the dialog was open survives the Escape.
+    let initial_config = snapshot.initial_config.clone();
+    if let Err(error) = crate::utils::config::save_global_config(move |config| {
+        let projects = std::mem::take(&mut config.projects);
+        *config = initial_config;
+        config.projects = projects;
+    }) {
+        tracing::warn!(%error, "failed to restore the global config on /config escape");
+    }
+    let local = settings_restore_patch(
+        snapshot.initial_local_settings.as_ref(),
+        LOCAL_SETTINGS_REVERT_KEYS,
+    );
+    if let Err(error) = update_settings_for_source(SettingSource::Local, &local) {
+        tracing::warn!(%error, "failed to restore local settings on /config escape");
+    }
+    let initial_user = snapshot.initial_user_settings.as_ref();
+    let mut user = settings_restore_patch(initial_user, USER_SETTINGS_REVERT_KEYS);
+    if crate::utils::permissions::permission_setup::is_transcript_classifier_feature_enabled() {
+        user.extend(settings_restore_patch(
+            initial_user,
+            &["useAutoModeDuringPlan"],
+        ));
+    }
+    user.insert(
+        "permissions".to_string(),
+        permissions_restore_value(initial_user),
+    );
+    if let Err(error) = update_settings_for_source(SettingSource::User, &user) {
+        tracing::warn!(%error, "failed to restore user settings on /config escape");
+    }
+    // AppState: every field Config may have touched (`:1522-1539`).
+    if let Some(initial) = snapshot.initial_app_state.clone() {
+        handles.set_app_state(move |state| {
+            state.main_loop_model = initial.main_loop_model;
+            state.main_loop_model_for_session = initial.main_loop_model_for_session;
+            state.verbose = initial.verbose;
+            state.thinking_enabled = initial.thinking_enabled;
+            state.fast_mode = initial.fast_mode;
+            state.prompt_suggestion_enabled = initial.prompt_suggestion_enabled;
+            state.is_brief_only = initial.is_brief_only;
+            state.repl_bridge_enabled = initial.repl_bridge_enabled;
+            state.repl_bridge_outbound_only = initial.repl_bridge_outbound_only;
+            state.settings = initial.settings;
+            state.expand_thinking = initial.expand_thinking;
+            state.expand_collapsed_read_search = initial.expand_collapsed_read_search;
+            // Reconcile auto mode after the useAutoModeDuringPlan revert.
+            let next = crate::utils::permissions::permission_setup::transition_plan_auto_mode(
+                &state.tool_permission_context,
+            );
+            if next != *state.tool_permission_context {
+                state.tool_permission_context = std::sync::Arc::new(next);
+            }
+        });
+    }
+    // `userMsgOptIn` lives outside AppState (`:1540-1545`).
+    if crate::bootstrap::state::get_user_msg_opt_in() != snapshot.initial_user_msg_opt_in {
+        crate::bootstrap::state::set_user_msg_opt_in(snapshot.initial_user_msg_opt_in);
+    }
+}
+
+/// The value a row's `onChange` receives from `toggleSetting`: a flipped
+/// boolean, or the next enum option (`Config.tsx:1589-1591`, `:1674-1679`).
+#[derive(Debug, Clone)]
+enum NextValue {
+    Bool(bool),
+    Option(String),
+}
+
+/// The global-config boolean each simple row writes: `saveGlobalConfig(c =>
+/// ({ ...c, [key]: value }))` then `setGlobalConfig({ ...getGlobalConfig(),
+/// [key]: value })`. `speculationEnabled` and `prStatusFooterEnabled` return
+/// `current` unchanged when the value is already there (`:491`, `:931`);
+/// `save_global_config` skips an unchanged write the same way.
+fn global_config_bool_field(
+    id: &str,
+) -> Option<fn(&mut crate::utils::config::GlobalConfig) -> &mut Option<bool>> {
+    use crate::utils::config::GlobalConfig;
+    Some(match id {
+        "autoCompactEnabled" => |c: &mut GlobalConfig| &mut c.auto_compact_enabled,
+        "speculationEnabled" => |c: &mut GlobalConfig| &mut c.speculation_enabled,
+        "fileCheckpointingEnabled" => |c: &mut GlobalConfig| &mut c.file_checkpointing_enabled,
+        "terminalProgressBarEnabled" => |c: &mut GlobalConfig| &mut c.terminal_progress_bar_enabled,
+        "showStatusInTerminalTab" => |c: &mut GlobalConfig| &mut c.show_status_in_terminal_tab,
+        "showTurnDuration" => |c: &mut GlobalConfig| &mut c.show_turn_duration,
+        "respectGitignore" => |c: &mut GlobalConfig| &mut c.respect_gitignore,
+        "copyFullResponse" => |c: &mut GlobalConfig| &mut c.copy_full_response,
+        "copyOnSelect" => |c: &mut GlobalConfig| &mut c.copy_on_select,
+        "taskCompleteNotifEnabled" => |c: &mut GlobalConfig| &mut c.task_complete_notif_enabled,
+        "inputNeededNotifEnabled" => |c: &mut GlobalConfig| &mut c.input_needed_notif_enabled,
+        "agentPushNotifEnabled" => |c: &mut GlobalConfig| &mut c.agent_push_notif_enabled,
+        "prStatusFooterEnabled" => |c: &mut GlobalConfig| &mut c.pr_status_footer_enabled,
+        "autoConnectIde" => |c: &mut GlobalConfig| &mut c.auto_connect_ide,
+        "autoInstallIdeExtension" => |c: &mut GlobalConfig| &mut c.auto_install_ide_extension,
+        "claudeInChromeDefaultEnabled" => {
+            |c: &mut GlobalConfig| &mut c.claude_in_chrome_default_enabled
+        }
+        // @cometix offset: not official rows; they persist in the global
+        // config fields they are read from.
+        "expandThinking" => |c: &mut GlobalConfig| &mut c.expand_thinking,
+        "expandCollapsedReadSearch" => |c: &mut GlobalConfig| &mut c.expand_collapsed_read_search,
+        _ => return None,
+    })
+}
+
+/// The global-config string each enum row writes the same way.
+fn global_config_string_field(
+    id: &str,
+) -> Option<fn(&mut crate::utils::config::GlobalConfig) -> &mut Option<String>> {
+    use crate::utils::config::GlobalConfig;
+    Some(match id {
+        "notifChannel" => |c: &mut GlobalConfig| &mut c.preferred_notif_channel,
+        "editorMode" => |c: &mut GlobalConfig| &mut c.editor_mode,
+        "diffTool" => |c: &mut GlobalConfig| &mut c.diff_tool,
+        _ => return None,
+    })
+}
+
+fn save_global_config_logged(update: impl FnOnce(&mut crate::utils::config::GlobalConfig)) {
+    if let Err(error) = crate::utils::config::save_global_config(update) {
+        tracing::warn!(%error, "failed to save the global config from /config");
+    }
+}
+
+/// CC `updateSettingsForSource(source, { [key]: value, … })`; `undefined`
+/// (L1: `Value::Null`) deletes the key. Returns whether it succeeded, which
+/// only the default-permission-mode row acts on (`Config.tsx:626-629`).
+fn update_settings_logged(
+    source: crate::utils::settings::SettingSource,
+    updates: &[(&str, serde_json::Value)],
+) -> bool {
+    let updates = updates
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), value.clone()))
+        .collect();
+    match crate::utils::settings::update_settings_for_source(source, &updates) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, "failed to update settings from /config");
+            false
+        }
+    }
+}
+
+/// `enabled ? undefined : false` (`Config.tsx:421`, `:475`).
+fn false_or_unset(enabled: bool) -> serde_json::Value {
+    if enabled {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Bool(false)
+    }
+}
+
+/// Maps to: CC `Config.tsx:356-1246`, each row's `onChange`, given the next
+/// value `toggleSetting` computed.
+fn apply_setting_change(handles: &ConfigHandles, id: &str, next: NextValue) {
+    match next {
+        NextValue::Bool(enabled) => apply_bool_setting_change(handles, id, enabled),
+        NextValue::Option(value) => apply_enum_setting_change(handles, id, &value),
+    }
+}
+
+fn apply_bool_setting_change(handles: &ConfigHandles, id: &str, enabled: bool) {
+    use crate::utils::settings::SettingSource;
+    if let Some(field) = global_config_bool_field(id) {
+        save_global_config_logged(move |config| *field(config) = Some(enabled));
+        handles.refresh_global_config(move |config| *field(config) = Some(enabled));
+        // @cometix offset: the expand rows also drive AppState directly.
+        match id {
+            "expandThinking" => handles.set_app_state(|state| state.expand_thinking = enabled),
+            "expandCollapsedReadSearch" => {
+                handles.set_app_state(|state| state.expand_collapsed_read_search = enabled)
+            }
+            _ => {}
+        }
         return;
     }
-    // CC :1604-1653: a submenu row opens its submenu and hides the tabs; the
-    // submenu seeds its own state from the current value.
-    if let Some(menu) = submenu_for_item(&current_item) {
+    match id {
+        // CC `:336-353` `onChangeVerbose`; `changes` drops `verbose` when it
+        // was already there, so toggling twice leaves no line.
+        "verbose" => {
+            save_global_config_logged(move |config| config.verbose = Some(enabled));
+            handles.refresh_global_config(move |config| config.verbose = Some(enabled));
+            handles.set_app_state(|state| state.verbose = enabled);
+            handles.update_changes(|changes| {
+                if !changes.remove("verbose") {
+                    changes.set("verbose", enabled.to_string());
+                }
+            });
+        }
+        // CC `:376-388`.
+        "spinnerTipsEnabled" => {
+            update_settings_logged(
+                SettingSource::Local,
+                &[("spinnerTipsEnabled", serde_json::Value::Bool(enabled))],
+            );
+            handles.update_settings_data(|settings| settings.spinner_tips_enabled = Some(enabled));
+        }
+        // CC `:395-410`, syncing AppState so components react at once.
+        "prefersReducedMotion" => {
+            update_settings_logged(
+                SettingSource::Local,
+                &[("prefersReducedMotion", serde_json::Value::Bool(enabled))],
+            );
+            handles
+                .update_settings_data(|settings| settings.prefers_reduced_motion = Some(enabled));
+            handles.set_app_state(|state| {
+                let mut settings = (*state.settings).clone();
+                settings.prefers_reduced_motion = Some(enabled);
+                state.settings = std::sync::Arc::new(settings);
+            });
+        }
+        // CC `:418-423`. Seam: the mid-conversation warning (`:1592-1600`,
+        // rendered at `:2168-2175`) needs the conversation's messages, which
+        // Config is not handed yet.
+        "thinkingEnabled" => {
+            handles.set_app_state(|state| state.thinking_enabled = Some(enabled));
+            update_settings_logged(
+                SettingSource::User,
+                &[("alwaysThinkingEnabled", false_or_unset(enabled))],
+            );
+        }
+        // CC `:434-458`: `fastMode: enabled ? true : undefined`.
+        "fastMode" => {
+            crate::utils::fast_mode::clear_fast_mode_cooldown();
+            update_settings_logged(
+                SettingSource::User,
+                &[(
+                    "fastMode",
+                    if enabled {
+                        serde_json::Value::Bool(true)
+                    } else {
+                        serde_json::Value::Null
+                    },
+                )],
+            );
+            if enabled {
+                let model = crate::utils::fast_mode::get_fast_mode_model();
+                let model_for_changes = model.clone();
+                handles.set_app_state(move |state| {
+                    state.main_loop_model = Some(model);
+                    state.main_loop_model_for_session = None;
+                    state.fast_mode = true;
+                });
+                handles.update_changes(|changes| {
+                    changes.set("model", model_for_changes);
+                    changes.set("Fast mode", "ON");
+                });
+            } else {
+                handles.set_app_state(|state| state.fast_mode = false);
+                handles.update_changes(|changes| changes.set("Fast mode", "OFF"));
+            }
+        }
+        // CC `:469-477`.
+        "promptSuggestionEnabled" => {
+            handles.set_app_state(|state| state.prompt_suggestion_enabled = enabled);
+            update_settings_logged(
+                SettingSource::User,
+                &[("promptSuggestionEnabled", false_or_unset(enabled))],
+            );
+        }
+        // CC `:661-681`; the internal write suppresses the file watcher, so
+        // auto mode is reconciled directly.
+        "useAutoModeDuringPlan" => {
+            update_settings_logged(
+                SettingSource::User,
+                &[("useAutoModeDuringPlan", serde_json::Value::Bool(enabled))],
+            );
+            handles.update_settings_data(|settings| {
+                settings.use_auto_mode_during_plan = Some(enabled)
+            });
+            handles.set_app_state(|state| {
+                let next = crate::utils::permissions::permission_setup::transition_plan_auto_mode(
+                    &state.tool_permission_context,
+                );
+                if next != *state.tool_permission_context {
+                    state.tool_permission_context = std::sync::Arc::new(next);
+                }
+            });
+            handles.update_changes(|changes| {
+                changes.set("Use auto mode during plan", enabled.to_string())
+            });
+        }
+        // CC `:1186-1241`: move the normalized key between `approved` and
+        // `rejected`, then `setGlobalConfig(getGlobalConfig())`.
+        "apiKey" => {
+            use crate::utils::process_env::JsTruthy as _;
+            save_global_config_logged(move |config| {
+                let responses = config
+                    .custom_api_key_responses
+                    .get_or_insert_with(Default::default);
+                let approved = responses.approved.get_or_insert_with(Vec::new);
+                let rejected = responses.rejected.get_or_insert_with(Vec::new);
+                if let Some(key) = crate::utils::process_env::var("ANTHROPIC_API_KEY").truthy() {
+                    let truncated = crate::utils::config::normalize_api_key_for_config(&key);
+                    approved.retain(|existing| *existing != truncated);
+                    rejected.retain(|existing| *existing != truncated);
+                    if enabled {
+                        approved.push(truncated);
+                    } else {
+                        rejected.push(truncated);
+                    }
+                }
+            });
+            handles.refresh_global_config(|_| {});
+        }
+        _ => {}
+    }
+}
+
+fn apply_enum_setting_change(handles: &ConfigHandles, id: &str, value: &str) {
+    use crate::utils::settings::SettingSource;
+    if let Some(field) = global_config_string_field(id) {
+        let saved = value.to_string();
+        let shown = value.to_string();
+        save_global_config_logged(move |config| *field(config) = Some(saved));
+        handles.refresh_global_config(move |config| *field(config) = Some(shown));
+        return;
+    }
+    match id {
+        // @cometix offset: not an official row; it is a display preference
+        // like `prefersReducedMotion`, written to localSettings beside it and
+        // synced to AppState the same way.
+        "streamingTextDisplay" => {
+            let mode = value.to_string();
+            let for_app = mode.clone();
+            update_settings_logged(
+                SettingSource::Local,
+                &[(
+                    "streamingTextDisplay",
+                    serde_json::Value::String(mode.clone()),
+                )],
+            );
+            handles
+                .update_settings_data(move |settings| settings.streaming_text_display = Some(mode));
+            handles.set_app_state(move |state| {
+                let mut settings = (*state.settings).clone();
+                settings.streaming_text_display = Some(for_app);
+                state.settings = std::sync::Arc::new(settings);
+            });
+        }
+        // CC `:613-650`. Internal modes (auto) are stored as is; a failed
+        // write logs and changes nothing else (`:626-629`).
+        //
+        // SECURITY DEVIATION: CC writes `permissions: { ...settingsData
+        // .permissions, defaultMode }`, and `settingsData` is the MERGED view,
+        // so project and policy allow/deny/ask rules land in userSettings —
+        // where they apply to every project — and stay there unless Escape
+        // reverts (`:1511-1516`). The port writes `defaultMode` alone; the
+        // settings deep merge (`settings.ts:473-495`) keeps the user's own
+        // permission keys, as CC's `ConfigTool.ts:330-331` writes it.
+        "defaultPermissionMode" => {
+            use crate::utils::permissions::permission_mode::{
+                permission_mode_from_string, permission_mode_internal_name,
+            };
+            let validated =
+                permission_mode_internal_name(permission_mode_from_string(value)).to_string();
+            if !update_settings_logged(
+                SettingSource::User,
+                &[(
+                    "permissions",
+                    serde_json::json!({ "defaultMode": validated.clone() }),
+                )],
+            ) {
+                return;
+            }
+            handles.update_settings_data(move |settings| {
+                settings
+                    .permissions
+                    .get_or_insert_with(Default::default)
+                    .default_mode = Some(validated);
+            });
+            handles.update_changes(|changes| changes.set("defaultPermissionMode", value));
+        }
+        // CC `:864-886`: 'default' unsets the key.
+        "defaultView" => {
+            let default_view = (value != "default").then(|| value.to_string());
+            let next_brief = default_view.as_deref() == Some("chat");
+            update_settings_logged(
+                SettingSource::Local,
+                &[(
+                    "defaultView",
+                    default_view
+                        .clone()
+                        .map_or(serde_json::Value::Null, serde_json::Value::String),
+                )],
+            );
+            handles.update_settings_data(move |settings| settings.default_view = default_view);
+            handles.set_app_state(|state| {
+                if state.is_brief_only != next_brief {
+                    state.is_brief_only = next_brief;
+                }
+            });
+            crate::bootstrap::state::set_user_msg_opt_in(next_brief);
+            handles.update_changes(|changes| changes.set("Default view", value));
+        }
+        // CC `:1056-1077`.
+        "teammateMode" => {
+            use crate::utils::swarm::backends::teammate_mode_snapshot::{
+                TeammateMode, clear_cli_teammate_mode_override,
+            };
+            let Some(mode) = TeammateMode::parse(value) else {
+                return;
+            };
+            clear_cli_teammate_mode_override(mode);
+            let saved = value.to_string();
+            let shown = value.to_string();
+            save_global_config_logged(move |config| config.teammate_mode = Some(saved));
+            handles.refresh_global_config(move |config| config.teammate_mode = Some(shown));
+        }
+        // CC `:1103-1142`: 'default' deletes the key; AppState follows the
+        // resolved value so the bridge reacts at once.
+        "remoteControlAtStartup" => {
+            let enabled = match value {
+                "default" => None,
+                other => Some(other == "true"),
+            };
+            save_global_config_logged(move |config| config.remote_control_at_startup = enabled);
+            handles.refresh_global_config(move |config| config.remote_control_at_startup = enabled);
+            let resolved = crate::utils::config::get_remote_control_at_startup();
+            handles.set_app_state(|state| {
+                if state.repl_bridge_enabled != resolved || state.repl_bridge_outbound_only {
+                    state.repl_bridge_enabled = resolved;
+                    state.repl_bridge_outbound_only = false;
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Maps to: CC `Config.tsx:309-334` `onChangeMainModelConfig`, which only
+/// sets AppState; `onChangeAppState` persists the model
+/// (`onChangeAppState.ts:94-112`).
+fn apply_main_model_change(handles: &ConfigHandles, model: Option<String>) {
+    let display = {
+        let mut display = crate::utils::model::model::model_display_string(model.as_deref());
+        if crate::utils::extra_usage::is_billed_as_extra_usage(
+            model.as_deref(),
+            false,
+            crate::utils::model::model::is_opus_1m_merge_enabled(),
+        ) {
+            display.push_str(" · Billed as extra usage");
+        }
+        display
+    };
+    handles.set_app_state(move |state| {
+        state.main_loop_model = model;
+        state.main_loop_model_for_session = None;
+    });
+    handles.update_changes(|changes| changes.set_last("model", display));
+}
+
+/// Maps to: CC `Config.tsx:1583-1687` `toggleSetting` for the row at
+/// `selected` among those matching `query_lower`.
+fn toggle_setting(
+    handles: &ConfigHandles,
+    query_lower: &str,
+    selected: usize,
+    mut submenu: State<Option<SettingsSubmenu>>,
+    mut tabs_hidden_request: State<Option<bool>>,
+) {
+    let rows = handles.rows();
+    let Some(setting) = rows
+        .iter()
+        .filter(|row| item_matches_query(row, query_lower))
+        .nth(selected)
+        .cloned()
+    else {
+        return;
+    };
+    // The next value comes from `SettingItem::toggle`: a flipped boolean, or
+    // `options[(currentIndex + 1) % options.length]` (`:1676-1678`).
+    let mut next = setting.clone();
+    next.toggle();
+    if let SettingValue::Bool(value) = next.value {
+        handles.mark_dirty();
+        apply_setting_change(handles, setting.id, NextValue::Bool(value));
+        return;
+    }
+    // CC `:1604-1640`: a managed row opens its submenu, which sets `isDirty`
+    // only when it completes.
+    if let Some(menu) = submenu_for_setting(setting.id) {
         tabs_hidden_request.set(Some(true));
         submenu.set(Some(menu));
         return;
     }
-
-    let mut all = items.read().clone();
-    all[real_idx].toggle();
-    preview_runtime_display_setting(runtime_display_context.clone(), &all[real_idx]);
-    preview_streaming_text_display_setting(runtime_display_context.clone(), &all[real_idx]);
-    preview_verbose_setting(runtime_display_context.clone(), &all[real_idx]);
-    preview_expand_display_setting(runtime_display_context.clone(), &all[real_idx]);
-    preview_prompt_suggestion_setting(runtime_display_context, &all[real_idx]);
-    preview_notification_setting_selection(runtime_notifications_context, &all[real_idx]);
-    items.set(all);
+    // CC `:1642-1672`.
+    if setting.id == "autoUpdatesChannel" {
+        match auto_updates_action_for_item(&setting) {
+            Some(AutoUpdatesAction::Open(menu)) => {
+                tabs_hidden_request.set(Some(true));
+                submenu.set(Some(menu));
+            }
+            Some(AutoUpdatesAction::SetLatest) => {
+                handles.mark_dirty();
+                update_settings_logged(
+                    crate::utils::settings::SettingSource::User,
+                    &[
+                        ("autoUpdatesChannel", serde_json::json!("latest")),
+                        ("minimumVersion", serde_json::Value::Null),
+                    ],
+                );
+                handles.update_settings_data(|settings| {
+                    settings.auto_updates_channel = Some("latest".to_string());
+                    settings.minimum_version = None;
+                });
+            }
+            None => {}
+        }
+        return;
+    }
+    if let SettingValue::Enum { options, .. } = &next.value {
+        if options.is_empty() {
+            return;
+        }
+        handles.mark_dirty();
+        apply_setting_change(handles, setting.id, NextValue::Option(next.display_value()));
+    }
 }
 
 #[derive(Default, Props)]
@@ -622,30 +1212,77 @@ fn config_dialog_dismissed() -> crate::types::command::LocalCommandUiDone {
 pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let settings_snapshot =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.settings.clone());
+    // CC `Config.tsx:205-211`: the AppState slices the rows read; selecting
+    // them re-renders the rows when they change.
+    let _row_app_state = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        (
+            state.verbose,
+            state.thinking_enabled,
+            state.fast_mode,
+            state.prompt_suggestion_enabled,
+            state.main_loop_model.clone(),
+            state.expand_thinking,
+            state.expand_collapsed_read_search,
+        )
+    });
     // CC `Config.tsx:208-210`.
     let is_fast_mode = crate::state::app_state::use_app_state(&mut hooks, |state| {
         crate::utils::fast_mode::is_fast_mode_enabled() && state.fast_mode
     });
-    let runtime_display_context = hooks
+    let store = hooks
         .try_use_context::<crate::state::store::AppStore>()
         .map(|store| store.clone());
-    let initial_prefers_reduced_motion = settings_snapshot.prefers_reduced_motion.unwrap_or(false);
-    let runtime_notifications_context = use_notifications(&mut hooks);
     // Maps to: CC `Config.tsx:180-181` `useTheme()` / `useThemeSetting()`, and
     // ThemePicker's `usePreviewTheme()` (`ThemePicker.tsx:55`): the Theme
     // submenu previews, saves and cancels through the root ThemeProvider, so
     // the whole app previews. A save persists through `saveGlobalConfig`,
     // which is a dry run unless config writes are enabled.
     let (_, theme_control) = use_theme(&hooks);
-    let mut initial_items_seed = items_with_runtime_context(
-        Some(settings_snapshot.as_ref()),
-        initial_prefers_reduced_motion,
-    );
-    // CC's Theme row shows the provider's `themeSetting` (`Config.tsx:759-761`).
-    set_theme_row_value(&mut initial_items_seed, theme_control.theme_setting());
-    let initial_items_for_state = initial_items_seed.clone();
-    let initial_items = hooks.use_state(move || initial_items_for_state);
-    let mut items = hooks.use_state(move || initial_items_seed);
+    // CC `:182-183` `globalConfig` and `initialConfig`, both `getGlobalConfig()`.
+    let global_config = hooks.use_state(crate::utils::config::load_global_config);
+    let initial_config = hooks.use_state(crate::utils::config::load_global_config);
+    // CC `:184-185` `settingsData` and `initialSettingsData`, both
+    // `getInitialSettings()`. The port seeds them from the store's settings,
+    // which the startup load filled from the same merge (and which harnesses
+    // inject).
+    let settings_data = hooks.use_state({
+        let settings = settings_snapshot.clone();
+        move || (*settings).clone()
+    });
+    let initial_settings_data = hooks.use_state({
+        let settings = settings_snapshot.clone();
+        move || (*settings).clone()
+    });
+    // CC `:186-189` `currentOutputStyle` and `initialOutputStyle`.
+    let mount_output_style = || {
+        settings_snapshot
+            .output_style
+            .clone()
+            .filter(|style| !style.is_empty())
+            .unwrap_or_else(|| {
+                crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME.to_string()
+            })
+    };
+    let current_output_style = hooks.use_state(mount_output_style);
+    let initial_output_style = hooks.use_state(mount_output_style);
+    // CC `:231` `changes` and `:271` `isDirty`.
+    let changes = hooks.use_state(ConfigChanges::default);
+    let is_dirty = hooks.use_ref(|| false);
+    // CC `:239-244` the per-source snapshots `revertChanges` restores from.
+    let initial_local_settings = hooks.use_state(|| {
+        crate::utils::settings::get_settings_for_source(
+            crate::utils::settings::SettingSource::Local,
+        )
+    });
+    let initial_user_settings = hooks.use_state(|| {
+        crate::utils::settings::get_settings_for_source(crate::utils::settings::SettingSource::User)
+    });
+    // CC `:248-262` `initialAppState` and `:268` `initialUserMsgOptIn`.
+    let initial_app_state = hooks.use_state({
+        let store = store.clone();
+        move || store.map(|store| InitialAppState::capture(&store.get()))
+    });
+    let initial_user_msg_opt_in = hooks.use_state(crate::bootstrap::state::get_user_msg_opt_in);
     let mut selected = hooks.use_state(|| 0usize);
     let mut scroll_offset = hooks.use_state(|| 0usize);
     // Maps to: CC Config.tsx useSearchInput — query + cursor offset + nav
@@ -658,37 +1295,33 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
     // Maps to: CC `Config.tsx:179` `useIsInsideModal()`, which drops the
     // list container's `marginY` inside the fullscreen modal slot (:2121).
     let inside_modal = crate::context::modal_context::use_is_inside_modal(&hooks);
-    // Maps to: CC Config.tsx `showSubmenu`. Submenus are UI-only previews:
-    // selecting an option updates this in-memory Config item list only.
+    // Maps to: CC Config.tsx `showSubmenu`.
     let mut submenu = hooks.use_state(|| None::<SettingsSubmenu>);
     // Maps to: CC `Config.tsx:190-193` `currentLanguage` and its
     // `initialLanguage` ref. The language row shows `currentLanguage ??
     // 'Default (English)'`; LanguagePicker starts from `currentLanguage`
-    // itself, never from that display text. (The row's change summary still
-    // comes from the shared display-value diff, so a language typed as the
-    // literal "Default (English)" produces no summary line — seam.)
+    // itself, never from that display text.
     let initial_language = hooks.use_state({
         let language = settings_snapshot.language.clone();
         move || language
     });
-    let mut current_language = hooks.use_state(move || initial_language.read().clone());
+    let current_language = hooks.use_state(move || initial_language.read().clone());
     // CC `Config.tsx:245` `initialThemeSetting = useRef(themeSetting)`, which
     // Escape's `revertChanges` restores (`:1477-1479`).
     let initial_theme_setting = hooks.use_state({
         let setting = theme_control.theme_setting();
         move || setting
     });
-    // CC `:242-244` `initialUserSettings` and the `settings` of
-    // `initialAppState` (`:248-262`): ThemePicker's Ctrl+T writes into both,
-    // and `revertChanges` restores them (`:1508-1510`, `:1533`).
-    let initial_user_syntax_disabled = hooks.use_state(|| {
-        crate::utils::settings::get_settings_for_source(crate::utils::settings::SettingSource::User)
-            .and_then(|settings| settings.syntax_highlighting_disabled)
-    });
-    let initial_app_settings = hooks.use_state({
-        let settings = settings_snapshot.clone();
-        move || settings
-    });
+    let handles = ConfigHandles {
+        global_config,
+        settings_data,
+        current_output_style,
+        current_language,
+        changes,
+        is_dirty,
+        store: store.clone(),
+        theme_control: theme_control.clone(),
+    };
     let mut tabs_hidden_request = hooks.use_state(|| None::<bool>);
     let mut pending_result = hooks.use_state(|| None::<crate::types::command::LocalCommandUiDone>);
     let mut last_reported_search_owns_esc = hooks.use_state(|| None::<bool>);
@@ -834,48 +1467,21 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 && !mounted_after_settings
         },
         {
-            let runtime_display_context = runtime_display_context.clone();
-            let runtime_notifications_context = runtime_notifications_context.clone();
-            let theme_control = theme_control.clone();
+            let handles = handles.clone();
+            // CC `:1557-1565` `handleEscape`: revert only after a change, so
+            // opening and closing writes nothing, then dismiss.
             move || {
-                // CC `Config.tsx:1477-1479`: the theme is restored first, and
-                // only when it changed.
-                if theme_control.theme_setting() != initial_theme_setting.get() {
-                    theme_control.set_theme_setting(initial_theme_setting.get());
+                if is_dirty.get() {
+                    let snapshot = RevertSnapshot {
+                        initial_config: initial_config.read().clone(),
+                        initial_local_settings: initial_local_settings.read().clone(),
+                        initial_user_settings: initial_user_settings.read().clone(),
+                        initial_app_state: initial_app_state.read().clone(),
+                        initial_user_msg_opt_in: initial_user_msg_opt_in.get(),
+                        initial_theme_setting: initial_theme_setting.get(),
+                    };
+                    revert_changes(&handles, &snapshot);
                 }
-                let initial = initial_items.read().clone();
-                revert_runtime_previews(
-                    runtime_display_context.clone(),
-                    runtime_notifications_context.clone(),
-                    &initial,
-                );
-                // CC `:1508-1510`: the user-settings key Ctrl+T writes. The
-                // port reverts on every Escape (it has no `isDirty`), so it
-                // writes only a changed value.
-                let initial_disabled = initial_user_syntax_disabled.get();
-                let current_disabled = crate::utils::settings::get_settings_for_source(
-                    crate::utils::settings::SettingSource::User,
-                )
-                .and_then(|settings| settings.syntax_highlighting_disabled);
-                if current_disabled != initial_disabled {
-                    let _ = crate::utils::settings::update_settings_for_source(
-                        crate::utils::settings::SettingSource::User,
-                        &serde_json::Map::from_iter([(
-                            "syntaxHighlightingDisabled".to_string(),
-                            initial_disabled
-                                .map_or(serde_json::Value::Null, serde_json::Value::Bool),
-                        )]),
-                    );
-                }
-                // CC `:1533` `settings: ia.settings`.
-                if let Some(store) = runtime_display_context.as_ref() {
-                    let initial_settings = initial_app_settings.read().clone();
-                    if !std::sync::Arc::ptr_eq(&store.get().settings, &initial_settings) {
-                        store.replace_with(|state| state.settings = initial_settings.clone());
-                    }
-                }
-                items.set(initial);
-                current_language.set(initial_language.read().clone());
                 pending_result.set(Some(config_dialog_dismissed()));
                 true
             }
@@ -888,18 +1494,37 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         crate::keybindings::types::ContextName::Settings,
         move || submenu.get().is_none() && !is_search_mode.get() && !header_focused,
         move || {
-            let initial = initial_items.read();
-            let current = items.read();
-            // CC `Config.tsx:1451-1455`.
-            pending_result.set(Some(
-                match format_config_change_summary(&initial, &current) {
-                    Some(summary) => crate::types::command::LocalCommandUiDone {
-                        result: Some(summary),
-                        ..Default::default()
-                    },
-                    None => config_dialog_dismissed(),
-                },
-            ));
+            // CC `Config.tsx:1293-1455` `handleSaveAndClose`: every change is
+            // already persisted, so Enter only reports them.
+            let changes = changes.read();
+            let config = global_config.read();
+            let initial = initial_config.read();
+            let output_style = current_output_style.read();
+            let initial_style = initial_output_style.read();
+            let language = current_language.read();
+            let initial_lang = initial_language.read();
+            let settings = settings_data.read();
+            let initial_settings = initial_settings_data.read();
+            let lines = config_close_summary(&CloseSummaryState {
+                changes: &changes,
+                config: &config,
+                initial_config: &initial,
+                output_style: &output_style,
+                initial_output_style: &initial_style,
+                language: language.as_deref(),
+                initial_language: initial_lang.as_deref(),
+                auto_updates_channel: settings.auto_updates_channel.as_deref(),
+                initial_auto_updates_channel: initial_settings.auto_updates_channel.as_deref(),
+            });
+            // CC `:1451-1455`.
+            pending_result.set(Some(if lines.is_empty() {
+                config_dialog_dismissed()
+            } else {
+                crate::types::command::LocalCommandUiDone {
+                    result: Some(lines.join("\n")),
+                    ..Default::default()
+                }
+            }));
             true
         },
     );
@@ -943,22 +1568,25 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         "select:next",
         crate::keybindings::types::ContextName::Settings,
         move || submenu.get().is_none() && !is_search_mode.get() && !header_focused,
-        move || {
-            let query = search.text().to_lowercase();
-            let count = items
-                .read()
-                .iter()
-                .filter(|item| item_matches_query(item, &query))
-                .count();
-            let current = selected.get();
-            if current + 1 < count {
-                let next = current + 1;
-                selected.set(next);
-                if next >= scroll_offset.get() + max_vis {
-                    scroll_offset.set(next - max_vis + 1);
+        {
+            let handles = handles.clone();
+            move || {
+                let query = search.text().to_lowercase();
+                let count = handles
+                    .rows()
+                    .iter()
+                    .filter(|item| item_matches_query(item, &query))
+                    .count();
+                let current = selected.get();
+                if current + 1 < count {
+                    let next = current + 1;
+                    selected.set(next);
+                    if next >= scroll_offset.get() + max_vis {
+                        scroll_offset.set(next - max_vis + 1);
+                    }
                 }
+                true
             }
-            true
         },
     );
     crate::keybindings::use_keybinding::use_keybinding(
@@ -968,23 +1596,21 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         crate::keybindings::types::ContextName::Settings,
         move || submenu.get().is_none() && !is_search_mode.get() && !header_focused,
         {
-            let runtime_display_context = runtime_display_context.clone();
-            let runtime_notifications_context = runtime_notifications_context.clone();
+            let handles = handles.clone();
             move || {
-                activate_focused_config_item(
-                    items,
-                    selected,
-                    search,
+                toggle_setting(
+                    &handles,
+                    &search.text().to_lowercase(),
+                    selected.get(),
                     submenu,
                     tabs_hidden_request,
-                    runtime_display_context.clone(),
-                    runtime_notifications_context.clone(),
                 );
                 true
             }
         },
     );
     hooks.use_propagated_terminal_events({
+        let handles = handles.clone();
         move |event| match event.event() {
             TerminalEvent::Key(KeyEvent {
                 code,
@@ -1016,14 +1642,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                     // is `tab` to Ink (parse-keypress.ts:405 `[Z`), BackTab
                     // to crossterm.
                     KeyCode::Tab | KeyCode::BackTab | KeyCode::Right | KeyCode::Left => {
-                        activate_focused_config_item(
-                            items,
-                            selected,
-                            search,
+                        toggle_setting(
+                            &handles,
+                            &search.text().to_lowercase(),
+                            selected.get(),
                             submenu,
                             tabs_hidden_request,
-                            runtime_display_context.clone(),
-                            runtime_notifications_context.clone(),
                         );
                         event.stop_propagation();
                     }
@@ -1053,8 +1677,8 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
     // Maps to: CC Config.tsx filteredSettingsItems (line 1250-1258)
     let search_query = search.text();
     let query = search_query.to_lowercase();
-    let visible: Vec<(usize, SettingItem)> = items
-        .read()
+    let rows = handles.rows();
+    let visible: Vec<(usize, SettingItem)> = rows
         .iter()
         .enumerate()
         .filter(|(_, item)| item_matches_query(item, &query))
@@ -1079,19 +1703,15 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             // The footer is `<Text dimColor italic><Byline>…` as one inactive
             // line, like the Language footer.
             let theme_select = theme_control.clone();
+            let theme_handles = handles.clone();
             let footer = format!("Enter to select · {confirmation_cancel_shortcut} to cancel");
             element! {
                 View(flex_direction: FlexDirection::Column) {
                     ThemePicker(
                         on_theme_select: move |setting: ThemeSetting| {
+                            // CC `:1799-1804`.
+                            theme_handles.mark_dirty();
                             theme_select.set_theme_setting(setting);
-                            let mut all = items.read().clone();
-                            apply_settings_submenu_selection(
-                                &mut all,
-                                SettingsSubmenu::Theme,
-                                theme::theme_display_label(Some(setting.setting_value())),
-                            );
-                            items.set(all);
                             submenu.set(None);
                             tabs_hidden_request.set(Some(false));
                         },
@@ -1111,14 +1731,13 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         } else if active_submenu == SettingsSubmenu::Model {
             // CC `Config.tsx:1826-1858`: `initial={mainLoopModel}` (the row,
             // `:949`, shows `'Default (recommended)'` for null), no
-            // `skipSettingsWrite`. The model write itself is the preview row;
-            // writing it to disk belongs to the /config write batch.
-            let initial = items
-                .read()
+            // `skipSettingsWrite`; selecting runs `onChangeMainModelConfig`.
+            let initial = rows
                 .iter()
                 .find(|item| item.id == active_submenu.setting_id())
                 .map(|item| model_value_for_display(&item.display_value()))
                 .filter(|value| value != model::MODEL_NO_PREFERENCE);
+            let model_handles = handles.clone();
             let show_fast_mode_notice = crate::utils::fast_mode::is_fast_mode_enabled()
                 && is_fast_mode
                 && crate::utils::fast_mode::is_fast_mode_supported_by_model(initial.as_deref())
@@ -1130,13 +1749,9 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                             initial: initial,
                             show_fast_mode_notice: show_fast_mode_notice,
                             on_select: move |(model, _effort): (Option<String>, Option<ModelEffortLevel>)| {
-                                let mut all = items.read().clone();
-                                apply_settings_submenu_selection(
-                                    &mut all,
-                                    SettingsSubmenu::Model,
-                                    model.as_deref().unwrap_or("Default (recommended)"),
-                                );
-                                items.set(all);
+                                // CC `:1830-1835`.
+                                model_handles.mark_dirty();
+                                apply_main_model_change(&model_handles, model);
                                 submenu.set(None);
                                 tabs_hidden_request.set(Some(false));
                             },
@@ -1153,29 +1768,23 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             }
             .into_any()
         } else if active_submenu == SettingsSubmenu::OutputStyle {
-            // Maps to: CC `Config.tsx:1935-1975`. The picker owns its keys;
-            // completing updates the row (the in-memory preview above). The
-            // row holds `currentOutputStyle` itself, the style value.
-            let initial_style = items
-                .read()
-                .iter()
-                .find(|item| item.id == active_submenu.setting_id())
-                .map(SettingItem::display_value)
-                .unwrap_or_else(|| {
-                    crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME.to_string()
-                });
+            // Maps to: CC `Config.tsx:1935-1975`. The picker owns its keys and
+            // starts from `currentOutputStyle`.
+            let initial_style = current_output_style.read().clone();
+            let style_handles = handles.clone();
             element! {
                 View(flex_direction: FlexDirection::Column) {
                     OutputStylePicker(
                         initial_style: initial_style,
                         on_complete: move |style: String| {
-                            let mut all = items.read().clone();
-                            apply_settings_submenu_selection(
-                                &mut all,
-                                SettingsSubmenu::OutputStyle,
-                                &style,
+                            // CC `:1939-1948`.
+                            style_handles.mark_dirty();
+                            update_settings_logged(
+                                crate::utils::settings::SettingSource::Local,
+                                &[("outputStyle", serde_json::Value::String(style.clone()))],
                             );
-                            items.set(all);
+                            let mut current_output_style = current_output_style;
+                            current_output_style.set(style);
                             submenu.set(None);
                             tabs_hidden_request.set(Some(false));
                         },
@@ -1197,6 +1806,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             // as one ThemedText: the design-system hints render an inherited
             // dimColor as SGR dim rather than the `inactive` foreground.
             let footer = format!("Enter to confirm · {settings_cancel_shortcut} to cancel");
+            let language_handles = handles.clone();
 
             element! {
                 ContextProvider(value: Context::owned(theme)) {
@@ -1204,14 +1814,19 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                         LanguagePicker(
                             initial_language: initial_language,
                             on_complete: move |language: Option<String>| {
-                                current_language.set(language.clone());
-                                let mut all = items.read().clone();
-                                apply_settings_submenu_selection(
-                                    &mut all,
-                                    SettingsSubmenu::Language,
-                                    &language_display_value(language.as_deref()),
+                                // CC `:1980-1989`; no language unsets the key.
+                                language_handles.mark_dirty();
+                                update_settings_logged(
+                                    crate::utils::settings::SettingSource::User,
+                                    &[(
+                                        "language",
+                                        language
+                                            .clone()
+                                            .map_or(serde_json::Value::Null, serde_json::Value::String),
+                                    )],
                                 );
-                                items.set(all);
+                                let mut current_language = current_language;
+                                current_language.set(language);
                                 submenu.set(None);
                                 tabs_hidden_request.set(Some(false));
                             },
@@ -1227,10 +1842,8 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
             .into_any()
         } else if active_submenu == SettingsSubmenu::ChannelDowngrade {
             // Maps to: CC `Config.tsx:2079-2116`. Either choice moves the row
-            // to stable. CC's `stay` also pins `minimumVersion` to the
-            // current version (:2100-2103) in the settings write; the port
-            // drops it with that write (the in-memory preview above), so the
-            // write, when ported, must carry it.
+            // to stable; `stay` also pins `minimumVersion` to this version.
+            let downgrade_handles = handles.clone();
             element! {
                 ChannelDowngradeDialog(
                     current_version: product::VERSION.to_string(),
@@ -1240,13 +1853,24 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                         if choice == ChannelDowngradeChoice::Cancel {
                             return;
                         }
-                        let mut all = items.read().clone();
-                        apply_settings_submenu_selection(
-                            &mut all,
-                            SettingsSubmenu::ChannelDowngrade,
-                            "stable",
+                        downgrade_handles.mark_dirty();
+                        let minimum_version = (choice == ChannelDowngradeChoice::Stay)
+                            .then(|| product::VERSION.to_string());
+                        // CC `:2093-2105`: `minimumVersion` only for `stay`.
+                        let mut updates = vec![("autoUpdatesChannel", serde_json::json!("stable"))];
+                        if let Some(version) = minimum_version.as_ref() {
+                            updates.push(("minimumVersion", serde_json::json!(version)));
+                        }
+                        update_settings_logged(
+                            crate::utils::settings::SettingSource::User,
+                            &updates,
                         );
-                        items.set(all);
+                        downgrade_handles.update_settings_data(move |settings| {
+                            settings.auto_updates_channel = Some("stable".to_string());
+                            if minimum_version.is_some() {
+                                settings.minimum_version = minimum_version;
+                            }
+                        });
                     },
                 )
             }
@@ -1275,22 +1899,33 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                     }
                     .into_any(),
                 ],
-                None => vec![
+                None => {
+                    let enable_handles = handles.clone();
+                    vec![
                     element! {
                         EnableAutoUpdatesSelect(on_change: move |channel: String| {
+                            // CC `:2051-2074`.
+                            enable_handles.mark_dirty();
                             submenu.set(None);
                             tabs_hidden_request.set(Some(false));
-                            let mut all = items.read().clone();
-                            apply_settings_submenu_selection(
-                                &mut all,
-                                SettingsSubmenu::EnableAutoUpdates,
-                                &channel,
+                            save_global_config_logged(|config| config.auto_updates = Some(true));
+                            enable_handles.refresh_global_config(|config| config.auto_updates = Some(true));
+                            update_settings_logged(
+                                crate::utils::settings::SettingSource::User,
+                                &[
+                                    ("autoUpdatesChannel", serde_json::json!(channel.clone())),
+                                    ("minimumVersion", serde_json::Value::Null),
+                                ],
                             );
-                            items.set(all);
+                            enable_handles.update_settings_data(move |settings| {
+                                settings.auto_updates_channel = Some(channel);
+                                settings.minimum_version = None;
+                            });
                         })
                     }
                     .into_any(),
-                ],
+                    ]
+                }
             };
             element! {
                 Dialog(
@@ -1444,43 +2079,126 @@ mod tests {
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    #[test]
-    fn config_change_summary_uses_official_save_close_shape_with_readonly_note() {
-        let initial = items::default_items();
-        let mut current = initial.clone();
-        let auto_compact = current
-            .iter_mut()
-            .find(|item| item.id == "autoCompactEnabled")
-            .expect("default config should include auto-compact");
-        auto_compact.toggle();
-
-        let summary = format_config_change_summary(&initial, &current)
-            .expect("changed setting should produce a close summary");
-
-        assert!(summary.contains("Disabled auto-compact"));
-        assert!(summary.contains("UI-only preview; settings were not written"));
+    fn bold(value: &str) -> String {
+        chalk::Chalk::new().bold().apply(value)
     }
 
+    fn summary_for(
+        changes: &ConfigChanges,
+        config: &GlobalConfig,
+        initial_config: &GlobalConfig,
+    ) -> Vec<String> {
+        config_close_summary(&CloseSummaryState {
+            changes,
+            config,
+            initial_config,
+            output_style: "default",
+            initial_output_style: "default",
+            language: None,
+            initial_language: None,
+            auto_updates_channel: None,
+            initial_auto_updates_channel: None,
+        })
+    }
+
+    /// CC `Config.tsx:1301-1450`: `changes` in insertion order first, then the
+    /// fixed comparisons in their own order, with their own wording.
     #[test]
-    fn config_change_summary_uses_current_official_setting_ids() {
-        let initial = items::default_items();
-        let mut current = initial.clone();
-        for id in ["terminalProgressBarEnabled", "showStatusInTerminalTab"] {
-            let item = current
-                .iter_mut()
-                .find(|item| item.id == id)
-                .expect("default config should include summary target");
-            item.visible = true;
-            item.toggle();
-        }
+    fn config_close_summary_lists_changes_then_the_fixed_comparisons_in_order() {
+        let initial = GlobalConfig {
+            auto_compact_enabled: Some(true),
+            terminal_progress_bar_enabled: Some(true),
+            show_status_in_terminal_tab: None,
+            preferred_notif_channel: Some("auto".to_string()),
+            ..GlobalConfig::default()
+        };
+        let config = GlobalConfig {
+            auto_compact_enabled: Some(false),
+            terminal_progress_bar_enabled: Some(false),
+            show_status_in_terminal_tab: Some(true),
+            preferred_notif_channel: Some("kitty".to_string()),
+            ..initial.clone()
+        };
+        let mut changes = ConfigChanges::default();
+        changes.set("verbose", "true");
+        changes.set("defaultPermissionMode", "plan");
 
-        let summary = format_config_change_summary(&initial, &current)
-            .expect("changed settings should produce a close summary");
+        assert_eq!(
+            summary_for(&changes, &config, &initial),
+            vec![
+                format!("Set verbose to {}", bold("true")),
+                format!("Set defaultPermissionMode to {}", bold("plan")),
+                format!("Set notifications to {}", bold("kitty")),
+                "Disabled auto-compact".to_string(),
+                "Disabled terminal progress bar".to_string(),
+                "Enabled terminal tab status".to_string(),
+            ]
+        );
+    }
 
-        assert!(summary.contains("Enabled terminal progress bar"));
-        assert!(summary.contains("Enabled terminal tab status"));
-        assert!(!summary.contains("terminalProgressBarEnabled"));
-        assert!(!summary.contains("showStatusInTerminalTab"));
+    /// CC lists only some rows: a change to a row outside `changes` and the
+    /// fixed comparisons closes as "dismissed".
+    #[test]
+    fn config_close_summary_omits_rows_cc_does_not_report() {
+        let initial = GlobalConfig::default();
+        let config = GlobalConfig {
+            file_checkpointing_enabled: Some(false),
+            pr_status_footer_enabled: Some(false),
+            claude_in_chrome_default_enabled: Some(false),
+            expand_thinking: Some(false),
+            ..GlobalConfig::default()
+        };
+        assert!(summary_for(&ConfigChanges::default(), &config, &initial).is_empty());
+    }
+
+    /// CC compares the raw `globalConfig.editorMode`, not the row's display:
+    /// a legacy 'emacs' (shown as 'normal') switched to 'normal' is a change.
+    /// `remoteControlAtStartup` from unset to false is one too.
+    #[test]
+    fn config_close_summary_compares_raw_config_values_like_cc() {
+        let initial = GlobalConfig {
+            editor_mode: Some("emacs".to_string()),
+            ..GlobalConfig::default()
+        };
+        let config = GlobalConfig {
+            editor_mode: Some("normal".to_string()),
+            remote_control_at_startup: Some(false),
+            ..GlobalConfig::default()
+        };
+        assert_eq!(
+            summary_for(&ConfigChanges::default(), &config, &initial),
+            vec![
+                format!("Set editor mode to {}", bold("normal")),
+                "Disabled Remote Control for all sessions".to_string(),
+            ]
+        );
+    }
+
+    /// CC `:231`: `{ ...prev, [key]: value }` keeps an existing key in place;
+    /// `onChangeMainModelConfig` moves `model` last (`:328-331`).
+    #[test]
+    fn config_changes_keep_js_object_insertion_order() {
+        let mut changes = ConfigChanges::default();
+        changes.set("model", "Sonnet");
+        changes.set("Fast mode", "ON");
+        changes.set("model", "Opus");
+        assert_eq!(
+            changes.0,
+            vec![
+                ("model".to_string(), "Opus".to_string()),
+                ("Fast mode".to_string(), "ON".to_string()),
+            ]
+        );
+        changes.set_last("model", "Haiku");
+        assert_eq!(
+            changes.0,
+            vec![
+                ("Fast mode".to_string(), "ON".to_string()),
+                ("model".to_string(), "Haiku".to_string()),
+            ]
+        );
+        assert!(changes.remove("Fast mode"));
+        assert!(!changes.remove("Fast mode"));
     }
 
     #[test]
@@ -2000,8 +2718,8 @@ mod tests {
         };
 
         assert_eq!(
-            submenu_for_item(&item),
-            Some(SettingsSubmenu::EnableAutoUpdates)
+            auto_updates_action_for_item(&item),
+            Some(AutoUpdatesAction::Open(SettingsSubmenu::EnableAutoUpdates))
         );
         let options = enable_auto_updates_options();
         assert_eq!(
@@ -2105,11 +2823,13 @@ mod tests {
 
     #[test]
     fn config_enable_auto_updates_select_sets_the_channel_and_closes() {
-        // CC Config.tsx:2051-2075: the chosen channel becomes the row value.
+        // CC Config.tsx:2051-2075: the chosen channel becomes the row value
+        // and is written to userSettings, `minimumVersion` cleared.
         let _lock = env_lock().lock().expect("env tests should serialize");
         let _disable_guard = EnvVarGuard::unset("DISABLE_AUTOUPDATER");
         let _claude_disable_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_AUTOUPDATER");
         let _traffic_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+        let writes = IsolatedSettingsWrites::new();
         // F12 is a key nothing binds: its frame shows the settled choice.
         let mut keys = open_auto_updates_submenu();
         keys.push(press(KeyCode::Down));
@@ -2123,6 +2843,10 @@ mod tests {
             .unwrap_or_else(|| panic!("the list should be back; canvas=\n{text}"));
         assert!(row.contains("stable"), "canvas=\n{text}");
         assert!(!text.contains("Enable Auto-Updates"), "canvas=\n{text}");
+        assert_eq!(
+            writes.user_settings(),
+            Some(serde_json::json!({ "autoUpdatesChannel": "stable" }))
+        );
     }
 
     #[test]
@@ -2237,16 +2961,31 @@ mod tests {
 
     #[test]
     fn config_channel_downgrade_choice_moves_the_row_to_stable() {
-        // CC Config.tsx:2082-2109: `downgrade` or `stay` switch to stable.
+        // CC Config.tsx:2082-2109: `downgrade` or `stay` switch to stable,
+        // written to userSettings; `stay` also pins `minimumVersion`.
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let _guards = latest_channel_env_guards();
         // F12 is a key nothing binds: its frame shows the settled choice.
-        for choice in [Vec::new(), vec![press(KeyCode::Down)]] {
+        for (choice, written) in [
+            (
+                Vec::new(),
+                serde_json::json!({ "autoUpdatesChannel": "stable" }),
+            ),
+            (
+                vec![press(KeyCode::Down)],
+                serde_json::json!({
+                    "autoUpdatesChannel": "stable",
+                    "minimumVersion": product::VERSION,
+                }),
+            ),
+        ] {
+            let writes = IsolatedSettingsWrites::new();
             let mut keys = choice;
             keys.push(press(KeyCode::Enter));
             keys.push(press(KeyCode::F(12)));
             let row = channel_downgrade_row_after(keys);
             assert!(row.contains("stable"), "{row}");
+            assert_eq!(writes.user_settings(), Some(written));
         }
     }
 
@@ -2279,14 +3018,10 @@ mod tests {
             "official Config switches stable back to latest directly"
         );
         assert_eq!(
-            submenu_for_item(&item),
+            submenu_for_setting(item.id),
             None,
             "stable channel should not open the old generic auto-update picker"
         );
-
-        let mut items = vec![item];
-        assert!(set_auto_updates_channel_latest(&mut items, 0));
-        assert_eq!(items[0].display_value(), "latest");
     }
 
     #[test]
@@ -2448,32 +3183,19 @@ mod tests {
     }
 
     #[test]
-    fn config_notifications_preview_uses_runtime_notification_shape() {
-        let notification = notification_preview_for_value("Kitty (OSC 99)")
-            .expect("enabled notification setting should build a preview row");
-        assert_eq!(notification.key, "config-notification-preview");
-        assert_eq!(notification.text, "Notifications preview: Kitty (OSC 99)");
-        assert_eq!(notification.priority, NotificationPriority::Immediate);
-        assert_eq!(notification.color, Some(NotificationColor::Suggestion));
-        assert_eq!(notification.timeout_ms, Some(5_000));
-        assert!(
-            notification_preview_for_value("notifications_disabled").is_none(),
-            "Disabled should clear the preview notification instead of enqueueing one"
-        );
-    }
-
-    #[test]
     fn config_notification_channel_cycles_official_enum_values_without_submenu() {
         let mut config = GlobalConfig::default();
         config.preferred_notif_channel = Some("iterm2".to_string());
         let settings = SettingsJson::default();
-        let mut all = items::build_items(&config, &settings);
+        let mut all = items::build_items(&items::RowSources::from_config_and_settings(
+            &config, &settings,
+        ));
         let notifications_idx = all
             .iter()
             .position(|item| item.id == "notifChannel")
             .expect("Config should include Notifications row");
 
-        assert_eq!(submenu_for_item(&all[notifications_idx]), None);
+        assert_eq!(submenu_for_setting(all[notifications_idx].id), None);
         assert_eq!(
             item_display_value(&all[notifications_idx]),
             "iTerm2 (OSC 9)"
@@ -2489,6 +3211,10 @@ mod tests {
 
     #[test]
     fn config_reduce_motion_preview_updates_live_spinner_context() {
+        // CC `Config.tsx:395-410`: written to localSettings and synced to
+        // AppState, which the spinner reads.
+        let _lock = env_lock().lock().unwrap();
+        let writes = IsolatedSettingsWrites::new();
         let events = vec![
             press(KeyCode::Enter),
             press(KeyCode::Down),
@@ -2505,11 +3231,15 @@ mod tests {
 
         assert!(
             text.contains("Reduce motion") && text.contains("true"),
-            "Config should preview Reduce motion as enabled in memory; canvas=\n{text}"
+            "Config should show Reduce motion enabled; canvas=\n{text}"
         );
         assert!(
             text.contains("● Thinking…"),
-            "live spinner rows should consume Settings reduced-motion preview; canvas=\n{text}"
+            "live spinner rows should consume the reduced-motion AppState; canvas=\n{text}"
+        );
+        assert_eq!(
+            writes.local_settings(),
+            Some(serde_json::json!({ "prefersReducedMotion": true }))
         );
     }
 
@@ -2595,41 +3325,7 @@ mod tests {
     }
 
     #[test]
-    fn config_submenu_selection_updates_preview_value_in_memory_only() {
-        let mut items = items::default_items();
-        assert!(apply_settings_submenu_selection(
-            &mut items,
-            SettingsSubmenu::Theme,
-            "Light mode"
-        ));
-        let theme_item = items
-            .iter()
-            .find(|item| item.id == "theme")
-            .expect("default settings include theme");
-        assert_eq!(theme_item.display_value(), "Light mode");
-        let auto_update_item = items
-            .iter_mut()
-            .find(|item| item.id == "autoUpdatesChannel")
-            .expect("default settings include auto-update channel");
-        auto_update_item.value = SettingValue::Display("disabled".to_string());
-        assert!(apply_settings_submenu_selection(
-            &mut items,
-            SettingsSubmenu::EnableAutoUpdates,
-            "stable"
-        ));
-        let auto_update_item = items
-            .iter()
-            .find(|item| item.id == "autoUpdatesChannel")
-            .expect("default settings include auto-update channel");
-        assert_eq!(auto_update_item.display_value(), "stable");
-        assert!(
-            !crate::utils::session_storage::is_session_write_enabled(),
-            "settings picker previews must not imply session writes"
-        );
-    }
-
-    #[test]
-    fn config_picker_preview_events_do_not_write_settings_or_session_files() {
+    fn config_picker_and_row_events_write_settings_where_cc_does() {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         // Neutralize machine-level auto-update kill-switches so the
@@ -2659,13 +3355,14 @@ mod tests {
         let project =
             crate::utils::test_env::TempProjectDir::with_files(&[(".claude/settings.json", "{}")]);
         let cwd = project.path().to_path_buf();
+        // Global config writes are dry runs here (writes are not enabled), so
+        // the config files stay as they were; settings writes do not consult
+        // that gate, and land where CC writes them (checked at the end).
         let snapshots = vec![
             PathSnapshot::capture(config_home.join(".claude.json")),
             PathSnapshot::capture(config_home.join(".config.json")),
-            PathSnapshot::capture(config_home.join("settings.json")),
             PathSnapshot::capture(config_home.join("projects")),
             PathSnapshot::capture(cwd.join(".claude/settings.json")),
-            PathSnapshot::capture(cwd.join(".claude/settings.local.json")),
         ];
 
         // Frame-driven throughout: a timed stream loses the tail of a key
@@ -2695,7 +3392,7 @@ mod tests {
                 && output_style_text
                     .lines()
                     .any(|line| line.contains("Output style") && line.contains("Explanatory")),
-            "Output style selection should update only the in-memory preview; canvas=\n{output_style_text}"
+            "Output style selection should close onto the new row value; canvas=\n{output_style_text}"
         );
 
         let mut language_events = text_events("language");
@@ -2706,7 +3403,7 @@ mod tests {
         let language_text = drive_config_keys_text(language_events);
         assert!(
             language_text.contains("Korean"),
-            "Language submit should update only the in-memory preview; canvas=\n{language_text}"
+            "Language submit should show the new row value; canvas=\n{language_text}"
         );
 
         let mut model_events = text_events("model");
@@ -2719,7 +3416,7 @@ mod tests {
             model_text
                 .lines()
                 .any(|line| line.contains("Model") && line.contains(second_model_option())),
-            "Model selection should update only the in-memory preview; canvas=\n{model_text}"
+            "Model selection should set the model the row shows; canvas=\n{model_text}"
         );
 
         let reduce_motion_events = vec![
@@ -2731,7 +3428,7 @@ mod tests {
         let reduce_motion_text = drive_config_keys_text(reduce_motion_events);
         assert!(
             reduce_motion_text.contains("Reduce motion") && reduce_motion_text.contains("true"),
-            "Reduce motion toggle should update only the in-memory preview; canvas=\n{reduce_motion_text}"
+            "Reduce motion toggle should show the new row value; canvas=\n{reduce_motion_text}"
         );
 
         let mut notification_events = text_events("notification");
@@ -2741,7 +3438,7 @@ mod tests {
         assert!(
             notification_text.contains("Notifications")
                 && notification_text.contains("iTerm2 (OSC 9)"),
-            "Notification channel should cycle as an in-memory enum preview; canvas=\n{notification_text}"
+            "Notification channel should cycle as an enum row; canvas=\n{notification_text}"
         );
         assert!(
             !notification_text.contains("Enter select · Esc cancel"),
@@ -2751,9 +3448,26 @@ mod tests {
         for snapshot in &snapshots {
             snapshot.assert_unchanged();
         }
+        // CC `:1987-1989`: the language to userSettings.
+        let user: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(config_home.join("settings.json")).expect("user settings written"),
+        )
+        .unwrap();
+        assert_eq!(user, serde_json::json!({ "language": "Korean" }));
+        // CC `:1946-1948` and `:396-398`: the output style and reduce motion
+        // to localSettings.
+        let local: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(cwd.join(".claude/settings.local.json"))
+                .expect("local settings written"),
+        )
+        .unwrap();
+        assert_eq!(
+            local,
+            serde_json::json!({ "outputStyle": "Explanatory", "prefersReducedMotion": true })
+        );
         assert!(
             !crate::utils::session_storage::is_session_write_enabled(),
-            "Settings previews must keep session writes disabled"
+            "Settings changes must keep session writes disabled"
         );
 
         let _ = fs::remove_dir_all(temp_root);
@@ -2918,7 +3632,11 @@ mod tests {
         // ThemeProvider, so the whole app follows; Config's Escape
         // `revertChanges` restores the mount-time theme (Config.tsx:1477-1479).
         // Frame-driven: each key batch is followed by the frame its last key
-        // counts to, and the provider state is read off that frame.
+        // counts to, and the provider state is read off that frame. The
+        // selection sets `isDirty`, so the Escape writes the settings
+        // snapshots back; they land in this test's own directories.
+        let _lock = env_lock().lock().unwrap();
+        let _writes = IsolatedSettingsWrites::new();
         let steps = futures::executor::block_on(async {
             let (keys, events) = async_channel::unbounded();
             let mut app = element!(ConfigWithProviderEchoHarness);
@@ -3201,14 +3919,16 @@ mod tests {
     }
 
     #[test]
-    fn config_model_selection_updates_preview_in_memory_only() {
+    fn config_model_selection_sets_the_main_loop_model_the_row_shows() {
+        // CC `Config.tsx:309-334`: selecting sets AppState `mainLoopModel`
+        // (which `onChangeAppState` persists); the row reads it back (`:949`).
         let _isolated = IsolatedModelOptions::locked();
         let text = drive_model_submenu_text(vec![press(KeyCode::Down), press(KeyCode::Enter)]);
 
         assert!(
             text.lines()
                 .any(|line| line.contains("Model") && line.contains(second_model_option())),
-            "selecting a ModelPicker option should update only the in-memory row value; canvas=\n{text}"
+            "selecting a ModelPicker option should set the model the row shows; canvas=\n{text}"
         );
         assert!(
             !text.contains("Select model"),
@@ -3351,9 +4071,10 @@ mod tests {
     #[test]
     fn config_tab_right_and_left_preview_streaming_text_like_space() {
         // CC Config.tsx:1761-1765: Left/Right/Tab run `toggleSetting()`, the
-        // function select:accept (Space in Settings) runs, so each previews
-        // the Streaming text mode into AppState as Space does. Shift+Tab is
-        // `tab` to Ink and BackTab to crossterm.
+        // function select:accept (Space in Settings) runs, so each sets the
+        // Streaming text mode in AppState and localSettings as Space does.
+        // Shift+Tab is `tab` to Ink and BackTab to crossterm.
+        let _lock = env_lock().lock().unwrap();
         for key in [
             KeyCode::Tab,
             KeyCode::BackTab,
@@ -3361,16 +4082,26 @@ mod tests {
             KeyCode::Left,
             KeyCode::Char(' '),
         ] {
+            let writes = IsolatedSettingsWrites::new();
             let mut keys = text_events("streaming");
             keys.push(press(KeyCode::Enter));
             keys.push(press(key));
             let text = drive_config_keys_text(keys);
             assert!(text.contains("streaming=line"), "{key:?}: canvas=\n{text}");
+            assert_eq!(
+                writes.local_settings(),
+                Some(serde_json::json!({ "streamingTextDisplay": "line" })),
+                "{key:?}"
+            );
         }
     }
 
     #[test]
-    fn config_output_style_selection_updates_preview_in_memory_only() {
+    fn config_output_style_selection_writes_local_settings() {
+        // CC `Config.tsx:1939-1948`: the row shows the style and it is
+        // written to localSettings.
+        let _lock = env_lock().lock().unwrap();
+        let writes = IsolatedSettingsWrites::new();
         let text = drive_output_style_submenu_text(vec![
             press(KeyCode::Down),
             press(KeyCode::Enter),
@@ -3379,15 +4110,19 @@ mod tests {
 
         assert!(
             text.contains("Output style") && text.contains("Explanatory"),
-            "selecting OutputStylePicker option should update only the in-memory row value; canvas=\n{text}"
+            "selecting an OutputStylePicker option should update the row value; canvas=\n{text}"
         );
         assert!(
             !text.contains("Preferred output style"),
             "OutputStylePicker should close after selection; canvas=\n{text}"
         );
+        assert_eq!(
+            writes.local_settings(),
+            Some(serde_json::json!({ "outputStyle": "Explanatory" }))
+        );
         assert!(
             !crate::utils::session_storage::is_session_write_enabled(),
-            "OutputStylePicker previews must not imply session writes"
+            "the output style write must not imply session writes"
         );
     }
 
@@ -3464,7 +4199,11 @@ mod tests {
     }
 
     #[test]
-    fn config_language_free_text_submit_updates_preview_in_memory_only() {
+    fn config_language_free_text_submit_writes_the_language() {
+        // CC `Config.tsx:1980-1989`: the row shows the language and it is
+        // written to userSettings.
+        let _lock = env_lock().lock().unwrap();
+        let writes = IsolatedSettingsWrites::new();
         let mut events = text_events("language");
         events.push(press(KeyCode::Enter));
         events.push(press(KeyCode::Char(' ')));
@@ -3474,15 +4213,19 @@ mod tests {
 
         assert!(
             text.contains("Korean"),
-            "Language free-text submit should update the in-memory displayed value; canvas=\n{text}"
+            "Language free-text submit should update the displayed value; canvas=\n{text}"
         );
         assert!(
             !text.contains("Enter to confirm · Esc to cancel"),
             "Language submenu should close after submit; canvas=\n{text}"
         );
+        assert_eq!(
+            writes.user_settings(),
+            Some(serde_json::json!({ "language": "Korean" }))
+        );
         assert!(
             !crate::utils::session_storage::is_session_write_enabled(),
-            "Language picker previews must not imply session writes"
+            "the language write must not imply session writes"
         );
     }
 
@@ -3490,6 +4233,8 @@ mod tests {
     fn config_language_picker_types_settings_keys_as_text() {
         // CC LanguagePicker.tsx:23-25: the Settings context keeps `n` (and
         // the list's j / k / space) as text while the picker is open.
+        let _lock = env_lock().lock().unwrap();
+        let _writes = IsolatedSettingsWrites::new();
         let mut events = text_events("language");
         events.push(press(KeyCode::Enter));
         events.push(press(KeyCode::Char(' ')));
@@ -3658,5 +4403,786 @@ mod tests {
             }
         }
         assert_eq!(step, 4);
+    }
+
+    /// A config directory and a project of the test's own for the settings a
+    /// row or submenu writes. `update_settings_for_source` does not consult
+    /// the write gate, so without this a test that changes a settings row
+    /// writes into the run's shared harness config directory and project.
+    /// Global config writes stay dry runs (writes are not enabled).
+    struct IsolatedSettingsWrites {
+        config_dir: PathBuf,
+        project: crate::utils::test_env::TempProjectDir,
+        _config: EnvVarGuard,
+    }
+
+    impl IsolatedSettingsWrites {
+        fn new() -> Self {
+            let config_dir = crate::utils::node_os::tmpdir().join(format!(
+                "cometix-config-settings-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&config_dir).unwrap();
+            let config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_dir);
+            let project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            Self {
+                config_dir,
+                project,
+                _config: config,
+            }
+        }
+
+        fn read(path: &std::path::Path) -> Option<serde_json::Value> {
+            let text = fs::read_to_string(path).ok()?;
+            Some(serde_json::from_str(&text).unwrap())
+        }
+
+        fn user_settings(&self) -> Option<serde_json::Value> {
+            Self::read(&self.config_dir.join("settings.json"))
+        }
+
+        fn local_settings(&self) -> Option<serde_json::Value> {
+            Self::read(&self.project.path().join(".claude/settings.local.json"))
+        }
+    }
+
+    impl Drop for IsolatedSettingsWrites {
+        fn drop(&mut self) {
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let _ = fs::remove_dir_all(&self.config_dir);
+        }
+    }
+
+    type CloseLog = Arc<std::sync::Mutex<Vec<crate::types::command::LocalCommandUiDone>>>;
+
+    #[derive(Default, Props)]
+    struct ConfigWriteHarnessProps {
+        store: Option<crate::state::store::AppStore>,
+        closes: Option<CloseLog>,
+    }
+
+    /// The project entry [`ProjectEntryWriter`] writes, standing for another
+    /// session's (or the trust dialog's) write while /config is open.
+    const PROBE_PROJECT: &str = "/probe/other-project";
+
+    /// Writes a trusted project entry to the global config when F11 arrives:
+    /// a write made while the dialog is open, by code other than Config.
+    #[component]
+    fn ProjectEntryWriter(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        hooks.use_terminal_events(|event| {
+            if let TerminalEvent::Key(KeyEvent {
+                code: KeyCode::F(11),
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                crate::utils::config::save_global_config(|config| {
+                    config
+                        .projects
+                        .entry(PROBE_PROJECT.to_string())
+                        .or_default()
+                        .has_trust_dialog_accepted = Some(true);
+                })
+                .unwrap();
+            }
+        });
+        element!(View)
+    }
+
+    #[component]
+    fn ConfigWriteHarness(
+        props: &ConfigWriteHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        use crate::components::design_system::theme_provider::{ThemeProvider, ThemeSaveHandler};
+        let keybinding_runtime =
+            crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
+                &mut hooks,
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+            );
+        let store = props.store.clone().expect("the fixture supplies a store");
+        let closes = props
+            .closes
+            .clone()
+            .expect("the fixture supplies a close log");
+        // CC `ThemeProvider.tsx:51` `defaultSaveTheme`: the theme goes to the
+        // global config and nowhere else.
+        let save_theme: ThemeSaveHandler = std::sync::Arc::new(|setting: ThemeSetting| {
+            let value = setting.setting_value().to_string();
+            crate::utils::config::save_global_config(move |config| config.theme = Some(value))
+                .unwrap();
+        });
+        element! {
+            ContextProvider(value: Context::owned(keybinding_runtime)) {
+                ThemeProvider(
+                    initial_state: Some(ThemeSetting::Named(ThemeName::Dark)),
+                    on_theme_save: Some(save_theme),
+                ) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let closes = closes.clone();
+                            element! {
+                                View(flex_direction: FlexDirection::Column) {
+                                    ProjectEntryWriter
+                                    Config(
+                                        max_visible: Some(40u32),
+                                        header_focused: false,
+                                        on_close: move |done| {
+                                            closes.lock().unwrap().push(done);
+                                        },
+                                    )
+                                }
+                            }
+                            .into_any()
+                        }),
+                    )
+                }
+            }
+        }
+    }
+
+    /// A Config with config writes on, against a config directory and a
+    /// project of its own, so a test reads back what the rows wrote. The
+    /// global config is read from disk (no test override), as
+    /// `{ ...getGlobalConfig() }` re-reads it after each write.
+    struct ConfigWriteFixture {
+        config_dir: PathBuf,
+        project: crate::utils::test_env::TempProjectDir,
+        store: crate::state::store::AppStore,
+        closes: CloseLog,
+        _guards: Vec<EnvVarGuard>,
+    }
+
+    impl ConfigWriteFixture {
+        fn new(
+            global_config: serde_json::Value,
+            user_settings: Option<serde_json::Value>,
+            local_settings: Option<serde_json::Value>,
+        ) -> Self {
+            Self::with_project_settings(global_config, user_settings, local_settings, None)
+        }
+
+        fn with_project_settings(
+            global_config: serde_json::Value,
+            user_settings: Option<serde_json::Value>,
+            local_settings: Option<serde_json::Value>,
+            project_settings: Option<serde_json::Value>,
+        ) -> Self {
+            let config_dir = crate::utils::node_os::tmpdir().join(format!(
+                "cometix-config-writes-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::create_dir_all(&config_dir).unwrap();
+            let mut guards = vec![
+                EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_dir),
+                EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+                EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            ];
+            // The Model submenu reads `getModelOptions`; the fresh config
+            // directory has no credentials, and these pin the rest.
+            guards.extend(IsolatedModelOptions::clear_model_env());
+            fs::write(
+                crate::utils::env::get_global_claude_file(),
+                global_config.to_string(),
+            )
+            .unwrap();
+            if let Some(user) = user_settings {
+                fs::write(config_dir.join("settings.json"), user.to_string()).unwrap();
+            }
+            let local = local_settings.map(|local| local.to_string());
+            let project_file = project_settings.map(|project| project.to_string());
+            let mut files: Vec<(&str, &str)> = Vec::new();
+            if let Some(local) = local.as_deref() {
+                files.push((".claude/settings.local.json", local));
+            }
+            if let Some(project) = project_file.as_deref() {
+                files.push((".claude/settings.json", project));
+            }
+            let project = crate::utils::test_env::TempProjectDir::with_files(&files);
+            crate::utils::config::set_test_global_config(None);
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let mut initial = crate::state::app_state_store::AppState::default();
+            initial.settings = Arc::new(crate::utils::settings::get_initial_settings());
+            let store = crate::state::store::AppStore::new(initial, None);
+            Self {
+                config_dir,
+                project,
+                store,
+                closes: Arc::default(),
+                _guards: guards,
+            }
+        }
+
+        fn play(&self, events: Vec<TerminalEvent>) -> Vec<Canvas> {
+            play_events(
+                element!(ConfigWriteHarness(
+                    store: Some(self.store.clone()),
+                    closes: Some(self.closes.clone()),
+                ))
+                .into_any(),
+                (100, 60),
+                events,
+            )
+        }
+
+        fn global_config_file(&self) -> serde_json::Value {
+            let text = fs::read_to_string(crate::utils::env::get_global_claude_file()).unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+
+        fn user_settings_file(&self) -> serde_json::Value {
+            let text = fs::read_to_string(self.config_dir.join("settings.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+
+        fn local_settings_file(&self) -> serde_json::Value {
+            let text = fs::read_to_string(self.project.path().join(".claude/settings.local.json"))
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+
+        fn closes(&self) -> Vec<(Option<String>, bool)> {
+            self.closes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|done| {
+                    (
+                        done.result.clone(),
+                        done.display == Some(crate::types::command::CommandResultDisplay::System),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for ConfigWriteFixture {
+        fn drop(&mut self) {
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let _ = fs::remove_dir_all(&self.config_dir);
+        }
+    }
+
+    fn dismissed() -> (Option<String>, bool) {
+        (Some("Config dialog dismissed".to_string()), true)
+    }
+
+    /// CC `Config.tsx:363-365`, `:1383-1390`, `:1451-1452`: the row writes
+    /// the global config at once; Enter only reports it.
+    #[test]
+    fn config_global_rows_write_the_global_config_and_enter_reports_them() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("auto-compact");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(
+            fixture.global_config_file()["autoCompactEnabled"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            fixture.closes(),
+            vec![(Some("Disabled auto-compact".to_string()), false)]
+        );
+    }
+
+    /// CC `:770-789` and `:1342-1349`: an enum row writes its next option.
+    #[test]
+    fn config_enum_rows_write_their_next_option_to_the_global_config() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("notifications");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(
+            fixture.global_config_file()["preferredNotifChannel"],
+            serde_json::json!("iterm2")
+        );
+        assert_eq!(
+            fixture.closes(),
+            vec![(
+                Some(format!("Set notifications to {}", bold("iterm2"))),
+                false
+            )]
+        );
+    }
+
+    /// CC `:1557-1565`, `:1483`: Escape after a change writes the mount-time
+    /// global config back, then dismisses.
+    #[test]
+    fn config_escape_after_a_change_restores_the_mount_time_global_config() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture =
+            ConfigWriteFixture::new(serde_json::json!({ "editorMode": "vim" }), None, None);
+        let mut events = text_events("auto-compact");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Esc),
+        ]);
+        fixture.play(events);
+
+        let config = crate::utils::config::load_global_config();
+        assert_eq!(config.auto_compact_enabled, Some(true));
+        assert_eq!(config.editor_mode.as_deref(), Some("vim"));
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:269-271`: without a change, Escape writes nothing.
+    #[test]
+    fn config_open_then_escape_writes_nothing() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture =
+            ConfigWriteFixture::new(serde_json::json!({ "editorMode": "vim" }), None, None);
+        let before = fs::read_to_string(crate::utils::env::get_global_claude_file()).unwrap();
+        fixture.play(vec![press(KeyCode::Enter), press(KeyCode::Esc)]);
+
+        assert_eq!(
+            fs::read_to_string(crate::utils::env::get_global_claude_file()).unwrap(),
+            before
+        );
+        assert!(!fixture.config_dir.join("settings.json").exists());
+        assert!(
+            !fixture
+                .project
+                .path()
+                .join(".claude/settings.local.json")
+                .exists()
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:336-353`: `changes` drops `verbose` when it was already there, so
+    /// toggling twice closes as "dismissed"; the config and AppState are back
+    /// at false.
+    #[test]
+    fn config_verbose_toggled_twice_leaves_no_summary_line() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("verbose");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        // A value equal to the default is filtered from the file on write.
+        assert_eq!(
+            crate::utils::config::load_global_config().verbose,
+            Some(false)
+        );
+        assert!(!fixture.store.get().verbose);
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:1484-1545`: Escape restores AppState and writes the settings keys
+    /// back from the per-source snapshots, keeping the user's permission
+    /// arrays (the snapshot's own keys, not nulls for every absent field).
+    #[test]
+    fn config_escape_restores_app_state_and_keeps_snapshot_settings() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(
+            serde_json::json!({}),
+            Some(serde_json::json!({
+                "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" },
+                "language": "French",
+            })),
+            Some(serde_json::json!({ "spinnerTipsEnabled": false })),
+        );
+        let mut events = text_events("verbose");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Esc),
+        ]);
+        fixture.play(events);
+
+        assert!(!fixture.store.get().verbose);
+        assert_eq!(
+            crate::utils::config::load_global_config().verbose,
+            Some(false)
+        );
+        assert_eq!(
+            fixture.user_settings_file(),
+            serde_json::json!({
+                "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" },
+                "language": "French",
+            })
+        );
+        assert_eq!(
+            fixture.local_settings_file(),
+            serde_json::json!({ "spinnerTipsEnabled": false })
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:688`: the row shows `globalConfig.respectGitignore`, whatever the
+    /// settings key the file picker also consults says.
+    #[test]
+    fn config_respect_gitignore_row_reads_the_global_config() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(
+            serde_json::json!({ "respectGitignore": false }),
+            Some(serde_json::json!({ "respectGitignore": true })),
+            None,
+        );
+        let frames = fixture.play(text_events("gitignore"));
+        let text = canvas_lines(frames.last().expect("a frame")).join("\n");
+        let row = text
+            .lines()
+            .find(|line| line.contains("Respect .gitignore"))
+            .unwrap_or_else(|| panic!("the row should render; canvas=\n{text}"));
+        assert!(row.contains("false"), "{row}");
+    }
+
+    /// CC `:1517-1520`: the snapshot's own permission keys, with
+    /// `defaultMode` always present so a missing one deletes.
+    #[test]
+    fn permissions_restore_value_keeps_snapshot_keys_and_an_explicit_default_mode() {
+        let mut settings = SettingsJson::default();
+        assert_eq!(
+            permissions_restore_value(Some(&settings)),
+            serde_json::Value::Null
+        );
+        assert_eq!(permissions_restore_value(None), serde_json::Value::Null);
+        settings.permissions = Some(crate::utils::settings::types::PermissionsSettings {
+            allow: Some(vec!["Bash(ls)".to_string()]),
+            ..Default::default()
+        });
+        assert_eq!(
+            permissions_restore_value(Some(&settings)),
+            serde_json::json!({ "allow": ["Bash(ls)"], "defaultMode": null })
+        );
+    }
+
+    /// CC `:1486-1492`: a key the snapshot lacked restores as `undefined`.
+    #[test]
+    fn settings_restore_patch_deletes_keys_the_snapshot_lacked() {
+        let mut settings = SettingsJson::default();
+        settings.spinner_tips_enabled = Some(false);
+        let patch = settings_restore_patch(
+            Some(&settings),
+            &["spinnerTipsEnabled", "prefersReducedMotion"],
+        );
+        assert_eq!(
+            serde_json::Value::Object(patch),
+            serde_json::json!({ "spinnerTipsEnabled": false, "prefersReducedMotion": null })
+        );
+        assert_eq!(
+            serde_json::Value::Object(settings_restore_patch(None, &["language"])),
+            serde_json::json!({ "language": null })
+        );
+    }
+
+    /// The revert key lists name real `SettingsJson` keys: a misspelled one
+    /// would restore nothing (serde camelCase acronyms have bitten here).
+    #[test]
+    fn config_revert_keys_are_settings_json_keys() {
+        let value = serde_json::to_value(SettingsJson::default()).unwrap();
+        let keys = value.as_object().unwrap();
+        for key in LOCAL_SETTINGS_REVERT_KEYS
+            .iter()
+            .chain(USER_SETTINGS_REVERT_KEYS)
+            .chain(&["useAutoModeDuringPlan", "permissions"])
+        {
+            assert!(keys.contains_key(*key), "{key} is not a SettingsJson key");
+        }
+    }
+
+    /// CC `:958-959`, `:1053-1054`, `:858-862`, `:1097-1101`: each enum row's
+    /// options in CC's cycling order and its value when the key is unset.
+    #[test]
+    fn config_rows_follow_cc_option_orders_and_unset_values() {
+        let rows = items::default_items();
+        let enum_row = |id: &str| {
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            let SettingValue::Enum { options, .. } = &row.value else {
+                panic!("{id} should be an enum row");
+            };
+            (options.clone(), row.display_value())
+        };
+        assert_eq!(
+            enum_row("diffTool"),
+            (
+                vec!["terminal".to_string(), "auto".to_string()],
+                "auto".to_string()
+            )
+        );
+        assert_eq!(
+            enum_row("teammateMode"),
+            (
+                vec![
+                    "auto".to_string(),
+                    "tmux".to_string(),
+                    "in-process".to_string()
+                ],
+                "auto".to_string()
+            )
+        );
+        assert_eq!(
+            enum_row("defaultView"),
+            (
+                vec![
+                    "transcript".to_string(),
+                    "chat".to_string(),
+                    "default".to_string()
+                ],
+                "default".to_string()
+            )
+        );
+        assert_eq!(
+            enum_row("remoteControlAtStartup"),
+            (
+                vec![
+                    "true".to_string(),
+                    "false".to_string(),
+                    "default".to_string()
+                ],
+                "default".to_string()
+            )
+        );
+    }
+
+    /// CC `config.ts:822-823`: the Escape's full overwrite keeps the project
+    /// entries on disk, so one written while the dialog was open survives.
+    #[test]
+    fn config_escape_keeps_project_entries_written_while_open() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("auto-compact");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::F(11)),
+            press(KeyCode::Esc),
+        ]);
+        fixture.play(events);
+
+        let config = crate::utils::config::load_global_config();
+        assert_eq!(config.auto_compact_enabled, Some(true));
+        assert_eq!(
+            config
+                .projects
+                .get(PROBE_PROJECT)
+                .and_then(|project| project.has_trust_dialog_accepted),
+            Some(true),
+            "the project entry written while /config was open must survive"
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC: `setTheme` saves the theme but never calls `setGlobalConfig`, so
+    /// the theme reaches `globalConfig` — and the summary — only with the
+    /// next global-config row's `{ ...getGlobalConfig(), … }` re-read.
+    #[test]
+    fn config_theme_reaches_the_summary_with_the_next_global_change() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("theme");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+            press(KeyCode::Char('/')),
+        ]);
+        events.extend(text_events("auto-compact"));
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(
+            fixture.closes(),
+            vec![(
+                Some(format!(
+                    "Set theme to {}\nDisabled auto-compact",
+                    bold("light")
+                )),
+                false
+            )]
+        );
+    }
+
+    /// The other half: a theme change alone never reaches `globalConfig`, so
+    /// Enter closes as "dismissed".
+    #[test]
+    fn config_theme_alone_closes_as_dismissed() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("theme");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(
+            crate::utils::config::load_global_config().theme.as_deref(),
+            Some("light")
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    fn select_second_model() -> Vec<TerminalEvent> {
+        let mut events = text_events("model");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+        ]);
+        events
+    }
+
+    /// CC `:328-331`: `onChangeMainModelConfig` deletes `model` before adding
+    /// it back, so a model chosen again after another change prints last.
+    #[test]
+    fn config_model_chosen_again_moves_last_in_the_summary() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = select_second_model();
+        events.push(press(KeyCode::Char('/')));
+        events.extend(text_events("verbose"));
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Char('/')),
+        ]);
+        events.extend(text_events("model"));
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        let closes = fixture.closes();
+        assert_eq!(closes.len(), 1, "{closes:?}");
+        let summary = closes[0].0.clone().unwrap();
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), 2, "{summary}");
+        assert!(lines[0].starts_with("Set verbose to"), "{summary}");
+        assert!(lines[1].starts_with("Set model to"), "{summary}");
+    }
+
+    /// CC `:1526`: Escape restores the mount-time `mainLoopModel`.
+    #[test]
+    fn config_escape_restores_the_main_loop_model() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let initial = fixture.store.get().main_loop_model.clone();
+        let mut events = select_second_model();
+        events.push(press(KeyCode::Esc));
+        fixture.play(events);
+
+        assert_eq!(fixture.store.get().main_loop_model, initial);
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:1612-1613`: opening a submenu does not set `isDirty` (only its
+    /// completion does), so cancelling it and closing writes nothing.
+    #[test]
+    fn config_cancelled_submenu_leaves_escape_writing_nothing() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("theme");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Esc),
+            press(KeyCode::Esc),
+        ]);
+        fixture.play(events);
+
+        assert!(!fixture.config_dir.join("settings.json").exists());
+        assert!(
+            !fixture
+                .project
+                .path()
+                .join(".claude/settings.local.json")
+                .exists()
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:1486-1521`: Escape writes the touched settings keys back from the
+    /// per-source snapshots; keys the snapshots lacked are deleted.
+    #[test]
+    fn config_escape_restores_local_and_user_settings_keys() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = text_events("reduce motion");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Char('/')),
+        ]);
+        events.extend(text_events("thinking"));
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Esc),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(fixture.local_settings_file(), serde_json::json!({}));
+        assert_eq!(fixture.user_settings_file(), serde_json::json!({}));
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// D1 (SECURITY DEVIATION): only `permissions.defaultMode` is written, so
+    /// the project's rules do not leak into userSettings and the user's own
+    /// permission keys stay.
+    #[test]
+    fn config_default_permission_mode_writes_only_the_mode() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::with_project_settings(
+            serde_json::json!({}),
+            Some(serde_json::json!({ "permissions": { "allow": ["Bash(ls)"] } })),
+            None,
+            Some(serde_json::json!({
+                "permissions": { "allow": ["Bash(make)"], "deny": ["Read(secret)"] }
+            })),
+        );
+        let mut events = text_events("default permission");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(
+            fixture.user_settings_file(),
+            serde_json::json!({ "permissions": { "allow": ["Bash(ls)"], "defaultMode": "plan" } })
+        );
+        assert_eq!(
+            fixture.closes(),
+            vec![(
+                Some(format!("Set defaultPermissionMode to {}", bold("plan"))),
+                false
+            )]
+        );
     }
 }
