@@ -89,11 +89,10 @@ pub fn on_change_app_state(new: &AppState, old: &AppState) {
         // session. This in-memory update is independent of the write gate.
         crate::bootstrap::state::set_main_loop_model_override(Some(new.main_loop_model.clone()));
 
-        // Settings persistence respects COMETIX_WRITE_ENABLED like
-        // save_global_config.
-        if crate::utils::env_utils::is_env_truthy(
-            crate::utils::process_env::var("COMETIX_WRITE_ENABLED").as_deref(),
-        ) {
+        // Settings persistence uses save_global_config's gate: production
+        // writes unless COMETIX_WRITE_ENABLED=0, tests opt in. A raw
+        // `is_env_truthy` check here kept production from persisting the model.
+        if crate::utils::env_utils::is_cometix_write_enabled() {
             let mut updates = serde_json::Map::new();
             match &new.main_loop_model {
                 Some(model) => {

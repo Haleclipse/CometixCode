@@ -1848,10 +1848,12 @@ pub fn record_first_start_time() {
     });
 }
 
+/// The gate `save_global_config` writes under (see `is_write_enabled`), for
+/// callers that skip work a dry run would throw away. An `is_env_truthy`
+/// check here kept production from writing at all, as it once did for every
+/// `saveGlobalConfig`.
 pub fn is_config_write_enabled() -> bool {
-    crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("COMETIX_WRITE_ENABLED").as_deref(),
-    )
+    crate::utils::env_utils::is_cometix_write_enabled()
 }
 
 fn is_write_enabled() -> bool {
