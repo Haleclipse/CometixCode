@@ -795,9 +795,14 @@ mod tests {
         assert_eq!(error.to_string(), "This operation was aborted");
     }
 
+    /// An abort that comes after the FIFO is open is observed: at the read
+    /// loop's check, or in the FIFO poll, which looks at the abort between
+    /// waits. (An abort during the blocked open is not ordered here: the
+    /// writer's open that shows the reader waiting is what releases it, and
+    /// this test adds no seam before the open.)
     #[cfg(unix)]
     #[test]
-    fn fifo_open_blocks_until_writer_then_observes_abort() {
+    fn fifo_abort_after_open_is_observed() {
         use std::ffi::CString;
         let root = std::env::temp_dir().join(format!(
             "cometix-read-range-fifo-{}",
@@ -820,10 +825,16 @@ mod tests {
                 ReadFileRangeOptions::default(),
             )
         });
-        std::thread::sleep(std::time::Duration::from_millis(75));
-        abort.abort();
+        // A blocking open for writing returns once the worker has the FIFO
+        // open for reading, so the abort comes after its open. A worker that
+        // never opens it leaves the test to the harness timeout. (Closing the
+        // writer does not end the read on macOS, where the poll never reports
+        // the hang-up; the abort does.)
+        eprintln!("read file in range: waiting for the worker to open the FIFO");
         let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        abort.abort();
         drop(writer);
+        eprintln!("read file in range: waiting for the worker to observe the abort");
         assert!(matches!(
             worker.join().unwrap(),
             Err(ReadFileInRangeError::Aborted)

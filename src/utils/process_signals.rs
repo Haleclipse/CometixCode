@@ -168,11 +168,10 @@ mod tests {
         }
         let other = sender.clone();
         on(Signal::Term, move || other.send("term").unwrap());
-        // A bound on a broken delivery, not a timing condition.
+        // A delivery that never comes leaves the test to the harness timeout.
         let next = || {
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(30))
-                .unwrap()
+            eprintln!("process signals: waiting for the next listener");
+            receiver.recv().unwrap()
         };
 
         // SAFETY: `raise` only sends a signal to this process; the listeners

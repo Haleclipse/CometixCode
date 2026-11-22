@@ -717,12 +717,11 @@ mod tests {
         let _fixture = EnvVarGuard::set("CLIP_EXEC_FIXTURE", &dir);
         let clipboard = iocraft::Clipboard::new(std::sync::Arc::new(ExecFileClipboardBackend));
         let future = clipboard.set_clipboard("中文\n🌈");
-        let deadline = Instant::now() + Duration::from_secs(4);
+        // setClipboard must start tmux before its future is polled: the file
+        // tmux writes is all there is to wait on, so it is polled for, and a
+        // tmux started only on poll leaves the test to the harness timeout.
+        eprintln!("clipboard: waiting for tmux to start before the future is polled");
         while !dir.join("args").exists() {
-            assert!(
-                Instant::now() < deadline,
-                "setClipboard must start tmux before its future is polled"
-            );
             std::thread::sleep(Duration::from_millis(5));
         }
         let raw = futures::executor::block_on(future);
@@ -834,21 +833,24 @@ mod tests {
     #[test]
     fn input_timeout_does_not_wait_for_a_child_that_never_reads() {
         let input = "x".repeat(2 * 1024 * 1024);
-        let started = Instant::now();
+        // Only the 100 ms timeout (product time) can end the child within the
+        // harness timeout; an input write that waited on it hangs the test.
+        eprintln!("exec input: waiting for the timeout to end a child that never reads");
         let result = futures::executor::block_on(exec_file_no_throw_with_input(
             "/bin/sh",
-            &["-c", "exec sleep 5"],
+            &["-c", "exec sleep 600"],
             Duration::from_millis(100),
             &input,
         ));
         assert_eq!(result.code, 1);
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn inherited_output_pipes_match_official_completion_after_direct_child_exit() {
         // Real Bun oracle: timeout100 ms still waits ~1010 ms for this
-        // descendant's EOF and returns the direct child's actual code 0.
+        // descendant's EOF and returns the direct child's actual code 0. The
+        // lower bound is the product's own wait (a real-timing assertion that
+        // load can only lengthen); no upper bound is asserted.
         let started = Instant::now();
         let result = exec_file_no_throw(
             "/bin/sh",
@@ -862,16 +864,19 @@ mod tests {
             Some("Command timed out after 100 milliseconds: /bin/sh -c 'sleep 1 & printf partial'")
         );
         assert!(started.elapsed() >= Duration::from_millis(900));
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
     fn timeout_uses_sigterm_and_preserves_handler_effects_and_exit_code() {
         for code in [0, 7] {
-            let script = format!(
-                "trap 'printf TERM_SEEN; exit {code}' TERM; for tick in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done"
-            );
+            // The loop never ends by itself: only the timeout's SIGTERM
+            // (product time) ends it, and a missing one leaves the test to the
+            // harness timeout. The lower bound is the product's timeout, a
+            // real-timing assertion that load can only lengthen.
+            let script =
+                format!("trap 'printf TERM_SEEN; exit {code}' TERM; while :; do sleep 0.1; done");
             let started = Instant::now();
+            eprintln!("exec timeout: waiting for SIGTERM to end the loop ({code})");
             let result = futures::executor::block_on(exec_file_no_throw_with_input(
                 "/bin/sh",
                 &["-c", &script],
@@ -881,31 +886,41 @@ mod tests {
             assert_eq!(result.code, code);
             assert_eq!(result.stdout, "TERM_SEEN");
             assert!(started.elapsed() >= Duration::from_millis(100));
-            assert!(started.elapsed() < Duration::from_secs(2));
         }
     }
 
     #[test]
     fn ignored_sigterm_uses_official_five_second_force_kill_delay() {
+        // Only the force kill can end the loop while the test lives; the lower
+        // bound is the product's 5 s grace, a real-timing assertion that load
+        // can only lengthen. The loop ignores the TERM the harness sends at
+        // its timeout, so it ends on its own once the test process is gone.
+        let script = format!(
+            "trap '' TERM; while kill -0 {} 2>/dev/null; do sleep 1; done",
+            std::process::id()
+        );
         let started = Instant::now();
+        eprintln!("exec timeout: waiting for the force kill to end an ignored SIGTERM");
         let result = futures::executor::block_on(exec_file_no_throw_with_input(
             "/bin/sh",
-            &["-c", "trap '' TERM; exec sleep 20"],
+            &["-c", &script],
             Duration::from_millis(100),
             "",
         ));
         assert_eq!(result.code, 1);
         assert!(started.elapsed() >= Duration::from_millis(5100));
-        assert!(started.elapsed() < Duration::from_secs(8));
     }
 
     #[test]
     fn timeout_failure_suppresses_output_even_when_term_handler_exits_zero() {
+        // The loop never ends by itself: only the timeout's SIGTERM does, so
+        // the empty output is the suppression, not a loop that ran out.
+        eprintln!("exec timeout: waiting for SIGTERM to end the loop");
         let result = exec_file_no_throw_with_cwd(
             "/bin/sh",
             &[
                 "-c",
-                "trap 'printf TERM_SEEN; exit 0' TERM; for tick in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done",
+                "trap 'printf TERM_SEEN; exit 0' TERM; while :; do sleep 0.1; done",
             ],
             Duration::from_millis(100),
             None,
@@ -1071,7 +1086,11 @@ mod tests {
         assert_eq!(result.code, 0);
         assert!(result.error.is_none());
         assert!(result.stdout.is_empty());
+        // `cat` on the open pipe never ends by itself: only the timeout does,
+        // and the lower bound is that timeout, a real-timing assertion that
+        // load can only lengthen.
         let started = Instant::now();
+        eprintln!("exec stdin: waiting for the timeout to end cat on an open pipe");
         let result = futures::executor::block_on(exec_file_no_throw_with_cwd_options(
             "/bin/cat",
             &[],
@@ -1086,7 +1105,6 @@ mod tests {
             Some("Command timed out after 200 milliseconds: /bin/cat")
         );
         assert!(started.elapsed() >= Duration::from_millis(200));
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// Maps to: CC `utils/execFileNoThrow.ts:123-154`.

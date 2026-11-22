@@ -1120,6 +1120,18 @@ struct AtMentionWorkerResult {
     attachments: Vec<AttachmentContinuation>,
 }
 
+/// Set when the file phase's deadline passes, for a test whose slow mention
+/// must outlast it.
+#[cfg(test)]
+pub(crate) static AT_MENTION_DEADLINE_PASSED: crate::utils::test_env::Latch =
+    crate::utils::test_env::Latch::new();
+
+/// Notified as each mention's worker completes before the deadline, for a
+/// test that lets the deadline pass only after its fast mention is in.
+#[cfg(test)]
+pub(crate) static AT_MENTION_WORKER_DONE: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 /// Rust async-borrow adapter for CC `getAttachments`' concurrent file phase.
 /// Worker clones retain the same Read-visible handles; no completion replay is
 /// performed.
@@ -1150,11 +1162,17 @@ async fn process_at_mentioned_files_concurrently(
     let mut completed = Vec::new();
     while !workers.is_empty() {
         match tokio::time::timeout_at(deadline, workers.join_next()).await {
-            Ok(Some(Ok(result))) => completed.push(result),
+            Ok(Some(Ok(result))) => {
+                completed.push(result);
+                #[cfg(test)]
+                AT_MENTION_WORKER_DONE.notify_one();
+            }
             Ok(Some(Err(_))) => {}
             Ok(None) => break,
             Err(_) => {
                 attachment_abort.abort();
+                #[cfg(test)]
+                AT_MENTION_DEADLINE_PASSED.set();
                 while let Some(result) = workers.join_next().await {
                     if let Ok(result) = result {
                         completed.push(result);
@@ -3194,13 +3212,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The one-second deadline runs on a paused clock. While a blocking read
+    /// runs (the pipe's read never ends by itself) tokio does not move a
+    /// paused clock on its own, so the deadline passes only when the test
+    /// advances it, once the plain file's worker is in.
     #[cfg(unix)]
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn slow_at_mention_sibling_keeps_completed_file_attachment_and_state() {
         use std::os::unix::ffi::OsStrExt as _;
 
-        // Taken before the writer thread starts its clock, so waiting for the
-        // lock cannot use up the window the read is meant to time out in.
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "cometix-at-mention-timeout-{}",
@@ -3211,27 +3231,34 @@ mod tests {
         let fifo = root.join("z.pipe");
         let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        // The pipe is held open, read and write, so the mention's open waits
+        // for no peer and its read then has no data; it is closed only once
+        // the deadline has passed (on Linux a close before it would end the
+        // read with end of file, and the mention would complete). A deadline
+        // that never passes leaves the test to the harness timeout.
         let fifo_for_writer = fifo.clone();
         let writer = std::thread::spawn(move || {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                if let Ok(_file) = std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&fifo_for_writer)
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(1_250));
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo_for_writer)
+                .unwrap();
+            eprintln!("at-mention: waiting for the file phase's deadline to pass");
+            AT_MENTION_DEADLINE_PASSED.wait();
+            drop(held);
         });
 
         let _cwd = main_thread_cd(&root);
         let mut context = ToolUseContext::default();
-        let attachments =
-            process_user_input_attachments("inspect @a.txt and @z.pipe", &mut context).await;
+        let pass_deadline = async {
+            eprintln!("at-mention: waiting for the plain file's worker to complete");
+            AT_MENTION_WORKER_DONE.notified().await;
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        };
+        let (attachments, ()) = tokio::join!(
+            process_user_input_attachments("inspect @a.txt and @z.pipe", &mut context),
+            pass_deadline
+        );
 
         assert_eq!(attachments.len(), 1);
         assert!(matches!(

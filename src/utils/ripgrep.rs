@@ -1053,13 +1053,13 @@ mod tests {
         .expect("rg runs");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(lines.iter().any(|line| line.ends_with("a.txt")));
-        for _ in 0..100 {
-            if get_ripgrep_status().working.is_some() {
-                break;
-            }
+        // The first-use probe runs on a detached thread and leaves only the
+        // status to wait on, so it is polled for; a probe that never records
+        // leaves the test to the harness timeout.
+        eprintln!("ripgrep: waiting for the first-use probe's status");
+        while get_ripgrep_status().working.is_none() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(get_ripgrep_status().working.is_some());
     }
 
     #[test]
@@ -1153,11 +1153,15 @@ mod tests {
             command: shell.to_string(),
             args: vec![
                 "-c".to_string(),
-                "printf 'Resource temporarily unavailable\\n' >&2; exec /bin/sleep 10".to_string(),
+                // Only a timeout (product time: the 50 ms one, or the default
+                // behind it) can end the sleep within the harness timeout, and
+                // either takes the timeout branch under test.
+                "printf 'Resource temporarily unavailable\\n' >&2; exec /bin/sleep 600".to_string(),
                 "sh".to_string(),
             ],
             argv0: None,
         };
+        eprintln!("ripgrep: waiting for the timeout to end the sleeping child");
         let error = rip_grep_inner_with_config(
             &config,
             &[],
@@ -1184,7 +1188,11 @@ mod tests {
             args: Vec::new(),
             argv0: None,
         };
-        let started = Instant::now();
+        // `yes` never ends, and the timeout is a day, past the harness
+        // timeout: the default one would also kill it and return the same
+        // partial result. Only the kill at the buffer cap ends it, and a
+        // missing kill leaves the test to the harness timeout.
+        eprintln!("ripgrep: waiting for the kill at the buffer cap");
         let lines = rip_grep_inner_with_config(
             &config,
             &[],
@@ -1192,10 +1200,9 @@ mod tests {
             &AbortController::default(),
             false,
             64 * 1024,
-            None,
+            Some(Duration::from_secs(24 * 60 * 60)),
         )
         .expect("buffer overflow remains a noncritical partial result");
-        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!lines.is_empty());
         assert!(lines.iter().all(|line| line == "complete-line"));
         assert!(lines.len() * "complete-line\n".len() < 64 * 1024);

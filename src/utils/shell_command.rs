@@ -124,6 +124,12 @@ struct ShellCommandInner {
     /// Signals sent by [`signal_process_tree`].
     #[cfg(test)]
     kill_signals_sent: std::sync::atomic::AtomicUsize,
+    /// Rounds the monitor has completed, for a test that must know the
+    /// monitor has looked at the command again since some point.
+    #[cfg(test)]
+    monitor_rounds: Mutex<u64>,
+    #[cfg(test)]
+    monitor_round_done: Condvar,
 }
 
 struct SpawnedProcess {
@@ -346,6 +352,10 @@ pub fn wrap_spawn(
         abort_listener: Mutex::new(None),
         #[cfg(test)]
         kill_signals_sent: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        monitor_rounds: Mutex::new(0),
+        #[cfg(test)]
+        monitor_round_done: Condvar::new(),
     });
     let command = ShellCommand {
         inner: Arc::clone(&inner),
@@ -405,6 +415,17 @@ fn drain_pipe(mut pipe: impl std::io::Read, mut on_chunk: impl FnMut(&[u8])) {
     }
 }
 
+/// Counts one monitor round (its exit counts as one too) and wakes a test
+/// waiting for rounds.
+#[cfg(test)]
+fn count_monitor_round(inner: &ShellCommandInner) {
+    *inner
+        .monitor_rounds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    inner.monitor_round_done.notify_all();
+}
+
 fn monitor_child(
     child: &mut Child,
     inner: &Arc<ShellCommandInner>,
@@ -433,7 +454,6 @@ fn monitor_child(
             terminate_process_tree(child);
             break wait_reaped(child, inner, SIGKILL_EXIT);
         }
-
         if state == ShellCommandStatus::Backgrounded && inner.task_output.stdout_to_file() {
             if last_size_watch.elapsed() >= size_watchdog_interval() {
                 last_size_watch = Instant::now();
@@ -479,8 +499,13 @@ fn monitor_child(
                 }
             }
         }
+        #[cfg(test)]
+        count_monitor_round(inner);
         std::thread::sleep(Duration::from_millis(10));
     };
+    // The monitor is done looking: a test waiting for more rounds wakes.
+    #[cfg(test)]
+    count_monitor_round(inner);
 
     // Maps to: CC `#handleExit` (`ShellCommand.ts:290-295`), which runs on
     // the exit event before any output is read: `#cleanupListeners()`, then
@@ -773,6 +798,10 @@ fn static_command(status: ShellCommandStatus, result: ExecResult) -> ShellComman
         abort_listener: Mutex::new(None),
         #[cfg(test)]
         kill_signals_sent: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        monitor_rounds: Mutex::new(0),
+        #[cfg(test)]
+        monitor_round_done: Condvar::new(),
     });
     ShellCommand { inner }
 }
@@ -902,14 +931,67 @@ mod tests {
         );
     }
 
+    /// A FIFO under a fresh directory, held open by the test: read and write,
+    /// so the open waits for no peer, and close-on-exec, so the shells do not
+    /// inherit it. A command reading it waits for a line the test writes; once
+    /// it has the FIFO open, however the test process ends the handle closes
+    /// and the read sees end of file (the shells have their own process
+    /// groups, which the harness does not kill). A test that ended before the
+    /// shell reached its open would leave the open waiting for a writer, so
+    /// the commands are wrapped in [`KillOnDrop`] for the panic path.
+    #[cfg(unix)]
+    fn held_fifo(label: &str) -> (std::path::PathBuf, std::fs::File) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("cometix-{label}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("release");
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        (path, holder)
+    }
+
+    /// The command outlives the 20 ms timeout whatever the load: it waits for
+    /// a line the test writes only once the monitor has looked at the
+    /// backgrounded command twice more, past the expired timeout. A monitor
+    /// that still acted on that timeout would have killed it by then (its
+    /// exit counts as a round, so the test goes on and sees the kill).
+    #[cfg(unix)]
     #[test]
     fn background_disables_foreground_timeout() {
-        let command = spawned("sleep .1; printf done", Duration::from_millis(20), true);
+        use std::io::Write as _;
+        let (fifo, mut holder) = held_fifo("shell-background");
+        let command = KillOnDrop(spawned(
+            &format!("read -r _ < '{}'; printf done", fifo.display()),
+            Duration::from_millis(20),
+            true,
+        ));
         let background = command.clone();
+        let (backgrounded_at, backgrounded) = std::sync::mpsc::channel();
         command.on_timeout(move || {
             assert!(background.background("task-background"));
+            let round = *background.inner.monitor_rounds.lock().unwrap();
+            let _ = backgrounded_at.send(round);
         });
+        eprintln!("shell command: waiting for the timeout to background the command");
+        let round = backgrounded.recv().expect("the timeout callback ran");
+        eprintln!("shell command: waiting for two monitor rounds past the backgrounding");
+        {
+            let mut rounds = command.inner.monitor_rounds.lock().unwrap();
+            while *rounds < round + 2 {
+                rounds = command.inner.monitor_round_done.wait(rounds).unwrap();
+            }
+        }
+        holder.write_all(b"\n").unwrap();
+        eprintln!("shell command: waiting for the backgrounded command to finish");
         let result = command.wait_result();
+        let _ = std::fs::remove_dir_all(fifo.parent().unwrap());
         assert_eq!(result.code, 0);
         assert_eq!(
             result.background_task_id.as_deref(),
@@ -918,31 +1000,47 @@ mod tests {
         assert_eq!(command.status(), ShellCommandStatus::Completed);
     }
 
+    /// The command is still running when the interrupt comes: it waits for the
+    /// line the test writes only after the abort. The command has no timeout
+    /// of its own, so nothing but the abort could end it early. The abort's
+    /// handler runs inside the abort, so right after it nothing may have been
+    /// requested or signalled.
+    #[cfg(unix)]
     #[test]
     fn interrupt_abort_does_not_kill_foreground_shell() {
+        use std::io::Write as _;
+        let (fifo, mut holder) = held_fifo("shell-interrupt");
         let abort = crate::tool::AbortController::default();
         let task_id = crate::task::generate_task_id(crate::task::TaskType::LocalBash);
         let output = TaskOutput::new(&task_id, false);
         let mut process = Command::new("bash");
         process
-            .args(["-lc", "sleep .05; printf survived"])
+            .args([
+                "-lc",
+                &format!("read -r _ < '{}'; printf survived", fifo.display()),
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             process.process_group(0);
         }
-        let command = wrap_spawn(
+        let command = KillOnDrop(wrap_spawn(
             process.spawn().unwrap(),
             abort.clone(),
-            Duration::from_secs(2),
+            Duration::MAX,
             output,
             false,
             None,
-        );
+        ));
         abort.abort_with_reason("interrupt");
+        assert!(!command.inner.kill_requested.load(Ordering::Acquire));
+        assert_eq!(command.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
+        assert_eq!(command.status(), ShellCommandStatus::Running);
+        holder.write_all(b"\n").unwrap();
+        eprintln!("shell command: waiting for the interrupted command to finish");
         let result = command.wait_result();
+        let _ = std::fs::remove_dir_all(fifo.parent().unwrap());
         assert_eq!(result.code, 0);
         assert_eq!(result.stdout, "survived");
     }
@@ -1097,6 +1195,7 @@ mod tests {
         assert_eq!(command.inner.kill_signals_sent.load(Ordering::SeqCst), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn low_threshold_background_watchdog_kills_and_retains_output_artifact() {
         struct OverrideGuard(std::path::PathBuf);
@@ -1131,26 +1230,34 @@ mod tests {
             .append(true)
             .open(&output_path)
             .unwrap();
+        // After its output the command waits on a FIFO the test never writes:
+        // only the watchdog's kill ends it, and a missing kill leaves the test
+        // to the harness timeout.
+        let (fifo, _holder) = held_fifo("shell-watchdog");
         let mut process = Command::new("bash");
         process
-            .args(["-lc", "head -c 8192 /dev/zero; sleep 2"])
+            .args([
+                "-lc",
+                &format!("head -c 8192 /dev/zero; read -r _ < '{}'", fifo.display()),
+            ])
             .stdout(Stdio::from(output_file.try_clone().unwrap()))
             .stderr(Stdio::from(output_file));
-        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             process.process_group(0);
         }
-        let command = wrap_spawn(
+        let command = KillOnDrop(wrap_spawn(
             process.spawn().unwrap(),
             crate::tool::AbortController::default(),
             Duration::from_secs(5),
             output,
             false,
             None,
-        );
+        ));
         assert!(command.background("watchdog-task"));
+        eprintln!("shell command: waiting for the size watchdog's kill");
         let result = command.wait_result();
+        let _ = std::fs::remove_dir_all(fifo.parent().unwrap());
         assert_eq!(result.code, SIGKILL_EXIT);
         assert!(
             result

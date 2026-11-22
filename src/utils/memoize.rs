@@ -9,6 +9,10 @@ use std::sync::Mutex;
 // the gap between cache lookup and insertion. The data mutex remains short-
 // lived, so source callbacks may recursively call/clear/inspect the cache.
 static MEMOIZE_TURN: Mutex<()> = Mutex::new(());
+/// The threads waiting for `MEMOIZE_TURN`.
+#[cfg(test)]
+static MEMOIZE_TURN_WAITERS: crate::utils::test_env::TurnWaiters =
+    crate::utils::test_env::TurnWaiters::new();
 thread_local! {
     static IN_MEMOIZE_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -20,9 +24,23 @@ impl MemoizeTurn {
         if IN_MEMOIZE_TURN.with(std::cell::Cell::get) {
             return Self { guard: None };
         }
+        #[cfg(not(test))]
         let guard = MEMOIZE_TURN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Test builds record a caller that has to wait for the turn.
+        #[cfg(test)]
+        let guard = match MEMOIZE_TURN.try_lock() {
+            Ok(guard) => guard,
+            // A poisoned lock is still acquired: its guard is in the error.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _waiting = MEMOIZE_TURN_WAITERS.arrive();
+                MEMOIZE_TURN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
         IN_MEMOIZE_TURN.with(|entered| entered.set(true));
         Self { guard: Some(guard) }
     }
@@ -190,10 +208,21 @@ mod tests {
         // lookup and cache insertion. Native caller threads must see one value.
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
+        // The first caller's callback returns only once every other caller is
+        // blocked on the turn. An implementation that let them in, or kept
+        // them out of the turn altogether, never has them blocked there, and
+        // leaves the test to the harness timeout.
+        let callers = Arc::new(Mutex::new(Vec::<std::thread::ThreadId>::new()));
+        let others = callers.clone();
         let memoized = Arc::new(memoize_with_lru(
             move |key: &u32| {
                 count.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                let me = std::thread::current().id();
+                let others = others.lock().unwrap().clone();
+                eprintln!("memoize: waiting for the other callers to wait on the turn");
+                for thread in others.into_iter().filter(|thread| *thread != me) {
+                    MEMOIZE_TURN_WAITERS.wait_for(thread);
+                }
                 Arc::new(*key)
             },
             |key| key.to_string(),
@@ -211,13 +240,12 @@ mod tests {
                 let _ = send.send(memoized.call(&1));
             }));
         }
+        // Complete before any caller passes the barrier.
+        *callers.lock().unwrap() = workers.iter().map(|worker| worker.thread().id()).collect();
         ready.wait();
+        eprintln!("memoize: waiting for all eight callers' values");
         let values: Vec<_> = (0..8)
-            .map(|_| {
-                receive
-                    .recv_timeout(std::time::Duration::from_secs(3))
-                    .expect("synchronous memo turn completed")
-            })
+            .map(|_| receive.recv().expect("synchronous memo turn completed"))
             .collect();
         for worker in workers {
             worker.join().unwrap();
@@ -256,10 +284,10 @@ mod tests {
             send.send((*first, Arc::ptr_eq(&first, &second), memoized.cache.size()))
                 .unwrap();
         });
+        // A reentry that deadlocks leaves the test to the harness timeout.
+        eprintln!("memoize: waiting for the reentrant callback");
         assert_eq!(
-            receive
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .expect("reentrant callback completed"),
+            receive.recv().expect("reentrant callback completed"),
             (2, true, 2)
         );
         worker.join().unwrap();
@@ -287,10 +315,10 @@ mod tests {
         let worker = std::thread::spawn(move || {
             send.send(memoized.call(&1)).unwrap();
         });
+        // A turn the panic left held leaves the test to the harness timeout.
+        eprintln!("memoize: waiting for a call after the panic");
         assert_eq!(
-            *receive
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .expect("panic must release the native turn"),
+            *receive.recv().expect("panic must release the native turn"),
             1
         );
         worker.join().unwrap();

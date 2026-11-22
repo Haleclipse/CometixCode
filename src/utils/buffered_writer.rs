@@ -374,10 +374,8 @@ mod tests {
         options.flush_interval_ms = 25;
         let writer = create_buffered_writer(options).unwrap();
         writer.write("timed").unwrap();
-        assert_eq!(
-            receive.recv_timeout(Duration::from_secs(2)).unwrap(),
-            "timed"
-        );
+        eprintln!("buffered writer: waiting for the timer's flush");
+        assert_eq!(receive.recv().unwrap(), "timed");
         writer.dispose().unwrap();
         assert!(receive.try_recv().is_err());
     }
@@ -400,9 +398,8 @@ mod tests {
         options.max_buffer_size = 1;
         let writer = create_buffered_writer(options).unwrap();
         writer.write("first").unwrap();
-        entered_receive
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap();
+        eprintln!("buffered writer: waiting for the overflow write to start");
+        entered_receive.recv().unwrap();
         // This would deadlock if write held the disk-output mutex.
         writer.write("second").unwrap();
         writer.write("third").unwrap();
@@ -451,7 +448,8 @@ mod tests {
         options.flush_interval_ms = 10;
         let writer = create_buffered_writer(options).unwrap();
         writer.write("A").unwrap();
-        failed_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        eprintln!("buffered writer: waiting for the timer's failed write");
+        failed_receive.recv().unwrap();
         // dispose waits on the worker's output lock until failure restoration
         // is complete, so this assertion has no sleep/timing dependency.
         writer.dispose().unwrap();
@@ -480,7 +478,8 @@ mod tests {
         options.max_buffer_size = 1;
         let writer = create_buffered_writer(options).unwrap();
         writer.write("A").unwrap();
-        failed_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        eprintln!("buffered writer: waiting for the overflow's failed write");
+        failed_receive.recv().unwrap();
         writer.write("B").unwrap();
         writer.dispose().unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);

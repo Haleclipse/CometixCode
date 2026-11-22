@@ -452,35 +452,42 @@ mod tests {
             crate::utils::settings::settings_cache::reset_settings_cache();
             let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
             let server = tokio::spawn(async move {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+                {
                     for status in statuses {
                         let (mut stream, _) = listener.accept().await.unwrap();
                         let mut request = Vec::new();
                         let header_end = loop {
-                            let mut buffer = [0;4096];
+                            let mut buffer = [0; 4096];
                             let count = stream.read(&mut buffer).await.unwrap();
-                            assert_ne!(count,0,"HTTP request ended before headers");
+                            assert_ne!(count, 0, "HTTP request ended before headers");
                             request.extend_from_slice(&buffer[..count]);
-                            if let Some(end) = request.windows(4).position(|bytes|bytes == b"\r\n\r\n") {
+                            if let Some(end) =
+                                request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                            {
                                 break end + 4;
                             }
                         };
                         let headers = String::from_utf8_lossy(&request[..header_end]);
                         assert!(headers.starts_with("POST /v1/messages?beta=true"));
-                        let header = |name:&str| headers.lines().find_map(|line| {
-                            let (key,value) = line.split_once(':')?;
-                            key.eq_ignore_ascii_case(name).then(||value.trim())
-                        });
-                        let length:usize = header("content-length").unwrap().parse().unwrap();
-                        let retry_count:u32 = header("x-stainless-retry-count").unwrap().parse().unwrap();
+                        let header = |name: &str| {
+                            headers.lines().find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case(name).then(|| value.trim())
+                            })
+                        };
+                        let length: usize = header("content-length").unwrap().parse().unwrap();
+                        let retry_count: u32 =
+                            header("x-stainless-retry-count").unwrap().parse().unwrap();
                         while request.len() - header_end < length {
-                            let mut buffer = [0;4096];
+                            let mut buffer = [0; 4096];
                             let count = stream.read(&mut buffer).await.unwrap();
-                            assert_ne!(count,0,"HTTP request ended before body");
+                            assert_ne!(count, 0, "HTTP request ended before body");
                             request.extend_from_slice(&buffer[..count]);
                         }
-                        let body = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
-                        tx.send((retry_count,body)).unwrap();
+                        let body =
+                            serde_json::from_slice(&request[header_end..header_end + length])
+                                .unwrap();
+                        tx.send((retry_count, body)).unwrap();
                         let Some(status) = status else {
                             // Keep the real request pending; the abort test
                             // cancels only after receiving its wire payload.
@@ -495,10 +502,14 @@ mod tests {
                         } else {
                             serde_json::json!({"type":"error","error":{"type":"api_error","message":"local retry fixture"}})
                         }.to_string();
-                        let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                        let reason = if status == 200 {
+                            "OK"
+                        } else {
+                            "Internal Server Error"
+                        };
                         stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nretry-after-ms: 1\r\nrequest-id: req_side_fixture\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                     }
-                }).await.expect("local side-query server deadline");
+                }
             });
             Self {
                 root,
@@ -534,17 +545,14 @@ mod tests {
             };
             let attempts = statuses.len();
             let mut fixture = HttpFixture::new(statuses).await;
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                side_query(SideQueryOptions {
-                    model: "claude-sonnet-4-6".into(),
-                    messages: vec![user_text_message("retry wire sentinel")],
-                    max_retries,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .expect("side-query retry deadline");
+            eprintln!("side query: waiting for {attempts} attempts");
+            let result = side_query(SideQueryOptions {
+                model: "claude-sonnet-4-6".into(),
+                messages: vec![user_text_message("retry wire sentinel")],
+                max_retries,
+                ..Default::default()
+            })
+            .await;
             if max_retries == Some(0) {
                 let error = result.expect_err("zero retries must expose the first HTTP failure");
                 assert!(matches!(error.downcast_ref::<anthropic_sdk::ApiError>(),
@@ -593,11 +601,8 @@ mod tests {
             assert_eq!(body["messages"][0]["content"], "abort wire sentinel");
             handle.abort();
         };
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(query, cancellation)
-        })
-        .await
-        .expect("side-query cancellation deadline");
+        eprintln!("side query: waiting for the request and its abort");
+        let (result, ()) = tokio::join!(query, cancellation);
         let error = result.expect_err("the pending HTTP request must be aborted");
         assert!(matches!(error.downcast_ref::<anthropic_sdk::ApiError>(),
             Some(anthropic_sdk::ApiError::UserAbort { message }) if message == "Request was aborted."));

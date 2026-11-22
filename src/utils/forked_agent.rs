@@ -1294,7 +1294,8 @@ mod tests {
             |_tool, input, _context, _assistant, _tool_use_id, _force| {
                 let mut updated = input.clone();
                 Box::pin(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    // Suspends once, so the decision is not ready on first poll.
+                    tokio::task::yield_now().await;
                     updated["file_path"] = serde_json::Value::String("/overlay/file".into());
                     crate::types::permissions::PermissionDecision::Allow {
                         updated_input: Some(updated),

@@ -313,8 +313,6 @@ pub(crate) fn initialize_test_process_runtime() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The regression this module exists for: a detached future spawned from
     /// inside a short-lived per-query runtime must survive that runtime being
@@ -332,8 +330,9 @@ mod tests {
             .expect("process runtime");
         set_process_runtime_handle(process_runtime.handle().clone());
 
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_for_task = Arc::clone(&finished);
+        // A task destroyed with its runtime drops this sender, which fails the
+        // wait below at once.
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
@@ -350,25 +349,22 @@ mod tests {
                     let _ = started_tx.send(());
                     // Only completes after the spawning runtime is gone.
                     let _ = tokio::task::spawn_blocking(move || release_rx.recv()).await;
-                    finished_for_task.store(true, Ordering::SeqCst);
+                    let _ = finished_tx.send(());
                 });
             });
             // `query_runtime` drops here — the parent turn is over.
         }
 
+        eprintln!("process runtime: waiting for the detached task's first poll");
         started_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv()
             .expect("detached task must be polled at least once");
         let _ = release_tx.send(());
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !finished.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            finished.load(Ordering::SeqCst),
-            "detached work must keep running after the per-query runtime is dropped"
-        );
+        eprintln!("process runtime: waiting for the detached task to finish");
+        finished_rx
+            .recv()
+            .expect("detached work must keep running after the per-query runtime is dropped");
     }
 
     /// The headless (#150 print-mode) topology: `cli/print.rs` builds ONE
@@ -431,13 +427,12 @@ mod tests {
         // Drive the published session runtime the way print.rs does — via
         // block_on. A current_thread runtime only makes progress while driven,
         // so this is also the proof the spawn landed on THIS runtime.
-        let outcome = session_runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await
-        });
+        // A spawn that landed on a runtime nobody drives leaves the test to the
+        // harness timeout.
+        eprintln!("process runtime: waiting for the published runtime to run the task");
+        let outcome = session_runtime.block_on(done_rx);
         assert!(
-            outcome
-                .expect("detached task must be driven by the published session runtime")
-                .is_ok(),
+            outcome.is_ok(),
             "detached work must survive the nested per-query runtime's drop"
         );
     }

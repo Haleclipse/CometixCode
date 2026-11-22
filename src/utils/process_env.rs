@@ -261,12 +261,31 @@ pub(crate) fn startup_snapshot() -> EnvSnapshot {
 /// Returns the currently committed immutable environment version.
 pub fn snapshot() -> EnvSnapshot {
     assert_global_access();
-    let current = PROCESS_ENV
-        .current
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Test builds record a reader that has to wait for an open update.
+    #[cfg(test)]
+    match PROCESS_ENV.current.try_read() {
+        Ok(current) => return EnvSnapshot(Arc::clone(&current)),
+        // A poisoned lock is still acquired: its guard is in the error.
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            return EnvSnapshot(Arc::clone(&poisoned.into_inner()));
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    let current = {
+        #[cfg(test)]
+        let _waiting = SNAPSHOT_WAITERS.arrive();
+        PROCESS_ENV
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
     EnvSnapshot(Arc::clone(&current))
 }
+
+/// The threads whose `snapshot()` waits for an open update to commit.
+#[cfg(test)]
+static SNAPSHOT_WAITERS: crate::utils::test_env::TurnWaiters =
+    crate::utils::test_env::TurnWaiters::new();
 
 pub fn var_os(key: impl AsRef<OsStr>) -> Option<OsString> {
     snapshot().var_os(key).map(OsStr::to_os_string)
@@ -610,7 +629,6 @@ fn array_index(key: &OsStr) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, in_child_process};
-    use std::time::Duration;
 
     fn strings(snapshot: &EnvSnapshot, selected: &[&str]) -> Vec<(String, String)> {
         snapshot
@@ -822,10 +840,8 @@ mod tests {
         let mut update = begin_update();
         update.set(first_key, "new-a");
         let staged_before_second = update.snapshot();
-        let (ready_send, ready_receive) = std::sync::mpsc::channel();
         let (send, receive) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            ready_send.send(()).unwrap();
             let current = snapshot();
             send.send((
                 current.var(first_key).map(str::to_owned),
@@ -833,15 +849,17 @@ mod tests {
             ))
             .unwrap();
         });
-        ready_receive
-            .recv_timeout(Duration::from_secs(2))
-            .expect("reader reached the snapshot boundary");
-        assert!(receive.recv_timeout(Duration::from_millis(50)).is_err());
+        // The reader waits on the open update; one that does not wait at all
+        // leaves the test to the harness timeout.
+        eprintln!("process env: waiting for the reader to wait on the open update");
+        SNAPSHOT_WAITERS.wait_for(reader.thread().id());
+        assert!(receive.try_recv().is_err());
         update.set(second_key, "new-b");
         assert_eq!(staged_before_second.var_os(second_key), None);
         update.commit();
+        eprintln!("process env: waiting for the reader's snapshot after the commit");
         assert_eq!(
-            receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+            receive.recv().unwrap(),
             (Some("new-a".into()), Some("new-b".into()))
         );
         reader.join().unwrap();
@@ -856,7 +874,10 @@ mod tests {
             drop(update);
             send.send(nested.is_err()).unwrap();
         });
-        assert_eq!(receive.recv_timeout(Duration::from_secs(2)), Ok(true));
+        // A nested writer that deadlocks leaves the test to the harness
+        // timeout.
+        eprintln!("process env: waiting for the nested writer's outcome");
+        assert_eq!(receive.recv(), Ok(true));
         worker.join().unwrap();
         begin_update().commit();
     }

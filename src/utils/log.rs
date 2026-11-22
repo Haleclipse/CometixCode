@@ -153,6 +153,10 @@ static ERROR_LOG_STATE: LazyLock<Mutex<ErrorLogState>> =
 // the attach/drain turn while permitting the source's synchronous callback
 // reentry on the same thread. It adds no logging queue or ordering policy.
 static LOG_TURN: Mutex<()> = Mutex::new(());
+/// The threads waiting for `LOG_TURN`.
+#[cfg(test)]
+static LOG_TURN_WAITERS: crate::utils::test_env::TurnWaiters =
+    crate::utils::test_env::TurnWaiters::new();
 thread_local! {
     static IN_LOG_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -164,9 +168,23 @@ impl LogTurn {
         if IN_LOG_TURN.with(std::cell::Cell::get) {
             return Self { guard: None };
         }
+        #[cfg(not(test))]
         let guard = LOG_TURN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Test builds record a thread that has to wait for the turn.
+        #[cfg(test)]
+        let guard = match LOG_TURN.try_lock() {
+            Ok(guard) => guard,
+            // A poisoned lock is still acquired: its guard is in the error.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _waiting = LOG_TURN_WAITERS.arrive();
+                LOG_TURN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
         IN_LOG_TURN.with(|entered| entered.set(true));
         Self { guard: Some(guard) }
     }
@@ -433,18 +451,18 @@ mod tests {
             Ok(())
         });
         let installing = std::thread::spawn(move || attach_error_log_sink(sink));
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .unwrap();
-        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+        eprintln!("log: waiting for the drain to reach the first entry");
+        entered_rx.recv().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let external = std::thread::spawn(move || {
-            attempt_tx.send(()).unwrap();
             log_mcp_debug("srv", "C");
             done_tx.send(()).unwrap();
         });
-        attempt_rx.recv().unwrap();
-        let premature = done_rx.recv_timeout(std::time::Duration::from_millis(50));
+        // The external entry waits on the turn the drain holds; one that does
+        // not wait at all leaves the test to the harness timeout.
+        eprintln!("log: waiting for the external entry to wait on the turn");
+        LOG_TURN_WAITERS.wait_for(external.thread().id());
+        let premature = done_rx.try_recv();
         release_tx.send(()).unwrap();
         installing.join().unwrap().unwrap();
         external.join().unwrap();

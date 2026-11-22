@@ -168,19 +168,10 @@ mod tests {
             child
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let mut child = child.spawn().unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            loop {
-                if child.try_wait().unwrap().is_some() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("native which probe timed out: {path:?}/{command:?}");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            let child = child.spawn().unwrap();
+            // A probe that never exits leaves the test to the harness timeout,
+            // which ends the probe with the test's process group.
+            eprintln!("native which: waiting for the {path:?}/{command:?} probe");
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),

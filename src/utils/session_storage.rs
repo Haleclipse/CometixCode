@@ -7519,8 +7519,13 @@ mod tests {
             &json!({"type":"summary","summary":"scheduled"}),
         )
         .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(FLUSH_INTERVAL_MS + 100));
-        assert!(fs::read_to_string(&path).unwrap().contains("scheduled"));
+        // The scheduled drain is detached and leaves only the file to wait on,
+        // so it is polled for; one that never runs leaves the test to the
+        // harness timeout.
+        eprintln!("session storage: waiting for the scheduled drain's write");
+        while !fs::read_to_string(&path).is_ok_and(|content| content.contains("scheduled")) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         futures::executor::block_on(flush_session_storage()).unwrap();
 
         clear_session_metadata();
@@ -12164,8 +12169,9 @@ mod tests {
                 *get_project().current_session_meta.write().unwrap() = self.meta.clone();
                 crate::bootstrap::state::switch_session(&self.session_id, self.project_dir.clone());
                 clear_session_messages_cache();
-                // A timed-out writer may still own queued paths. Leave its
-                // unique directory in place instead of racing deletion.
+                // A writer that has not drained (the test failed before its
+                // flush returned) may still own queued paths. Leave its unique
+                // directory in place instead of racing deletion.
                 if self.drained {
                     let _ = fs::remove_dir_all(&self.root);
                 }
@@ -12203,21 +12209,15 @@ mod tests {
             assert_eq!(entry["message"]["usage"][field], 0, "{field}");
         }
         record_typed_messages_with_team(&typed, None, None).unwrap();
-        match futures::executor::block_on(futures::future::select(
-            Box::pin(flush_session_storage()),
-            Box::pin(futures_timer::Delay::new(std::time::Duration::from_secs(
-                10,
-            ))),
-        )) {
-            futures::future::Either::Left((result, _)) => {
-                restore.drained = true;
-                result.unwrap();
-            }
-            futures::future::Either::Right(_) => panic!(
-                "session writer did not flush within 10s; retained {}",
-                restore.root.display()
-            ),
-        }
+        // A writer that never flushes leaves the test to the harness timeout,
+        // and the session directory is retained for inspection.
+        eprintln!(
+            "session storage: waiting for the writer to flush into {}",
+            restore.root.display()
+        );
+        let result = futures::executor::block_on(flush_session_storage());
+        restore.drained = true;
+        result.unwrap();
         let path = restore.root.join(format!("{id}.jsonl"));
         let reloaded = load_session_structured_from_path(&path);
         let saved = reloaded.messages.get(&uuid).expect("persisted sentinel");

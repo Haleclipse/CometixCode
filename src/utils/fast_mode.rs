@@ -209,7 +209,8 @@ mod tests {
     fn cooldown_runtime_state_can_be_triggered_and_cleared() {
         clear_fast_mode_cooldown();
         assert!(!is_fast_mode_cooldown());
-        trigger_fast_mode_cooldown(std::time::Duration::from_secs(1));
+        // Long enough that it cannot lapse before the next line is checked.
+        trigger_fast_mode_cooldown(std::time::Duration::from_secs(60 * 60));
         assert!(is_fast_mode_cooldown());
         clear_fast_mode_cooldown();
         assert!(!is_fast_mode_cooldown());

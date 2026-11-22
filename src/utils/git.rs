@@ -306,7 +306,7 @@ mod tests {
                 std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
                     .unwrap();
             }
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "utils::git::tests::git_exe_matches_official_first_lookup_memo_for_path_and_fallback",
@@ -319,15 +319,9 @@ mod tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while child.try_wait().unwrap().is_none() {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("git_exe memo probe timed out: {mode}");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            // A probe that never exits leaves the test to the harness timeout,
+            // which ends the probe with the test's process group.
+            eprintln!("git_exe memo: waiting for the {mode} probe");
             let output = child.wait_with_output().unwrap();
             assert!(
                 output.status.success(),

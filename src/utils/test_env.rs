@@ -674,6 +674,128 @@ impl Drop for FailingApi {
     }
 }
 
+/// The threads waiting to enter a lock that a product module holds for a
+/// whole synchronous turn (`LogTurn`, `MemoizeTurn`, the env snapshot read),
+/// for a test that holds it and must know another thread is blocked on it.
+/// Under `cfg(test)` the gate first tries the lock and, finding it taken,
+/// records the thread before it blocks.
+///
+/// It is a barrier for a negative assertion ("the other thread has not got
+/// through yet"): ignoring its condition cannot fail a correct product, so
+/// its power shows in product-defect mutations, where the waited-for thread
+/// never blocks and the test hangs instead of passing by chance.
+pub struct TurnWaiters {
+    waiting: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+    arrived: std::sync::Condvar,
+}
+
+impl TurnWaiters {
+    pub const fn new() -> Self {
+        Self {
+            waiting: std::sync::Mutex::new(Vec::new()),
+            arrived: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Records the current thread as waiting until the guard drops.
+    pub fn arrive(&self) -> TurnArrival<'_> {
+        let thread = std::thread::current().id();
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(thread);
+        self.arrived.notify_all();
+        TurnArrival {
+            waiters: self,
+            thread,
+        }
+    }
+
+    /// Returns once `thread` is blocked on the lock; one that never gets there
+    /// leaves the test to the harness timeout.
+    pub fn wait_for(&self, thread: std::thread::ThreadId) {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !waiting.contains(&thread) {
+            waiting = self
+                .arrived
+                .wait(waiting)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Default for TurnWaiters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct TurnArrival<'a> {
+    waiters: &'a TurnWaiters,
+    thread: std::thread::ThreadId,
+}
+
+impl Drop for TurnArrival<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self
+            .waiters
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = waiting.iter().position(|thread| *thread == self.thread) {
+            waiting.remove(index);
+        }
+    }
+}
+
+/// A one-way signal from product code (a `cfg(test)` seam) to a test thread:
+/// set once, waited on by any number of threads.
+pub struct Latch {
+    set: std::sync::Mutex<bool>,
+    changed: std::sync::Condvar,
+}
+
+impl Latch {
+    pub const fn new() -> Self {
+        Self {
+            set: std::sync::Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn set(&self) {
+        *self
+            .set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+
+    /// Returns once the latch is set; one never set leaves the test to the
+    /// harness timeout.
+    pub fn wait(&self) {
+        let mut set = self
+            .set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*set {
+            set = self
+                .changed
+                .wait(set)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Default for Latch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 mod tests {
     use super::*;
 
