@@ -1045,7 +1045,6 @@ mod tests {
         // must already be observable in the same error array.
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::time::{Duration, timeout};
 
         // Match main's startup prerequisite before reqwest builds its client.
         crate::utils::tls_provider::install_crypto_provider();
@@ -1067,20 +1066,23 @@ mod tests {
             release.push(Some(send));
             let started_tx = started_tx.clone();
             servers.spawn(async move {
-                timeout(Duration::from_secs(10), async move {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut request = Vec::new();
-                    let mut byte = [0; 1];
-                    while !request.ends_with(b"\r\n\r\n") {
-                        assert!(request.len() < 8192, "bounded HTTP fixture headers");
-                        socket.read_exact(&mut byte).await.unwrap();
-                        request.push(byte[0]);
-                    }
-                    started_tx.send(name).await.unwrap();
-                    recv.await.unwrap();
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnot-zip").await.unwrap();
-                    socket.shutdown().await.unwrap();
-                }).await.expect("controlled MCPB server deadline");
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 8192, "bounded HTTP fixture headers");
+                    socket.read_exact(&mut byte).await.unwrap();
+                    request.push(byte[0]);
+                }
+                started_tx.send(name).await.unwrap();
+                recv.await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnot-zip",
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
             });
         }
         let plugin_a = LoadedPlugin {
@@ -1113,25 +1115,49 @@ mod tests {
         loaders.spawn(async move {
             extract_mcp_servers_from_plugins(&[plugin_a, plugin_b], &shared).await
         });
-        timeout(Duration::from_secs(10), async {
-            for _ in 0..3 { started_rx.recv().await.expect("all bundle requests started"); }
-            for (index, expected) in [(0, "plugin-a"), (2, "plugin-b"), (1, "plugin-a")] {
-                release[index].take().unwrap().send(()).unwrap();
-                let expected_count = if index == 0 { 1 } else if index == 2 { 2 } else { 3 };
-                loop {
-                    if errors.lock().unwrap().len() == expected_count { break; }
-                    tokio::task::yield_now().await;
-                }
-                let snapshot = errors.lock().unwrap();
-                assert!(matches!(snapshot.last(), Some(PluginError::McpbExtractFailed { plugin, .. }) if plugin == expected));
-                if index != 1 {
-                    assert!(loaders.try_join_next().is_none(), "plugin A's held bundle is still pending");
-                }
+        // Each step waits on the fixture or on the loader's error list (an
+        // in-process write with nothing to wait on, so it yields until it
+        // grows); a step that never comes leaves the test to the harness
+        // timeout.
+        eprintln!("MCPB: waiting for all three bundle requests");
+        for _ in 0..3 {
+            started_rx
+                .recv()
+                .await
+                .expect("all bundle requests started");
+        }
+        for (index, expected) in [(0, "plugin-a"), (2, "plugin-b"), (1, "plugin-a")] {
+            release[index].take().unwrap().send(()).unwrap();
+            let expected_count = if index == 0 {
+                1
+            } else if index == 2 {
+                2
+            } else {
+                3
+            };
+            eprintln!("MCPB: waiting for error {expected_count} ({expected})");
+            while errors.lock().unwrap().len() < expected_count {
+                tokio::task::yield_now().await;
             }
-            let loaded = loaders.join_next().await.unwrap().unwrap();
-            assert!(loaded.is_empty());
-            while let Some(result) = servers.join_next().await { result.unwrap(); }
-        }).await.expect("nested MCPB completion/error-order deadline");
+            let snapshot = errors.lock().unwrap();
+            // One error per release: a count past the expected one fails here.
+            assert_eq!(snapshot.len(), expected_count, "{snapshot:?}");
+            assert!(
+                matches!(snapshot.last(), Some(PluginError::McpbExtractFailed { plugin, .. }) if plugin == expected)
+            );
+            if index != 1 {
+                assert!(
+                    loaders.try_join_next().is_none(),
+                    "plugin A's held bundle is still pending"
+                );
+            }
+        }
+        eprintln!("MCPB: waiting for the loader and the fixture servers");
+        let loaded = loaders.join_next().await.unwrap().unwrap();
+        assert!(loaded.is_empty());
+        while let Some(result) = servers.join_next().await {
+            result.unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

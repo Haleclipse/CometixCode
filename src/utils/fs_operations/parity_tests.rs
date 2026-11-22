@@ -99,13 +99,13 @@ async fn native_methods_matches_official_files_directories_and_links() {
 async fn async_operations_matches_official_eager_promise_side_effects() {
     let path = std::env::temp_dir().join(format!("fs-eager-{}", uuid::Uuid::new_v4()));
     drop(NodeFsOperations.mkdir(&path, None));
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !path.exists() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    // The dropped call's eager work is detached and leaves only the
+    // directory to wait on, so it is polled for; one that never runs leaves
+    // the test to the harness timeout.
+    eprintln!("fs operations: waiting for the dropped mkdir's directory");
+    while !path.exists() {
+        tokio::task::yield_now().await;
+    }
     NodeFsOperations.rmdir(&path).await.unwrap();
 }
 

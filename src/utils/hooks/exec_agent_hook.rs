@@ -568,13 +568,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    /// On a paused clock: the 5 ms timeout and the probe's 20 ms are measured
+    /// in tokio time, which moves only when every task is waiting, so they are
+    /// exact and every ready task has run by the time they pass.
+    #[tokio::test(start_paused = true)]
     async fn fractional_timeout_and_preaborted_signal_matches_official_order() {
         // CC :75-85 and combinedAbortSignal.ts:22-24: fractional seconds;
         // an already-aborted combined signal is not replayed to the late listener.
         let mut definition = hook();
         definition.timeout = Some(0.005);
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let result = exec_agent_hook_with_query(
             &definition,
             "Stop",
@@ -607,7 +610,13 @@ mod tests {
         )
         .await;
         assert_eq!(result.outcome, HookOutcome::Cancelled);
-        assert!(start.elapsed() < Duration::from_millis(500));
+        // Five milliseconds, not five seconds or none: the paused clock jumps
+        // straight to the timeout's deadline.
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(5) && waited < Duration::from_millis(10),
+            "{waited:?}"
+        );
         let signal = AbortController::default();
         signal.abort();
         let result = exec_agent_hook_with_query(
@@ -697,8 +706,10 @@ mod tests {
         );
     }
 
+    /// Counts model requests; the sender is never used, only dropped with the
+    /// last copy of the deps, which the query actor holds until it ends.
     #[derive(Clone)]
-    struct ModelDeps(Arc<AtomicUsize>, bool);
+    struct ModelDeps(Arc<AtomicUsize>, bool, async_channel::Sender<()>);
     impl crate::query::deps::QueryDeps for ModelDeps {
         fn call_model(
             &self,
@@ -706,7 +717,11 @@ mod tests {
         ) -> crate::query::deps::CallModelStreamFuture {
             let calls = self.0.clone();
             let fail = self.1;
+            // Held by each call too, so a call cannot count after the channel
+            // has closed.
+            let alive = self.2.clone();
             Box::pin(async move {
+                let _alive = alive;
                 calls.fetch_add(1, Ordering::SeqCst);
                 if fail {
                     anyhow::bail!("model open failure");
@@ -735,7 +750,8 @@ mod tests {
     async fn real_query_actor_and_structured_tool_matches_official_no_extra_turn() {
         for fail in [false, true] {
             let calls = Arc::new(AtomicUsize::new(0));
-            let deps = ModelDeps(calls.clone(), fail);
+            let (alive, actor_ended) = async_channel::bounded::<()>(1);
+            let deps = ModelDeps(calls.clone(), fail, alive);
             let result = exec_agent_hook_with_query(
                 &hook(),
                 "Stop",
@@ -760,7 +776,11 @@ mod tests {
                 },
                 "{result:?}"
             );
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // The actor drops its deps when it ends, closing the channel; any
+            // further model request would have come before that. An actor
+            // that never ends leaves the test to the harness timeout.
+            eprintln!("agent hook: waiting for the query actor to end");
+            assert!(actor_ended.recv().await.is_err());
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 1,

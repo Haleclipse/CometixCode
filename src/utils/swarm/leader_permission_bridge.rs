@@ -386,11 +386,18 @@ pub fn recheck_queued_permissions(app_store: &crate::state::store::AppStore) {
                     &entry, &app_store, setter,
                 )
                 .await;
+                #[cfg(test)]
+                RECHECK_DONE.notify_one();
             }));
         }
         queue
     }));
 }
+
+/// Notified as each detached recheck finishes, for a test that must know a
+/// sweep has run before checking what it left alone.
+#[cfg(test)]
+static RECHECK_DONE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 #[cfg(test)]
 pub static TEST_LEADER_PERMISSION_BRIDGE_LOCK: LazyLock<TestStateLock> =
@@ -540,8 +547,8 @@ mod tests {
     /// `replace_with`, the bridge did not exist, and `ToolUseConfirm` had no
     /// recheck at all — so the granted rule reached the store and the queued
     /// row just sat there. That failure is a HANG (the asking query waits on a
-    /// dialog that no longer needs answering), so the assertion is behind a
-    /// timeout rather than a bare `await`.
+    /// dialog that no longer needs answering): the test fails at the harness
+    /// timeout, after the line naming the wait it is stuck in.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_context_change_that_turns_a_queued_ask_into_an_allow_resolves_it() {
         let _bridge_lock = TEST_LEADER_PERMISSION_BRIDGE_LOCK.lock().unwrap();
@@ -571,7 +578,10 @@ mod tests {
             (*store.get().tool_permission_context).clone(),
             SetToolPermissionContextOptions::none(),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The sweep's recheck of the one row has finished; a sweep that never
+        // runs leaves the test to the harness timeout.
+        eprintln!("leader bridge: waiting for the sweep's recheck");
+        RECHECK_DONE.notified().await;
         assert!(response_rx.try_recv().is_err());
         assert_eq!(leader.queue.lock().unwrap().len(), 1);
 
@@ -588,23 +598,19 @@ mod tests {
             SetToolPermissionContextOptions::none(),
         );
 
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response_rx.recv())
-            .await
-            .expect("the sweep must resolve the queued ask, not leave it parked")
-            .expect("responder must deliver");
+        eprintln!("leader bridge: waiting for the sweep to resolve the queued ask");
+        let response = response_rx.recv().await.expect("responder must deliver");
         assert_eq!(
             response.choice,
             crate::types::permissions::PermissionPromptChoice::AllowOnce
         );
 
         // CC `:321-323` — a row that resolved itself leaves the dialog queue.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Each queue write publishes a version; a row never withdrawn leaves
+        // the test to the harness timeout.
+        eprintln!("leader bridge: waiting for the resolved row to leave the queue");
         while !leader.queue.lock().unwrap().is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the resolved row must be withdrawn from the leader's queue"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            leader.versions.recv().await.expect("the queue's versions");
         }
 
         unregister_leader_tool_use_confirm_queue();

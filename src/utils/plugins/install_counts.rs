@@ -449,15 +449,23 @@ mod tests {
 
     struct Server(Option<std::thread::JoinHandle<()>>);
     impl Server {
+        /// Waits for every scripted response to be served; one never requested
+        /// leaves the test to the harness timeout.
         fn join(mut self) -> std::thread::Result<()> {
+            eprintln!("install counts: waiting for the fixture server's last request");
             self.0.take().unwrap().join()
         }
     }
     impl Drop for Server {
         fn drop(&mut self) {
-            // Native sockets have deadlines below; unwind also joins rather
-            // than leaving a blocked fixture thread in the nextest process.
+            // A failing test unwinds without joining: the fixture thread may
+            // be waiting for a request that will not come, and it ends with
+            // the test process.
+            if std::thread::panicking() {
+                return;
+            }
             if let Some(thread) = self.0.take() {
+                eprintln!("install counts: waiting for the fixture server's last request");
                 let _ = thread.join();
             }
         }
@@ -467,34 +475,12 @@ mod tests {
     // runs unchanged; each response is served once, without an external request.
     fn serve(responses: Vec<(u16, &'static str)>) -> Server {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         *HTTP_OVERRIDE.lock().unwrap() =
             Some(format!("http://{}/counts", listener.local_addr().unwrap()));
+        // A request that never comes leaves the test to the harness timeout.
         Server(Some(std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             for (status, body) in responses {
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && std::time::Instant::now() < deadline =>
-                        {
-                            std::thread::sleep(std::time::Duration::from_millis(5))
-                        }
-                        Err(error) => panic!("HTTP fixture accept deadline/error: {error}"),
-                    }
-                };
-                // macOS accept inherits the listener's nonblocking mode.
-                // Only accept polling is nonblocking; request I/O must wait
-                // for the client under the explicit deadlines below.
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(std::time::Duration::from_secs(2)))
-                    .unwrap();
+                let (mut stream, _) = listener.accept().expect("HTTP fixture accept");
                 let mut request = [0; 8192];
                 let size = stream.read(&mut request).unwrap();
                 assert!(String::from_utf8_lossy(&request[..size]).starts_with("GET /counts "));

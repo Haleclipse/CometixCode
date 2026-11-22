@@ -2127,20 +2127,17 @@ mod tests {
         // The spawn site's copy (`{ ...context, messages: [] }`).
         let mut teammate = leader.clone().with_messages(Vec::new());
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            maybe_compact_teammate_history(
-                &identity,
-                &task_id,
-                &mut all_messages,
-                &current_user_message,
-                &mut teammate,
-                &mut replacement_state,
-                &leader.app_store.store,
-            ),
+        eprintln!("teammate compaction: waiting for the compaction");
+        maybe_compact_teammate_history(
+            &identity,
+            &task_id,
+            &mut all_messages,
+            &current_user_message,
+            &mut teammate,
+            &mut replacement_state,
+            &leader.app_store.store,
         )
         .await
-        .expect("the compaction finishes")
         .expect("the compaction succeeds");
         server.abort();
         // CC `:1116-1124` — the compacted history replaces the task's messages.
@@ -2670,20 +2667,25 @@ mod tests {
 
         // Nobody ever answers; the turn is aborted while the dialog is up.
         let versions = leader.versions.clone();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel::<()>();
         let aborter = {
             let abort = abort.clone();
             std::thread::spawn(move || {
                 let queue = versions.recv_blocking().expect("entry must be queued");
                 assert_eq!(queue.len(), 1);
                 abort.abort();
-                // Hold the entry (and its responder) alive so the ask can only
-                // end through the abort race, not through a dropped channel.
-                std::thread::sleep(Duration::from_millis(50));
+                // Hold the entry (and its responder) alive until the ask has
+                // returned, so it can only end through the abort, not through a
+                // dropped channel. An ask the abort does not end leaves the
+                // test to the harness timeout.
+                let _ = returned_rx.recv();
                 drop(queue);
             })
         };
 
+        eprintln!("teammate ask: waiting for the aborted ask to return");
         let decision = teammate_can_use_tool_ask(&abort, &task_id, "toolu_dialog_abort", &store);
+        let _ = returned_tx.send(());
         aborter.join().expect("aborter panicked");
 
         assert!(matches!(
@@ -2832,8 +2834,12 @@ mod tests {
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();
         let _team_guards = seed_team_for_permission_tests();
 
+        // This thread stands in for the leader, which finds pending requests
+        // by polling the permission files (the product's file protocol, as
+        // CC's leader polls its inbox), so it polls too; a request never
+        // written leaves the test to the harness timeout.
         let resolver = std::thread::spawn(|| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            eprintln!("teammate mailbox: waiting for the pending permission request");
             loop {
                 let pending =
                     crate::utils::swarm::permission_sync::read_pending_permissions(Some("alpha"));
@@ -2862,7 +2868,6 @@ mod tests {
                     );
                     return;
                 }
-                assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
@@ -2871,6 +2876,7 @@ mod tests {
         let abort = AbortController::default();
         let request = mailbox_ask_request("toolu_bash_allow", "cargo test");
 
+        eprintln!("teammate mailbox: waiting for the ask to receive the leader's answer");
         let response = block_on(resolve_teammate_ask_via_mailbox_with_interval(
             &identity,
             &request,
@@ -3043,18 +3049,16 @@ mod tests {
         let store = test_store();
         let task_id = register_task_in("reviewer", &store);
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            wait_for_next_prompt_or_shutdown_with_interval(
-                &identity("reviewer"),
-                &AbortController::default(),
-                &task_id,
-                &store,
-                Duration::from_millis(1),
-            ),
+        // A task that is never claimed leaves the test to the harness timeout.
+        eprintln!("teammate wait: waiting for the seeded task to be claimed");
+        let result = wait_for_next_prompt_or_shutdown_with_interval(
+            &identity("reviewer"),
+            &AbortController::default(),
+            &task_id,
+            &store,
+            Duration::from_millis(1),
         )
-        .await
-        .expect("seeded parent-session task should be claimed without polling forever");
+        .await;
 
         assert!(matches!(
             result,

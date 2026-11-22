@@ -307,7 +307,6 @@ mod tests {
         use crate::bootstrap::state::{get_registered_hooks, register_hook_callbacks};
         use crate::schemas::hooks::{HookCallback, RegisteredHook, RegisteredHookMatcher};
         use std::sync::{Arc, mpsc};
-        use std::time::Duration;
 
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -384,26 +383,23 @@ mod tests {
             FULL_SWAP_OBSERVER.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     paused_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    release_rx.recv().unwrap();
                 }))
             });
             full_tx.send(load_plugin_hooks()).unwrap();
         });
-        paused_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        eprintln!("plugin hooks: waiting for the full load to pause after its clear");
+        paused_rx.recv().unwrap();
         // This is the actual full loader paused after clear, not a second
         // hand-written swap implementation. Race both a reader and real prune.
-        let (started_tx, started_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
-        let reader_started = started_tx.clone();
         let reader_completed = completed_tx.clone();
         let reader = std::thread::spawn(move || {
-            reader_started.send(()).unwrap();
             reader_completed
                 .send(("reader", get_registered_hooks().unwrap()))
                 .unwrap();
         });
         let prune = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
             crate::utils::process_runtime::block_on_from_sync(prune_removed_plugin_hooks())
                 .unwrap()
                 .unwrap();
@@ -411,24 +407,27 @@ mod tests {
                 .send(("prune", get_registered_hooks().unwrap()))
                 .unwrap();
         });
-        for _ in 0..2 {
-            started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        }
-        let early = completed_rx.recv_timeout(Duration::from_millis(100));
+        // Both consumers are blocked on the turn the paused load holds; one
+        // that does not block on it leaves the test to the harness timeout.
+        eprintln!("plugin hooks: waiting for the reader and the prune to block on the turn");
+        crate::state::store::wait_until_store_turn_awaited_by(reader.thread().id());
+        crate::state::store::wait_until_store_turn_awaited_by(prune.thread().id());
+        // Follows from the barrier while the paused load holds the turn; the
+        // barrier is what fails (hangs) when a consumer does not wait on it.
+        let early = completed_rx.try_recv();
         // Always release the production worker before asserting, including
         // under a regression, so the test does not strand the process turn.
         release_tx.send(()).unwrap();
-        full_rx
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .unwrap();
+        eprintln!("plugin hooks: waiting for the released full load");
+        full_rx.recv().unwrap().unwrap();
         full.join().unwrap();
         assert!(
-            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            early.is_err(),
             "a consumer observed the half-swap: {early:?}"
         );
+        eprintln!("plugin hooks: waiting for both consumers' tables");
         for _ in 0..2 {
-            let (consumer, hooks) = completed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (consumer, hooks) = completed_rx.recv().unwrap();
             let stop = &hooks["Stop"];
             assert_eq!(
                 stop.len(),
@@ -463,7 +462,7 @@ mod tests {
             PRUNE_OBSERVER.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     paused_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    release_rx.recv().unwrap();
                 }))
             });
             let result =
@@ -471,29 +470,28 @@ mod tests {
                     .unwrap();
             pruned_tx.send(result).unwrap();
         });
-        paused_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
+        eprintln!("plugin hooks: waiting for the prune to pause after its read");
+        paused_rx.recv().unwrap();
         let (full_tx, full_rx) = mpsc::channel();
         let full = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
             full_tx.send(load_plugin_hooks()).unwrap();
         });
-        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        let early = full_rx.recv_timeout(Duration::from_millis(100));
+        // The full load is blocked on the turn the paused prune holds; one
+        // that does not block on it leaves the test to the harness timeout.
+        eprintln!("plugin hooks: waiting for the full load to block on the turn");
+        crate::state::store::wait_until_store_turn_awaited_by(full.thread().id());
+        // Follows from the barrier while the paused prune holds the turn.
+        let early = full_rx.try_recv();
         release_tx.send(()).unwrap();
-        pruned_rx
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .unwrap();
+        eprintln!("plugin hooks: waiting for the released prune");
+        pruned_rx.recv().unwrap().unwrap();
         prune.join().unwrap();
         assert!(
-            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            early.is_err(),
             "full refresh interleaved with prune's read/commit: {early:?}"
         );
-        full_rx
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap()
-            .unwrap();
+        eprintln!("plugin hooks: waiting for the full load after the prune");
+        full_rx.recv().unwrap().unwrap();
         full.join().unwrap();
         let final_hooks = get_registered_hooks().unwrap();
         assert_eq!(final_hooks["Stop"].len(), 2);

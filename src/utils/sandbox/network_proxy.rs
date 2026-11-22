@@ -1407,7 +1407,10 @@ mod tests {
             accept_loop(listener, worker_shutdown, Arc::new(None), observe)
         });
         let client = TcpStream::connect(address).unwrap();
-        let observed = received.recv_timeout(Duration::from_secs(3));
+        // A connection the accept loop never observes leaves the test to the
+        // harness timeout.
+        eprintln!("network proxy: waiting for the accept loop to observe the connection");
+        let observed = received.recv();
         shutdown.store(true, Ordering::Release);
         worker.join().unwrap();
         drop(client);

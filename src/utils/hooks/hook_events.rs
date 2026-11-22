@@ -381,6 +381,7 @@ mod tests {
         register_hook_event_handler(Some(collect_handler(Arc::clone(&events))));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_provider = Arc::clone(&calls);
+        let (called, calls_made) = std::sync::mpsc::channel();
 
         let interval = start_hook_progress_interval(HookProgressIntervalParams {
             hook_id: "hook-1".to_string(),
@@ -389,6 +390,7 @@ mod tests {
             interval_ms: Some(10),
             get_output: Arc::new(move || {
                 let call = calls_for_provider.fetch_add(1, Ordering::SeqCst);
+                let _ = called.send(call);
                 let output = if call < 2 { "same" } else { "changed" };
                 HookProgressOutput {
                     stdout: output.to_string(),
@@ -398,25 +400,27 @@ mod tests {
             }),
         });
 
-        std::thread::sleep(Duration::from_millis(55));
+        // The fourth read comes after the interval has handled the third (the
+        // first "changed"): same, same, changed have all been through it. An
+        // interval that stops reading leaves the test to the harness timeout.
+        eprintln!("hook progress: waiting for the interval's fourth read");
+        while calls_made.recv().expect("the interval keeps reading") < 3 {}
         interval.stop();
 
-        let progress = events
+        // Reads 0 and 2 change the output; reads 1 and 3 repeat it and emit
+        // nothing.
+        let outputs = events
             .lock()
             .expect("events mutex")
             .iter()
-            .filter(|event| matches!(event, HookExecutionEvent::Progress(_)))
-            .cloned()
+            .filter_map(|event| match event {
+                HookExecutionEvent::Progress(HookProgressEvent { output, .. }) => {
+                    Some(output.clone())
+                }
+                _ => None,
+            })
             .collect::<Vec<_>>();
-        assert!(progress.len() >= 2, "progress={progress:?}");
-        assert!(matches!(
-            &progress[0],
-            HookExecutionEvent::Progress(HookProgressEvent { output, .. }) if output == "same"
-        ));
-        assert!(progress.iter().any(|event| matches!(
-            event,
-            HookExecutionEvent::Progress(HookProgressEvent { output, .. }) if output == "changed"
-        )));
+        assert_eq!(outputs, ["same", "changed"]);
         clear_hook_event_state();
     }
 }

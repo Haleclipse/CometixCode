@@ -1831,19 +1831,18 @@ mod directory_tests {
         let valid = fixture.directory("valid");
         let cycle = fixture.root.join("cycle");
         std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            initialize_tool_permission_context(
-                &SettingsJson::default(),
-                &[],
-                &[],
-                &[],
-                None,
-                &[valid, String::new(), cycle.to_string_lossy().into_owned()],
-            ),
+        // A validation that never settles leaves the test to the harness
+        // timeout.
+        eprintln!("permission setup: waiting for the startup validation to settle");
+        let result = initialize_tool_permission_context(
+            &SettingsJson::default(),
+            &[],
+            &[],
+            &[],
+            None,
+            &[valid, String::new(), cycle.to_string_lossy().into_owned()],
         )
-        .await
-        .expect("startup validation must settle");
+        .await;
         let error = result.expect_err("fatal errno must propagate rather than becoming a warning");
         assert_eq!(crate::utils::errors::get_errno_code(&error), Some("ELOOP"));
     }

@@ -185,6 +185,10 @@ mod tests {
         let done = Arc::new(tokio::sync::Notify::new());
         let callback_release = release.clone();
         let callback_done = done.clone();
+        // The walk returns on the rejection without waiting for the slow
+        // sibling, which the test releases only afterwards; a walk that waited
+        // leaves the test to the harness timeout.
+        eprintln!("walk plugin markdown: waiting for the walk to return on the rejection");
         walk_plugin_markdown(
             &root,
             move |path, _| {
@@ -205,9 +209,8 @@ mod tests {
         // notify_one stores a permit even when the detached sibling has not
         // yet been polled; no scheduler timing assumption or blocking sleep.
         release.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(2), done.notified())
-            .await
-            .unwrap();
+        eprintln!("walk plugin markdown: waiting for the detached sibling to finish");
+        done.notified().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 }
