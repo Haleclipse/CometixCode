@@ -3151,7 +3151,15 @@ mod runtime {
             // caches with it and leaves the memo.
             delete_fetch_caches(client.name());
             delete_memoized_connection(client.name(), client.connection_id());
-            if let Some(onclose) = client.onclose() {
+            // `onConnectionAttempt` queues the result and assigns `onclose`
+            // in one store turn, as CC does both in one JS turn (`:322`
+            // through `:333`); reading it in a turn too means a close cannot
+            // fall between them and leave the connected record behind.
+            let onclose = {
+                let _turn = crate::state::store::enter_store_turn_segment();
+                client.onclose()
+            };
+            if let Some(onclose) = onclose {
                 onclose().await;
             }
         });
@@ -6742,7 +6750,9 @@ rl.on('line', line => {
             ));
             crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
                 McpConnectionDiscovery::from(connected.clone()),
-                &writer,
+                &crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                    store.clone(),
+                ),
             );
 
             // The fixture answers a `complete` call with the notification.
@@ -6873,10 +6883,11 @@ rl.on('line', line => {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
-            let writer = crate::state::app_state_store::McpWriter::new(store.clone());
             crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
                 McpConnectionDiscovery::from(connected.clone()),
-                &writer,
+                &crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                    store.clone(),
+                ),
             );
             assert_eq!(
                 call(&client, "ask-url").await.as_deref(),
@@ -7123,7 +7134,9 @@ rl.on('line', line => {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
-            let writer = crate::state::app_state_store::McpWriter::new(store.clone());
+            let pending = crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                store.clone(),
+            );
             let record_type = |state: &crate::state::app_state_store::AppState| {
                 state
                     .mcp
@@ -7136,7 +7149,7 @@ rl.on('line', line => {
             let session = runtime::connect_to_server(SERVER, &fixture.config(&["session"])).await;
             crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
                 McpConnectionDiscovery::from(session.clone()),
-                &writer,
+                &pending,
             );
             let session = &session.as_connected().expect("connected").client;
             assert!(session.onclose().is_some());
@@ -7583,6 +7596,8 @@ rl.on('line', line => {
             ConstString as _, PromptListChangedNotificationMethod,
             ResourceListChangedNotificationMethod, ToolListChangedNotificationMethod,
         };
+        // `updateServer` arms its flush timer on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let mut server = McpServerConnection::connected_for_test(
             "docs",
             ScopedMcpServerConfig::stdio_for_test("docs"),
@@ -7604,10 +7619,9 @@ rl.on('line', line => {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let writer = crate::state::app_state_store::McpWriter::new(store);
         crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
             McpConnectionDiscovery::from(server),
-            &writer,
+            &crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(store),
         );
         assert!(
             client
@@ -7631,6 +7645,7 @@ rl.on('line', line => {
     /// connection's handle alive.
     #[test]
     fn list_changed_handlers_do_not_keep_their_connection_alive() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let mut server = McpServerConnection::connected_for_test(
             "docs",
             ScopedMcpServerConfig::stdio_for_test("docs"),
@@ -7645,11 +7660,14 @@ rl.on('line', line => {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let writer = crate::state::app_state_store::McpWriter::new(store);
+        let pending =
+            crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(store);
         crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
             McpConnectionDiscovery::from(server),
-            &writer,
+            &pending,
         );
+        // Flush now, as the hook's unmount does, so the record is in the state.
+        pending.cleanup();
         {
             use rmcp::model::ConstString as _;
             let record = weak.connected_record().expect("the record is in the state");
@@ -7664,7 +7682,8 @@ rl.on('line', line => {
         }
 
         let config = ScopedMcpServerConfig::stdio_for_test("docs");
-        writer.apply_client_update(McpConnectionDiscovery::disabled("docs", &config).server);
+        pending.update_server(McpConnectionDiscovery::disabled("docs", &config).server);
+        pending.cleanup();
         assert!(weak.connected_record().is_none());
     }
 
@@ -7676,6 +7695,8 @@ rl.on('line', line => {
     #[test]
     fn stdio_tools_list_changed_notification_refreshes_live_tools() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
+        // `updateServer` arms its flush timer on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let script_path = std::env::temp_dir().join(format!(
             "cometix-mcp-tools-list-changed-{}.mjs",
             uuid::Uuid::new_v4()
@@ -7755,7 +7776,10 @@ rl.on('line', line => {
                     crate::state::app_state_store::AppState::default(),
                     None,
                 );
-                let writer = crate::state::app_state_store::McpWriter::new(store.clone());
+                let pending =
+                    crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                        store.clone(),
+                    );
                 let discovery = runtime::reconnect_mcp_server_impl(SERVER, &config).await;
                 assert_eq!(
                     discovery.server.connection_type(),
@@ -7779,9 +7803,13 @@ rl.on('line', line => {
                     );
                 }
                 crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
-                    discovery, &writer,
+                    discovery, &pending,
                 );
-                assert_eq!(tool_names(&store.get().mcp.tools), vec!["first"]);
+                // `updateServer` queues; the flush lands the first tools.
+                until_state(&store, "the connected tools", |state| {
+                    tool_names(&state.mcp.tools) == ["first"]
+                })
+                .await;
 
                 // Any tool call makes the fixture announce a changed list.
                 runtime::call_mcp_tool(&client, "first", Map::new(), None)
@@ -7902,19 +7930,28 @@ rl.on('line', line => {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
-            let writer = crate::state::app_state_store::McpWriter::new(store.clone());
+            let pending = crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                store.clone(),
+            );
             for server in [&other_record, &record] {
                 crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
                     McpConnectionDiscovery::from(server.clone()),
-                    &writer,
+                    &pending,
                 );
             }
             let record_client = |state: &crate::state::app_state_store::AppState| {
-                state.mcp.clients[0]
-                    .as_connected()
+                state
+                    .mcp
+                    .clients
+                    .first()
+                    .and_then(|record| record.as_connected())
                     .map(|record| record.client.clone())
             };
-            assert_eq!(record_client(&store.get()), Some(sender.clone()));
+            // Both updates join one queue; the flush leaves the sender's.
+            until_state(&store, "the sender's record", |state| {
+                record_client(state).as_ref() == Some(&sender)
+            })
+            .await;
 
             // Tells `emitter` to notify, then waits until its
             // `tools/list_changed` has written its record.
@@ -7972,6 +8009,8 @@ rl.on('line', line => {
     #[test]
     fn stdio_prompts_and_resources_list_changed_refresh_live_state() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
+        // `updateServer` arms its flush timer on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let script_path = std::env::temp_dir().join(format!(
             "cometix-mcp-prompts-resources-list-changed-{}.mjs",
             uuid::Uuid::new_v4()
@@ -8093,9 +8132,11 @@ rl.on('line', line => {
                     crate::state::app_state_store::AppState::default(),
                     None,
                 );
-                let writer = crate::state::app_state_store::McpWriter::new(store.clone());
                 crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
-                    discovery, &writer,
+                    discovery,
+                    &crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                        store.clone(),
+                    ),
                 );
 
                 // The fixture announces a changed list named by the tool

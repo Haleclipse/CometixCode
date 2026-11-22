@@ -3329,13 +3329,18 @@ mod tests {
 
         // The server connects after the entry state was taken, so the call
         // starts from pending and only its re-read sees the connection.
-        crate::state::app_state_store::McpWriter::new(store).apply_server_update(
-            mcp_server_fixture(
-                "company-docs",
-                McpServerConnectionType::Connected,
-                &["search"],
-            ),
-        );
+        store.replace_with(|app| {
+            let mut mcp = (*app.mcp).clone();
+            crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
+                &mut mcp,
+                mcp_server_fixture(
+                    "company-docs",
+                    McpServerConnectionType::Connected,
+                    &["search"],
+                ),
+            );
+            app.mcp = std::sync::Arc::new(mcp);
+        });
 
         let started = tokio::time::Instant::now();
         let result = validate_required_mcp_servers_for_agent_with_poll(
@@ -3378,9 +3383,14 @@ mod tests {
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         // The call starts from both pending; `company-docs` fails after.
         let entry_state = context.get_app_state();
-        crate::state::app_state_store::McpWriter::new(store).apply_server_update(
-            mcp_server_fixture("company-docs", McpServerConnectionType::Failed, &[]),
-        );
+        store.replace_with(|app| {
+            let mut mcp = (*app.mcp).clone();
+            crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
+                &mut mcp,
+                mcp_server_fixture("company-docs", McpServerConnectionType::Failed, &[]),
+            );
+            app.mcp = std::sync::Arc::new(mcp);
+        });
 
         // A deadline far past the harness timeout: without the early exit the
         // poll waits on `jira-cloud`, pending for good, and the test hangs

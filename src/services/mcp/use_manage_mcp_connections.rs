@@ -22,7 +22,8 @@ use super::types::{
     ConnectedMcpServer, McpServerConnection, McpServerConnectionType, ScopedMcpServerConfig,
     Transport,
 };
-use crate::state::app_state_store::{McpState, McpWriter};
+use crate::state::app_state_store::McpState;
+use crate::state::store::AppStore;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
@@ -271,13 +272,15 @@ pub fn closed_server_reconnect_decision(
 fn reconnect_base_server(
     name: &str,
     config: &ScopedMcpServerConfig,
-    runtime_mcp: McpWriter,
+    store: &AppStore,
 ) -> McpServerConnection {
-    runtime_mcp
-        .current()
+    store
+        .get()
+        .mcp
         .clients
-        .into_iter()
+        .iter()
         .find(|server| server.name() == name)
+        .cloned()
         .unwrap_or_else(|| McpConnectionDiscovery::pending(name, config).server)
 }
 
@@ -296,10 +299,10 @@ pub fn cancel_pending_mcp_reconnect(name: &str) {
 /// Maps to: CC `client.client.onclose` (`useManageMCPConnections.ts:333-468`):
 /// a disabled server is left alone, stdio/sdk clients are marked failed, and
 /// remote transports start `reconnectWithBackoff`.
-pub async fn handle_mcp_server_closed_event(
+pub(crate) async fn handle_mcp_server_closed_event(
     name: String,
     config: ScopedMcpServerConfig,
-    runtime_mcp: McpWriter,
+    pending: McpPendingUpdates,
 ) {
     // CC's handler opens with `clearServerCache(client.name, client.config)`
     // (`useManageMCPConnections.ts:336`), unawaited. Assigning this handler
@@ -317,8 +320,9 @@ pub async fn handle_mcp_server_closed_event(
             );
         }
         ClosedServerReconnectDecision::MarkFailed => {
-            let base = reconnect_base_server(&name, &config, runtime_mcp.clone());
-            runtime_mcp.apply_client_update(failed_reconnect_server_update(&base));
+            // CC `:466` `updateServer({ ...client, type: 'failed' })`.
+            let base = reconnect_base_server(&name, &config, pending.store());
+            pending.update_server(failed_reconnect_server_update(&base));
         }
         ClosedServerReconnectDecision::StartAutomaticReconnect => {
             crate::utils::log::log_mcp_debug(
@@ -328,7 +332,7 @@ pub async fn handle_mcp_server_closed_event(
                     get_transport_display_name(config.transport)
                 ),
             );
-            start_automatic_mcp_reconnect(name, config, runtime_mcp).await;
+            start_automatic_mcp_reconnect(name, config, pending).await;
         }
     }
 }
@@ -343,12 +347,12 @@ pub async fn handle_mcp_server_closed_event(
 /// Maps to: CC `ToolListChangedNotificationSchema` handler in
 /// `services/mcp/useManageMCPConnections.ts#onConnectionAttempt`
 /// (`updateServer({ ...client, tools: newTools })`, :656).
-pub async fn handle_mcp_tools_list_changed_event(
+pub(crate) async fn handle_mcp_tools_list_changed_event(
     client: McpServerConnection,
-    runtime_mcp: McpWriter,
+    pending: McpPendingUpdates,
 ) {
     let tools = refresh_mcp_tools_for_client(&client).await;
-    runtime_mcp.apply_server_update(McpPendingUpdate {
+    pending.update_server(McpPendingUpdate {
         server: client,
         tools: Some(tools),
         commands: None,
@@ -359,12 +363,12 @@ pub async fn handle_mcp_tools_list_changed_event(
 /// Maps to: CC `PromptListChangedNotificationSchema` handler in
 /// `services/mcp/useManageMCPConnections.ts#onConnectionAttempt`
 /// (`updateServer({ ...client, commands: [...] })`, :688-691).
-pub async fn handle_mcp_prompts_list_changed_event(
+pub(crate) async fn handle_mcp_prompts_list_changed_event(
     client: McpServerConnection,
-    runtime_mcp: McpWriter,
+    pending: McpPendingUpdates,
 ) {
     let commands = refresh_mcp_prompts_for_client(&client).await;
-    runtime_mcp.apply_server_update(McpPendingUpdate {
+    pending.update_server(McpPendingUpdate {
         server: client,
         tools: None,
         commands: Some(commands),
@@ -378,9 +382,9 @@ pub async fn handle_mcp_prompts_list_changed_event(
 /// with them (`:718-738`); the MCP skill producer is a stub in the source
 /// (`skills/mcpSkills.ts`), so its share of the commands is empty, and the
 /// skill index clear is `EXPERIMENTAL_SKILL_SEARCH`'s, which is off.
-pub async fn handle_mcp_resources_list_changed_event(
+pub(crate) async fn handle_mcp_resources_list_changed_event(
     client: McpServerConnection,
-    runtime_mcp: McpWriter,
+    pending: McpPendingUpdates,
 ) {
     if crate::utils::feature_flags::feature_enabled(
         crate::utils::feature_flags::FeatureFlag::McpSkills,
@@ -389,7 +393,7 @@ pub async fn handle_mcp_resources_list_changed_event(
             refresh_mcp_resources_for_client(&client),
             refresh_mcp_prompts_for_client(&client),
         );
-        runtime_mcp.apply_server_update(McpPendingUpdate {
+        pending.update_server(McpPendingUpdate {
             server: client,
             tools: None,
             commands: Some(commands),
@@ -398,7 +402,7 @@ pub async fn handle_mcp_resources_list_changed_event(
         return;
     }
     let resources = refresh_mcp_resources_for_client(&client).await;
-    runtime_mcp.apply_server_update(McpPendingUpdate {
+    pending.update_server(McpPendingUpdate {
         server: client,
         tools: None,
         commands: None,
@@ -537,17 +541,23 @@ pub(crate) fn install_channel_handlers(
 // ---------------------------------------------------------------------------
 
 /// Maps to: CC `onConnectionAttempt(result)` (`useManageMCPConnections.ts:
-/// 310-763`) where the session writes the result at once — the automatic
-/// reconnect, the manager's reconnect and enable: the connected client gets
-/// its handlers, then `updateServer`. The initial connect batches the write
-/// instead (`McpPendingUpdates::on_connection_attempt`).
+/// 310-763`): `updateServer({ ...client, tools, commands, resources })`
+/// (`:322`), then the connected client gets its handlers. Every caller the
+/// session has — the initial connect, the automatic reconnect, the manager's
+/// reconnect and enable — goes through it, so every result joins the same
+/// 16ms queue.
 ///
 /// Only the connections the session connects, reconnects or enables go
 /// through it; an agent's, one `ensureConnectedClient` makes and one the
 /// auth tool reconnects do not, and have no handlers.
-pub(crate) fn on_connection_attempt(result: McpConnectionDiscovery, writer: &McpWriter) {
-    install_connection_handlers(&result.server, writer);
-    writer.apply_server_update(result);
+pub(crate) fn on_connection_attempt(result: McpConnectionDiscovery, pending: &McpPendingUpdates) {
+    // One store turn for the write and the handlers, as CC runs `:322`
+    // through `:753` in one JS turn: the connection's close watcher reads
+    // `onclose` in a turn too, so it cannot see the result without it.
+    let _turn = crate::state::store::enter_store_turn_segment();
+    let server = result.server.clone();
+    pending.update_server(result);
+    install_connection_handlers(&server, pending);
 }
 
 /// Maps to: CC what `onConnectionAttempt` installs on a connected client
@@ -556,30 +566,30 @@ pub(crate) fn on_connection_attempt(result: McpConnectionDiscovery, writer: &Mcp
 /// (`client.client.onclose = () => { ... }`, `:333-468`), the channel
 /// handlers its gate allows (`:470-614`, [`install_channel_handlers`]), and a
 /// list_changed handler per list the server declared can change
-/// (`:616-751`). The handlers capture the writer where CC's capture
-/// `updateServer`; the writer applies its updates at once, CC's queue
-/// batches them.
-fn install_connection_handlers(server: &McpServerConnection, writer: &McpWriter) {
+/// (`:616-751`). The handlers capture `pending` where CC's capture
+/// `updateServer`, so their writes queue as CC's do.
+fn install_connection_handlers(server: &McpServerConnection, pending: &McpPendingUpdates) {
     use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
     use futures::FutureExt as _;
     use rmcp::model::ConstString as _;
     let Some(connected) = server.as_connected() else {
         return;
     };
-    // Maps to: CC `:327-331`, in place of `connectToServer`'s default.
+    // Maps to: CC `:327-331`, in place of `connectToServer`'s default; the
+    // handler writes with the store, as CC's with `setAppState`.
     super::elicitation_handler::register_elicitation_handler(
         &connected.client,
         &connected.name,
-        writer,
+        &crate::state::app_state_store::McpWriter::new(pending.store().clone()),
     );
     {
-        let (name, config, writer) = (
+        let (name, config, pending) = (
             connected.name.clone(),
             connected.config.clone(),
-            writer.clone(),
+            pending.clone(),
         );
         connected.client.set_onclose(move || {
-            handle_mcp_server_closed_event(name.clone(), config.clone(), writer.clone()).boxed()
+            handle_mcp_server_closed_event(name.clone(), config.clone(), pending.clone()).boxed()
         });
     }
 
@@ -605,31 +615,31 @@ fn install_connection_handlers(server: &McpServerConnection, writer: &McpWriter)
             declares_tools_list_changed(capabilities),
             rmcp::model::ToolListChangedNotificationMethod::VALUE,
             "Received tools/list_changed notification, refreshing tools",
-            |client, writer| handle_mcp_tools_list_changed_event(client, writer).boxed(),
+            |client, pending| handle_mcp_tools_list_changed_event(client, pending).boxed(),
         ),
         (
             declares_prompts_list_changed(capabilities),
             rmcp::model::PromptListChangedNotificationMethod::VALUE,
             "Received prompts/list_changed notification, refreshing prompts",
-            |client, writer| handle_mcp_prompts_list_changed_event(client, writer).boxed(),
+            |client, pending| handle_mcp_prompts_list_changed_event(client, pending).boxed(),
         ),
         (
             declares_resources_list_changed(capabilities),
             rmcp::model::ResourceListChangedNotificationMethod::VALUE,
             "Received resources/list_changed notification, refreshing resources",
-            |client, writer| handle_mcp_resources_list_changed_event(client, writer).boxed(),
+            |client, pending| handle_mcp_resources_list_changed_event(client, pending).boxed(),
         ),
     ];
     for (declared, method, message, refresh) in lists {
         if !declared {
             continue;
         }
-        let (client, writer) = (connected.client.downgrade(), writer.clone());
+        let (client, pending) = (connected.client.downgrade(), pending.clone());
         connected.client.set_notification_handler(method, move |_| {
             match client.connected_record() {
                 Some(client) => {
                     crate::utils::log::log_mcp_debug(client.name(), message);
-                    refresh(client, writer.clone())
+                    refresh(client, pending.clone())
                 }
                 None => futures::future::ready(()).boxed(),
             }
@@ -637,9 +647,9 @@ fn install_connection_handlers(server: &McpServerConnection, writer: &McpWriter)
     }
 }
 
-/// The body of a list_changed handler: refetch on `client`, write with it.
+/// The body of a list_changed handler: refetch on `client`, queue the result.
 type ListChangedHandler =
-    fn(McpServerConnection, McpWriter) -> futures::future::BoxFuture<'static, ()>;
+    fn(McpServerConnection, McpPendingUpdates) -> futures::future::BoxFuture<'static, ()>;
 
 use crate::services::mcp::elicitation_handler::ElicitationRequestEvent;
 #[cfg(test)]
@@ -667,13 +677,13 @@ fn connection_attempt_handlers_slot() -> &'static StdMutex<ConnectionAttemptRegi
 /// elicitation queue push (CC the caller's `setAppState`).
 #[derive(Clone)]
 pub struct OnConnectionAttemptHandlers {
-    mcp: McpWriter,
+    mcp: crate::state::app_state_store::McpWriter,
     channel_permission_callbacks: Option<ChannelPermissionCallbacks>,
 }
 
 impl OnConnectionAttemptHandlers {
     pub fn new(
-        mcp: McpWriter,
+        mcp: crate::state::app_state_store::McpWriter,
         channel_permission_callbacks: Option<ChannelPermissionCallbacks>,
     ) -> Self {
         Self {
@@ -839,10 +849,10 @@ fn schedule_mcp_reconnect_timer(
 /// Maps to: CC `reconnectWithBackoff` in
 /// `services/mcp/useManageMCPConnections.ts#onConnectionAttempt`
 /// (`:371-464`), debug logs included.
-pub async fn start_automatic_mcp_reconnect(
+pub(crate) async fn start_automatic_mcp_reconnect(
     name: String,
     config: ScopedMcpServerConfig,
-    runtime_mcp: McpWriter,
+    pending: McpPendingUpdates,
 ) {
     cancel_pending_mcp_reconnect(&name);
     // Source reconnectWithBackoff is an independent Promise. Only its
@@ -866,9 +876,10 @@ pub async fn start_automatic_mcp_reconnect(
                             .remove(&name);
                         return;
                     }
-                    let base = reconnect_base_server(&name, &config, runtime_mcp.clone());
-                    runtime_mcp
-                        .apply_client_update(pending_reconnect_server_update(&base, attempt));
+                    // CC `:387-392` `updateServer({ ...client, type: 'pending',
+                    // reconnectAttempt, maxReconnectAttempts })`.
+                    let base = reconnect_base_server(&name, &config, pending.store());
+                    pending.update_server(pending_reconnect_server_update(&base, attempt));
                 }
                 let reconnect_start = std::time::Instant::now();
                 let result = reconnect_mcp_server_impl(&name, &config).await;
@@ -908,7 +919,7 @@ pub async fn start_automatic_mcp_reconnect(
                             .unwrap_or_else(|error| error.into_inner())
                             .remove(&name);
                         // CC `onConnectionAttempt(result)` (`:408`, `:424`).
-                        on_connection_attempt(result, &runtime_mcp);
+                        on_connection_attempt(result, &pending);
                         return;
                     }
                     let backoff_ms = reconnect_backoff_ms(attempt);
@@ -939,7 +950,7 @@ pub fn stale_mcp_server_needs_cache_cleanup(server: &McpServerConnection) -> boo
 
 /// Maps to: CC `useManageMCPConnections.ts#initializeServersAsPending` stale
 /// cleanup loop. CC sets `client.onclose = undefined` before `clearServerCache`;
-/// The writer detaches the captured client identity before invoking this helper;
+/// [`set_servers_as_pending`] detaches the captured client identity before invoking this helper;
 /// cache lookup occurs synchronously and cancellation completes asynchronously.
 pub fn cleanup_stale_mcp_clients(
     stale: &[McpServerConnection],
@@ -964,7 +975,7 @@ pub struct InitializeServersAsPendingResult {
     pub stale: Vec<McpServerConnection>,
     /// Names of the servers this call added. Maps to: CC `newClients`
     /// (`useManageMCPConnections.ts:816-825`). Its emptiness is half of the
-    /// source's `return prevState` guard at `:826-828`.
+    /// source's `return prevState` guard at `:827-829`.
     pub new_clients: Vec<String>,
 }
 
@@ -995,7 +1006,7 @@ pub fn initialize_servers_as_pending(
             McpConnectionDiscovery::pending(name, config).server
         };
         new_clients.push(name.to_owned());
-        // CC `:833` `clients: [...mcpWithoutStale.clients, ...newClients]`:
+        // CC `:836` `clients: [...mcpWithoutStale.clients, ...newClients]`:
         // appended as they are, through no flush.
         state.clients.push(server);
     }
@@ -1009,12 +1020,15 @@ pub fn initialize_servers_as_pending(
 /// Maps to: CC `useManageMCPConnections.ts:207#MCP_BATCH_FLUSH_MS`.
 const MCP_BATCH_FLUSH_MS: u64 = 16;
 
-/// Native retained carrier for the source pendingUpdatesRef/flushTimerRef and
-/// updateServer/flushPendingUpdates callbacks. The existing McpWriter owns the
-/// canonical single-store-update reducer; this carrier only owns the timer.
+/// Maps to: CC `useManageMCPConnections.ts:203-308`, the hook's
+/// `pendingUpdatesRef`/`flushTimerRef` with its `updateServer` and
+/// `flushPendingUpdates` callbacks: the one way the session's connection
+/// work writes `AppState.mcp`. The handlers `onConnectionAttempt` installs,
+/// the automatic reconnect and the hook's reconnect and toggle capture it
+/// as CC's capture `updateServer`.
 #[derive(Clone)]
-struct McpPendingUpdates {
-    writer: McpWriter,
+pub(crate) struct McpPendingUpdates {
+    store: AppStore,
     state: std::sync::Arc<std::sync::Mutex<McpPendingUpdatesState>>,
 }
 
@@ -1026,23 +1040,20 @@ struct McpPendingUpdatesState {
 }
 
 impl McpPendingUpdates {
-    fn new(writer: McpWriter) -> Self {
+    pub(crate) fn new(store: AppStore) -> Self {
         Self {
-            writer,
+            store,
             state: Default::default(),
         }
     }
 
-    /// Maps to: CC `onConnectionAttempt` (`useManageMCPConnections.ts:
-    /// 310-763`) for the initial connect: the connected client gets its
-    /// handlers, and the result is batched into `updateServer`.
-    fn on_connection_attempt(&self, discovery: McpConnectionDiscovery) {
-        install_connection_handlers(&discovery.server, &self.writer);
-        self.update_server(discovery);
+    /// The hook's store, as CC's callbacks read `store.getState()`.
+    pub(crate) fn store(&self) -> &AppStore {
+        &self.store
     }
 
     /// Maps to: CC `useManageMCPConnections.ts:297#updateServer`.
-    fn update_server(&self, server: impl Into<McpPendingUpdate>) {
+    pub(crate) fn update_server(&self, server: impl Into<McpPendingUpdate>) {
         // One source synchronous callback cannot be interrupted by another
         // thread's timer. Reuse the store family's reentrant JS-turn carrier.
         let _turn = crate::state::store::enter_store_turn_segment();
@@ -1083,11 +1094,11 @@ impl McpPendingUpdates {
         };
         // Release the non-reentrant data mutex before listeners run; the
         // reentrant turn remains held through the complete source store call.
-        self.writer.apply_server_updates(updates);
+        apply_pending_updates(&self.store, updates);
     }
 
     /// Maps to: CC `useManageMCPConnections.ts:1035-1039` unmount cleanup.
-    fn cleanup(&self) {
+    pub(crate) fn cleanup(&self) {
         let _turn = crate::state::store::enter_store_turn_segment();
         let timer = self
             .state
@@ -1100,6 +1111,63 @@ impl McpPendingUpdates {
             self.flush_pending_updates(None);
         }
     }
+}
+
+/// Maps to: CC `flushPendingUpdates`'s single `setAppState`
+/// (`useManageMCPConnections.ts:222-290`): every queued update applied in
+/// order (`:225`) inside one store update, so a startup that resolves N
+/// servers costs one transition per flush window.
+fn apply_pending_updates(store: &AppStore, updates: Vec<McpPendingUpdate>) {
+    if updates.is_empty() {
+        return;
+    }
+    store.replace_with(|app| {
+        let mut state = (*app.mcp).clone();
+        for update in updates {
+            apply_mcp_server_update(&mut state, update);
+        }
+        app.mcp = std::sync::Arc::new(state);
+    });
+}
+
+/// Maps to: CC the `setAppState` inside `initializeServersAsPending`
+/// (`useManageMCPConnections.ts:782-838`). It merges newly configured
+/// servers into the existing client list (`:836`) and returns `prevState`
+/// when there is nothing new and nothing stale (`:827-829`); the stale
+/// clients are detached and their caches cleared in the background, as
+/// CC's `clearServerCache` loop runs unawaited. Returns the stale clients.
+pub(crate) fn set_servers_as_pending(
+    store: &AppStore,
+    configs: &indexmap::IndexMap<String, ScopedMcpServerConfig>,
+) -> Vec<McpServerConnection> {
+    store.set_state(|prev| {
+        let result = initialize_servers_as_pending(&prev.mcp, configs);
+        // Detach before publishing replacement pending state; an old
+        // transport closing during async cache cleanup must not reconnect.
+        for stale in &result.stale {
+            if let Some(connected) = stale.as_connected() {
+                connected.client.clear_onclose();
+            }
+        }
+        if result
+            .stale
+            .iter()
+            .any(|server| server.connection_type() == McpServerConnectionType::Connected)
+        {
+            crate::utils::process_runtime::runtime_handle_for_detached_work()
+                .expect("MCP cleanup requires the process runtime")
+                .spawn(cleanup_stale_mcp_clients(&result.stale));
+        }
+        if result.new_clients.is_empty() && result.stale.is_empty() {
+            return crate::state::store::UpdateDecision::Same(Vec::new());
+        }
+        let mut next = (**prev).clone();
+        next.mcp = std::sync::Arc::new(result.state);
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: result.stale,
+        }
+    })
 }
 
 // The retained hook owns cleanup; callback clones may outlive an unmount just
@@ -1283,7 +1351,7 @@ async fn initialize_discovered_servers_as_pending(
     let mut configs = loaded.servers;
     configs.extend(dependencies.startup.dynamic.clone());
     add_errors_to_app_state(&dependencies.store, loaded.errors);
-    McpWriter::new(dependencies.store).initialize_servers_as_pending(&configs);
+    set_servers_as_pending(&dependencies.store, &configs);
     Ok(())
 }
 
@@ -1346,7 +1414,7 @@ async fn load_and_connect_mcp_configs(
         let local_pending = pending.clone();
         runtime.spawn(async move {
             get_mcp_tools_commands_and_resources(
-                |discovery| local_pending.on_connection_attempt(discovery),
+                |discovery| on_connection_attempt(discovery, &local_pending),
                 &enabled,
             )
             .await;
@@ -1405,7 +1473,7 @@ async fn load_and_connect_mcp_configs(
             .collect();
         runtime.spawn(async move {
             get_mcp_tools_commands_and_resources(
-                |discovery| pending.on_connection_attempt(discovery),
+                |discovery| on_connection_attempt(discovery, &pending),
                 &enabled,
             )
             .await;
@@ -1473,7 +1541,7 @@ pub fn use_manage_mcp_connections(
     hooks: &mut iocraft::prelude::Hooks,
     app_store: Option<crate::state::store::AppStore>,
     mcp_startup: Option<std::sync::Arc<crate::main::McpStartupConfig>>,
-) {
+) -> ManageMcpConnections {
     // The source session getter is read every render. Include it in the store
     // projection too, so /clear's state notification schedules that render
     // even when auth/plugin counters themselves have not changed.
@@ -1522,7 +1590,7 @@ pub fn use_manage_mcp_connections(
         None
     };
     if changed_store {
-        identity.pending = app_store.map(|store| McpPendingUpdates::new(McpWriter::new(store)));
+        identity.pending = app_store.map(McpPendingUpdates::new);
     }
     let pending = identity.pending.clone();
     let cleanup_pending = pending.clone();
@@ -1582,7 +1650,92 @@ pub fn use_manage_mcp_connections(
     if let Some(old) = old_pending {
         old.cleanup();
     }
-    hooks.use_hook(McpPendingUpdatesHook::default).0 = cleanup_pending;
+    hooks.use_hook(McpPendingUpdatesHook::default).0 = cleanup_pending.clone();
+    // CC `:1128` `return { reconnectMcpServer, toggleMcpServer }`.
+    ManageMcpConnections {
+        pending: cleanup_pending,
+    }
+}
+
+/// Maps to: CC what `useManageMCPConnections` returns (`:1128`),
+/// `{ reconnectMcpServer, toggleMcpServer }`, which `MCPConnectionManager`
+/// publishes (`MCPConnectionManager.tsx:59-73`). Both read
+/// `store.getState()` and write through the hook's `updateServer` and
+/// `onConnectionAttempt`. Without a store (the manager's `Props: Default`
+/// artifact) there is no server to find.
+#[derive(Clone, Default)]
+pub struct ManageMcpConnections {
+    pending: Option<McpPendingUpdates>,
+}
+
+impl ManageMcpConnections {
+    /// The callbacks over `store`, as a test mounts the hook without the
+    /// manager.
+    #[cfg(test)]
+    pub(crate) fn for_store(store: AppStore) -> Self {
+        Self {
+            pending: Some(McpPendingUpdates::new(store)),
+        }
+    }
+
+    /// Maps to: CC `reconnectMcpServer` (`useManageMCPConnections.ts:
+    /// 1046-1071`): find the client, cancel its automatic reconnect, reconnect,
+    /// and hand the result to `onConnectionAttempt`, with no pending write
+    /// before it. `None` is CC's `throw new Error(`MCP server ${serverName}
+    /// not found`)`; otherwise the reconnected record, which CC returns.
+    pub async fn reconnect_mcp_server(&self, server_name: &str) -> Option<McpServerConnection> {
+        let pending = self.pending.as_ref()?;
+        let config = pending
+            .store()
+            .get()
+            .mcp
+            .clients
+            .iter()
+            .find(|server| server.name() == server_name)?
+            .config()
+            .clone();
+        let result = reconnect_mcp_server_once(server_name, &config).await;
+        let client = result.server.clone();
+        on_connection_attempt(result, pending);
+        Some(client)
+    }
+
+    /// Maps to: CC `toggleMcpServer` (`useManageMCPConnections.ts:
+    /// 1074-1126`). Disabling cancels the automatic reconnect, persists the
+    /// disabled state before clearing a connected server's cache (the
+    /// `onclose` it triggers reads the disk), then queues the disabled
+    /// record; enabling persists, queues pending, reconnects and hands the
+    /// result to `onConnectionAttempt`. `Err` is CC's throw — the server not
+    /// found or the settings write failing — and leaves the state as it is.
+    pub async fn toggle_mcp_server(&self, server_name: &str) -> anyhow::Result<()> {
+        let Some(pending) = self.pending.as_ref() else {
+            anyhow::bail!("MCP server {server_name} not found");
+        };
+        let client = pending
+            .store()
+            .get()
+            .mcp
+            .clients
+            .iter()
+            .find(|server| server.name() == server_name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("MCP server {server_name} not found"))?;
+        let config = client.config().clone();
+        if client.connection_type() != McpServerConnectionType::Disabled {
+            cancel_pending_mcp_reconnect(server_name);
+            set_mcp_server_enabled(server_name, false)?;
+            if client.connection_type() == McpServerConnectionType::Connected {
+                clear_server_cache(server_name, Some(&config)).await;
+            }
+            pending.update_server(McpConnectionDiscovery::disabled(server_name, &config).server);
+        } else {
+            set_mcp_server_enabled(server_name, true)?;
+            pending.update_server(McpConnectionDiscovery::pending(server_name, &config).server);
+            let result = reconnect_mcp_server_impl(server_name, &config).await;
+            on_connection_attempt(result, pending);
+        }
+        Ok(())
+    }
 }
 
 /// Maps to: CC `useMcpReconnect()` callback backed by
@@ -1612,6 +1765,20 @@ impl From<McpConnectionDiscovery> for McpPendingUpdate {
             tools: Some(update.tools),
             commands: Some(update.commands),
             resources: update.resources,
+        }
+    }
+}
+
+/// A record alone: CC `updateServer({ ...client, type })` with no tools,
+/// commands or resources, which keeps what the server had (a disabled or
+/// failed record clears them, `:232-243`).
+impl From<McpServerConnection> for McpPendingUpdate {
+    fn from(server: McpServerConnection) -> Self {
+        Self {
+            server,
+            tools: None,
+            commands: None,
+            resources: None,
         }
     }
 }
@@ -2022,13 +2189,12 @@ mod tests {
             ..Default::default()
         });
         let store = crate::state::store::AppStore::new(app, None);
-        let writer = McpWriter::new(store.clone());
-        let pending = McpPendingUpdates::new(writer.clone());
+        let pending = McpPendingUpdates::new(store.clone());
         let owner = McpPendingUpdatesHook(Some(pending.clone()));
         let (changed_tx, changed_rx) = async_channel::unbounded();
-        let observer = writer.clone();
+        let observer = store.clone();
         store.subscribe(std::sync::Arc::new(move || {
-            let _ = changed_tx.try_send(observer.current());
+            let _ = changed_tx.try_send(observer.get().mcp.clone());
         }));
         let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
         let (fast_tx, fast_rx) = tokio::sync::oneshot::channel();
@@ -2089,7 +2255,7 @@ mod tests {
         // Source cleanup cancels the pending timer and synchronously flushes.
         drop(owner);
         assert_eq!(
-            writer.current().clients[0].connection_type(),
+            store.get().mcp.clients[0].connection_type(),
             McpServerConnectionType::Failed
         );
         assert_eq!(store.revision(), 2);
@@ -2108,8 +2274,7 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let writer = McpWriter::new(store.clone());
-        let pending = McpPendingUpdates::new(writer.clone());
+        let pending = McpPendingUpdates::new(store.clone());
         let (changed, changes) = async_channel::unbounded::<()>();
         let _listener = store.subscribe(std::sync::Arc::new(move || {
             let _ = changed.try_send(());
@@ -2132,8 +2297,9 @@ mod tests {
         changes.recv().await.expect("the store subscription ended");
         assert_eq!(store.revision(), 1);
         assert_eq!(
-            writer
-                .current()
+            store
+                .get()
+                .mcp
                 .clients
                 .iter()
                 .map(|server| server.name())
@@ -2150,7 +2316,7 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let pending = McpPendingUpdates::new(McpWriter::new(store.clone()));
+        let pending = McpPendingUpdates::new(store.clone());
         let turn = crate::state::store::enter_store_turn_segment();
         pending.update_server(McpConnectionDiscovery::pending("old", &stdio_config("old")));
         let generation = pending.state.lock().unwrap().timer.as_ref().unwrap().0;
@@ -2165,8 +2331,8 @@ mod tests {
         eprintln!("MCP flush: waiting for the worker to block on the store turn");
         crate::state::store::wait_until_store_turn_awaited_by(worker.thread().id());
         assert!(finished_rx.try_recv().is_err());
-        // The old implementation drained this queue before blocking inside
-        // McpWriter, allowing a newer flush to overtake the detached old batch.
+        // An implementation that drained this queue before blocking on the
+        // store would let a newer flush overtake the detached old batch.
         assert_eq!(pending.state.lock().unwrap().updates.len(), 1);
         assert!(pending.state.lock().unwrap().timer.is_some());
         pending.update_server(McpConnectionDiscovery::pending("new", &stdio_config("new")));
@@ -2177,8 +2343,9 @@ mod tests {
         assert_eq!(store.revision(), 1);
         assert_eq!(
             pending
-                .writer
-                .current()
+                .store()
+                .get()
+                .mcp
                 .clients
                 .iter()
                 .map(|server| server.name())
@@ -2195,7 +2362,7 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let pending = McpPendingUpdates::new(McpWriter::new(store.clone()));
+        let pending = McpPendingUpdates::new(store.clone());
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let callback_pending = pending.clone();
         store.subscribe(std::sync::Arc::new(move || {
@@ -2234,8 +2401,9 @@ mod tests {
             assert!(pending.state.lock().unwrap().timer.is_none());
             assert_eq!(
                 pending
-                    .writer
-                    .current()
+                    .store()
+                    .get()
+                    .mcp
                     .clients
                     .iter()
                     .map(|server| server.name())
@@ -2267,7 +2435,7 @@ mod tests {
             crate::state::app_state_store::AppState::default(),
             None,
         );
-        let pending = McpPendingUpdates::new(McpWriter::new(store.clone()));
+        let pending = McpPendingUpdates::new(store.clone());
         let (changed_tx, changed_rx) = async_channel::unbounded();
         store.subscribe(std::sync::Arc::new(move || {
             let _ = changed_tx.try_send(());
@@ -3152,6 +3320,639 @@ mod tests {
         });
     }
 
+    /// A store with a listener that signals each published change.
+    fn observed_store(
+        mcp: McpState,
+    ) -> (
+        crate::state::store::AppStore,
+        async_channel::Receiver<()>,
+        crate::state::store::Unsubscribe,
+    ) {
+        let mut app = crate::state::app_state_store::AppState::default();
+        app.mcp = std::sync::Arc::new(mcp);
+        let store = crate::state::store::AppStore::new(app, None);
+        let (changed, changes) = async_channel::unbounded::<()>();
+        let listener = store.subscribe(std::sync::Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
+        (store, changes, listener)
+    }
+
+    /// Holds `pending`'s flush: an armed timer that never fires, so
+    /// `update_server` only queues (it arms none while one is armed) until
+    /// `cleanup()` aborts it and flushes, as the hook's unmount does. What a
+    /// test then reads from the queue is what the code wrote through
+    /// `updateServer`; anything in the store came around it.
+    fn freeze_flush(pending: &McpPendingUpdates) {
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work()
+            .expect("process runtime");
+        let mut state = pending.state.lock().unwrap();
+        assert!(state.timer.is_none(), "the queue is idle when frozen");
+        state.timer = Some((u64::MAX, runtime.spawn(futures::future::pending::<()>())));
+    }
+
+    /// The queued updates as `(name, type, reconnectAttempt)`.
+    fn queued(pending: &McpPendingUpdates) -> Vec<(String, McpServerConnectionType, Option<u32>)> {
+        pending
+            .state
+            .lock()
+            .unwrap()
+            .updates
+            .iter()
+            .map(|update| {
+                let attempt = match &update.server {
+                    McpServerConnection::Pending(server) => server.reconnect_attempt,
+                    _ => None,
+                };
+                (
+                    update.server.name().to_owned(),
+                    update.server.connection_type(),
+                    attempt,
+                )
+            })
+            .collect()
+    }
+
+    /// An automatic-reconnect timer pending for `name`, as the backoff wait
+    /// leaves one (CC `reconnectTimersRef`).
+    fn arm_reconnect_timer(name: &str) {
+        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work()
+            .expect("process runtime");
+        RECONNECT_TASKS.lock().unwrap().insert(
+            name.to_owned(),
+            ReconnectTaskEntry {
+                handle: runtime.spawn(futures::future::pending::<()>()),
+            },
+        );
+    }
+
+    /// CC `:322`: `onConnectionAttempt` writes through `updateServer`, so its
+    /// result lands with the queue's flush, not when it returns.
+    #[tokio::test]
+    async fn a_connection_attempt_queues_its_result() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let pending = McpPendingUpdates::new(store.clone());
+        freeze_flush(&pending);
+        on_connection_attempt(
+            McpConnectionDiscovery::from(connected_server("docs")),
+            &pending,
+        );
+        assert_eq!(store.revision(), 0, "the result went around the queue");
+        assert_eq!(
+            queued(&pending),
+            vec![("docs".to_owned(), McpServerConnectionType::Connected, None)]
+        );
+        pending.cleanup();
+        assert_eq!(
+            store.get().mcp.clients[0].connection_type(),
+            McpServerConnectionType::Connected
+        );
+    }
+
+    /// CC `:466`: a closed stdio server is marked failed through
+    /// `updateServer`, in the same queue as the connection results.
+    #[tokio::test]
+    async fn a_closed_stdio_server_is_marked_failed_through_the_queue() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let config = stdio_config("docs");
+        let (store, _changes, _listener) = observed_store(McpState {
+            clients: vec![McpServerConnection::connected_for_test(
+                "docs",
+                config.clone(),
+            )],
+            ..McpState::default()
+        });
+        let pending = McpPendingUpdates::new(store.clone());
+        freeze_flush(&pending);
+        handle_mcp_server_closed_event("docs".to_string(), config, pending.clone()).await;
+        assert_eq!(
+            store.revision(),
+            0,
+            "the failed record went around the queue"
+        );
+        assert_eq!(
+            queued(&pending),
+            vec![("docs".to_owned(), McpServerConnectionType::Failed, None)]
+        );
+        pending.cleanup();
+        assert_eq!(
+            store.get().mcp.clients[0].connection_type(),
+            McpServerConnectionType::Failed
+        );
+    }
+
+    /// The case MCP_CONNECTION_STATE_DESIGN.md §6.8 M4e-1 registered: a
+    /// connection result queued and its server closed before the flush. In
+    /// CC both go through `updateServer` in order (`:322`, `:466`), so one
+    /// flush leaves the failed record, not the connected one.
+    #[tokio::test]
+    async fn a_result_and_a_close_before_the_flush_end_failed() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let pending = McpPendingUpdates::new(store.clone());
+        freeze_flush(&pending);
+        let config = stdio_config("docs");
+        on_connection_attempt(
+            McpConnectionDiscovery::from(McpServerConnection::connected_for_test(
+                "docs",
+                config.clone(),
+            )),
+            &pending,
+        );
+        handle_mcp_server_closed_event("docs".to_string(), config, pending.clone()).await;
+        assert_eq!(store.revision(), 0);
+        pending.cleanup();
+        assert_eq!(store.revision(), 1, "one flush for both");
+        assert_eq!(
+            store.get().mcp.clients[0].connection_type(),
+            McpServerConnectionType::Failed
+        );
+    }
+
+    /// CC `:656`, `:688-691`, `:727-741`: each list_changed handler writes
+    /// its refetch through `updateServer`; the three land in one flush.
+    #[tokio::test]
+    async fn list_changed_handlers_queue_their_refresh() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let pending = McpPendingUpdates::new(store.clone());
+        freeze_flush(&pending);
+        let client = connected_server("docs");
+        handle_mcp_tools_list_changed_event(client.clone(), pending.clone()).await;
+        assert_eq!(
+            store.revision(),
+            0,
+            "tools/list_changed went around the queue"
+        );
+        handle_mcp_prompts_list_changed_event(client.clone(), pending.clone()).await;
+        assert_eq!(
+            store.revision(),
+            0,
+            "prompts/list_changed went around the queue"
+        );
+        handle_mcp_resources_list_changed_event(client, pending.clone()).await;
+        assert_eq!(
+            store.revision(),
+            0,
+            "resources/list_changed went around the queue"
+        );
+        assert_eq!(queued(&pending).len(), 3);
+        pending.cleanup();
+        assert_eq!(store.revision(), 1, "the three refreshes land in one flush");
+    }
+
+    /// CC `:387-392`: each automatic reconnect attempt queues its pending
+    /// record, with its attempt number.
+    #[test]
+    fn automatic_reconnect_queues_each_attempts_pending_record() {
+        with_isolated_config(|temp_dir| {
+            let project_dir = temp_dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let _cwd = ProjectCwdGuard::enter(&project_dir);
+            crate::utils::process_runtime::initialize_test_process_runtime();
+            let logs = record_mcp_debug_logs();
+            // A port nothing listens on: the attempt is refused at once.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let name = "queued-remote";
+            let mut config = stdio_config("unused");
+            config.transport = Transport::Http;
+            config.command = None;
+            config.url = Some(format!("http://127.0.0.1:{port}/mcp"));
+            let (store, _changes, _listener) = observed_store(McpState::default());
+            let pending = McpPendingUpdates::new(store.clone());
+            freeze_flush(&pending);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(start_automatic_mcp_reconnect(
+                name.to_string(),
+                config,
+                pending.clone(),
+            ));
+            wait_for_log(
+                &logs,
+                &format!("debug:{name}:Scheduling reconnection attempt 2 in 1000ms"),
+            );
+            {
+                let _turn = crate::state::store::enter_store_turn_segment();
+                assert_eq!(
+                    store.revision(),
+                    0,
+                    "the attempt's pending record went around the queue"
+                );
+                assert_eq!(
+                    queued(&pending),
+                    vec![(name.to_owned(), McpServerConnectionType::Pending, Some(1))]
+                );
+            }
+            cancel_pending_mcp_reconnect(name);
+            pending.cleanup();
+        });
+    }
+
+    /// CC `:408`: a successful automatic reconnect hands its result to
+    /// `onConnectionAttempt`, which queues it after the attempt's pending.
+    #[test]
+    fn automatic_reconnect_queues_its_result() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let fixture = crate::services::mcp::client::counting_fixture::CountingFixture::new();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let logs = record_mcp_debug_logs();
+        const SERVER: &str = "queued-auto-reconnect-stdio-fixture";
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let pending = McpPendingUpdates::new(store.clone());
+        freeze_flush(&pending);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(start_automatic_mcp_reconnect(
+            SERVER.to_string(),
+            fixture.config(&[]),
+            pending.clone(),
+        ));
+        eprintln!("MCP reconnect: waiting for the reconnection's success line");
+        {
+            let prefix = format!("debug:{SERVER}:");
+            let mut lines = logs.lines.lock().unwrap();
+            while !lines
+                .iter()
+                .any(|line| line.starts_with(&prefix) && line.contains("reconnection successful"))
+            {
+                lines = logs.logged.wait(lines).unwrap();
+            }
+        }
+        {
+            // The reconnect task logs and queues in one store turn; taking
+            // the turn waits for the rest of that segment.
+            let _turn = crate::state::store::enter_store_turn_segment();
+            assert_eq!(
+                store.revision(),
+                0,
+                "the reconnect's result went around the queue"
+            );
+            assert_eq!(
+                queued(&pending)
+                    .into_iter()
+                    .map(|(_, kind, _)| kind)
+                    .collect::<Vec<_>>(),
+                vec![
+                    McpServerConnectionType::Pending,
+                    McpServerConnectionType::Connected
+                ]
+            );
+        }
+        pending.cleanup();
+        runtime.block_on(crate::services::mcp::client::clear_server_cache(
+            SERVER, None,
+        ));
+    }
+
+    /// CC `:1046-1071`: a manual reconnect queues its result alone, with no
+    /// pending record before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manual_reconnect_queues_only_its_result() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let config = stdio_config("cometix-test-no-such-command");
+        let (store, _changes, _listener) = observed_store(McpState {
+            clients: vec![McpServerConnection::failed("docs", config, None)],
+            ..McpState::default()
+        });
+        let pending = McpPendingUpdates::new(store.clone());
+        freeze_flush(&pending);
+        let manage = ManageMcpConnections {
+            pending: Some(pending.clone()),
+        };
+        let result = manage.reconnect_mcp_server("docs").await.expect("found");
+        assert_eq!(store.revision(), 0);
+        assert_eq!(
+            queued(&pending)
+                .into_iter()
+                .map(|(_, kind, _)| kind)
+                .collect::<Vec<_>>(),
+            vec![result.connection_type()],
+            "the reconnect queued more than its result"
+        );
+        pending.cleanup();
+    }
+
+    /// CC `:1055-1060`: a manual reconnect cancels the server's automatic
+    /// reconnect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manual_reconnect_cancels_the_automatic_timer() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let name = "cancels-automatic-reconnect";
+        let (store, _changes, _listener) = observed_store(McpState {
+            clients: vec![McpServerConnection::failed(
+                name,
+                stdio_config("cometix-test-no-such-command"),
+                None,
+            )],
+            ..McpState::default()
+        });
+        arm_reconnect_timer(name);
+        ManageMcpConnections::for_store(store)
+            .reconnect_mcp_server(name)
+            .await
+            .expect("found");
+        assert!(!RECONNECT_TASKS.lock().unwrap().contains_key(name));
+    }
+
+    /// CC `:1076-1081`, `:1048-1053`: both callbacks throw for a server the
+    /// state does not hold, and write nothing, not even through the queue.
+    #[tokio::test]
+    async fn the_hooks_callbacks_throw_for_a_missing_server() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let pending = McpPendingUpdates::new(store.clone());
+        let manage = ManageMcpConnections {
+            pending: Some(pending.clone()),
+        };
+        let error = manage.toggle_mcp_server("missing").await.unwrap_err();
+        assert_eq!(error.to_string(), "MCP server missing not found");
+        assert!(manage.reconnect_mcp_server("missing").await.is_none());
+        pending.cleanup();
+        assert_eq!(store.revision(), 0);
+    }
+
+    /// CC `:1093-1095` persists the disabled state before anything else, and
+    /// a throw there (`setMcpServerEnabled`, `config.ts:1665-1697`) leaves
+    /// the state as it is: nothing queued, no failed record.
+    #[test]
+    fn a_toggle_whose_settings_write_fails_queues_nothing() {
+        with_isolated_config(|temp_dir| {
+            crate::utils::process_runtime::initialize_test_process_runtime();
+            let project_dir = temp_dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let _cwd = ProjectCwdGuard::enter(&project_dir);
+            // A config directory under a regular file: the write throws.
+            let blocker = temp_dir.join("blocker");
+            std::fs::write(&blocker, "").unwrap();
+            let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", blocker.join("config"));
+            let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+            let (store, _changes, _listener) = observed_store(McpState {
+                clients: vec![McpServerConnection::failed(
+                    "docs",
+                    stdio_config("docs"),
+                    None,
+                )],
+                ..McpState::default()
+            });
+            let pending = McpPendingUpdates::new(store.clone());
+            freeze_flush(&pending);
+            let manage = ManageMcpConnections {
+                pending: Some(pending.clone()),
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            assert!(runtime.block_on(manage.toggle_mcp_server("docs")).is_err());
+            assert_eq!(store.revision(), 0, "the failed toggle wrote the store");
+            assert!(
+                queued(&pending).is_empty(),
+                "the failed toggle queued {:?}",
+                queued(&pending)
+            );
+            pending.cleanup();
+            assert_eq!(store.revision(), 0);
+        });
+    }
+
+    /// CC `:1083-1107`: disabling persists the disabled state, then queues
+    /// the disabled record, which clears the server's tools.
+    #[test]
+    fn toggling_a_connected_server_disables_it_through_the_queue() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        with_isolated_config(|temp_dir| {
+            let project_dir = temp_dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let _cwd_guard = ProjectCwdGuard::enter(&project_dir);
+            let _session_write = EnvVarGuard::set("SESSION_WRITE_ENABLED", "1");
+            let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+
+            let tool = crate::services::mcp::client::mcp_tool_for_test(
+                "docs",
+                serde_json::json!({ "name": "search", "inputSchema": {"type": "object"} }),
+            );
+            let (store, _changes, _listener) = observed_store(McpState {
+                clients: vec![McpServerConnection::connected_for_test(
+                    "docs",
+                    stdio_config("docs-mcp"),
+                )],
+                tools: vec![tool],
+                ..McpState::default()
+            });
+            let pending = McpPendingUpdates::new(store.clone());
+            freeze_flush(&pending);
+            let manage = ManageMcpConnections {
+                pending: Some(pending.clone()),
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(manage.toggle_mcp_server("docs"))
+                .unwrap();
+            assert!(crate::services::mcp::config::is_mcp_server_disabled("docs"));
+            assert_eq!(store.revision(), 0, "the disable went around the queue");
+            assert_eq!(
+                queued(&pending),
+                vec![("docs".to_owned(), McpServerConnectionType::Disabled, None)]
+            );
+            pending.cleanup();
+            let state = store.get();
+            assert_eq!(
+                state.mcp.clients[0].connection_type(),
+                McpServerConnectionType::Disabled
+            );
+            assert!(state.mcp.tools.is_empty(), "{:?}", state.mcp.tools);
+        });
+    }
+
+    /// CC `:1086-1091`: disabling cancels the server's automatic reconnect.
+    #[test]
+    fn a_disable_cancels_the_automatic_timer() {
+        with_isolated_config(|temp_dir| {
+            crate::utils::process_runtime::initialize_test_process_runtime();
+            let project_dir = temp_dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let _cwd = ProjectCwdGuard::enter(&project_dir);
+            let name = "disable-cancels-reconnect";
+            let (store, _changes, _listener) = observed_store(McpState {
+                clients: vec![McpServerConnection::failed(name, stdio_config(name), None)],
+                ..McpState::default()
+            });
+            arm_reconnect_timer(name);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(ManageMcpConnections::for_store(store).toggle_mcp_server(name))
+                .unwrap();
+            assert!(!RECONNECT_TASKS.lock().unwrap().contains_key(name));
+        });
+    }
+
+    /// CC `:1108-1123`: enabling persists the enabled state, queues a
+    /// pending record, reconnects and queues the result after it.
+    #[test]
+    fn enabling_a_disabled_server_queues_pending_then_its_result() {
+        with_isolated_config(|temp_dir| {
+            crate::utils::process_runtime::initialize_test_process_runtime();
+            let project_dir = temp_dir.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            let _cwd = ProjectCwdGuard::enter(&project_dir);
+            let _session_write = EnvVarGuard::set("SESSION_WRITE_ENABLED", "1");
+            let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+            set_mcp_server_enabled("docs", false).unwrap();
+            let (store, _changes, _listener) = observed_store(McpState {
+                clients: vec![
+                    McpConnectionDiscovery::disabled(
+                        "docs",
+                        &stdio_config("cometix-test-no-such-command"),
+                    )
+                    .server,
+                ],
+                ..McpState::default()
+            });
+            let pending = McpPendingUpdates::new(store.clone());
+            freeze_flush(&pending);
+            let manage = ManageMcpConnections {
+                pending: Some(pending.clone()),
+            };
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(manage.toggle_mcp_server("docs"))
+                .unwrap();
+            assert!(!crate::services::mcp::config::is_mcp_server_disabled(
+                "docs"
+            ));
+            assert_eq!(store.revision(), 0);
+            let kinds = queued(&pending)
+                .into_iter()
+                .map(|(_, kind, _)| kind)
+                .collect::<Vec<_>>();
+            assert_eq!(kinds.len(), 2, "{kinds:?}");
+            assert_eq!(kinds[0], McpServerConnectionType::Pending);
+            assert_ne!(kinds[1], McpServerConnectionType::Pending);
+            pending.cleanup();
+        });
+    }
+
+    /// CC `:222-290`: a flush applies every queued update in one transition,
+    /// and an empty queue (`:219`) is no transition at all.
+    #[test]
+    fn pending_updates_apply_in_one_transition_like_official_flush() {
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let notified = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notified_in_listener = notified.clone();
+        let _counter = store.subscribe(std::sync::Arc::new(move || {
+            notified_in_listener.fetch_add(1, Ordering::SeqCst);
+        }));
+        apply_pending_updates(
+            &store,
+            ["docs", "ide", "search"]
+                .into_iter()
+                .map(|name| McpConnectionDiscovery::from(connected_server(name)).into())
+                .collect(),
+        );
+        assert_eq!(store.revision(), 1, "three updates, one transition");
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        assert_eq!(store.get().mcp.clients.len(), 3);
+        apply_pending_updates(&store, Vec::new());
+        assert_eq!(store.revision(), 1);
+    }
+
+    /// CC `:827-829`: nothing new and nothing stale returns `prevState`, so
+    /// reseeding the same configs (the strict startup seeds synchronously,
+    /// then again asynchronously) publishes nothing.
+    #[test]
+    fn reseeding_identical_configs_is_a_same_like_official_initialization_guard() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        let configs = indexmap::IndexMap::from([("docs".to_string(), stdio_config("docs-mcp"))]);
+        assert!(set_servers_as_pending(&store, &configs).is_empty());
+        assert_eq!(store.revision(), 1, "the first seed installs a root");
+        assert!(set_servers_as_pending(&store, &configs).is_empty());
+        assert_eq!(store.revision(), 1, "a reseed with nothing new is a Same");
+    }
+
+    /// CC `:836` `clients: [...mcpWithoutStale.clients, ...newClients]`:
+    /// initialization merges, so a resolved server keeps its tools when a
+    /// later seed adds another.
+    #[test]
+    fn initialization_merges_into_resolved_clients_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (store, _changes, _listener) = observed_store(McpState::default());
+        set_servers_as_pending(
+            &store,
+            &indexmap::IndexMap::from([("docs".to_string(), stdio_config("docs-mcp"))]),
+        );
+        apply_pending_updates(
+            &store,
+            vec![McpPendingUpdate {
+                // The same config, so the server is not stale (`:786-789`).
+                server: McpServerConnection::connected_for_test("docs", stdio_config("docs-mcp")),
+                tools: Some(vec![crate::services::mcp::client::mcp_tool_for_test(
+                    "docs",
+                    serde_json::json!({ "name": "search", "inputSchema": {"type": "object"} }),
+                )]),
+                commands: None,
+                resources: None,
+            }],
+        );
+        set_servers_as_pending(
+            &store,
+            &indexmap::IndexMap::from([
+                ("docs".to_string(), stdio_config("docs-mcp")),
+                ("ide".to_string(), stdio_config("ide-mcp")),
+            ]),
+        );
+        let state = store.get();
+        assert_eq!(state.mcp.clients.len(), 2);
+        assert_eq!(
+            state.mcp.clients[0].connection_type(),
+            McpServerConnectionType::Connected
+        );
+        assert_eq!(
+            state.mcp.tools.len(),
+            1,
+            "the resolved server keeps its tools"
+        );
+    }
+
+    /// CC `:792-814`: a stale connected server loses its `onclose` before
+    /// the pending seed replaces it, so closing it on cleanup does not start
+    /// a reconnect.
+    #[test]
+    fn stale_clients_are_detached_before_the_pending_seed() {
+        use futures::FutureExt as _;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let stale = McpServerConnection::connected_for_test("docs", stdio_config("old-mcp"));
+        stale
+            .as_connected()
+            .expect("connected")
+            .client
+            .set_onclose(|| futures::future::ready(()).boxed());
+        let (store, _changes, _listener) = observed_store(McpState {
+            clients: vec![stale.clone()],
+            ..McpState::default()
+        });
+        let returned = set_servers_as_pending(
+            &store,
+            &indexmap::IndexMap::from([("docs".to_string(), stdio_config("new-mcp"))]),
+        );
+        assert_eq!(returned.len(), 1, "the edited server is stale");
+        assert!(stale.as_connected().unwrap().client.onclose().is_none());
+        assert_eq!(
+            store.get().mcp.clients[0].connection_type(),
+            McpServerConnectionType::Pending
+        );
+    }
+
     /// The `log_mcp_debug` lines recorded so far, with a signal per line.
     #[derive(Default)]
     struct McpDebugLog {
@@ -3237,7 +4038,7 @@ mod tests {
             config.transport = Transport::Http;
             config.command = None;
             config.url = Some(format!("http://127.0.0.1:{port}/mcp"));
-            let writer = McpWriter::new(crate::state::store::AppStore::new(
+            let pending = McpPendingUpdates::new(crate::state::store::AppStore::new(
                 crate::state::app_state_store::AppState::default(),
                 None,
             ));
@@ -3247,7 +4048,7 @@ mod tests {
             runtime.block_on(handle_mcp_server_closed_event(
                 name.to_string(),
                 config.clone(),
-                writer.clone(),
+                pending.clone(),
             ));
             wait_for_log(
                 &logs,
@@ -3286,7 +4087,7 @@ mod tests {
             runtime.block_on(handle_mcp_server_closed_event(
                 name.to_string(),
                 config,
-                writer,
+                pending,
             ));
             wait_for_log(
                 &logs,

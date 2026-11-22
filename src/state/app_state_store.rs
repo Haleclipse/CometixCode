@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use crate::services::mcp::types::{McpServerConnection, McpServerConnectionType, ServerResource};
+use crate::services::mcp::types::{McpServerConnection, ServerResource};
 use crate::tool::ToolPermissionContext;
 
 /// Maps to: CC `AppState.expandedView: 'none' | 'tasks' | 'teammates'`.
@@ -285,121 +285,6 @@ impl McpWriter {
         Self { store }
     }
 
-    pub fn current(&self) -> McpState {
-        (*self.store.get().mcp).clone()
-    }
-
-    /// Maps to: CC `useManageMCPConnections.ts:782-838` — the initialization
-    /// `setAppState`. It MERGES newly-configured servers into the existing
-    /// client list (`:833` `clients: [...mcpWithoutStale.clients,
-    /// ...newClients]`) and returns `prevState` when there is nothing new and
-    /// nothing stale (`:826-828`). Returns the stale clients for the caller's
-    /// service-boundary cleanup, mirroring CC's `clearServerCache`
-    /// fire-and-forget loop.
-    ///
-    /// Building the pending list from an empty state and overwriting the
-    /// whole `AppState.mcp` instead would drop already-resolved capabilities,
-    /// and a re-seed with identical configs would produce a revision bump, an
-    /// `on_change`, and a listener pass the source does not produce — exactly
-    /// what the strict/dynamic startup path does when its synchronous seed is
-    /// followed by the async one.
-    pub fn initialize_servers_as_pending(
-        &self,
-        configs: &indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig>,
-    ) -> Vec<McpServerConnection> {
-        self.store.set_state(|prev| {
-            let result =
-                crate::services::mcp::use_manage_mcp_connections::initialize_servers_as_pending(
-                    &prev.mcp, configs,
-                );
-            // Detach before publishing replacement pending state; an old
-            // transport closing during async cache cleanup must not reconnect.
-            for stale in &result.stale {
-                if let Some(connected) = stale.as_connected() {
-                    connected.client.clear_onclose();
-                }
-            }
-            if result
-                .stale
-                .iter()
-                .any(|server| server.connection_type() == McpServerConnectionType::Connected)
-            {
-                let cleanup =
-                    crate::services::mcp::use_manage_mcp_connections::cleanup_stale_mcp_clients(
-                        &result.stale,
-                    );
-                crate::utils::process_runtime::runtime_handle_for_detached_work()
-                    .expect("MCP cleanup requires the process runtime")
-                    .spawn(cleanup);
-            }
-            // CC :826-828 `if (newClients.length === 0 && stale.length === 0)
-            // return prevState`.
-            if result.new_clients.is_empty() && result.stale.is_empty() {
-                return crate::state::store::UpdateDecision::Same(Vec::new());
-            }
-            let mut next = (**prev).clone();
-            next.mcp = Arc::new(result.state);
-            crate::state::store::UpdateDecision::Replace {
-                next: Arc::new(next),
-                result: result.stale,
-            }
-        })
-    }
-
-    /// Maps to: CC `useManageMCPConnections.ts#updateServer` callers that
-    /// replace one MCP client snapshot plus its associated capabilities.
-    pub fn apply_server_update(
-        &self,
-        server: impl Into<crate::services::mcp::use_manage_mcp_connections::McpPendingUpdate>,
-    ) {
-        self.store.replace_with(|app| {
-            let mut state = (*app.mcp).clone();
-            crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
-                &mut state, server,
-            );
-            app.mcp = Arc::new(state);
-        });
-    }
-
-    /// Maps to: CC `useManageMCPConnections.ts#flushPendingUpdates`
-    /// (`:216-291`) — the batched counterpart of `updateServer`.
-    ///
-    /// At the source `updateServer` (`:297-308`) does NOT write the store: it
-    /// pushes onto `pendingUpdatesRef` and arms a `MCP_BATCH_FLUSH_MS` (16ms)
-    /// timer, and `flushPendingUpdates` then applies every queued patch inside
-    /// ONE `setAppState`. So a startup that resolves N servers costs CC one
-    /// transition per flush window, not one for every completed connection.
-    ///
-    /// Calling `apply_server_update` in a loop — which is what the resolved
-    /// path did after d37dd99 — costs N revisions, N `on_change` runs and N
-    /// listener passes instead. This entry restores the source's cost for
-    /// callers that already hold a whole batch.
-    ///
-    /// The source hook's 16ms queue/timer is retained in
-    /// `use_manage_mcp_connections::McpPendingUpdates`; this writer is the
-    /// canonical flush reducer, and performs no connection or timer scheduling.
-    pub fn apply_server_updates<
-        T: Into<crate::services::mcp::use_manage_mcp_connections::McpPendingUpdate>,
-    >(
-        &self,
-        servers: Vec<T>,
-    ) {
-        if servers.is_empty() {
-            return;
-        }
-        self.store.replace_with(|app| {
-            let mut state = (*app.mcp).clone();
-            // CC `:224` `for (const update of updates)` inside the single
-            // `setAppState`.
-            for server in servers {
-                crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
-                    &mut state, server,
-                );
-            }
-            app.mcp = Arc::new(state);
-        });
-    }
-
     /// Maps to: CC `setAppState(prev => ({ ...prev, mcp: ... }))` writers
     /// that rewrite `AppState.mcp` directly rather than through
     /// `updateServer` (`MCPRemoteServerMenu.tsx`'s clear-auth paths).
@@ -407,18 +292,6 @@ impl McpWriter {
         self.store.replace_with(|app| {
             let mut state = (*app.mcp).clone();
             mutator(&mut state);
-            app.mcp = Arc::new(state);
-        });
-    }
-
-    /// Maps to an official client-only `updateServer` patch (for example a
-    /// reconnecting `pending` status) that preserves existing capabilities.
-    pub fn apply_client_update(&self, server: McpServerConnection) {
-        self.store.replace_with(|app| {
-            let mut state = (*app.mcp).clone();
-            crate::services::mcp::use_manage_mcp_connections::apply_mcp_client_update(
-                &mut state, server,
-            );
             app.mcp = Arc::new(state);
         });
     }
@@ -862,176 +735,12 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::{AppState, McpState, McpWriter};
-    use crate::services::mcp::types::{
-        McpServerConnection, McpServerConnectionType, ServerResource,
-    };
-    use std::sync::Arc;
-
-    fn stdio_scoped_config(command: &str) -> crate::services::mcp::types::ScopedMcpServerConfig {
-        crate::services::mcp::types::ScopedMcpServerConfig {
-            name: None,
-            scope: crate::services::mcp::types::ConfigScope::Project,
-            transport: crate::services::mcp::types::Transport::Stdio,
-            command: Some(command.to_string()),
-            args: Vec::new(),
-            env: std::collections::BTreeMap::new(),
-            url: None,
-            headers: std::collections::BTreeMap::new(),
-            headers_helper: None,
-            oauth: None,
-            ide_running_in_windows: None,
-            ide_name: None,
-            auth_token: None,
-            id: None,
-            plugin_source: None,
-        }
-    }
-
-    /// Maps to: CC `useManageMCPConnections.ts#flushPendingUpdates`
-    /// (`:216-291`) — N resolved servers cost ONE store transition, because
-    /// `updateServer` (`:297-308`) only queues and the 16ms flush applies the
-    /// whole batch inside a single `setAppState`.
-    ///
-    /// Looping `apply_server_update` instead costs N revisions, N `on_change`
-    /// runs and N listener passes.
-    #[test]
-    fn resolved_servers_apply_in_one_transition_like_official_flush() {
-        let store = crate::state::store::AppStore::new(AppState::default(), None);
-        let writer = McpWriter::new(store.clone());
-        // A resolved server's connection attempt.
-        let server = |name: &str| {
-            crate::services::mcp::client::McpConnectionDiscovery::from(
-                McpServerConnection::connected_for_test(name, stdio_scoped_config(name)),
-            )
-        };
-
-        let baseline = store.revision();
-        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let notified_in_listener = notified.clone();
-        store.subscribe(Arc::new(move || {
-            notified_in_listener.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }));
-
-        writer.apply_server_updates(vec![server("docs"), server("ide"), server("search")]);
-
-        assert_eq!(
-            store.revision() - baseline,
-            1,
-            "three resolved servers must be one transition, as CC's flush is"
-        );
-        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(writer.current().clients.len(), 3);
-
-        // CC `:219` `if (updates.length === 0) return` — an empty flush is not
-        // a transition at all.
-        let after = store.revision();
-        writer.apply_server_updates(
-            Vec::<crate::services::mcp::client::McpConnectionDiscovery>::new(),
-        );
-        assert_eq!(store.revision(), after);
-    }
-
-    /// Maps to: CC `useManageMCPConnections.ts:826-828` — `if
-    /// (newClients.length === 0 && stale.length === 0) return prevState`.
-    ///
-    /// The strict/dynamic startup path seeds pending state synchronously and
-    /// then the async path seeds again with the same configs. An
-    /// unconditional write would make that second seed produce a revision
-    /// bump, an `on_change` and a listener pass the source never produces.
-    #[test]
-    fn reseeding_identical_configs_is_a_same_like_official_initialization_guard() {
-        let store = crate::state::store::AppStore::new(AppState::default(), None);
-        let writer = McpWriter::new(store.clone());
-        let configs =
-            indexmap::IndexMap::from([("docs".to_string(), stdio_scoped_config("docs-mcp"))]);
-
-        let stale = writer.initialize_servers_as_pending(&configs);
-        assert!(stale.is_empty());
-        let after_first = store.revision();
-        assert_eq!(after_first, 1, "the first seed installs a root");
-        assert_eq!(writer.current().clients.len(), 1);
-
-        let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let notified_in_listener = notified.clone();
-        store.subscribe(Arc::new(move || {
-            notified_in_listener.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }));
-
-        let stale = writer.initialize_servers_as_pending(&configs);
-        assert!(stale.is_empty());
-        assert_eq!(
-            store.revision(),
-            after_first,
-            "nothing new and nothing stale must be a Same (CC :826-828)"
-        );
-        assert_eq!(notified.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    /// Maps to: CC `:833` `clients: [...mcpWithoutStale.clients,
-    /// ...newClients]` — initialization MERGES; it does not replace. A server
-    /// that already resolved keeps its capabilities when a later seed adds a
-    /// different server.
-    #[test]
-    fn initialization_merges_into_resolved_clients_like_official() {
-        let store = crate::state::store::AppStore::new(AppState::default(), None);
-        let writer = McpWriter::new(store.clone());
-        let config = stdio_scoped_config;
-
-        writer.initialize_servers_as_pending(&indexmap::IndexMap::from([(
-            "docs".to_string(),
-            config("docs-mcp"),
-        )]));
-        // "docs" resolves with a tool.
-        writer.apply_server_update(
-            crate::services::mcp::use_manage_mcp_connections::McpPendingUpdate {
-                // Carry the config forward: `exclude_stale_plugin_clients`
-                // hashes it, and a mismatch legitimately marks the server
-                // stale, which CC re-adds as `pending` (:786-789). This test
-                // is about the merge, not the stale path.
-                server: McpServerConnection::connected_for_test(
-                    "docs",
-                    stdio_scoped_config("docs-mcp"),
-                ),
-                tools: Some(vec![crate::services::mcp::client::mcp_tool_for_test(
-                    "docs",
-                    serde_json::json!({
-                        "name": "search",
-                        "description": "Search docs",
-                        "inputSchema": {"type": "object"},
-                        "annotations": {"readOnlyHint": true}
-                    }),
-                )]),
-                commands: None,
-                resources: None,
-            },
-        );
-        assert_eq!(writer.current().tools.len(), 1);
-
-        // A later seed that adds a DIFFERENT server must not wipe "docs".
-        writer.initialize_servers_as_pending(&indexmap::IndexMap::from([
-            ("docs".to_string(), config("docs-mcp")),
-            ("ide".to_string(), config("ide-mcp")),
-        ]));
-
-        let state = writer.current();
-        assert_eq!(state.clients.len(), 2);
-        let docs = state
-            .clients
-            .iter()
-            .find(|server| server.name() == "docs")
-            .expect("docs client survives");
-        assert_eq!(docs.connection_type(), McpServerConnectionType::Connected);
-        assert_eq!(
-            state.tools.len(),
-            1,
-            "already-resolved capabilities survive a later seed (CC merges)"
-        );
-    }
+    use crate::services::mcp::types::ServerResource;
 
     #[test]
     fn mcp_writer_update_preserves_ready_flat_aggregates_without_reprojection() {
         let store = crate::state::store::AppStore::new(AppState::default(), None);
-        let writer = McpWriter::new(store);
+        let writer = McpWriter::new(store.clone());
         let state = McpState {
             tools: vec![crate::types::tools::Tool {
                 name: "mcp__docs__search".to_string(),
@@ -1064,7 +773,7 @@ mod tests {
             mcp.commands = state.commands;
             mcp.resources = state.resources;
         });
-        let current = writer.current();
+        let current = store.get().mcp.clone();
         assert_eq!(current.tools[0].name, "mcp__docs__search");
         assert_eq!(current.commands[0].name, "mcp__docs__summarize");
         assert_eq!(current.resources["docs"][0].uri, "docs://guide");

@@ -5,7 +5,7 @@
 
 use super::capabilities_section::CapabilitiesSection;
 use super::types::ServerInfo;
-use super::utils::reconnect_helpers::handle_reconnect_result;
+use super::utils::reconnect_helpers::{handle_reconnect_error, handle_reconnect_result};
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::byline::Byline;
@@ -133,16 +133,20 @@ pub fn MCPStdioServerMenu<'a>(
             async move {
                 match action {
                     StdioServerMenuAction::Reconnect => {
-                        // CC `:201` — `const result = await reconnectMcpServer(server.name)`.
+                        // CC `:200-208` — `const result = await reconnectMcpServer(server.name)`,
+                        // its not-found throw caught into `handleReconnectError`.
                         is_reconnecting.set(true);
-                        let client_type = reconnect_mcp_server
-                            .call(&server.name)
-                            .await
-                            .map(|updated| updated.connection_type())
-                            .unwrap_or_else(|| server.official_client_type());
-                        pending_runtime_result.set(Some(
-                            handle_reconnect_result(client_type, &server.name).message,
-                        ));
+                        let message = match reconnect_mcp_server.call(&server.name).await {
+                            Some(updated) => {
+                                handle_reconnect_result(updated.connection_type(), &server.name)
+                                    .message
+                            }
+                            None => handle_reconnect_error(
+                                format!("MCP server {} not found", server.name),
+                                &server.name,
+                            ),
+                        };
+                        pending_runtime_result.set(Some(message));
                         is_reconnecting.set(false);
                     }
                     StdioServerMenuAction::ToggleEnabled => {
@@ -464,6 +468,9 @@ mod tests {
     #[test]
     fn stdio_menu_toggle_dispatches_to_mcp_connection_service() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        // The toggle queues through `updateServer`, whose timer runs on the
+        // process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let temp_dir = std::env::temp_dir().join(format!(
             "cometix-stdio-menu-toggle-{}",
             uuid::Uuid::new_v4()

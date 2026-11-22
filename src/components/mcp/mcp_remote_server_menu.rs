@@ -5,7 +5,7 @@
 
 use super::capabilities_section::CapabilitiesSection;
 use super::types::ServerInfo;
-use super::utils::reconnect_helpers::handle_reconnect_result;
+use super::utils::reconnect_helpers::{handle_reconnect_error, handle_reconnect_result};
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::custom_select::select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::byline::Byline;
@@ -320,16 +320,20 @@ pub fn MCPRemoteServerMenu<'a>(
             async move {
                 match action {
                     RemoteServerMenuAction::Reconnect => {
-                        // CC `:386` — `const result = await reconnectMcpServer(server.name)`.
+                        // CC `:838-857` — `const result = await reconnectMcpServer(server.name)`,
+                        // its not-found throw caught into `handleReconnectError`.
                         is_reconnecting.set(true);
-                        let client_type = reconnect_mcp_server
-                            .call(&server.name)
-                            .await
-                            .map(|updated| updated.connection_type())
-                            .unwrap_or_else(|| server.official_client_type());
-                        pending_runtime_result.set(Some(
-                            handle_reconnect_result(client_type, &server.name).message,
-                        ));
+                        let message = match reconnect_mcp_server.call(&server.name).await {
+                            Some(updated) => {
+                                handle_reconnect_result(updated.connection_type(), &server.name)
+                                    .message
+                            }
+                            None => handle_reconnect_error(
+                                format!("MCP server {} not found", server.name),
+                                &server.name,
+                            ),
+                        };
+                        pending_runtime_result.set(Some(message));
                         is_reconnecting.set(false);
                     }
                     RemoteServerMenuAction::Enable | RemoteServerMenuAction::Disable => {
@@ -456,31 +460,33 @@ pub fn MCPRemoteServerMenu<'a>(
                     RemoteServerMenuAction::ClaudeAiAuthenticate => {
                         // CC `handleClaudeAIAuthComplete` (`:133-158`) — `:138`
                         // is `await reconnectMcpServer(server.name)`; the state
-                        // write is the manager's, not this menu's.
+                        // write is the manager's, not this menu's, and its
+                        // not-found throw is caught into `handleReconnectError`
+                        // (`:152-154`).
                         is_claude_ai_authenticating.set(false);
                         is_reconnecting.set(true);
-                        let updated = reconnect_mcp_server.call(&server.name).await;
-                        let success = updated.as_ref().is_some_and(|updated| {
-                            updated.connection_type() == McpServerConnectionType::Connected
-                        });
-                        if success {
-                            pending_runtime_result.set(Some(format!(
-                                "Authentication successful. Connected to {}.",
-                                server.name
-                            )));
-                        } else if updated.as_ref().is_some_and(|updated| {
-                            updated.connection_type() == McpServerConnectionType::NeedsAuth
-                        }) {
-                            pending_runtime_result.set(Some(
+                        let message = match reconnect_mcp_server.call(&server.name).await {
+                            Some(updated)
+                                if updated.connection_type()
+                                    == McpServerConnectionType::Connected =>
+                            {
+                                format!("Authentication successful. Connected to {}.", server.name)
+                            }
+                            Some(updated)
+                                if updated.connection_type()
+                                    == McpServerConnectionType::NeedsAuth =>
+                            {
                                 "Authentication successful, but server still requires authentication. You may need to manually restart Claude Code."
-                                    .to_string(),
-                            ));
-                        } else {
-                            pending_runtime_result.set(Some(
-                                "Authentication successful, but server reconnection failed. You may need to manually restart Claude Code for the changes to take effect."
-                                    .to_string(),
-                            ));
-                        }
+                                    .to_string()
+                            }
+                            Some(_) => "Authentication successful, but server reconnection failed. You may need to manually restart Claude Code for the changes to take effect."
+                                .to_string(),
+                            None => handle_reconnect_error(
+                                format!("MCP server {} not found", server.name),
+                                &server.name,
+                            ),
+                        };
+                        pending_runtime_result.set(Some(message));
                         is_reconnecting.set(false);
                     }
                     RemoteServerMenuAction::ClaudeAiClearAuthentication => {
@@ -1167,6 +1173,9 @@ mod tests {
     #[test]
     fn remote_menu_disable_dispatches_to_mcp_connection_service() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        // The toggle queues through `updateServer`, whose timer runs on the
+        // process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
         let temp_dir = std::env::temp_dir().join(format!(
             "cometix-remote-menu-toggle-{}",
             uuid::Uuid::new_v4()

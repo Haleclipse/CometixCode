@@ -29,7 +29,6 @@ use crate::services::mcp::use_manage_mcp_connections::{
     OnConnectionAttemptHandlers, register_on_connection_attempt_handlers,
 };
 use crate::state::app_state_store::AppState;
-use crate::state::app_state_store::McpWriter;
 use crate::state::store::AppStore;
 use crate::utils;
 use crate::utils::config::check_has_trust_dialog_accepted;
@@ -646,7 +645,8 @@ pub fn seed_mcp_and_channel_permissions(store: &AppStore, startup: &McpStartupCo
     // CC `useManageMCPConnections.ts:782-838` — merge-with-guard, not a
     // whole-state write. Stale clients need no cleanup here: the store starts
     // empty at launch, so this call can only add.
-    let _stale = McpWriter::new(store.clone()).initialize_servers_as_pending(&configs);
+    let _stale =
+        crate::services::mcp::use_manage_mcp_connections::set_servers_as_pending(store, &configs);
     // B3 flip-audit: CC useManageMCPConnections.ts:188-198 — gate closed ⇒
     // no setAppState at all (:188 early return), and identity-unchanged ⇒
     // `return prev` (:190/:195, `===`). ChannelPermissionCallbacks'
@@ -770,7 +770,7 @@ pub fn register_mcp_connection_handlers(store: &AppStore) {
     #[cfg(not(test))]
     {
         register_on_connection_attempt_handlers(OnConnectionAttemptHandlers::new(
-            McpWriter::new(store.clone()),
+            crate::state::app_state_store::McpWriter::new(store.clone()),
             store.get().channel_permission_callbacks.clone(),
         ));
     }

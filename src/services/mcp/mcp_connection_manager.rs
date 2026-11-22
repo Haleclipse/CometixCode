@@ -18,8 +18,7 @@
 use iocraft::prelude::*;
 use std::sync::Arc;
 
-use crate::services::mcp::types::{McpServerConnection, McpServerConnectionType};
-use crate::state::app_state_store::McpWriter;
+use crate::services::mcp::types::McpServerConnection;
 use crate::state::store::AppStore;
 
 /// Maps to: CC `MCPConnectionManagerProps` (`:47-51`) — `dynamicMcpConfig` and
@@ -77,27 +76,24 @@ impl Component for McpConnectionManager {
         updater: &mut ComponentUpdater,
     ) {
         let mut hooks = hooks.with_context_stack(updater.component_context_stack());
-        // CC `:59-62` — the connection work.
-        super::use_manage_mcp_connections::use_manage_mcp_connections(
+        // CC `:60-63` — the connection work, returning the two callbacks.
+        let manage = super::use_manage_mcp_connections::use_manage_mcp_connections(
             &mut hooks,
             props.app_store.clone(),
             props.mcp_startup.as_ref().map(Arc::clone),
         );
-        // CC `:63-66` — `useMemo(() => ({reconnectMcpServer, toggleMcpServer}), …)`.
-        // The `use_state` initializer runs once, which is what keeps the
-        // published value stable across renders.
-        let context = hooks
-            .use_state({
-                let app_store = props.app_store.clone();
-                move || McpConnectionContext::new(app_store)
-            })
-            .read()
-            .clone();
+        // CC `:64-67` — `useMemo(() => ({reconnectMcpServer, toggleMcpServer}), …)`.
+        // The callbacks hold the hook's queue, which keeps its identity for
+        // as long as the store does, so the published value is as stable as
+        // CC's memo.
+        let context = McpConnectionContext { manage };
 
         // CC `:69-73`. Published UNCONDITIONALLY, as at the source: being
-        // inside the manager is the whole precondition its two hooks check. A
-        // missing store makes the callbacks no-ops, which is a different thing
-        // from "the manager is not mounted" and must not be reported as one.
+        // inside the manager is the whole precondition its two hooks check.
+        // Without a store (the `Props: Default` artifact) the callbacks find
+        // no server and throw as CC's would on an empty client list, which is
+        // a different thing from "the manager is not mounted" and must not be
+        // reported as one.
         updater.set_transparent_layout(true);
         updater.update_children(
             props.children.iter_mut(),
@@ -110,18 +106,8 @@ impl Component for McpConnectionManager {
 /// `{ reconnectMcpServer, toggleMcpServer }` pair the manager publishes.
 #[derive(Clone)]
 pub struct McpConnectionContext {
-    /// `None` only when the manager was mounted without a store — the
-    /// `Props: Default` artifact, not a source state. The callbacks then
-    /// no-op, exactly as CC's would with an empty client list.
-    runtime_mcp: Option<McpWriter>,
-}
-
-impl McpConnectionContext {
-    fn new(store: Option<AppStore>) -> Self {
-        Self {
-            runtime_mcp: store.map(McpWriter::new),
-        }
-    }
+    /// What the manager's `useManageMCPConnections` returned (`:60-63`).
+    manage: crate::services::mcp::use_manage_mcp_connections::ManageMcpConnections,
 }
 
 /// Maps to: CC `useMcpReconnect()` context error string.
@@ -140,9 +126,10 @@ pub const USE_MCP_TOGGLE_ENABLED_CONTEXT_ERROR: &str =
 pub struct ReconnectMcpServer(McpConnectionContext);
 
 impl ReconnectMcpServer {
-    /// Maps to: CC `reconnectMcpServer(serverName)`.
+    /// Maps to: CC `reconnectMcpServer(serverName)`; `None` is its
+    /// not-found throw.
     pub async fn call(&self, server_name: &str) -> Option<McpServerConnection> {
-        reconnect_mcp_server_from_manager(server_name, self.0.runtime_mcp.clone()?).await
+        self.0.manage.reconnect_mcp_server(server_name).await
     }
 }
 
@@ -152,11 +139,8 @@ pub struct ToggleMcpServer(McpConnectionContext);
 
 impl ToggleMcpServer {
     /// Maps to: CC `toggleMcpServer(serverName)` — `Err` is the source's throw.
-    pub async fn call(&self, server_name: &str) -> anyhow::Result<Option<McpServerConnection>> {
-        let Some(runtime_mcp) = self.0.runtime_mcp.clone() else {
-            return Ok(None);
-        };
-        toggle_mcp_server_from_manager(server_name, runtime_mcp).await
+    pub async fn call(&self, server_name: &str) -> anyhow::Result<()> {
+        self.0.manage.toggle_mcp_server(server_name).await
     }
 }
 
@@ -180,103 +164,6 @@ pub fn use_mcp_toggle_enabled(hooks: &mut Hooks) -> ToggleMcpServer {
     )
 }
 
-/// Maps to: CC `useMcpReconnect()` returning `context.reconnectMcpServer`.
-pub async fn reconnect_mcp_server_from_manager(
-    server_name: &str,
-    runtime_mcp: McpWriter,
-) -> Option<McpServerConnection> {
-    let current = runtime_mcp.current();
-    let runtime_server = current
-        .clients
-        .iter()
-        .find(|server| server.name() == server_name)?;
-    let config = runtime_server.config().clone();
-
-    runtime_mcp.apply_client_update(
-        crate::services::mcp::client::McpConnectionDiscovery::pending(server_name, &config).server,
-    );
-    let server = crate::services::mcp::use_manage_mcp_connections::reconnect_mcp_server_once(
-        server_name,
-        &config,
-    )
-    .await;
-    // CC `onConnectionAttempt(result)` (`useManageMCPConnections.ts:1064`).
-    let client = server.server.clone();
-    crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(server, &runtime_mcp);
-    Some(client)
-}
-
-/// Maps to: CC `useMcpToggleEnabled()` returning `context.toggleMcpServer`.
-///
-/// PROPAGATES the failure, because CC's callback throws and its menus wrap the
-/// call in `try/catch` (`MCPStdioServerMenu.tsx:58-70`). Swallowing it into a
-/// `Failed` snapshot — which this did until 2026-08-04 — loses the distinction
-/// the source depends on:
-///
-/// - `toggle_mcp_server_once` errs on server-not-found and on a failed settings
-///   write. Those are CC's `throw`, and the menu must report them.
-/// - It returns `Ok` for a successful disable, and for a successful ENABLE whose
-///   subsequent connect then fails. The second case is not a throw at the
-///   source, so the menu must stay silent and just return to the list.
-///
-/// Collapsed into "status == Failed", a server that enables correctly but
-/// cannot reach its transport would be reported as "Failed to enable".
-pub async fn toggle_mcp_server_from_manager(
-    server_name: &str,
-    runtime_mcp: McpWriter,
-) -> anyhow::Result<Option<McpServerConnection>> {
-    let current = runtime_mcp.current();
-    let Some(runtime_server) = current
-        .clients
-        .iter()
-        .find(|server| server.name() == server_name)
-    else {
-        return Ok(None);
-    };
-    let config = runtime_server.config().clone();
-
-    if runtime_server.connection_type() == McpServerConnectionType::Disabled {
-        runtime_mcp.apply_client_update(
-            crate::services::mcp::client::McpConnectionDiscovery::pending(server_name, &config)
-                .server,
-        );
-    }
-
-    match crate::services::mcp::use_manage_mcp_connections::toggle_mcp_server_once(
-        server_name,
-        &current,
-        &config,
-    )
-    .await
-    {
-        Ok(server) => {
-            // CC `onConnectionAttempt(result)` after an enable's reconnect
-            // (`useManageMCPConnections.ts:1122`); a disable's record is not
-            // connected and gets no handlers.
-            let client = server.server.clone();
-            crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
-                server,
-                &runtime_mcp,
-            );
-            Ok(Some(client))
-        }
-        Err(error) => {
-            // The pending row installed above must not be left hanging when the
-            // toggle threw; the source's catch path leaves AppState as the
-            // manager last wrote it, which for a throw is the failed client.
-            runtime_mcp.apply_client_update(
-                crate::services::mcp::client::McpConnectionDiscovery::failed(
-                    server_name,
-                    &config,
-                    error.to_string(),
-                )
-                .server,
-            );
-            Err(error)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +182,8 @@ mod tests {
 
     /// CC `reconnectMcpServer` hands its result to `onConnectionAttempt`
     /// (`useManageMCPConnections.ts:1062-1064`), which assigns the
-    /// connected client's `onclose` (`:333`).
+    /// connected client's `onclose` (`:333`) and queues the result; it writes
+    /// no pending record first (`:1046-1071`).
     #[test]
     fn a_manual_reconnect_assigns_the_connections_onclose() {
         let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
@@ -311,22 +199,104 @@ mod tests {
                     crate::state::app_state_store::AppState::default(),
                     None,
                 );
-                let writer = McpWriter::new(store);
-                writer.apply_client_update(
-                    crate::services::mcp::client::McpConnectionDiscovery::pending(
-                        SERVER,
-                        &fixture.config(&[]),
-                    )
-                    .server,
-                );
+                store.replace_with(|app| {
+                    let mut mcp = (*app.mcp).clone();
+                    mcp.clients.push(
+                        crate::services::mcp::client::McpConnectionDiscovery::failed(
+                            SERVER,
+                            &fixture.config(&[]),
+                            "closed",
+                        )
+                        .server,
+                    );
+                    app.mcp = Arc::new(mcp);
+                });
+                // Every record type the store publishes from here on.
+                let (published, seen) = async_channel::unbounded();
+                let observer = store.clone();
+                let _listener = store.subscribe(Arc::new(move || {
+                    let _ = published.try_send(observer.get().mcp.clients[0].connection_type());
+                }));
 
-                let server = reconnect_mcp_server_from_manager(SERVER, writer)
+                let manage =
+                    crate::services::mcp::use_manage_mcp_connections::ManageMcpConnections::for_store(
+                        store,
+                    );
+                let server = manage
+                    .reconnect_mcp_server(SERVER)
                     .await
                     .expect("the server is in the state");
                 let client = &server.as_connected().expect("connected").client;
                 assert!(client.onclose().is_some());
+                eprintln!("MCP reconnect: waiting for the result's flush");
+                let first = seen.recv().await.expect("the store subscription ended");
+                assert_eq!(
+                    first,
+                    crate::services::mcp::types::McpServerConnectionType::Connected,
+                    "the reconnect's first write is its result, not a pending record"
+                );
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
             });
+    }
+
+    #[derive(Default, Props)]
+    struct TogglerProps {
+        result: Arc<std::sync::Mutex<Option<Result<(), String>>>>,
+    }
+
+    /// Disables "docs" once, through the context the manager publishes.
+    #[component]
+    fn Toggler(props: &TogglerProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        use futures::FutureExt as _;
+        let toggle = use_mcp_toggle_enabled(&mut hooks);
+        let mut result = props.result.lock().unwrap();
+        if result.is_none() {
+            *result = Some(
+                toggle
+                    .call("docs")
+                    .now_or_never()
+                    .expect("a failed server's disable does not await")
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        element!(View)
+    }
+
+    /// CC `MCPConnectionManager.tsx:60-73`: the manager publishes what its `useManageMCPConnections`
+    /// returned, so a toggle writes through the hook's own queue. With the
+    /// store turn held the timer's flush cannot land; the record reaches the
+    /// store only through the hook's unmount flush (`:1035-1039`), which
+    /// flushes that queue alone.
+    #[test]
+    fn the_manager_publishes_the_hooks_queue() {
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.mcp = Arc::new(crate::state::app_state_store::McpState {
+            clients: vec![McpServerConnection::failed(
+                "docs",
+                crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("docs"),
+                None,
+            )],
+            ..Default::default()
+        });
+        let store = AppStore::new(initial, None);
+        let result = Arc::new(std::sync::Mutex::new(None));
+        let turn = crate::state::store::enter_store_turn_segment();
+        // Mounts, toggles and unmounts.
+        let _ = element! {
+            McpConnectionManager(app_store: Some(store.clone())) {
+                Toggler(result: result.clone())
+            }
+        }
+        .to_string();
+        assert_eq!(result.lock().unwrap().clone(), Some(Ok(())));
+        assert_eq!(
+            store.get().mcp.clients[0].connection_type(),
+            crate::services::mcp::types::McpServerConnectionType::Disabled,
+            "the toggle's record was not in the queue the hook's unmount flushed"
+        );
+        drop(turn);
     }
 }
