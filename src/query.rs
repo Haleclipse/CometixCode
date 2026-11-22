@@ -4446,11 +4446,11 @@ async fn wait_for_permission_decision<T>(
     resolution: impl std::future::Future<Output = T>,
 ) -> Option<T> {
     let resolution = std::pin::pin!(resolution);
+    // Every command interrupts today; the match stays exhaustive so a new
+    // `QueryCommand` has to decide whether it does.
     let interrupt = async {
-        loop {
-            match command_rx.recv().await {
-                Ok(QueryCommand::Abort) | Err(_) => return,
-            }
+        match command_rx.recv().await {
+            Ok(QueryCommand::Abort) | Err(_) => {}
         }
     };
     tokio::select! {
