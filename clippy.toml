@@ -11,7 +11,8 @@
 # (utils/process_env.rs), the Windows CreateProcess harden write at the
 # entrypoint (entrypoints/cli.rs), and node_os's Windows fallback. `just
 # env-clippy` checks production code; `just env-reads-remaining` counts test
-# code too.
+# code too (in the source repository only: it needs scripts/, which the public
+# mirror does not carry).
 [[disallowed-methods]]
 path = "std::env::set_var"
 reason = "write through crate::utils::process_env instead (set/begin_update); see PORTING.md 'Global process.env carrier'"
