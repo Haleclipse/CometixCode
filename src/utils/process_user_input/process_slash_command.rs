@@ -45,6 +45,9 @@ pub enum LocalCommandUi {
         /// assistant message when the command ran, for the thinking-mode
         /// warning (`Config.tsx:1597`).
         has_assistant_messages: bool,
+        /// `hasAccessToIDEExtensionDiffFeature(context.options.mcpClients)`
+        /// (`Config.tsx:295-297`), which shows the Diff tool row.
+        is_connected_to_ide: bool,
     },
     ResumePicker,
     Help,
@@ -1015,6 +1018,9 @@ fn settings_ui(
             .messages
             .iter()
             .any(|message| matches!(message, crate::types::message::Message::Assistant(_))),
+        is_connected_to_ide: crate::utils::ide::has_access_to_ide_extension_diff_feature(
+            &context.mcp_clients,
+        ),
     }
 }
 
@@ -2255,6 +2261,7 @@ mod tests {
                 command: LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Config,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 invocation: SlashCommandInvocation::new("config", ""),
             })
@@ -2272,6 +2279,7 @@ mod tests {
                 command: LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Usage,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 invocation: SlashCommandInvocation::new("usage", ""),
             })
@@ -2289,6 +2297,7 @@ mod tests {
                 command: LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Status,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 invocation: SlashCommandInvocation::new("status", ""),
             })
@@ -2296,38 +2305,61 @@ mod tests {
     }
 
     /// CC `Config.tsx:1597` asks `context.messages.some(m => m.type ===
-    /// 'assistant')`; each Settings command reads it from its own context.
+    /// 'assistant')` and `:295-297` `hasAccessToIDEExtensionDiffFeature(
+    /// context.options.mcpClients)`; each Settings command reads both from
+    /// its own context.
     #[test]
-    fn settings_commands_carry_assistant_messages_from_the_context() {
-        let assistant = crate::types::message::Message::Assistant(
-            crate::utils::messages::create_assistant_message("hi".to_string()),
-        );
-        let with_reply = crate::tool::ToolUseContext::default().with_messages(vec![assistant]);
-        for (input, tab) in [
-            ("/config", LocalSettingsTab::Config),
-            ("/status", LocalSettingsTab::Status),
-            ("/usage", LocalSettingsTab::Usage),
-        ] {
-            let result = process_slash_command_with_context(
-                input,
-                Some("cmd-1".to_string()),
-                get_commands(),
-                &with_reply,
-                Vec::new(),
-            );
-            match result.local_action {
-                Some(SlashCommandAction::OpenLocalCommandUi {
-                    command:
-                        LocalCommandUi::Settings {
-                            default_tab,
-                            has_assistant_messages,
-                        },
-                    ..
-                }) => {
-                    assert_eq!(default_tab, tab, "{input}");
-                    assert!(has_assistant_messages, "{input}");
+    fn settings_commands_carry_assistant_messages_and_the_ide_from_the_context() {
+        let context = |reply: bool, ide: bool| {
+            let messages = if reply {
+                vec![crate::types::message::Message::Assistant(
+                    crate::utils::messages::create_assistant_message("hi".to_string()),
+                )]
+            } else {
+                Vec::new()
+            };
+            let mut context = crate::tool::ToolUseContext::default().with_messages(messages);
+            if ide {
+                context.mcp_clients = vec![
+                    crate::services::mcp::types::McpServerConnection::connected_for_test(
+                        "ide",
+                        crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("ide"),
+                    ),
+                ];
+            }
+            context
+        };
+        // Each flag on without the other, so neither can stand in for it.
+        for (reply, ide) in [(true, false), (false, true)] {
+            let context = context(reply, ide);
+            for (input, tab) in [
+                ("/config", LocalSettingsTab::Config),
+                ("/status", LocalSettingsTab::Status),
+                ("/usage", LocalSettingsTab::Usage),
+            ] {
+                let result = process_slash_command_with_context(
+                    input,
+                    Some("cmd-1".to_string()),
+                    get_commands(),
+                    &context,
+                    Vec::new(),
+                );
+                match result.local_action {
+                    Some(SlashCommandAction::OpenLocalCommandUi {
+                        command:
+                            LocalCommandUi::Settings {
+                                default_tab,
+                                has_assistant_messages,
+                                is_connected_to_ide,
+                            },
+                        ..
+                    }) => {
+                        assert_eq!(default_tab, tab, "{input}");
+                        assert_eq!(has_assistant_messages, reply, "{input}");
+                        assert_eq!(is_connected_to_ide, ide, "{input}");
+                    }
+                    other => panic!("{input}: {other:?}"),
                 }
-                other => panic!("{input}: {other:?}"),
             }
         }
     }

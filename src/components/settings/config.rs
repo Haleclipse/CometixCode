@@ -32,13 +32,20 @@ const PLACEHOLDER: &str = "Search settings…";
 const THINKING_WARNING: &str =
     " Changing thinking mode mid-conversation will increase latency and may reduce quality.";
 
+/// Maps to: CC `Config.tsx:1249-1257` `filteredSettingsItems`: a row matches
+/// when its `id`, or its `searchText ?? label`, contains the query, both
+/// lowercased. Hidden rows are the ones CC never builds.
 fn item_matches_query(item: &SettingItem, query_lower: &str) -> bool {
     if !item.visible {
         return false;
     }
     query_lower.is_empty()
-        || item.label.to_lowercase().contains(query_lower)
-        || item.search_text.to_lowercase().contains(query_lower)
+        || item.id.to_lowercase().contains(query_lower)
+        || item
+            .label
+            .searchable_text()
+            .to_lowercase()
+            .contains(query_lower)
 }
 
 /// Maps to: CC `Config.tsx:162-170` `SubMenu`, the values of `showSubmenu`.
@@ -206,6 +213,8 @@ struct ConfigHandles {
     has_assistant_messages: bool,
     /// CC `hasExternalClaudeMdIncludes(memoryFiles)` (`:303-305`).
     has_external_claude_md_includes: bool,
+    /// CC `isConnectedToIde` (`:295-297`).
+    is_connected_to_ide: bool,
     store: Option<crate::state::store::AppStore>,
     theme_control: crate::components::design_system::theme_provider::ThemeContextValue,
 }
@@ -234,6 +243,7 @@ impl ConfigHandles {
             output_style: &output_style,
             language: language.as_deref(),
             has_external_claude_md_includes: self.has_external_claude_md_includes,
+            is_connected_to_ide: self.is_connected_to_ide,
         });
         // CC's Theme row shows the provider's `themeSetting` (`:757-761`).
         set_theme_row_value(&mut rows, self.theme_control.theme_setting());
@@ -286,26 +296,28 @@ impl ConfigHandles {
     }
 }
 
-fn permission_mode_display(value: &str) -> String {
-    match value {
-        "default" => "Default".to_string(),
-        "plan" => "Plan Mode".to_string(),
-        "acceptEdits" => "Accept edits".to_string(),
-        "dontAsk" => "Don't Ask".to_string(),
-        "bypassPermissions" => "Bypass Permissions".to_string(),
-        "auto" => "Auto mode".to_string(),
-        other => other.to_string(),
+/// The value column as CC renders it (`:2161-2226`): the notification
+/// channel through `NotifChannelLabel`, whose dimmed part comes back apart,
+/// the default permission mode through `permissionModeTitle` (an unknown
+/// value falls back to Default's title, as `getModeConfig` does), anything
+/// else as its value.
+fn item_display_parts(item: &SettingItem) -> (String, Option<&'static str>) {
+    use crate::utils::permissions::permission_mode::{
+        permission_mode_from_string, permission_mode_title,
+    };
+    match item.id {
+        "notifChannel" => items::notif_channel_label(&item.display_value()),
+        "defaultPermissionMode" => (
+            permission_mode_title(permission_mode_from_string(&item.display_value())).to_string(),
+            None,
+        ),
+        _ => (item.display_value(), None),
     }
 }
 
 fn item_display_value(item: &SettingItem) -> String {
-    if item.id == "notifChannel" {
-        items::notification_channel_display(&item.display_value())
-    } else if item.id == "defaultPermissionMode" {
-        permission_mode_display(&item.display_value())
-    } else {
-        item.display_value()
-    }
+    let (text, dimmed) = item_display_parts(item);
+    text + dimmed.unwrap_or_default()
 }
 
 /// Maps to: CC `Config.tsx:2041-2050`, the EnableAutoUpdates Select.
@@ -1028,10 +1040,21 @@ fn apply_enum_setting_change(handles: &ConfigHandles, id: &str, value: &str) {
         // permission keys, as CC's `ConfigTool.ts:330-331` writes it.
         "defaultPermissionMode" => {
             use crate::utils::permissions::permission_mode::{
-                permission_mode_from_string, permission_mode_internal_name,
+                is_external_permission_mode, permission_mode_from_string,
+                permission_mode_internal_name, to_external_permission_mode,
             };
-            let validated =
-                permission_mode_internal_name(permission_mode_from_string(value)).to_string();
+            // CC `:614-618`: an external mode goes through
+            // `toExternalPermissionMode`, an internal one is stored as is. In
+            // an external build every mode is external, so `auto` is written
+            // (and shown) as `default`, while the summary still names the
+            // chosen option.
+            let parsed = permission_mode_from_string(value);
+            let validated = if is_external_permission_mode(parsed) {
+                to_external_permission_mode(parsed)
+            } else {
+                permission_mode_internal_name(parsed)
+            }
+            .to_string();
             if !update_settings_logged(
                 SettingSource::User,
                 &[(
@@ -1235,6 +1258,9 @@ pub struct ConfigProps<'a> {
     /// CC `context.messages.some(m => m.type === 'assistant')` from the
     /// command context Settings passes down (`Config.tsx:1597`).
     pub has_assistant_messages: bool,
+    /// CC `hasAccessToIDEExtensionDiffFeature(context.options.mcpClients)`
+    /// from the same context (`Config.tsx:295-297`).
+    pub is_connected_to_ide: bool,
 }
 
 /// CC `Config.tsx:1454`, `:1564`:
@@ -1375,6 +1401,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         initial_thinking_enabled,
         has_assistant_messages: props.has_assistant_messages,
         has_external_claude_md_includes: !external_claude_md_includes.read().is_empty(),
+        is_connected_to_ide: props.is_connected_to_ide,
         store: store.clone(),
         theme_control: theme_control.clone(),
     };
@@ -2138,8 +2165,24 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 let is_sel = actual_idx == selected.get() && !header_focused && !is_search_mode.get();
                 let row_color = if is_sel { Some(t.suggestion) } else { None };
                 let pointer = if is_sel { POINTER } else { " " };
-                let val_text = item_display_value(item);
+                let (val_text, val_dimmed) = item_display_parts(item);
                 let val_color = row_color;
+                // CC `:2185-2192`: `<Text color><NotifChannelLabel /></Text>`,
+                // its suffix a nested `<Text dimColor>`.
+                let value = match val_dimmed {
+                    Some(dimmed) => {
+                        let colored = |content: MixedTextContent| match val_color {
+                            Some(color) => content.color(color),
+                            None => content,
+                        };
+                        let contents = vec![
+                            colored(MixedTextContent::new(val_text.clone())),
+                            colored(MixedTextContent::new(dimmed)).dim(),
+                        ];
+                        element! { MixedText(contents: contents) }.into_any()
+                    }
+                    None => element! { Text(content: val_text.clone(), color: val_color) }.into_any(),
+                };
                 let disabled_reason = (item.id == "autoUpdatesChannel" && val_text == "disabled")
                     .then(|| format!("({})", auto_updates_disabled_reason_label()));
                 // CC `:2168-2175`: after the boolean, on its line.
@@ -2148,15 +2191,39 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
 
                 // Maps to: CC Config.tsx line 2153-2227
                 let label_col = LABEL_WIDTH as usize - 2; // minus pointer prefix
-                let padded = format!("{} {:<width$}", pointer, item.label, width = label_col);
+                // CC `:2155-2158` `<Text color>{pointer} {setting.label}</Text>`;
+                // a rendered label (apiKey's) keeps its bold segment.
+                let label = match &item.label {
+                    items::SettingLabel::Text(text) => element! {
+                        Text(
+                            content: format!("{} {:<width$}", pointer, text, width = label_col),
+                            color: row_color,
+                        )
+                    }
+                    .into_any(),
+                    items::SettingLabel::Node { segments, .. } => {
+                        let contents = std::iter::once((format!("{pointer} "), false))
+                            .chain(segments.iter().cloned())
+                            .map(|(text, bold)| {
+                                let content = MixedTextContent::new(text);
+                                let content = if bold { content.weight(Weight::Bold) } else { content };
+                                match row_color {
+                                    Some(color) => content.color(color),
+                                    None => content,
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        element! { MixedText(contents: contents) }.into_any()
+                    }
+                };
                 element! {
                     View(flex_direction: FlexDirection::Row) {
                         View(width: LABEL_WIDTH) {
-                            Text(content: padded, color: row_color)
+                            #(label)
                         }
                         View(flex_direction: FlexDirection::Column) {
                             View(flex_direction: FlexDirection::Row) {
-                                Text(content: val_text, color: val_color)
+                                #(value)
                                 #(thinking_warning.map(|warning| element! {
                                     Text(content: warning, color: t.warning, wrap: TextWrap::Wrap)
                                 }))
@@ -2860,9 +2927,8 @@ mod tests {
         let _traffic_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
         let item = SettingItem {
             id: "autoUpdatesChannel",
-            label: "Auto-update channel",
+            label: "Auto-update channel".into(),
             value: SettingValue::Display("disabled".to_string()),
-            search_text: "auto update channel version",
             visible: true,
         };
 
@@ -2897,7 +2963,7 @@ mod tests {
         let _disable_guard = EnvVarGuard::unset("DISABLE_AUTOUPDATER");
         let _claude_disable_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_AUTOUPDATER");
         let _traffic_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
-        let mut events = text_events("version");
+        let mut events = text_events("auto-update");
         events.push(press(KeyCode::Enter));
         events.push(press(KeyCode::Char(' ')));
         let text = render_auto_updates_disabled_text_with_events(events);
@@ -2925,10 +2991,10 @@ mod tests {
         );
     }
 
-    /// Search "version", leave the search box and open the auto-update
+    /// Search "auto-update", leave the search box and open the auto-update
     /// channel row's submenu.
     fn open_auto_updates_submenu() -> Vec<TerminalEvent> {
-        let mut open = text_events("version");
+        let mut open = text_events("auto-update");
         open.push(press(KeyCode::Enter));
         open.push(press(KeyCode::Char(' ')));
         open
@@ -3030,7 +3096,7 @@ mod tests {
         let _disable_guard = EnvVarGuard::unset("DISABLE_AUTOUPDATER");
         let _claude_disable_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_AUTOUPDATER");
         let _traffic_guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
-        let mut events = text_events("version");
+        let mut events = text_events("auto-update");
         events.push(press(KeyCode::Enter));
         let text = render_auto_updates_disabled_text_with_events(events);
 
@@ -3048,7 +3114,7 @@ mod tests {
     fn config_auto_updates_latest_opens_official_channel_downgrade_dialog() {
         let _guard = env_lock().lock().expect("env lock should not be poisoned");
         let _guards = latest_channel_env_guards();
-        let mut events = text_events("version");
+        let mut events = text_events("auto-update");
         events.push(press(KeyCode::Enter));
         events.push(press(KeyCode::Char(' ')));
         let text = render_text_with_events(events);
@@ -3093,7 +3159,7 @@ mod tests {
     /// one key per frame; returns the Auto-update channel row, or panics when
     /// the list is not back.
     fn channel_downgrade_row_after(keys: Vec<TerminalEvent>) -> String {
-        let mut events = text_events("version");
+        let mut events = text_events("auto-update");
         events.push(press(KeyCode::Enter));
         events.push(press(KeyCode::Char(' ')));
         events.extend(keys);
@@ -3155,9 +3221,8 @@ mod tests {
     fn config_auto_updates_stable_switches_to_latest_without_picker() {
         let item = SettingItem {
             id: "autoUpdatesChannel",
-            label: "Auto-update channel",
+            label: "Auto-update channel".into(),
             value: SettingValue::Display("stable".to_string()),
-            search_text: "auto update channel version",
             visible: true,
         };
 
@@ -3394,19 +3459,10 @@ mod tests {
 
     #[test]
     fn config_verbose_preview_updates_app_state_for_footer() {
-        // Six Downs from the top reached "Verbose output" before the
-        // Cometix-only "Streaming text" row was added above it.
-        let events = vec![
-            press(KeyCode::Enter),
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Down),
-            press(KeyCode::Char(' ')),
-        ];
+        // Searched rather than counted down to: the rows above it depend on
+        // the audience and the environment (speculation, fast mode).
+        let mut events = text_events("verbose");
+        events.extend([press(KeyCode::Enter), press(KeyCode::Char(' '))]);
         let canvases = render_with_prompt_footer(events, (100, 32));
         let text = canvas_lines(
             canvases
@@ -4612,6 +4668,16 @@ mod tests {
         has_assistant_messages: bool,
         /// Mount Config inside Settings, as `/config` does, rather than alone.
         through_settings: bool,
+        is_connected_to_ide: bool,
+    }
+
+    /// How the write fixture mounts Config: the command context values
+    /// Settings hands down, and whether Settings is there at all.
+    #[derive(Clone, Copy, Default)]
+    struct ConfigMount {
+        has_assistant_messages: bool,
+        through_settings: bool,
+        is_connected_to_ide: bool,
     }
 
     /// The project entry [`ProjectEntryWriter`] writes, standing for another
@@ -4660,6 +4726,7 @@ mod tests {
             .expect("the fixture supplies a close log");
         let has_assistant_messages = props.has_assistant_messages;
         let through_settings = props.through_settings;
+        let is_connected_to_ide = props.is_connected_to_ide;
         // CC `ThemeProvider.tsx:51` `defaultSaveTheme`: the theme goes to the
         // global config and nowhere else.
         let save_theme: ThemeSaveHandler = std::sync::Arc::new(|setting: ThemeSetting| {
@@ -4682,6 +4749,7 @@ mod tests {
                                     super::super::Settings(
                                         default_tab: Some(super::super::SettingsTab::Config),
                                         has_assistant_messages: has_assistant_messages,
+                                        is_connected_to_ide: is_connected_to_ide,
                                         on_close: move |done| {
                                             closes.lock().unwrap().push(done);
                                         },
@@ -4694,6 +4762,7 @@ mod tests {
                                         max_visible: Some(40u32),
                                         header_focused: false,
                                         has_assistant_messages: has_assistant_messages,
+                                        is_connected_to_ide: is_connected_to_ide,
                                         on_close: move |done| {
                                             closes.lock().unwrap().push(done);
                                         },
@@ -4817,7 +4886,13 @@ mod tests {
             events: Vec<TerminalEvent>,
             has_assistant_messages: bool,
         ) -> Vec<String> {
-            self.play_settled_mounted(events, has_assistant_messages, false)
+            self.play_settled_mounted(
+                events,
+                ConfigMount {
+                    has_assistant_messages,
+                    ..ConfigMount::default()
+                },
+            )
         }
 
         /// [`Self::play_settled`] with Config inside Settings.
@@ -4826,21 +4901,44 @@ mod tests {
             events: Vec<TerminalEvent>,
             has_assistant_messages: bool,
         ) -> Vec<String> {
-            self.play_settled_mounted(events, has_assistant_messages, true)
+            self.play_settled_mounted(
+                events,
+                ConfigMount {
+                    has_assistant_messages,
+                    through_settings: true,
+                    ..ConfigMount::default()
+                },
+            )
+        }
+
+        /// The last settled canvas after `events`, for cell styles.
+        fn play_settled_canvas(&self, events: Vec<TerminalEvent>) -> Canvas {
+            play_keys(
+                element!(ConfigWriteHarness(
+                    store: Some(self.store.clone()),
+                    closes: Some(self.closes.clone()),
+                ))
+                .into_any(),
+                (140, 60),
+                KeyBatch::each(events),
+            )
+            .settled
+            .pop()
+            .expect("a settled frame")
         }
 
         fn play_settled_mounted(
             &self,
             events: Vec<TerminalEvent>,
-            has_assistant_messages: bool,
-            through_settings: bool,
+            mount: ConfigMount,
         ) -> Vec<String> {
             play_keys(
                 element!(ConfigWriteHarness(
                     store: Some(self.store.clone()),
                     closes: Some(self.closes.clone()),
-                    has_assistant_messages: has_assistant_messages,
-                    through_settings: through_settings,
+                    has_assistant_messages: mount.has_assistant_messages,
+                    through_settings: mount.through_settings,
+                    is_connected_to_ide: mount.is_connected_to_ide,
                 ))
                 .into_any(),
                 (140, 60),
@@ -5602,7 +5700,7 @@ mod tests {
     fn config_external_includes_row_approves_the_project_imports() {
         let _lock = env_lock().lock().unwrap();
         let (_outside, fixture) = external_include_fixture();
-        let mut events = text_events("external");
+        let mut events = text_events(EXTERNAL_INCLUDES_QUERY);
         events.extend([
             press(KeyCode::Enter),
             press(KeyCode::Char(' ')),
@@ -5610,12 +5708,13 @@ mod tests {
         ]);
         let settled = fixture.play_settled(events, false);
 
-        let before = external_includes_row(&settled["external".len() + 1]).expect("the row shows");
+        let typed = EXTERNAL_INCLUDES_QUERY.len();
+        let before = external_includes_row(&settled[typed + 1]).expect("the row shows");
         assert!(before.contains("false"), "{before}");
         assert!(
-            settled["external".len() + 2].contains("Allow external CLAUDE.md file imports?"),
+            settled[typed + 2].contains("Allow external CLAUDE.md file imports?"),
             "{}",
-            settled["external".len() + 2]
+            settled[typed + 2]
         );
         let project = crate::utils::config::get_current_project_config();
         assert_eq!(project.has_claude_md_external_includes_approved, Some(true));
@@ -5634,7 +5733,7 @@ mod tests {
     fn config_external_includes_escape_declines_and_returns_to_the_list() {
         let _lock = env_lock().lock().unwrap();
         let (_outside, fixture) = external_include_fixture();
-        let mut events = text_events("external");
+        let mut events = text_events(EXTERNAL_INCLUDES_QUERY);
         events.extend([
             press(KeyCode::Enter),
             press(KeyCode::Char(' ')),
@@ -5723,6 +5822,11 @@ mod tests {
         assert!(!shows_thinking_warning(up), "{up}");
     }
 
+    /// Only the ExternalIncludes row's label holds it; "external" also finds
+    /// "Auto-connect to IDE (external terminal)", which shows outside a
+    /// supported IDE terminal and comes first.
+    const EXTERNAL_INCLUDES_QUERY: &str = "claude.md";
+
     /// A directory outside the project, removed on drop however the test ends.
     struct OutsideDir(PathBuf);
 
@@ -5758,5 +5862,271 @@ mod tests {
             .lines()
             .find(|line| line.contains("External CLAUDE.md includes"))
             .map(str::to_string)
+    }
+
+    fn row_line(frame: &str, label: &str) -> Option<String> {
+        frame
+            .lines()
+            .find(|line| line.contains(label))
+            .map(str::to_string)
+    }
+
+    /// CC `Config.tsx:1249-1257`: the query matches a row's `id` or its
+    /// `searchText ?? label`, lowercased; nothing else is searched.
+    #[test]
+    fn config_search_matches_the_id_or_the_label_as_cc_does() {
+        let rows = items::default_items();
+        let matching = |query: &str| {
+            rows.iter()
+                .filter(|row| item_matches_query(row, &query.to_lowercase()))
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        // The id alone: no label holds "notifchannel".
+        assert_eq!(matching("notifChannel"), vec!["notifChannel"]);
+        // The label alone.
+        assert_eq!(matching("show tips"), vec!["spinnerTipsEnabled"]);
+        assert_eq!(matching("copy picker"), vec!["copyFullResponse"]);
+        // Words in neither, which per-row keywords used to match.
+        for word in [
+            "version",
+            "clipboard",
+            "locale",
+            "keybinding",
+            "swarm",
+            "bridge",
+            "sound",
+            "daltonized",
+            "typewriter",
+            "bell",
+            "inflection",
+            "reasoning",
+            "badge",
+        ] {
+            assert!(matching(word).is_empty(), "{word}: {:?}", matching(word));
+        }
+    }
+
+    /// CC `:295-297`, `:953`: the Diff tool row shows only when the command
+    /// context's MCP clients hold a connected IDE, which Settings hands
+    /// Config.
+    #[test]
+    fn config_diff_tool_row_shows_when_connected_to_an_ide() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        for through_settings in [false, true] {
+            let shown = fixture.play_settled_mounted(
+                text_events("diff"),
+                ConfigMount {
+                    is_connected_to_ide: true,
+                    through_settings,
+                    ..ConfigMount::default()
+                },
+            );
+            let last = shown.last().unwrap();
+            let row = row_line(last, "Diff tool")
+                .unwrap_or_else(|| panic!("through_settings={through_settings}:\n{last}"));
+            assert!(row.contains("auto"), "{row}");
+        }
+        let hidden = fixture.play_settled(text_events("diff"), false);
+        let last = hidden.last().unwrap();
+        assert!(row_line(last, "Diff tool").is_none(), "{last}");
+    }
+
+    /// CC `:1166-1178`: with `ANTHROPIC_API_KEY` set, the apiKey row names
+    /// the normalized key after its label, and the search goes by its
+    /// `searchText`, which leaves the key out.
+    #[test]
+    fn config_api_key_row_names_the_key_and_searches_by_its_search_text() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let _homespace = EnvVarGuard::unset("COO_RUNNING_ON_HOMESPACE");
+        let key = "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyz";
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", key);
+        let normalized = crate::utils::config::normalize_api_key_for_config(key);
+
+        let settled = fixture.play_settled(text_events("custom api"), false);
+        let last = settled.last().unwrap();
+        let row = row_line(last, "Use custom API key").unwrap_or_else(|| panic!("{last}"));
+        assert!(
+            row.contains(&format!("Use custom API key: {normalized}")),
+            "{row}"
+        );
+        assert!(row.contains("false"), "{row}");
+        // `:1171-1176`: the key in a nested `<Text bold>`, the label not.
+        let canvas = fixture.play_settled_canvas(text_events("custom api"));
+        let (key_x, key_y) = cell_of(&canvas, &normalized);
+        let (label_x, label_y) = cell_of(&canvas, "Use custom API key");
+        assert!(cell_style(&canvas, key_x, key_y, |style| style.is_bold()));
+        assert!(!cell_style(&canvas, label_x, label_y, |style| style.is_bold()));
+
+        let by_key = fixture.play_settled(text_events("wxyz"), false);
+        let last = by_key.last().unwrap();
+        assert!(row_line(last, "Use custom API key").is_none(), "{last}");
+    }
+
+    /// CC `:2185-2192`, `:2320-2355`: the channel's label in the row's color
+    /// with its protocol suffix in a nested `<Text dimColor>`.
+    #[test]
+    fn config_notification_channel_dims_its_protocol_suffix() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(
+            serde_json::json!({ "preferredNotifChannel": "iterm2" }),
+            None,
+            None,
+        );
+        let canvas = fixture.play_settled_canvas(text_events("notif"));
+        let lines = canvas_lines(&canvas).join("\n");
+        assert!(
+            row_line(&lines, "Notifications").is_some_and(|row| row.contains("iTerm2 (OSC 9)")),
+            "{lines}"
+        );
+        let (name_x, name_y) = cell_of(&canvas, "iTerm2 (OSC 9)");
+        let (suffix_x, suffix_y) = cell_of(&canvas, "(OSC 9)");
+        assert!(!cell_style(&canvas, name_x, name_y, |style| style.is_dim()));
+        assert!(cell_style(&canvas, suffix_x, suffix_y, |style| style.is_dim()));
+    }
+
+    /// The cell where `needle` first starts on the canvas.
+    fn cell_of(canvas: &Canvas, needle: &str) -> (usize, usize) {
+        canvas_lines(canvas)
+            .iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                line.find(needle)
+                    .map(|byte| (line[..byte].chars().count(), y))
+            })
+            .unwrap_or_else(|| panic!("{needle:?} not on the canvas"))
+    }
+
+    fn cell_style(
+        canvas: &Canvas,
+        x: usize,
+        y: usize,
+        test: impl Fn(&iocraft::CanvasTextStyle) -> bool,
+    ) -> bool {
+        canvas
+            .cell(x, y)
+            .and_then(|cell| cell.text_style())
+            .is_some_and(test)
+    }
+
+    /// CC `:215-217`, `:594-611`, `:652`: the auto-mode opt-in in the user
+    /// settings shows "Use auto mode during plan" and puts `auto` among the
+    /// default permission modes, written as is; without it, neither.
+    #[test]
+    fn config_auto_mode_opt_in_shows_the_plan_row_and_the_auto_option() {
+        let _lock = env_lock().lock().unwrap();
+        let cycle_permission_mode = || {
+            let mut events = text_events("default permission");
+            events.push(press(KeyCode::Enter));
+            events.extend(std::iter::repeat_with(|| press(KeyCode::Char(' '))).take(4));
+            events
+        };
+        {
+            let fixture = ConfigWriteFixture::new(
+                serde_json::json!({}),
+                Some(serde_json::json!({ "skipAutoPermissionPrompt": true })),
+                None,
+            );
+            let plan = fixture.play_settled(text_events("auto mode during plan"), false);
+            let last = plan.last().unwrap();
+            assert!(
+                row_line(last, "Use auto mode during plan").is_some(),
+                "{last}"
+            );
+            let mut events = cycle_permission_mode();
+            events.push(press(KeyCode::Enter));
+            let settled = fixture.play_settled(events, false);
+            // CC `:614-618`: an internal build stores `auto`; an external one
+            // stores (and shows) `toExternalPermissionMode('auto')`, Default.
+            let internal = crate::utils::build_profile::build_audience().is_internal();
+            let (written, shown) = if internal {
+                ("auto", "Auto mode")
+            } else {
+                ("default", "Default")
+            };
+            let before_enter = &settled[settled.len() - 2];
+            let row = row_line(before_enter, "Default permission mode")
+                .unwrap_or_else(|| panic!("{before_enter}"));
+            assert_eq!(value_column(&row), shown, "{row}");
+            assert_eq!(
+                fixture.user_settings_file()["permissions"]["defaultMode"],
+                written
+            );
+            // `:643` records the chosen option either way.
+            assert_eq!(
+                fixture.closes(),
+                vec![(
+                    Some(format!("Set defaultPermissionMode to {}", bold("auto"))),
+                    false
+                )]
+            );
+        }
+
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let plan = fixture.play_settled(text_events("auto mode during plan"), false);
+        let last = plan.last().unwrap();
+        assert!(
+            row_line(last, "Use auto mode during plan").is_none(),
+            "{last}"
+        );
+        // Four modes, so four toggles come back round to Default.
+        let settled = fixture.play_settled(cycle_permission_mode(), false);
+        let last = settled.last().unwrap();
+        let row = row_line(last, "Default permission mode").unwrap_or_else(|| panic!("{last}"));
+        assert_eq!(value_column(&row), "Default", "{row}");
+        assert_eq!(
+            fixture.user_settings_file()["permissions"]["defaultMode"],
+            "default"
+        );
+    }
+
+    /// CC `settings.ts:890-911`: a project's own settings cannot opt in to
+    /// auto mode, so neither the plan row nor the `auto` option appears.
+    #[test]
+    fn config_project_settings_opt_in_does_not_show_auto() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::with_project_settings(
+            serde_json::json!({}),
+            None,
+            None,
+            Some(serde_json::json!({ "skipAutoPermissionPrompt": true })),
+        );
+        let plan = fixture.play_settled(text_events("auto mode during plan"), false);
+        let last = plan.last().unwrap();
+        assert!(
+            row_line(last, "Use auto mode during plan").is_none(),
+            "{last}"
+        );
+        let row = items::default_items()
+            .into_iter()
+            .find(|row| row.id == "defaultPermissionMode")
+            .expect("the row exists");
+        let SettingValue::Enum { options, .. } = row.value else {
+            panic!("an enum row");
+        };
+        assert!(!options.contains(&"auto".to_string()), "{options:?}");
+    }
+
+    /// The value column of a rendered row: what follows CC's 44-column label
+    /// box (`:2154`).
+    fn value_column(row: &str) -> String {
+        row.chars()
+            .skip(LABEL_WIDTH as usize)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+
+    /// CC `:980`, `:1000`: exactly one of the two IDE rows shows, by whether
+    /// the terminal is a supported IDE terminal.
+    #[test]
+    fn config_ide_rows_follow_the_supported_terminal() {
+        let rows = items::default_items();
+        let visible = |id: &str| rows.iter().find(|row| row.id == id).unwrap().visible;
+        let supported = crate::utils::ide::is_supported_terminal();
+        assert_eq!(visible("autoConnectIde"), !supported);
+        assert_eq!(visible("autoInstallIdeExtension"), supported);
     }
 }

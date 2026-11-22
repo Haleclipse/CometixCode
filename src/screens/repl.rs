@@ -1306,6 +1306,8 @@ enum LocalCommandPanel {
         tab: SettingsTab,
         /// See `LocalCommandUi::Settings::has_assistant_messages`.
         has_assistant_messages: bool,
+        /// See `LocalCommandUi::Settings::is_connected_to_ide`.
+        is_connected_to_ide: bool,
     },
     Resume,
     Help,
@@ -3089,9 +3091,11 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
         LocalCommandUi::Settings {
             default_tab,
             has_assistant_messages,
+            is_connected_to_ide,
         } => LocalCommandPanel::Settings {
             tab: settings_tab_from_command(default_tab),
             has_assistant_messages,
+            is_connected_to_ide,
         },
         LocalCommandUi::AddDir { args } => LocalCommandPanel::AddDir { args },
         LocalCommandUi::Tasks { context } => LocalCommandPanel::Tasks { context },
@@ -10734,13 +10738,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::PluginSettings { data, .. } => Some(element! {
                         crate::commands::plugin::plugin_settings::PluginSettings(args: data.args, on_complete: plugin_on_complete.clone())
                     }.into_any()),
-                    LocalCommandPanel::Settings { tab, has_assistant_messages } => Some(element! {
+                    LocalCommandPanel::Settings { tab, has_assistant_messages, is_connected_to_ide } => Some(element! {
                         Settings(
                             on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
                             session_id: current_resume_session_id.clone(),
                             session_name: current_resume_session_name.clone(),
                             has_assistant_messages: has_assistant_messages,
+                            is_connected_to_ide: is_connected_to_ide,
                         )
                     }.into_any()),
                     LocalCommandPanel::Resume => Some(element! {
@@ -10962,13 +10967,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::PluginSettings { data, .. } => Some(element! {
                         crate::commands::plugin::plugin_settings::PluginSettings(args: data.args, on_complete: plugin_on_complete.clone())
                     }.into_any()),
-                    LocalCommandPanel::Settings { tab, has_assistant_messages } => Some(element! {
+                    LocalCommandPanel::Settings { tab, has_assistant_messages, is_connected_to_ide } => Some(element! {
                         Settings(
                             on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
                             session_id: current_resume_session_id.clone(),
                             session_name: current_resume_session_name.clone(),
                             has_assistant_messages: has_assistant_messages,
+                            is_connected_to_ide: is_connected_to_ide,
                         )
                     }.into_any()),
                     LocalCommandPanel::Resume => Some(element! {
@@ -19712,6 +19718,7 @@ mod tests {
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Status,
                 has_assistant_messages: false,
+                is_connected_to_ide: false,
             },
             slash_invocation("status", ""),
             false,
@@ -19731,6 +19738,7 @@ mod tests {
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Status,
                 has_assistant_messages: false,
+                is_connected_to_ide: false,
             },
             slash_invocation("status", ""),
             true,
@@ -19753,6 +19761,7 @@ mod tests {
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Config,
                 has_assistant_messages: false,
+                is_connected_to_ide: false,
             },
             slash_invocation("config", ""),
             true,
@@ -19791,6 +19800,7 @@ mod tests {
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Config,
                 has_assistant_messages: false,
+                is_connected_to_ide: false,
             },
             slash_invocation("config", ""),
             true,
@@ -19841,6 +19851,7 @@ mod tests {
                 LocalCommandPanel::Settings {
                     tab: SettingsTab::Status,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 "status",
             ),
@@ -19848,6 +19859,7 @@ mod tests {
                 LocalCommandPanel::Settings {
                     tab: SettingsTab::Config,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 "config",
             ),
@@ -19951,6 +19963,7 @@ mod tests {
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Status,
                 has_assistant_messages: false,
+                is_connected_to_ide: false,
             },
             slash_invocation("status", ""),
             true,
@@ -20039,6 +20052,7 @@ mod tests {
                 LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Status,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 slash_invocation("status", ""),
                 true,
@@ -20574,6 +20588,44 @@ mod tests {
                 "config panel should be cleared after save; canvas=\n{text}"
             );
         }
+    }
+
+    /// CC `Config.tsx:295-297`, `:953`: `/config` typed with a connected
+    /// `ide` MCP client shows the Diff tool row, the command context's value
+    /// carried through the REPL's Settings panel.
+    #[test]
+    fn config_typed_with_a_connected_ide_shows_the_diff_tool_row() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.mcp = Arc::new(crate::state::app_state_store::McpState {
+            clients: vec![
+                crate::services::mcp::types::McpServerConnection::connected_for_test(
+                    "ide",
+                    crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("ide"),
+                ),
+            ],
+            ..Default::default()
+        });
+        let store = crate::state::store::AppStore::new(initial, None);
+        let theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                ContextProvider(value: Context::owned(theme)) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        }
+        .into_any();
+        let rendered = script_frame_texts(&run_repl_script(
+            app,
+            vec![
+                script_step(&[], text_input_events("/config")),
+                script_step(&["Type to filter"], text_input_events("diff")),
+                script_step(&["diff"], Vec::new()),
+            ],
+        ));
+        let last = rendered.last().unwrap();
+        assert!(last.contains("Diff tool"), "{last}");
     }
 
     #[test]

@@ -61,6 +61,17 @@ pub fn to_external_permission_mode(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// Maps to CC `isExternalPermissionMode(...)` (`PermissionMode.ts:97-105`):
+/// outside an internal build (`USER_TYPE !== 'ant'`) every mode counts as
+/// external, `auto` included, so callers that convert external modes turn
+/// it into `default`; inside one, every mode but `auto` and `bubble`.
+pub fn is_external_permission_mode(mode: PermissionMode) -> bool {
+    if !crate::utils::build_profile::build_audience().is_internal() {
+        return true;
+    }
+    !matches!(mode, PermissionMode::Auto | PermissionMode::Bubble)
+}
+
 /// Internal mode string used by transition/attachment helpers.
 /// Maps to CC permission mode string union including `'auto'`.
 /// Do **not** use `to_external_permission_mode` for transitions — that collapses
@@ -193,6 +204,22 @@ pub fn is_default_mode(mode: PermissionMode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `PermissionMode.ts:97-105`: every mode outside an internal build;
+    /// inside one, all but `auto` and `bubble`.
+    #[test]
+    fn external_permission_mode_follows_the_build_audience() {
+        let internal = crate::utils::build_profile::build_audience().is_internal();
+        assert!(is_external_permission_mode(PermissionMode::Plan));
+        assert!(is_external_permission_mode(
+            PermissionMode::BypassPermissions
+        ));
+        assert_eq!(is_external_permission_mode(PermissionMode::Auto), !internal);
+        assert_eq!(
+            is_external_permission_mode(PermissionMode::Bubble),
+            !internal
+        );
+    }
 
     #[test]
     fn permission_mode_helpers_match_official_external_config_subset() {

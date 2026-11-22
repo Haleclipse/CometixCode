@@ -518,16 +518,11 @@ pub fn is_transcript_classifier_feature_enabled() -> bool {
     )
 }
 
-/// Maps to CC `hasAutoModeOptIn()` — persistent consent via settings.
-pub fn has_auto_mode_opt_in() -> bool {
-    crate::utils::settings::get_initial_settings()
-        .skip_auto_permission_prompt
-        .unwrap_or(false)
-}
-
-/// Maps to CC `hasAutoModeOptInAnySource()` — CLI flag or settings opt-in.
+/// Maps to CC `hasAutoModeOptInAnySource()` (`permissionSetup.ts:1362-1365`)
+/// — CLI flag or settings opt-in.
 pub fn has_auto_mode_opt_in_any_source() -> bool {
-    crate::utils::permissions::auto_mode_state::get_auto_mode_flag_cli() || has_auto_mode_opt_in()
+    crate::utils::permissions::auto_mode_state::get_auto_mode_flag_cli()
+        || crate::utils::settings::has_auto_mode_opt_in()
 }
 
 /// Maps to CC `isAutoModeDisabledBySettings()`.
@@ -539,13 +534,6 @@ pub fn is_auto_mode_disabled_by_settings() -> bool {
             .as_ref()
             .and_then(|p| p.disable_auto_mode.as_deref())
             == Some("disable")
-}
-
-/// Maps to CC `getUseAutoModeDuringPlan()` — default true when unset.
-pub fn get_use_auto_mode_during_plan() -> bool {
-    crate::utils::settings::get_initial_settings()
-        .use_auto_mode_during_plan
-        .unwrap_or(true)
 }
 
 /// Maps to CC `isAutoModeGateEnabled()`.
@@ -767,7 +755,9 @@ pub fn should_plan_use_auto_mode() -> bool {
     if !is_transcript_classifier_feature_enabled() {
         return false;
     }
-    has_auto_mode_opt_in() && is_auto_mode_gate_enabled() && get_use_auto_mode_during_plan()
+    crate::utils::settings::has_auto_mode_opt_in()
+        && is_auto_mode_gate_enabled()
+        && crate::utils::settings::get_use_auto_mode_during_plan()
 }
 
 /// Maps to CC `utils/permissions/permissionSetup.ts:1502-1536#transitionPlanAutoMode`.

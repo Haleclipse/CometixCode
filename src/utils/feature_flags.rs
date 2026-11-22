@@ -132,6 +132,10 @@ pub enum FeatureFlag {
     RemoteGitDiff,
     /// Maps to CC GrowthBook `tengu_chomp_inflection` prompt-suggestion cohort gate.
     PromptSuggestion,
+    /// Maps to CC GrowthBook `tengu_terminal_sidebar`: the gate on /config's
+    /// "Show status in terminal tab" row (`Config.tsx:554`) and on REPL's
+    /// `useTabStatus` (`REPL.tsx:1636-1641`, not yet ported).
+    TerminalSidebar,
     /// Maps to CC GrowthBook `tengu_harbor_ledger` channel allowlist payload.
     ChannelAllowlistLedger,
     /// Maps to CC GrowthBook `tengu_herring_clock` team-memory cohort gate.
@@ -344,7 +348,7 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         // Build feature, not GrowthBook: `scripts/build.ts:111` lists
         // `KAIROS_PUSH_NOTIFICATION: isDev`, i.e. OFF in production.
         enabled: false,
-        note: "Build feature for the push-notification-only Kairos slice; CC always reads it OR-ed with KAIROS. The Config push-notification settings (supportedSettings.ts:164-185) honour the OR; the other two CC readers have no Rust counterpart yet (PushNotificationTool is unported, Settings/Config.tsx:766/:791 is not in components/settings/config.rs).",
+        note: "Build feature for the push-notification-only Kairos slice; CC always reads it OR-ed with KAIROS. The Config push-notification settings (supportedSettings.ts:164-185) and /config's notification label and push rows (Settings/Config.tsx:766/:791, components/settings/items.rs) honour the OR; PushNotificationTool is unported.",
     },
     FeatureSwitch {
         flag: FeatureFlag::KairosBrief,
@@ -421,7 +425,7 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         // CC ships BRIDGE_MODE on in production builds (scripts/build.ts:41
         // "Generally available (ON in production)").
         enabled: true,
-        note: "Remote Control build gate mirrors CC production (on); pill/dialog reachability still requires the isBridgeEnabled entitlement and a replBridgeEnabled producer (absent in Cometix — no bridge transport or settings-screen toggle).",
+        note: "Remote Control build gate mirrors CC production (on); pill/dialog reachability still requires the isBridgeEnabled entitlement and a replBridgeEnabled producer (absent in Cometix — no bridge transport). /config's remoteControlAtStartup row follows BRIDGE_MODE && isBridgeEnabled() (Settings/Config.tsx:1092).",
     },
     FeatureSwitch {
         flag: FeatureFlag::McpSkills,
@@ -512,6 +516,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         cc_growthbook_name: "tengu_chomp_inflection",
         enabled: false,
         note: "Official default false; CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION still opts in explicitly and the settings toggle stays hidden without it.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::TerminalSidebar,
+        cc_growthbook_name: "tengu_terminal_sidebar",
+        enabled: false,
+        note: "Official default false; /config hides the Show status in terminal tab row.",
     },
     FeatureSwitch {
         flag: FeatureFlag::ChannelAllowlistLedger,

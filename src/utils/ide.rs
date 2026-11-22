@@ -157,6 +157,14 @@ pub fn get_ide_client_name(
     }
 }
 
+/// Maps to: CC `utils/ide.ts:838-845` `hasAccessToIDEExtensionDiffFeature`:
+/// whether the given MCP clients include a connected one named `ide`.
+pub fn has_access_to_ide_extension_diff_feature(
+    mcp_clients: &[crate::services::mcp::types::McpServerConnection],
+) -> bool {
+    get_connected_ide_client(mcp_clients).is_some()
+}
+
 /// Maps to: CC `utils/ide.ts:1251-1264` `getConnectedIdeClient`: the
 /// connected record named exactly `ide`.
 pub fn get_connected_ide_client(
@@ -245,6 +253,22 @@ mod tests {
         let found = get_connected_ide_client(&clients).expect("a connected ide");
         assert_eq!(found.config.command.as_deref(), Some("first"));
         assert!(get_connected_ide_client(&clients[..2]).is_none());
+    }
+
+    /// CC `hasAccessToIDEExtensionDiffFeature` (`utils/ide.ts:838-845`): a
+    /// connected client named exactly `ide`, a pending one not counting.
+    #[test]
+    fn ide_extension_diff_feature_needs_a_connected_ide_client() {
+        let stdio = ScopedMcpServerConfig::stdio_for_test;
+        let pending = [McpServerConnection::pending("ide", stdio("pending"))];
+        assert!(!has_access_to_ide_extension_diff_feature(&pending));
+        let other = [McpServerConnection::connected_for_test(
+            "IDE",
+            stdio("upper"),
+        )];
+        assert!(!has_access_to_ide_extension_diff_feature(&other));
+        let connected = [McpServerConnection::connected_for_test("ide", stdio("ide"))];
+        assert!(has_access_to_ide_extension_diff_feature(&connected));
     }
 
     /// An `ide` record over `transport` that configures `ide_name`.

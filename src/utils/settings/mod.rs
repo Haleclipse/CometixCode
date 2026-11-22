@@ -355,6 +355,52 @@ pub fn get_settings_for_source(source: SettingSource) -> Option<SettingsJson> {
     loaded
 }
 
+/// Maps to: CC settings.ts:890-911 `hasAutoModeOptIn`: whether any trusted
+/// source has accepted the auto mode opt-in dialog. projectSettings is left
+/// out, as CC leaves it out: a repository could otherwise skip the dialog
+/// for whoever opens it.
+pub fn has_auto_mode_opt_in() -> bool {
+    if !crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+    ) {
+        return false;
+    }
+    [
+        SettingSource::User,
+        SettingSource::Local,
+        SettingSource::Flag,
+        SettingSource::Policy,
+    ]
+    .into_iter()
+    .any(|source| {
+        get_settings_for_source(source)
+            .and_then(|settings| settings.skip_auto_permission_prompt)
+            .unwrap_or(false)
+    })
+}
+
+/// Maps to: CC settings.ts:912-928 `getUseAutoModeDuringPlan`: true unless a
+/// trusted source sets `useAutoModeDuringPlan: false`; projectSettings is
+/// left out, as CC leaves it out.
+pub fn get_use_auto_mode_during_plan() -> bool {
+    if !crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+    ) {
+        return true;
+    }
+    [
+        SettingSource::Policy,
+        SettingSource::Flag,
+        SettingSource::User,
+        SettingSource::Local,
+    ]
+    .into_iter()
+    .all(|source| {
+        get_settings_for_source(source).and_then(|settings| settings.use_auto_mode_during_plan)
+            != Some(false)
+    })
+}
+
 /// Maps to: CC settings.ts:936-980 `getAutoModeConfig`.
 /// Only trusted source settings contribute; preserve source order and duplicates.
 /// The source's local array schema is represented by the already validated
@@ -750,6 +796,65 @@ mod tests {
             get_auto_mode_config().is_none(),
             "project-only config must not contribute"
         );
+    }
+
+    /// CC `settings.ts:890-928`: the auto mode opt-in and the plan-mode
+    /// opt-out come from user, local, flag and policy settings; a project's
+    /// settings change neither.
+    #[test]
+    fn auto_mode_opt_in_and_plan_opt_out_ignore_project_settings() {
+        let _lock = env_lock().lock().unwrap();
+        settings_cache::reset_settings_cache();
+        struct ResetCache;
+        impl Drop for ResetCache {
+            fn drop(&mut self) {
+                settings_cache::reset_settings_cache();
+            }
+        }
+        let _reset = ResetCache;
+        let all_sources = [
+            SettingSource::User,
+            SettingSource::Project,
+            SettingSource::Local,
+            SettingSource::Flag,
+            SettingSource::Policy,
+        ];
+        let seed_only = |only: SettingSource, settings: SettingsJson| {
+            for source in all_sources {
+                settings_cache::set_cached_settings_for_source(
+                    source,
+                    (source == only).then(|| settings.clone()),
+                );
+            }
+        };
+        let classifier = crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+        );
+        let opted_in = SettingsJson {
+            skip_auto_permission_prompt: Some(true),
+            ..Default::default()
+        };
+        let plan_opt_out = SettingsJson {
+            use_auto_mode_during_plan: Some(false),
+            ..Default::default()
+        };
+
+        seed_only(SettingSource::Project, opted_in.clone());
+        assert!(!has_auto_mode_opt_in(), "a project cannot opt in");
+        seed_only(SettingSource::Project, plan_opt_out.clone());
+        assert!(get_use_auto_mode_during_plan(), "nor opt out");
+
+        for source in [
+            SettingSource::User,
+            SettingSource::Local,
+            SettingSource::Flag,
+            SettingSource::Policy,
+        ] {
+            seed_only(source, opted_in.clone());
+            assert_eq!(has_auto_mode_opt_in(), classifier, "{source:?}");
+            seed_only(source, plan_opt_out.clone());
+            assert_eq!(get_use_auto_mode_during_plan(), !classifier, "{source:?}");
+        }
     }
 
     #[test]

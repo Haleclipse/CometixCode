@@ -966,6 +966,7 @@ mod tests {
                 command: super::super::process_user_input::process_slash_command::LocalCommandUi::Settings {
                     default_tab: super::super::process_user_input::process_slash_command::LocalSettingsTab::Config,
                     has_assistant_messages: false,
+                    is_connected_to_ide: false,
                 },
                 invocation: SlashCommandInvocation::new("config", ""),
             })

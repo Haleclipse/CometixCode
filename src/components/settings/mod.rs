@@ -86,6 +86,9 @@ pub struct SettingsProps<'a> {
     /// From the `context` CC passes Settings, for Config's thinking-mode
     /// warning: see `LocalCommandUi::Settings::has_assistant_messages`.
     pub has_assistant_messages: bool,
+    /// From the same `context`, for Config's Diff tool row: see
+    /// `LocalCommandUi::Settings::is_connected_to_ide`.
+    pub is_connected_to_ide: bool,
 }
 
 /// Native placement carrier for CC `Settings.tsx:62`
@@ -268,6 +271,7 @@ pub fn Settings<'a>(
                                 on_is_search_mode_change: move |owns| config_owns_esc.set(owns),
                                 mounted_after_settings: !config_mounted_with_settings.get(),
                                 has_assistant_messages: props.has_assistant_messages,
+                                is_connected_to_ide: props.is_connected_to_ide,
                             )
                         }.into_any()
                     },
