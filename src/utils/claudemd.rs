@@ -106,6 +106,10 @@ impl ClaudeMdSource {
 /// Maps to CC `utils/claudemd.ts` memoized `getMemoryFiles()` owner.
 static MEMORY_FILES_CACHE: LazyLock<RwLock<Option<Vec<ClaudeMdFile>>>> =
     LazyLock::new(|| RwLock::new(None));
+/// CC's lodash `memoize` keys on the first argument (`claudemd.ts:790`), so
+/// `getMemoryFiles(true)` is a cache entry of its own beside the default one.
+static FORCE_INCLUDE_EXTERNAL_MEMORY_FILES_CACHE: LazyLock<RwLock<Option<Vec<ClaudeMdFile>>>> =
+    LazyLock::new(|| RwLock::new(None));
 static SHOULD_FIRE_INSTRUCTIONS_LOADED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 static NEXT_EAGER_LOAD_REASON: LazyLock<RwLock<&'static str>> =
@@ -132,10 +136,48 @@ pub fn discover_claude_md_files() -> Vec<ClaudeMdFile> {
     files
 }
 
+/// Maps to CC `utils/claudemd.ts:790` `getMemoryFiles(true)`: the same
+/// discovery with external `@include` targets loaded whatever the project's
+/// approval, which only the external-includes checks read
+/// (`shouldShowClaudeMdExternalIncludesWarning` at :1429, `Config.tsx:303`,
+/// `interactiveHelpers.tsx:226`). Memoized like the default discovery and
+/// dropped with it by `clear_memory_file_caches`, so the include targets,
+/// repository content that may name a FIFO or a network path, are read once
+/// per cache lifetime rather than on every check or `/config` mount. The
+/// approval does not feed this variant, so approving does not stale it.
+pub fn discover_claude_md_files_force_include_external() -> Vec<ClaudeMdFile> {
+    #[cfg(not(test))]
+    if let Ok(cache) = FORCE_INCLUDE_EXTERNAL_MEMORY_FILES_CACHE.read() {
+        if let Some(files) = cache.as_ref() {
+            return files.clone();
+        }
+    }
+
+    let additional_dirs = crate::bootstrap::state::get_additional_directories_for_claude_md();
+    let include_default_discovery = !crate::utils::env_utils::is_env_truthy(
+        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
+    );
+    let files = discover_claude_md_files_with_external_policy(
+        include_default_discovery,
+        &additional_dirs,
+        true,
+    );
+
+    #[cfg(not(test))]
+    if let Ok(mut cache) = FORCE_INCLUDE_EXTERNAL_MEMORY_FILES_CACHE.write() {
+        *cache = Some(files.clone());
+    }
+    files
+}
+
 /// Maps to CC `utils/claudemd.ts:1119-1122` `clearMemoryFileCaches()` — drops the
-/// memoized discovery result without arming the InstructionsLoaded hook.
+/// memoized discovery results (every `getMemoryFiles` argument, as
+/// `getMemoryFiles.cache.clear()` does) without arming the InstructionsLoaded hook.
 pub fn clear_memory_file_caches() {
     if let Ok(mut cache) = MEMORY_FILES_CACHE.write() {
+        *cache = None;
+    }
+    if let Ok(mut cache) = FORCE_INCLUDE_EXTERNAL_MEMORY_FILES_CACHE.write() {
         *cache = None;
     }
 }
@@ -461,16 +503,7 @@ pub fn should_show_claude_md_external_includes_warning() -> bool {
         return false;
     }
 
-    let additional_dirs = crate::bootstrap::state::get_additional_directories_for_claude_md();
-    let include_default_discovery = !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
-    );
-    let files = discover_claude_md_files_with_external_policy(
-        include_default_discovery,
-        &additional_dirs,
-        true,
-    );
-    has_external_claude_md_includes(&files)
+    has_external_claude_md_includes(&discover_claude_md_files_force_include_external())
 }
 
 pub fn build_claude_md_context() -> String {

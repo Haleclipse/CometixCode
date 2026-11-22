@@ -28,7 +28,7 @@ use crate::utils::auth::{
 use crate::utils::claude_in_chrome::setup::should_enable_claude_in_chrome_from_readonly_runtime;
 use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
 use crate::utils::claudemd::{
-    ExternalClaudeMdInclude, discover_claude_md_files_with_external_policy,
+    ExternalClaudeMdInclude, discover_claude_md_files_force_include_external,
     get_external_claude_md_includes, should_show_claude_md_external_includes_warning,
 };
 use crate::utils::config::{
@@ -350,7 +350,7 @@ fn SetupScreensHost<'a>(
         && claude_md_external_includes.read().is_none()
     {
         let includes = if should_show_claude_md_external_includes_gate() {
-            load_claude_md_external_includes_for_setup()
+            load_claude_md_external_includes()
         } else {
             Vec::new()
         };
@@ -988,18 +988,12 @@ pub fn should_show_claude_md_external_includes_gate() -> bool {
     should_show_claude_md_external_includes_warning()
 }
 
-/// Snapshot of external includes for the standalone setup dialog.
-pub fn load_claude_md_external_includes_for_setup() -> Vec<ExternalClaudeMdInclude> {
-    let additional_dirs = crate::bootstrap::state::get_additional_directories_for_claude_md();
-    let include_default_discovery = !crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_SIMPLE").as_deref(),
-    );
-    let files = discover_claude_md_files_with_external_policy(
-        include_default_discovery,
-        &additional_dirs,
-        true,
-    );
-    get_external_claude_md_includes(&files)
+/// The external `@include` targets, as CC's
+/// `getExternalClaudeMdIncludes(await getMemoryFiles(true))` gives them to the
+/// setup dialog (`interactiveHelpers.tsx:226`) and `/config`'s ExternalIncludes
+/// row (`Config.tsx:303-304`), from the same memoized discovery.
+pub fn load_claude_md_external_includes() -> Vec<ExternalClaudeMdInclude> {
+    get_external_claude_md_includes(&discover_claude_md_files_force_include_external())
 }
 
 /// Build the risk snapshot TrustDialog renders (settings + project MCP).

@@ -28,6 +28,9 @@ use iocraft::prelude::*;
 const POINTER: &str = "❯";
 const LABEL_WIDTH: u32 = 44;
 const PLACEHOLDER: &str = "Search settings…";
+/// CC `Config.tsx:2170-2174`, leading space included.
+const THINKING_WARNING: &str =
+    " Changing thinking mode mid-conversation will increase latency and may reduce quality.";
 
 fn item_matches_query(item: &SettingItem, query_lower: &str) -> bool {
     if !item.visible {
@@ -38,12 +41,13 @@ fn item_matches_query(item: &SettingItem, query_lower: &str) -> bool {
         || item.search_text.to_lowercase().contains(query_lower)
 }
 
-/// Maps to: CC `Config.tsx` `showSubmenu`'s values (TeammateModel and
-/// ExternalIncludes are not ported).
+/// Maps to: CC `Config.tsx:162-170` `SubMenu`, the values of `showSubmenu`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSubmenu {
     Theme,
     Model,
+    TeammateModel,
+    ExternalIncludes,
     OutputStyle,
     Language,
     EnableAutoUpdates,
@@ -55,6 +59,8 @@ impl SettingsSubmenu {
         match self {
             Self::Theme => "theme",
             Self::Model => "model",
+            Self::TeammateModel => "teammateDefaultModel",
+            Self::ExternalIncludes => "showExternalIncludesDialog",
             Self::OutputStyle => "outputStyle",
             Self::Language => "language",
             Self::EnableAutoUpdates | Self::ChannelDowngrade => "autoUpdatesChannel",
@@ -62,15 +68,21 @@ impl SettingsSubmenu {
     }
 }
 
+/// CC `Config.tsx:1604-1640`: the managed rows that open a submenu.
 fn submenu_for_setting(id: &str) -> Option<SettingsSubmenu> {
     match id {
         "theme" => Some(SettingsSubmenu::Theme),
         "model" => Some(SettingsSubmenu::Model),
+        "teammateDefaultModel" => Some(SettingsSubmenu::TeammateModel),
+        "showExternalIncludesDialog" => Some(SettingsSubmenu::ExternalIncludes),
         "outputStyle" => Some(SettingsSubmenu::OutputStyle),
         "language" => Some(SettingsSubmenu::Language),
         _ => None,
     }
 }
+
+/// CC `Config.tsx:1865`, the TeammateModel picker's header.
+const TEAMMATE_MODEL_HEADER: &str = "Default model for newly spawned teammates. The leader can override via the tool call's model parameter.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoUpdatesAction {
@@ -185,6 +197,15 @@ struct ConfigHandles {
     changes: State<ConfigChanges>,
     /// CC `:271` `isDirty`, a ref: setting it renders nothing.
     is_dirty: Ref<bool>,
+    /// CC `:272` `showThinkingWarning`.
+    show_thinking_warning: State<bool>,
+    /// CC `:232` `initialThinkingEnabled`: AppState's `thinkingEnabled` at
+    /// mount, which may be unset.
+    initial_thinking_enabled: Option<bool>,
+    /// CC `context.messages.some(m => m.type === 'assistant')` (`:1597`).
+    has_assistant_messages: bool,
+    /// CC `hasExternalClaudeMdIncludes(memoryFiles)` (`:303-305`).
+    has_external_claude_md_includes: bool,
     store: Option<crate::state::store::AppStore>,
     theme_control: crate::components::design_system::theme_provider::ThemeContextValue,
 }
@@ -212,6 +233,7 @@ impl ConfigHandles {
             main_loop_model: app.main_loop_model.as_deref(),
             output_style: &output_style,
             language: language.as_deref(),
+            has_external_claude_md_includes: self.has_external_claude_md_includes,
         });
         // CC's Theme row shows the provider's `themeSetting` (`:757-761`).
         set_theme_row_value(&mut rows, self.theme_control.theme_setting());
@@ -254,6 +276,13 @@ impl ConfigHandles {
     fn mark_dirty(&self) {
         let mut is_dirty = self.is_dirty;
         is_dirty.set(true);
+    }
+
+    fn set_thinking_warning(&self, shown: bool) {
+        let mut show_thinking_warning = self.show_thinking_warning;
+        if show_thinking_warning.get() != shown {
+            show_thinking_warning.set(shown);
+        }
     }
 }
 
@@ -860,9 +889,7 @@ fn apply_bool_setting_change(handles: &ConfigHandles, id: &str, enabled: bool) {
                 state.settings = std::sync::Arc::new(settings);
             });
         }
-        // CC `:418-423`. Seam: the mid-conversation warning (`:1592-1600`,
-        // rendered at `:2168-2175`) needs the conversation's messages, which
-        // Config is not handed yet.
+        // CC `:418-423`; the mid-conversation warning is `toggle_setting`'s.
         "thinkingEnabled" => {
             handles.set_app_state(|state| state.thinking_enabled = Some(enabled));
             update_settings_logged(
@@ -1126,6 +1153,16 @@ fn toggle_setting(
     if let SettingValue::Bool(value) = next.value {
         handles.mark_dirty();
         apply_setting_change(handles, setting.id, NextValue::Bool(value));
+        // CC `:1592-1600`: back at the mount-time value hides the warning;
+        // otherwise it shows once the conversation has an assistant message.
+        // The mount-time value may be unset, which no new value equals.
+        if setting.id == "thinkingEnabled" {
+            if Some(value) == handles.initial_thinking_enabled {
+                handles.set_thinking_warning(false);
+            } else if handles.has_assistant_messages {
+                handles.set_thinking_warning(true);
+            }
+        }
         return;
     }
     // CC `:1604-1640`: a managed row opens its submenu, which sets `isDirty`
@@ -1195,6 +1232,9 @@ pub struct ConfigProps<'a> {
     /// "Status dialog dismissed" and nothing is reverted. iocraft polls
     /// descendants first, so Config stands its handler down instead.
     pub mounted_after_settings: bool,
+    /// CC `context.messages.some(m => m.type === 'assistant')` from the
+    /// command context Settings passes down (`Config.tsx:1597`).
+    pub has_assistant_messages: bool,
 }
 
 /// CC `Config.tsx:1454`, `:1564`:
@@ -1283,6 +1323,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         move || store.map(|store| InitialAppState::capture(&store.get()))
     });
     let initial_user_msg_opt_in = hooks.use_state(crate::bootstrap::state::get_user_msg_opt_in);
+    // CC `:303-305`: `React.use(getMemoryFiles(true))` once, external
+    // includes forced in, from the memoized discovery (read again only after
+    // the memory-file caches are cleared); the row shows when any exist and
+    // the ExternalIncludes submenu lists them.
+    let external_claude_md_includes =
+        hooks.use_state(crate::interactive_helpers::load_claude_md_external_includes);
     let mut selected = hooks.use_state(|| 0usize);
     let mut scroll_offset = hooks.use_state(|| 0usize);
     // Maps to: CC Config.tsx useSearchInput — query + cursor offset + nav
@@ -1312,6 +1358,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         let setting = theme_control.theme_setting();
         move || setting
     });
+    // CC `:272` and `:232`.
+    let show_thinking_warning = hooks.use_state(|| false);
+    let initial_thinking_enabled = initial_app_state
+        .read()
+        .as_ref()
+        .and_then(|state| state.thinking_enabled);
     let handles = ConfigHandles {
         global_config,
         settings_data,
@@ -1319,6 +1371,10 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         current_language,
         changes,
         is_dirty,
+        show_thinking_warning,
+        initial_thinking_enabled,
+        has_assistant_messages: props.has_assistant_messages,
+        has_external_claude_md_includes: !external_claude_md_includes.read().is_empty(),
         store: store.clone(),
         theme_control: theme_control.clone(),
     };
@@ -1547,19 +1603,25 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         "select:previous",
         crate::keybindings::types::ContextName::Settings,
         move || submenu.get().is_none() && !is_search_mode.get() && !header_focused,
-        move || {
-            let selected_index = selected.get();
-            if selected_index == 0 {
-                is_search_mode.set(true);
-                scroll_offset.set(0);
-            } else {
-                let next = selected_index - 1;
-                selected.set(next);
-                if next < scroll_offset.get() {
-                    scroll_offset.set(next);
+        {
+            let handles = handles.clone();
+            move || {
+                // CC `:1701-1712`: both branches clear the thinking warning (the
+                // second through `moveSelection`, `:1689-1690`).
+                handles.set_thinking_warning(false);
+                let selected_index = selected.get();
+                if selected_index == 0 {
+                    is_search_mode.set(true);
+                    scroll_offset.set(0);
+                } else {
+                    let next = selected_index - 1;
+                    selected.set(next);
+                    if next < scroll_offset.get() {
+                        scroll_offset.set(next);
+                    }
                 }
+                true
             }
-            true
         },
     );
     crate::keybindings::use_keybinding::use_keybinding(
@@ -1571,6 +1633,8 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
         {
             let handles = handles.clone();
             move || {
+                // CC `moveSelection` (`:1689-1690`).
+                handles.set_thinking_warning(false);
                 let query = search.text().to_lowercase();
                 let count = handles
                     .rows()
@@ -1763,6 +1827,83 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                         // CC :1848-1858, one inactive line like the Language
                         // footer.
                         Text(content: confirm_footer, color: theme.inactive)
+                    }
+                }
+            }
+            .into_any()
+        } else if active_submenu == SettingsSubmenu::TeammateModel {
+            // CC `Config.tsx:1860-1913`: a ModelPicker that writes no
+            // settings, starting from `teammateDefaultModel ?? null`.
+            let initial = global_config
+                .read()
+                .teammate_default_model
+                .clone()
+                .flatten();
+            let teammate_handles = handles.clone();
+            element! {
+                ContextProvider(value: Context::owned(theme)) {
+                    View(flex_direction: FlexDirection::Column) {
+                        ModelPicker(
+                            initial: initial,
+                            skip_settings_write: true,
+                            header_text: Some(TEAMMATE_MODEL_HEADER.to_string()),
+                            on_select: move |(model, _effort): (Option<String>, Option<ModelEffortLevel>)| {
+                                submenu.set(None);
+                                tabs_hidden_request.set(Some(false));
+                                // First open, then Enter from unset: the
+                                // picker highlights Default (null), and
+                                // confirming would switch the Opus fallback
+                                // to following the leader. A no-op
+                                // (`:1869-1877`).
+                                if teammate_handles.global_config.read().teammate_default_model.is_none()
+                                    && model.is_none()
+                                {
+                                    return;
+                                }
+                                teammate_handles.mark_dirty();
+                                let saved = model.clone();
+                                save_global_config_logged(move |config| {
+                                    config.teammate_default_model = Some(saved);
+                                });
+                                let shown = model.clone();
+                                teammate_handles.refresh_global_config(move |config| {
+                                    config.teammate_default_model = Some(shown);
+                                });
+                                let display = items::teammate_model_display_string(Some(model.as_deref()));
+                                teammate_handles
+                                    .update_changes(|changes| changes.set("teammateDefaultModel", display));
+                            },
+                            on_cancel: move |_| {
+                                submenu.set(None);
+                                tabs_hidden_request.set(Some(false));
+                            },
+                        )
+                        Text(content: confirm_footer, color: theme.inactive)
+                    }
+                }
+            }
+            .into_any()
+        } else if active_submenu == SettingsSubmenu::ExternalIncludes {
+            // CC `Config.tsx:1914-1934`. The dialog's choice writes the
+            // current project's approval (CC's dialog writes it itself; the
+            // port's dialog reports the choice, and the write is the setup
+            // screen's). No `isDirty`, no `changes`.
+            let footer = format!(
+                "Enter to confirm · {confirmation_cancel_shortcut} to disable external includes"
+            );
+            let includes = external_claude_md_includes.read().clone();
+            element! {
+                ContextProvider(value: Context::owned(theme)) {
+                    View(flex_direction: FlexDirection::Column) {
+                        crate::components::claude_md_external_includes_dialog::ClaudeMdExternalIncludesDialog(
+                            external_includes: includes,
+                            on_done: move |choice| {
+                                crate::interactive_helpers::apply_claude_md_external_includes_choice(choice);
+                                submenu.set(None);
+                                tabs_hidden_request.set(Some(false));
+                            },
+                        )
+                        Text(content: footer, color: theme.inactive)
                     }
                 }
             }
@@ -2001,6 +2142,9 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                 let val_color = row_color;
                 let disabled_reason = (item.id == "autoUpdatesChannel" && val_text == "disabled")
                     .then(|| format!("({})", auto_updates_disabled_reason_label()));
+                // CC `:2168-2175`: after the boolean, on its line.
+                let thinking_warning = (item.id == "thinkingEnabled" && show_thinking_warning.get())
+                    .then_some(THINKING_WARNING);
 
                 // Maps to: CC Config.tsx line 2153-2227
                 let label_col = LABEL_WIDTH as usize - 2; // minus pointer prefix
@@ -2011,7 +2155,12 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                             Text(content: padded, color: row_color)
                         }
                         View(flex_direction: FlexDirection::Column) {
-                            Text(content: val_text, color: val_color)
+                            View(flex_direction: FlexDirection::Row) {
+                                Text(content: val_text, color: val_color)
+                                #(thinking_warning.map(|warning| element! {
+                                    Text(content: warning, color: t.warning, wrap: TextWrap::Wrap)
+                                }))
+                            }
                             #(disabled_reason.map(|reason| element! {
                                 Text(content: reason, color: t.inactive)
                             }))
@@ -4460,6 +4609,9 @@ mod tests {
     struct ConfigWriteHarnessProps {
         store: Option<crate::state::store::AppStore>,
         closes: Option<CloseLog>,
+        has_assistant_messages: bool,
+        /// Mount Config inside Settings, as `/config` does, rather than alone.
+        through_settings: bool,
     }
 
     /// The project entry [`ProjectEntryWriter`] writes, standing for another
@@ -4506,6 +4658,8 @@ mod tests {
             .closes
             .clone()
             .expect("the fixture supplies a close log");
+        let has_assistant_messages = props.has_assistant_messages;
+        let through_settings = props.through_settings;
         // CC `ThemeProvider.tsx:51` `defaultSaveTheme`: the theme goes to the
         // global config and nowhere else.
         let save_theme: ThemeSaveHandler = std::sync::Arc::new(|setting: ThemeSetting| {
@@ -4523,16 +4677,34 @@ mod tests {
                         prebuilt_store: Some(store),
                         children: crate::state::app_state::ProviderChildren::new(move || {
                             let closes = closes.clone();
-                            element! {
-                                View(flex_direction: FlexDirection::Column) {
-                                    ProjectEntryWriter
-                                    Config(
-                                        max_visible: Some(40u32),
-                                        header_focused: false,
+                            let config = if through_settings {
+                                element! {
+                                    super::super::Settings(
+                                        default_tab: Some(super::super::SettingsTab::Config),
+                                        has_assistant_messages: has_assistant_messages,
                                         on_close: move |done| {
                                             closes.lock().unwrap().push(done);
                                         },
                                     )
+                                }
+                                .into_any()
+                            } else {
+                                element! {
+                                    Config(
+                                        max_visible: Some(40u32),
+                                        header_focused: false,
+                                        has_assistant_messages: has_assistant_messages,
+                                        on_close: move |done| {
+                                            closes.lock().unwrap().push(done);
+                                        },
+                                    )
+                                }
+                                .into_any()
+                            };
+                            element! {
+                                View(flex_direction: FlexDirection::Column) {
+                                    ProjectEntryWriter
+                                    #(config)
                                 }
                             }
                             .into_any()
@@ -4570,6 +4742,21 @@ mod tests {
             local_settings: Option<serde_json::Value>,
             project_settings: Option<serde_json::Value>,
         ) -> Self {
+            let mut files = Vec::new();
+            if let Some(local) = local_settings {
+                files.push((".claude/settings.local.json".to_string(), local.to_string()));
+            }
+            if let Some(project) = project_settings {
+                files.push((".claude/settings.json".to_string(), project.to_string()));
+            }
+            Self::with_project_files(global_config, user_settings, files)
+        }
+
+        fn with_project_files(
+            global_config: serde_json::Value,
+            user_settings: Option<serde_json::Value>,
+            project_files: Vec<(String, String)>,
+        ) -> Self {
             let config_dir = crate::utils::node_os::tmpdir().join(format!(
                 "cometix-config-writes-{}",
                 uuid::Uuid::new_v4().simple()
@@ -4591,15 +4778,10 @@ mod tests {
             if let Some(user) = user_settings {
                 fs::write(config_dir.join("settings.json"), user.to_string()).unwrap();
             }
-            let local = local_settings.map(|local| local.to_string());
-            let project_file = project_settings.map(|project| project.to_string());
-            let mut files: Vec<(&str, &str)> = Vec::new();
-            if let Some(local) = local.as_deref() {
-                files.push((".claude/settings.local.json", local));
-            }
-            if let Some(project) = project_file.as_deref() {
-                files.push((".claude/settings.json", project));
-            }
+            let files: Vec<(&str, &str)> = project_files
+                .iter()
+                .map(|(path, contents)| (path.as_str(), contents.as_str()))
+                .collect();
             let project = crate::utils::test_env::TempProjectDir::with_files(&files);
             crate::utils::config::set_test_global_config(None);
             crate::utils::settings::settings_cache::reset_settings_cache();
@@ -4625,6 +4807,49 @@ mod tests {
                 (100, 60),
                 events,
             )
+        }
+
+        /// One key per batch with the command context's assistant messages
+        /// set as given; returns the settled frames, `keys.len() + 1` of
+        /// them, the `i`th showing the first `i` keys handled.
+        fn play_settled(
+            &self,
+            events: Vec<TerminalEvent>,
+            has_assistant_messages: bool,
+        ) -> Vec<String> {
+            self.play_settled_mounted(events, has_assistant_messages, false)
+        }
+
+        /// [`Self::play_settled`] with Config inside Settings.
+        fn play_settled_in_settings(
+            &self,
+            events: Vec<TerminalEvent>,
+            has_assistant_messages: bool,
+        ) -> Vec<String> {
+            self.play_settled_mounted(events, has_assistant_messages, true)
+        }
+
+        fn play_settled_mounted(
+            &self,
+            events: Vec<TerminalEvent>,
+            has_assistant_messages: bool,
+            through_settings: bool,
+        ) -> Vec<String> {
+            play_keys(
+                element!(ConfigWriteHarness(
+                    store: Some(self.store.clone()),
+                    closes: Some(self.closes.clone()),
+                    has_assistant_messages: has_assistant_messages,
+                    through_settings: through_settings,
+                ))
+                .into_any(),
+                (140, 60),
+                KeyBatch::each(events),
+            )
+            .settled
+            .iter()
+            .map(|canvas| canvas_lines(canvas).join("\n"))
+            .collect()
         }
 
         fn global_config_file(&self) -> serde_json::Value {
@@ -5184,5 +5409,354 @@ mod tests {
                 false
             )]
         );
+    }
+
+    /// The keys that put the Thinking mode row first in the list and then
+    /// press it `toggles` times; the settled frame after the `n`th toggle is
+    /// at `THINKING_KEYS_BEFORE_TOGGLE + n`.
+    fn thinking_toggles(toggles: usize) -> Vec<TerminalEvent> {
+        let mut events = text_events("thinking");
+        events.push(press(KeyCode::Enter));
+        events.extend(std::iter::repeat_with(|| press(KeyCode::Char(' '))).take(toggles));
+        events
+    }
+
+    const THINKING_KEYS_BEFORE_TOGGLE: usize = "thinking".len() + 1;
+
+    fn shows_thinking_warning(frame: &str) -> bool {
+        frame.contains("Changing thinking mode mid-conversation will increase latency")
+    }
+
+    /// CC `:1592-1600`, `:1689-1690`: toggling away from the mount-time value
+    /// warns once the conversation has an assistant message, and moving the
+    /// selection clears it.
+    #[test]
+    fn config_thinking_toggle_warns_once_the_conversation_has_replies() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        fixture
+            .store
+            .replace_with(|state| state.thinking_enabled = Some(true));
+        let mut events = thinking_toggles(1);
+        events.push(press(KeyCode::Down));
+        let settled = fixture.play_settled(events, true);
+
+        let toggled = &settled[THINKING_KEYS_BEFORE_TOGGLE + 1];
+        assert!(shows_thinking_warning(toggled), "{toggled}");
+        let moved = &settled[THINKING_KEYS_BEFORE_TOGGLE + 2];
+        assert!(!shows_thinking_warning(moved), "{moved}");
+    }
+
+    /// CC `:1594-1596`: back at the mount-time value, the warning hides.
+    #[test]
+    fn config_thinking_toggled_back_hides_the_warning() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        fixture
+            .store
+            .replace_with(|state| state.thinking_enabled = Some(true));
+        let settled = fixture.play_settled(thinking_toggles(2), true);
+
+        assert!(shows_thinking_warning(
+            &settled[THINKING_KEYS_BEFORE_TOGGLE + 1]
+        ));
+        let back = &settled[THINKING_KEYS_BEFORE_TOGGLE + 2];
+        assert!(!shows_thinking_warning(back), "{back}");
+    }
+
+    /// CC `:1597`: without an assistant message there is nothing to warn
+    /// about.
+    #[test]
+    fn config_thinking_toggle_without_replies_never_warns() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let settled = fixture.play_settled(thinking_toggles(2), false);
+        assert!(
+            !settled.iter().any(|frame| shows_thinking_warning(frame)),
+            "{}",
+            settled.last().unwrap()
+        );
+    }
+
+    /// CC's `thinkingEnabled` is a boolean on every interactive path
+    /// (`main.tsx:3515-3540`, and `getDefaultAppState` takes
+    /// `shouldEnableThinkingByDefault()`); only Rust's `AppState::default()`
+    /// leaves it unset (`main.rs` sets it). This pins the comparison's shape
+    /// there: CC's `===` against the mount-time value, which no boolean
+    /// equals when unset, so toggling back to the shown `true` still warns.
+    #[test]
+    fn config_thinking_warning_with_an_unset_initial_value_stays_like_cc() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        assert_eq!(fixture.store.get().thinking_enabled, None);
+        let settled = fixture.play_settled(thinking_toggles(2), true);
+        let back = &settled[THINKING_KEYS_BEFORE_TOGGLE + 2];
+        assert!(
+            back.contains("Thinking mode") && back.contains("true"),
+            "{back}"
+        );
+        assert!(shows_thinking_warning(back), "{back}");
+    }
+
+    fn open_teammate_model() -> Vec<TerminalEvent> {
+        let mut events = text_events("teammate model");
+        events.extend([press(KeyCode::Enter), press(KeyCode::Char(' '))]);
+        events
+    }
+
+    /// CC `:1866-1896`: choosing a teammate model writes the global config
+    /// and reports it; `teammateModelDisplayString` names it.
+    #[test]
+    fn config_teammate_model_writes_the_global_config_and_reports_it() {
+        let _lock = env_lock().lock().unwrap();
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = open_teammate_model();
+        events.extend([
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+            press(KeyCode::Enter),
+        ]);
+        fixture.play(events);
+
+        let written = crate::utils::config::load_global_config()
+            .teammate_default_model
+            .expect("the choice is written")
+            .expect("a model, not the leader's");
+        assert_eq!(
+            fixture.closes(),
+            vec![(
+                Some(format!(
+                    "Set teammateDefaultModel to {}",
+                    bold(&items::teammate_model_display_string(Some(Some(&written))))
+                )),
+                false
+            )]
+        );
+    }
+
+    /// CC `:1869-1877`: from unset, confirming the highlighted Default (null)
+    /// would switch the Opus fallback to following the leader, so it does
+    /// nothing.
+    #[test]
+    fn config_teammate_model_default_from_unset_is_a_no_op() {
+        let _lock = env_lock().lock().unwrap();
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = open_teammate_model();
+        events.extend([press(KeyCode::Enter), press(KeyCode::Enter)]);
+        fixture.play(events);
+
+        assert_eq!(
+            crate::utils::config::load_global_config().teammate_default_model,
+            None
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `:1878`: a teammate model choice sets `isDirty`, so Escape's
+    /// `revertChanges` puts the global config back, unset again.
+    #[test]
+    fn config_escape_restores_the_teammate_model() {
+        let _lock = env_lock().lock().unwrap();
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        let mut events = open_teammate_model();
+        events.extend([
+            press(KeyCode::Down),
+            press(KeyCode::Enter),
+            press(KeyCode::Esc),
+        ]);
+        fixture.play(events);
+
+        assert_eq!(
+            crate::utils::config::load_global_config().teammate_default_model,
+            None
+        );
+        assert_eq!(fixture.closes(), vec![dismissed()]);
+    }
+
+    /// CC `Settings.tsx:93` hands Config its `context`; the warning's
+    /// assistant-message check reaches Config through Settings.
+    #[test]
+    fn config_thinking_warning_reaches_config_through_settings() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        fixture
+            .store
+            .replace_with(|state| state.thinking_enabled = Some(true));
+        let settled = fixture.play_settled_in_settings(thinking_toggles(1), true);
+
+        assert!(
+            settled.iter().any(|frame| shows_thinking_warning(frame)),
+            "{}",
+            settled.last().unwrap()
+        );
+        assert_eq!(fixture.store.get().thinking_enabled, Some(false));
+    }
+
+    /// CC `:1146-1165`, `:1914-1934`: a CLAUDE.md that imports a file outside
+    /// the project shows the row; its dialog's "Yes" approves the imports in
+    /// the current project's config.
+    #[test]
+    fn config_external_includes_row_approves_the_project_imports() {
+        let _lock = env_lock().lock().unwrap();
+        let (_outside, fixture) = external_include_fixture();
+        let mut events = text_events("external");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Enter),
+        ]);
+        let settled = fixture.play_settled(events, false);
+
+        let before = external_includes_row(&settled["external".len() + 1]).expect("the row shows");
+        assert!(before.contains("false"), "{before}");
+        assert!(
+            settled["external".len() + 2].contains("Allow external CLAUDE.md file imports?"),
+            "{}",
+            settled["external".len() + 2]
+        );
+        let project = crate::utils::config::get_current_project_config();
+        assert_eq!(project.has_claude_md_external_includes_approved, Some(true));
+        assert_eq!(
+            project.has_claude_md_external_includes_warning_shown,
+            Some(true)
+        );
+        let after = external_includes_row(settled.last().unwrap()).expect("back on the list");
+        assert!(after.contains("true"), "{after}");
+    }
+
+    /// CC `ClaudeMdExternalIncludesDialog.tsx`: Escape answers no, which is
+    /// written like a choice (approved false, warning shown); `Config.tsx`'s
+    /// `onDone` only closes the submenu, so the dialog stays open.
+    #[test]
+    fn config_external_includes_escape_declines_and_returns_to_the_list() {
+        let _lock = env_lock().lock().unwrap();
+        let (_outside, fixture) = external_include_fixture();
+        let mut events = text_events("external");
+        events.extend([
+            press(KeyCode::Enter),
+            press(KeyCode::Char(' ')),
+            press(KeyCode::Esc),
+        ]);
+        let settled = fixture.play_settled(events, false);
+
+        let project = crate::utils::config::get_current_project_config();
+        assert_eq!(
+            project.has_claude_md_external_includes_approved,
+            Some(false)
+        );
+        assert_eq!(
+            project.has_claude_md_external_includes_warning_shown,
+            Some(true)
+        );
+        assert!(fixture.closes().is_empty(), "{:?}", fixture.closes());
+        let row = external_includes_row(settled.last().unwrap()).expect("back on the list");
+        assert!(row.contains("false"), "{row}");
+    }
+
+    /// CC `Config.tsx:1725-1745`: choosing Default with a model set writes
+    /// `null`, the leader's model, and reports it with
+    /// `teammateModelDisplayString(null)`.
+    #[test]
+    fn config_teammate_model_default_from_a_set_model_writes_null() {
+        let _lock = env_lock().lock().unwrap();
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        let fixture = ConfigWriteFixture::new(
+            serde_json::json!({"teammateDefaultModel": "haiku"}),
+            None,
+            None,
+        );
+        let mut events = open_teammate_model();
+        // Default is the first option in every audience (`getModelOptions`
+        // starts with it); its number selects it whatever the list holds.
+        events.push(press(KeyCode::Char('1')));
+        events.push(press(KeyCode::Enter));
+        let settled = fixture.play_settled(events, false);
+
+        assert_eq!(
+            crate::utils::config::load_global_config().teammate_default_model,
+            Some(None)
+        );
+        let text = fs::read_to_string(crate::utils::env::get_global_claude_file()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["teammateDefaultModel"],
+            serde_json::Value::Null,
+            "{text}"
+        );
+        let row = settled[settled.len() - 2]
+            .lines()
+            .find(|line| line.contains("Default teammate model"))
+            .map(str::to_string)
+            .expect("back on the list");
+        assert!(row.contains("Default (leader's model)"), "{row}");
+        assert_eq!(
+            fixture.closes(),
+            vec![(
+                Some(format!(
+                    "Set teammateDefaultModel to {}",
+                    bold("Default (leader's model)")
+                )),
+                false
+            )]
+        );
+    }
+
+    /// CC `Config.tsx:1610`, `:1616`: moving the selection clears the
+    /// warning, Up as well as Down.
+    #[test]
+    fn config_thinking_warning_cleared_by_moving_up() {
+        let _lock = env_lock().lock().unwrap();
+        let fixture = ConfigWriteFixture::new(serde_json::json!({}), None, None);
+        fixture
+            .store
+            .replace_with(|state| state.thinking_enabled = Some(true));
+        let mut events = thinking_toggles(1);
+        events.push(press(KeyCode::Up));
+        let settled = fixture.play_settled(events, true);
+
+        assert!(shows_thinking_warning(
+            &settled[THINKING_KEYS_BEFORE_TOGGLE + 1]
+        ));
+        let up = &settled[THINKING_KEYS_BEFORE_TOGGLE + 2];
+        assert!(!shows_thinking_warning(up), "{up}");
+    }
+
+    /// A directory outside the project, removed on drop however the test ends.
+    struct OutsideDir(PathBuf);
+
+    impl Drop for OutsideDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A project whose CLAUDE.md imports a file outside it, so the
+    /// ExternalIncludes row shows (CC `Config.tsx:1146`).
+    fn external_include_fixture() -> (OutsideDir, ConfigWriteFixture) {
+        let outside = OutsideDir(crate::utils::node_os::tmpdir().join(format!(
+            "cometix-config-outside-include-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        fs::create_dir_all(&outside.0).unwrap();
+        let included = outside.0.join("shared.md");
+        fs::write(&included, "shared instructions").unwrap();
+        let fixture = ConfigWriteFixture::with_project_files(
+            serde_json::json!({}),
+            None,
+            vec![(
+                "CLAUDE.md".to_string(),
+                format!("@{}\n", included.display()),
+            )],
+        );
+        (outside, fixture)
+    }
+
+    fn external_includes_row(frame: &str) -> Option<String> {
+        frame
+            .lines()
+            .find(|line| line.contains("External CLAUDE.md includes"))
+            .map(str::to_string)
     }
 }

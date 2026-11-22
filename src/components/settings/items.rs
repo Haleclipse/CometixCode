@@ -118,6 +118,19 @@ pub fn custom_api_key_approved(config: &GlobalConfig) -> bool {
         .is_some_and(|approved| approved.contains(&normalized))
 }
 
+/// CC `Config.tsx:2302-2308`: `undefined` (unset, the outer `None`) shows the
+/// hard-coded fallback teammates get; `null` (`Some(None)`) follows the
+/// leader's model.
+pub fn teammate_model_display_string(value: Option<Option<&str>>) -> String {
+    match value {
+        None => crate::utils::model::model::model_display_string(Some(
+            &crate::utils::swarm::teammate_model::get_hardcoded_teammate_model_fallback(),
+        )),
+        Some(None) => "Default (leader's model)".to_string(),
+        Some(Some(model)) => crate::utils::model::model::model_display_string(Some(model)),
+    }
+}
+
 pub fn notification_channel_display(value: &str) -> String {
     match value.trim() {
         "auto" | "Auto" | "" => "Auto".to_string(),
@@ -157,6 +170,9 @@ pub struct RowSources<'a> {
     pub output_style: &'a str,
     /// `currentLanguage` (`:190-192`).
     pub language: Option<&'a str>,
+    /// `hasExternalClaudeMdIncludes(memoryFiles)` over the memory files
+    /// read at mount with external includes forced in (`:303-305`).
+    pub has_external_claude_md_includes: bool,
 }
 
 impl<'a> RowSources<'a> {
@@ -178,6 +194,7 @@ impl<'a> RowSources<'a> {
                 .filter(|style| !style.is_empty())
                 .unwrap_or(crate::constants::output_styles::DEFAULT_OUTPUT_STYLE_NAME),
             language: settings.language.as_deref(),
+            has_external_claude_md_includes: false,
         }
     }
 }
@@ -185,6 +202,10 @@ impl<'a> RowSources<'a> {
 pub fn build_items(sources: &RowSources<'_>) -> Vec<SettingItem> {
     let config = sources.config;
     let settings = sources.settings;
+    // CC builds the gated rows inside `cond ? [...] : []` spreads, so a hidden
+    // row's value is never computed; the rows below that read beyond the
+    // sources (the teammate fallback model, the project config) do the same.
+    let agent_swarms_enabled = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled();
     vec![
         // ════════════════════════════════════════════════════
         // ════════════════════════════════════════════════════
@@ -572,15 +593,27 @@ pub fn build_items(sources: &RowSources<'_>) -> Vec<SettingItem> {
                 SettingValue::Enum { options, current }
             },
             search_text: "teammate mode swarm agent tmux",
-            visible: false, // condition: isAgentSwarmsEnabled()
+            // CC `:1043`. The "[overridden: …]" label (`:1045-1048`) needs a
+            // label built at render time, registered for later.
+            visible: agent_swarms_enabled,
         },
-        // condition: isAgentSwarmsEnabled()
         SettingItem {
             id: "teammateDefaultModel",
             label: "Default teammate model",
-            value: SettingValue::Display("Default".to_string()),
+            // CC `:1082-1084`.
+            value: SettingValue::Display(if agent_swarms_enabled {
+                teammate_model_display_string(
+                    config
+                        .teammate_default_model
+                        .as_ref()
+                        .map(|model| model.as_deref()),
+                )
+            } else {
+                String::new()
+            }),
             search_text: "teammate default model",
-            visible: false, // condition: isAgentSwarmsEnabled()
+            // CC `:1043`.
+            visible: agent_swarms_enabled,
         },
         // condition: BRIDGE_MODE && isBridgeEnabled()
         SettingItem {
@@ -605,13 +638,25 @@ pub fn build_items(sources: &RowSources<'_>) -> Vec<SettingItem> {
             search_text: "remote control bridge session",
             visible: false, // feature-gated (BRIDGE_MODE)
         },
-        // condition: hasExternalClaudeMdIncludes()
         SettingItem {
             id: "showExternalIncludesDialog",
             label: "External CLAUDE.md includes",
-            value: SettingValue::Display("true".to_string()),
+            // CC `:1151-1158`: the current project's approval, read on render.
+            value: SettingValue::Display(
+                if sources.has_external_claude_md_includes
+                    && crate::utils::config::get_current_project_config()
+                        .has_claude_md_external_includes_approved
+                        .unwrap_or(false)
+                {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string(),
+            ),
             search_text: "external claude md includes",
-            visible: false,
+            // CC `:1146`.
+            visible: sources.has_external_claude_md_includes,
         },
         // condition: ANTHROPIC_API_KEY env var
         SettingItem {
@@ -698,6 +743,54 @@ mod tests {
             .find(|item| item.id == "autoUpdatesChannel")
             .expect("auto-update channel row should exist");
         assert_eq!(row.display_value(), "disabled");
+    }
+
+    /// CC `Config.tsx:1043`: the teammate rows exist only where agent swarms
+    /// are enabled (always for internal builds, by opt-in for external ones).
+    /// `:1082-1084` with `teammateModelDisplayString` (`:2302-2308`): unset
+    /// shows the provider's fixed Opus fallback, `null` the leader's model,
+    /// a model itself.
+    #[test]
+    fn teammate_rows_follow_the_swarms_gate_and_cc_display_strings() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _bedrock = EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
+        let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
+        let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
+        let settings = SettingsJson::default();
+        let row = |config: &GlobalConfig, id: &str| {
+            build_items(&RowSources::from_config_and_settings(config, &settings))
+                .into_iter()
+                .find(|item| item.id == id)
+                .expect("the row exists")
+        };
+        let mut config = GlobalConfig::default();
+
+        {
+            let _swarms = EnvVarGuard::unset("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
+            let enabled = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled_for(
+                crate::utils::build_profile::build_audience(),
+                false,
+                true,
+            );
+            assert_eq!(row(&config, "teammateMode").visible, enabled);
+            assert_eq!(row(&config, "teammateDefaultModel").visible, enabled);
+        }
+
+        let _swarms = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        assert!(row(&config, "teammateMode").visible);
+        let model_row = row(&config, "teammateDefaultModel");
+        assert!(model_row.visible);
+        assert_eq!(model_row.display_value(), "claude-opus-4-6");
+        config.teammate_default_model = Some(None);
+        assert_eq!(
+            row(&config, "teammateDefaultModel").display_value(),
+            "Default (leader's model)"
+        );
+        config.teammate_default_model = Some(Some("claude-sonnet-4-6".to_string()));
+        assert_eq!(
+            row(&config, "teammateDefaultModel").display_value(),
+            "claude-sonnet-4-6"
+        );
     }
 
     #[test]

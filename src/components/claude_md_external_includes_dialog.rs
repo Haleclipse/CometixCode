@@ -3,8 +3,9 @@
 //! Dialog UI + choice callback. Project-config writes
 //! (`hasClaudeMdExternalIncludesApproved` /
 //! `hasClaudeMdExternalIncludesWarningShown`) are applied by
-//! `interactive_helpers::apply_claude_md_external_includes_choice` at the
-//! setup-screen boundary (same TrustDialog pattern). Analytics omitted.
+//! `interactive_helpers::apply_claude_md_external_includes_choice`, which
+//! both mounts call from `on_done`: the setup screen (same TrustDialog
+//! pattern) and `/config`'s ExternalIncludes submenu. Analytics omitted.
 
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::dialog::Dialog;

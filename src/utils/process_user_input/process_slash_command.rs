@@ -40,6 +40,11 @@ pub enum LocalCommandUi {
     },
     Settings {
         default_tab: LocalSettingsTab,
+        /// What Config reads from the `context` CC hands Settings
+        /// (`commands/config/config.tsx`): whether the conversation held an
+        /// assistant message when the command ran, for the thinking-mode
+        /// warning (`Config.tsx:1597`).
+        has_assistant_messages: bool,
     },
     ResumePicker,
     Help,
@@ -998,24 +1003,56 @@ macro_rules! define_local_ui_call {
     };
 }
 
-define_local_ui_call!(
-    call_config,
+/// The Settings dialog for `/config`, `/status` and `/usage`, with what its
+/// Config tab reads from the command's context.
+fn settings_ui(
+    default_tab: LocalSettingsTab,
+    context: &crate::tool::ToolUseContext,
+) -> LocalCommandUi {
     LocalCommandUi::Settings {
-        default_tab: LocalSettingsTab::Config
+        default_tab,
+        has_assistant_messages: context
+            .messages
+            .iter()
+            .any(|message| matches!(message, crate::types::message::Message::Assistant(_))),
     }
-);
-define_local_ui_call!(
-    call_status,
-    LocalCommandUi::Settings {
-        default_tab: LocalSettingsTab::Status
-    }
-);
-define_local_ui_call!(
-    call_usage,
-    LocalCommandUi::Settings {
-        default_tab: LocalSettingsTab::Usage
-    }
-);
+}
+
+pub(crate) fn call_config(
+    command: &Command,
+    args: &str,
+    _uuid: Option<String>,
+    context: &crate::tool::ToolUseContext,
+) -> ProcessUserInputBaseResult {
+    open_local_command_ui(
+        settings_ui(LocalSettingsTab::Config, context),
+        invocation(command, args),
+    )
+}
+
+pub(crate) fn call_status(
+    command: &Command,
+    args: &str,
+    _uuid: Option<String>,
+    context: &crate::tool::ToolUseContext,
+) -> ProcessUserInputBaseResult {
+    open_local_command_ui(
+        settings_ui(LocalSettingsTab::Status, context),
+        invocation(command, args),
+    )
+}
+
+pub(crate) fn call_usage(
+    command: &Command,
+    args: &str,
+    _uuid: Option<String>,
+    context: &crate::tool::ToolUseContext,
+) -> ProcessUserInputBaseResult {
+    open_local_command_ui(
+        settings_ui(LocalSettingsTab::Usage, context),
+        invocation(command, args),
+    )
+}
 define_local_ui_call!(call_help, LocalCommandUi::Help);
 define_local_ui_call!(call_hooks, LocalCommandUi::Hooks);
 /// Maps to: CC `commands/fast/fast.tsx:227-260` `call`. The org status CC
@@ -2217,6 +2254,7 @@ mod tests {
             Some(SlashCommandAction::OpenLocalCommandUi {
                 command: LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Config,
+                    has_assistant_messages: false,
                 },
                 invocation: SlashCommandInvocation::new("config", ""),
             })
@@ -2233,6 +2271,7 @@ mod tests {
             Some(SlashCommandAction::OpenLocalCommandUi {
                 command: LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Usage,
+                    has_assistant_messages: false,
                 },
                 invocation: SlashCommandInvocation::new("usage", ""),
             })
@@ -2249,10 +2288,48 @@ mod tests {
             Some(SlashCommandAction::OpenLocalCommandUi {
                 command: LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Status,
+                    has_assistant_messages: false,
                 },
                 invocation: SlashCommandInvocation::new("status", ""),
             })
         );
+    }
+
+    /// CC `Config.tsx:1597` asks `context.messages.some(m => m.type ===
+    /// 'assistant')`; each Settings command reads it from its own context.
+    #[test]
+    fn settings_commands_carry_assistant_messages_from_the_context() {
+        let assistant = crate::types::message::Message::Assistant(
+            crate::utils::messages::create_assistant_message("hi".to_string()),
+        );
+        let with_reply = crate::tool::ToolUseContext::default().with_messages(vec![assistant]);
+        for (input, tab) in [
+            ("/config", LocalSettingsTab::Config),
+            ("/status", LocalSettingsTab::Status),
+            ("/usage", LocalSettingsTab::Usage),
+        ] {
+            let result = process_slash_command_with_context(
+                input,
+                Some("cmd-1".to_string()),
+                get_commands(),
+                &with_reply,
+                Vec::new(),
+            );
+            match result.local_action {
+                Some(SlashCommandAction::OpenLocalCommandUi {
+                    command:
+                        LocalCommandUi::Settings {
+                            default_tab,
+                            has_assistant_messages,
+                        },
+                    ..
+                }) => {
+                    assert_eq!(default_tab, tab, "{input}");
+                    assert!(has_assistant_messages, "{input}");
+                }
+                other => panic!("{input}: {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -1302,7 +1302,11 @@ enum LocalCommandPanel {
     Tasks {
         context: Arc<crate::tool::ToolUseContext>,
     },
-    Settings(SettingsTab),
+    Settings {
+        tab: SettingsTab,
+        /// See `LocalCommandUi::Settings::has_assistant_messages`.
+        has_assistant_messages: bool,
+    },
     Resume,
     Help,
     Hooks,
@@ -3082,9 +3086,13 @@ fn local_command_panel_from_command(command: LocalCommandUi) -> LocalCommandPane
             data,
             immediate_execution: false,
         },
-        LocalCommandUi::Settings { default_tab } => {
-            LocalCommandPanel::Settings(settings_tab_from_command(default_tab))
-        }
+        LocalCommandUi::Settings {
+            default_tab,
+            has_assistant_messages,
+        } => LocalCommandPanel::Settings {
+            tab: settings_tab_from_command(default_tab),
+            has_assistant_messages,
+        },
         LocalCommandUi::AddDir { args } => LocalCommandPanel::AddDir { args },
         LocalCommandUi::Tasks { context } => LocalCommandPanel::Tasks { context },
         LocalCommandUi::ResumePicker => LocalCommandPanel::Resume,
@@ -3127,7 +3135,10 @@ fn local_command_ui_is_immediate(panel: &LocalCommandPanel) -> bool {
     matches!(
         panel,
         LocalCommandPanel::PluginSettings { .. }
-            | LocalCommandPanel::Settings(SettingsTab::Status)
+            | LocalCommandPanel::Settings {
+                tab: SettingsTab::Status,
+                ..
+            }
             | LocalCommandPanel::Hooks
             | LocalCommandPanel::Mcp { .. }
             | LocalCommandPanel::Sandbox
@@ -10723,12 +10734,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::PluginSettings { data, .. } => Some(element! {
                         crate::commands::plugin::plugin_settings::PluginSettings(args: data.args, on_complete: plugin_on_complete.clone())
                     }.into_any()),
-                    LocalCommandPanel::Settings(tab) => Some(element! {
+                    LocalCommandPanel::Settings { tab, has_assistant_messages } => Some(element! {
                         Settings(
                             on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
                             session_id: current_resume_session_id.clone(),
                             session_name: current_resume_session_name.clone(),
+                            has_assistant_messages: has_assistant_messages,
                         )
                     }.into_any()),
                     LocalCommandPanel::Resume => Some(element! {
@@ -10950,12 +10962,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::PluginSettings { data, .. } => Some(element! {
                         crate::commands::plugin::plugin_settings::PluginSettings(args: data.args, on_complete: plugin_on_complete.clone())
                     }.into_any()),
-                    LocalCommandPanel::Settings(tab) => Some(element! {
+                    LocalCommandPanel::Settings { tab, has_assistant_messages } => Some(element! {
                         Settings(
                             on_close: on_local_command_ui_done.clone(),
                             default_tab: Some(tab),
                             session_id: current_resume_session_id.clone(),
                             session_name: current_resume_session_name.clone(),
+                            has_assistant_messages: has_assistant_messages,
                         )
                     }.into_any()),
                     LocalCommandPanel::Resume => Some(element! {
@@ -19698,6 +19711,7 @@ mod tests {
         let status_idle = ActiveLocalCommandUi::from_slash_command(
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Status,
+                has_assistant_messages: false,
             },
             slash_invocation("status", ""),
             false,
@@ -19716,6 +19730,7 @@ mod tests {
         let status_during_query = ActiveLocalCommandUi::from_slash_command(
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Status,
+                has_assistant_messages: false,
             },
             slash_invocation("status", ""),
             true,
@@ -19737,6 +19752,7 @@ mod tests {
         let config_panel = ActiveLocalCommandUi::from_slash_command(
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Config,
+                has_assistant_messages: false,
             },
             slash_invocation("config", ""),
             true,
@@ -19774,6 +19790,7 @@ mod tests {
         let config_during_query = ActiveLocalCommandUi::from_slash_command(
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Config,
+                has_assistant_messages: false,
             },
             slash_invocation("config", ""),
             true,
@@ -19820,8 +19837,20 @@ mod tests {
                 },
                 "mcp",
             ),
-            (LocalCommandPanel::Settings(SettingsTab::Status), "status"),
-            (LocalCommandPanel::Settings(SettingsTab::Config), "config"),
+            (
+                LocalCommandPanel::Settings {
+                    tab: SettingsTab::Status,
+                    has_assistant_messages: false,
+                },
+                "status",
+            ),
+            (
+                LocalCommandPanel::Settings {
+                    tab: SettingsTab::Config,
+                    has_assistant_messages: false,
+                },
+                "config",
+            ),
             (LocalCommandPanel::Help, "help"),
             (LocalCommandPanel::Theme, "theme"),
             (LocalCommandPanel::Permissions, "permissions"),
@@ -19921,6 +19950,7 @@ mod tests {
         let active = ActiveLocalCommandUi::from_slash_command(
             LocalCommandUi::Settings {
                 default_tab: LocalSettingsTab::Status,
+                has_assistant_messages: false,
             },
             slash_invocation("status", ""),
             true,
@@ -20008,6 +20038,7 @@ mod tests {
             let local = ActiveLocalCommandUi::from_slash_command(
                 LocalCommandUi::Settings {
                     default_tab: LocalSettingsTab::Status,
+                    has_assistant_messages: false,
                 },
                 slash_invocation("status", ""),
                 true,
