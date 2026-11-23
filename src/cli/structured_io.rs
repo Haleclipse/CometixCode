@@ -52,19 +52,20 @@
 //! EOF the `Sender` parked in `SdkControlBridge::pending` kept its channel open
 //! and `recv()` waited forever where CC terminates the request.
 //!
+//! The race's session-state leg is ported too ([`create_can_use_tool`]): each
+//! prompt is announced to `onPermissionPrompt` with
+//! [`build_requires_action_details`] (`:584-589`), and its `finally` returns the
+//! session to running when [`SdkControlBridge::pending_permission_requests`]
+//! (`getPendingPermissionRequests`, `:263-267`) is empty (`:650-656`).
+//!
 //! NOT ported, and each an explicit seam rather than a decision: the rest of the
 //! class shell, `prependUserMessage` (`:204-213`),
-//! `getPendingPermissionRequests` (`:263-267`),
 //! `setUnexpectedResponseCallback` (`:269-273`), `injectControlResponse`
 //! (`:283-309`), the `setOnControlRequestSent`/`setOnControlRequestResolved`
 //! bridge callbacks (`:316-331`), the `resolvedToolUseIds` duplicate-response
-//! guard (`:155`/`:176-187`), `sendMcpMessage` (`:758-773`),
+//! guard (`:155`/`:176-187`), `sendMcpMessage` (`:758-773`), and
 //! `createSandboxAskCallback` + `SANDBOX_NETWORK_ACCESS_TOOL_NAME`
-//! (`:62`/`:731-753`), and the race's `onPermissionPrompt` /
-//! `buildRequiresActionDetails` / `notifySessionStateChanged('running')`
-//! session-state leg (`:534`, `:587-589`, `:650-656`) — the
-//! `RequiresActionDetails` type it would feed already exists in
-//! `crate::utils::session_state`, unwired.
+//! (`:62`/`:731-753`).
 
 use crate::cli::print::{ControlResponseInput, json_line};
 
@@ -161,6 +162,10 @@ pub(super) struct SdkControlBridge {
     /// `runHeadless` accounting that rides the same drain
     /// (`lastMessage`/`messages`, `cli/print.ts:892-914`).
     emit: std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>,
+    /// The `can_use_tool` requests in flight, CC `getPendingPermissionRequests`
+    /// (`:263-267`): `pendingRequests` filtered to that subtype. Counted by
+    /// [`request_sdk_tool_permission`] from registration until it settles.
+    permission_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for SdkControlBridge {
@@ -169,11 +174,23 @@ impl Default for SdkControlBridge {
             pending: PendingControlResponses::default(),
             input_closed: std::sync::Arc::default(),
             emit: std::sync::Arc::new(json_line),
+            permission_requests: std::sync::Arc::default(),
         }
     }
 }
 
 impl SdkControlBridge {
+    /// A bridge whose outbound messages go to `emit` instead of stdout.
+    #[cfg(test)]
+    pub(super) fn emitting_for_test(
+        emit: impl Fn(serde_json::Value) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            emit: std::sync::Arc::new(emit),
+            ..Self::default()
+        }
+    }
+
     /// Maps to: CC `cli/structuredIO.ts:480-482` + `:512-523` — the head and
     /// the tail of `sendRequest`. CC refuses to send once `read()` has closed
     /// the input, and only PAST that guard does it enqueue the outbound message
@@ -262,6 +279,69 @@ impl SdkControlBridge {
         // Every `Sender` goes out of scope here, outside the lock: the channels
         // close and every parked `recv()` errors.
         drop(parked);
+    }
+
+    /// Maps to: CC `getPendingPermissionRequests().length` (`:263-267`).
+    pub(super) fn pending_permission_requests(&self) -> usize {
+        self.permission_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One `can_use_tool` request counted in
+/// [`SdkControlBridge::pending_permission_requests`] until it settles — CC's
+/// `pendingRequests.delete(requestId)` in `sendRequest`'s `finally`
+/// (`:524-530`).
+pub(super) struct PendingPermissionRequest(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl PendingPermissionRequest {
+    fn new(bridge: &SdkControlBridge) -> Self {
+        bridge
+            .permission_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(bridge.permission_requests.clone())
+    }
+}
+
+impl Drop for PendingPermissionRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Maps to: CC `onPermissionPrompt` (`structuredIO.ts:533-535`), what
+/// `createCanUseTool` tells about each permission prompt it sends.
+pub(crate) type OnPermissionPrompt =
+    std::sync::Arc<dyn Fn(crate::utils::session_state::RequiresActionDetails) + Send + Sync>;
+
+/// Maps to: CC `buildRequiresActionDetails` (`structuredIO.ts:93-117`): the
+/// tool's activity description, else its tool use summary, else its
+/// user-facing name. An MCP tool defines neither summary method, so it shows
+/// its user-facing name (`services/mcp/client.ts:1972-1975`; the
+/// claude-in-chrome and computer-use overrides at `:1977-1986` are not
+/// ported); a tool with no port-side implementation shows its own name.
+fn build_requires_action_details(
+    tool: &crate::types::tools::Tool,
+    input: &serde_json::Value,
+    tool_use_id: &str,
+    request_id: &str,
+) -> crate::utils::session_state::RequiresActionDetails {
+    let action_description = match tool.mcp_user_facing_name() {
+        Some(name) => name,
+        None => match crate::services::tools::tool_execution::find_tool_call(&tool.name) {
+            Some(implementation) => implementation
+                .get_activity_description(input)
+                .or_else(|| implementation.get_tool_use_summary(input))
+                .unwrap_or_else(|| implementation.user_facing_name(Some(input))),
+            None => tool.name.clone(),
+        },
+    };
+    crate::utils::session_state::RequiresActionDetails {
+        tool_name: tool.name.clone(),
+        action_description,
+        tool_use_id: tool_use_id.to_string(),
+        request_id: request_id.to_string(),
+        input: Some(input.clone()),
     }
 }
 
@@ -572,10 +652,18 @@ fn serialize_decision_reason(
 /// raced against the PermissionRequest hooks
 /// ([`request_sdk_tool_permission`]). A subagent runs on its parent's
 /// `canUseTool` (`runAgent.ts:753`), so its ask reaches the SDK the same way.
-pub(crate) fn create_can_use_tool(bridge: SdkControlBridge) -> crate::tool::CanUseToolCallback {
+///
+/// Each prompt is announced to `on_permission_prompt` before it is sent
+/// (`:584-589`), and once it settles with no other prompt pending the
+/// session is running again (`:650-656`).
+pub(crate) fn create_can_use_tool(
+    bridge: SdkControlBridge,
+    on_permission_prompt: Option<OnPermissionPrompt>,
+) -> crate::tool::CanUseToolCallback {
     crate::tool::CanUseToolCallback::new_async_fallible(
         move |tool, input, context, assistant_message, tool_use_id, force_decision| {
             let bridge = bridge.clone();
+            let on_permission_prompt = on_permission_prompt.clone();
             Box::pin(async move {
                 let result = crate::hooks::use_can_use_tool::has_permissions_or_forced(
                     tool,
@@ -589,14 +677,48 @@ pub(crate) fn create_can_use_tool(bridge: SdkControlBridge) -> crate::tool::CanU
                 let crate::hooks::use_can_use_tool::CanUseToolResult::Ask(request) = result else {
                     return result.into_decision();
                 };
-                let mut response = request_sdk_tool_permission(
+                // CC `:584-589`.
+                let request_id = uuid::Uuid::new_v4().to_string();
+                if let Some(on_permission_prompt) = &on_permission_prompt {
+                    on_permission_prompt(build_requires_action_details(
+                        tool,
+                        input,
+                        tool_use_id,
+                        &request_id,
+                    ));
+                }
+                // CC `:650-656`, the `finally`: with no other prompt pending,
+                // the session runs again — never after a hook's decision,
+                // whose request is still counted when it runs. A guard, so it
+                // runs when the asker drops this future too, as an abort in
+                // CC always reaches it: the request's own future, holding
+                // its count, is dropped first.
+                struct Finally<'a>(&'a SdkControlBridge);
+                impl Drop for Finally<'_> {
+                    fn drop(&mut self) {
+                        if self.0.pending_permission_requests() == 0 {
+                            crate::utils::session_state::notify_session_state_changed(
+                                crate::utils::session_state::SessionState::Running,
+                                None,
+                            );
+                        }
+                    }
+                }
+                let finally = Finally(&bridge);
+                let SdkToolPermission {
+                    mut response,
+                    still_pending,
+                } = request_sdk_tool_permission(
                     &bridge,
                     &request,
+                    request_id,
                     &context.abort_controller,
                     context.agent_id.as_deref(),
                     &context.app_store,
                 )
                 .await;
+                drop(finally);
+                drop(still_pending);
                 // The SDK's allow carries no `userModified`
                 // (`PermissionPromptToolResultSchema.ts:43-60`), and a hook
                 // allow raced against it pins `false` (`:834-838`):
@@ -632,11 +754,47 @@ pub(crate) fn create_can_use_tool(bridge: SdkControlBridge) -> crate::tool::CanU
 pub(super) async fn request_sdk_tool_permission(
     bridge: &SdkControlBridge,
     request: &crate::types::permissions::PermissionRequest,
+    request_id: String,
     abort: &crate::tool::AbortController,
     agent_id: Option<&str>,
     app_store: &crate::tool::AppStoreRef,
+) -> SdkToolPermission {
+    let mut still_pending = None;
+    let response = sdk_tool_permission_response(
+        bridge,
+        request,
+        request_id,
+        abort,
+        agent_id,
+        app_store,
+        &mut still_pending,
+    )
+    .await;
+    SdkToolPermission {
+        response,
+        still_pending,
+    }
+}
+
+/// What [`request_sdk_tool_permission`] settles with.
+pub(super) struct SdkToolPermission {
+    pub(super) response: crate::types::permissions::PermissionPromptResponse,
+    /// The request, still counted as pending, when a hook decided: CC's
+    /// abort rejects it (`:490-504`) and `sendRequest`'s `finally` deletes it
+    /// a microtask later (`:524-530`), after `createCanUseTool`'s `finally`
+    /// has counted it (`:650-656`). The caller drops it after its count.
+    pub(super) still_pending: Option<PendingPermissionRequest>,
+}
+
+async fn sdk_tool_permission_response(
+    bridge: &SdkControlBridge,
+    request: &crate::types::permissions::PermissionRequest,
+    request_id: String,
+    abort: &crate::tool::AbortController,
+    agent_id: Option<&str>,
+    app_store: &crate::tool::AppStoreRef,
+    still_pending: &mut Option<PendingPermissionRequest>,
 ) -> crate::types::permissions::PermissionPromptResponse {
-    let request_id = uuid::Uuid::new_v4().to_string();
     let (sender, receiver) = async_channel::bounded(1);
     if !bridge.register_pending(&request_id, sender) {
         // CC `:480-482` — `sendRequest` throws `new Error('Stream closed')`
@@ -660,6 +818,8 @@ pub(super) async fn request_sdk_tool_permission(
             app_store,
         );
     }
+    // Pending from here until this request settles, however it does.
+    let mut counted = Some(PendingPermissionRequest::new(bridge));
     (bridge.emit)(serde_json::json!({
         "type": "control_request",
         "request_id": request_id,
@@ -770,6 +930,7 @@ pub(super) async fn request_sdk_tool_permission(
                         // pending SDK request, return the hook decision.
                         cancel_on_drop.armed = false;
                         cancel_sdk_request(bridge, &request_id);
+                        *still_pending = counted.take();
                         return decision;
                     }
                     None => {
@@ -1794,6 +1955,7 @@ mod tests {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(value);
             }),
+            permission_requests: std::sync::Arc::default(),
         };
         (bridge, captured, observed)
     }
@@ -1904,14 +2066,22 @@ mod tests {
             let (bridge, outbound) = bridge_with_captured_outbound();
             let abort = crate::tool::AbortController::default();
             abort.abort();
-            let response = request_sdk_tool_permission(
+            let SdkToolPermission {
+                response,
+                still_pending,
+            } = request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
                 &abort,
                 None,
                 &crate::tool::AppStoreRef::default(),
             )
             .await;
+            // CC `:524-530`: the abort's request leaves the count before
+            // the caller's `finally` reads it.
+            assert!(still_pending.is_none());
+            assert_eq!(bridge.pending_permission_requests(), 0);
             assert_eq!(
                 response.choice,
                 crate::types::permissions::PermissionPromptChoice::Deny
@@ -1969,15 +2139,24 @@ mod tests {
             let (bridge, outbound) = bridge_with_captured_outbound();
             let abort = crate::tool::AbortController::default();
             // No SDK response is ever delivered: only the hook can resolve.
-            let response = request_sdk_tool_permission(
+            let SdkToolPermission {
+                response,
+                still_pending,
+            } = request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
                 &abort,
                 None,
                 &crate::tool::AppStoreRef::default(),
             )
             .await;
             crate::bootstrap::state::clear_registered_hooks();
+            // CC `:524-530`: the aborted request leaves the count only after
+            // the caller's `finally` has read it.
+            assert_eq!(bridge.pending_permission_requests(), 1);
+            drop(still_pending);
+            assert_eq!(bridge.pending_permission_requests(), 0);
             assert_eq!(
                 response.choice,
                 crate::types::permissions::PermissionPromptChoice::AllowOnce
@@ -2047,14 +2226,21 @@ mod tests {
                     })
                     .await;
             });
-            let response = request_sdk_tool_permission(
+            let SdkToolPermission {
+                response,
+                still_pending,
+            } = request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
                 &abort,
                 None,
                 &crate::tool::AppStoreRef::default(),
             )
             .await;
+            // The SDK's answer settled the request before the caller counts.
+            assert!(still_pending.is_none());
+            assert_eq!(bridge.pending_permission_requests(), 0);
             responder.await.unwrap();
             crate::bootstrap::state::clear_registered_hooks();
             assert_eq!(
@@ -2076,6 +2262,144 @@ mod tests {
                 "no cancel when the SDK response resolves the race: {outbound:?}"
             );
         });
+    }
+
+    /// CC `structuredIO.ts:584-589`, `:650-656` (Node and Bun probes of the
+    /// promise chain agree): each ask is announced under the request id it
+    /// goes out with, and the session runs again however the ask ends —
+    /// answered, aborted while it waits, or, the port's way of ending it,
+    /// dropped by its asker, which cancels the request as CC's abort does.
+    #[test]
+    fn an_ask_returns_the_session_to_running_however_it_ends_like_official() {
+        use crate::utils::session_state::set_session_state_changed_listener;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        set_session_state_changed_listener(Some(std::sync::Arc::new({
+            let heard = heard.clone();
+            move |state, _| heard.lock().unwrap().push(format!("{state:?}"))
+        })));
+        let on_permission_prompt: OnPermissionPrompt = std::sync::Arc::new({
+            let heard = heard.clone();
+            move |details| {
+                heard
+                    .lock()
+                    .unwrap()
+                    .push(format!("prompt {}", details.request_id))
+            }
+        });
+        let tool = crate::tools::todo_write_tool::todo_write_tool_schema();
+        let input = serde_json::json!({"todos": []});
+        let assistant = crate::types::message::AssistantMessage {
+            uuid: "assistant".into(),
+            timestamp: chrono::Utc::now(),
+            content: Vec::new(),
+            model: None,
+            stop_reason: None,
+            usage: None,
+        };
+        let ask = || crate::types::permissions::PermissionDecision::Ask {
+            message: "ask".to_string(),
+            updated_input: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        };
+        let take = || std::mem::take(&mut *heard.lock().unwrap());
+        runtime.block_on(async {
+            crate::bootstrap::state::clear_registered_hooks();
+            crate::utils::hooks::session_hooks::clear_all_session_hooks();
+
+            // Answered.
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
+            let callback = create_can_use_tool(bridge.clone(), Some(on_permission_prompt.clone()));
+            let context = crate::tool::ToolUseContext::default();
+            let pending = bridge.pending.clone();
+            let responder = tokio::spawn(async move {
+                let (request_id, sender) = next_control_request(&observed, &pending).await;
+                let _ = sender
+                    .send(ControlResponseInput {
+                        request_id,
+                        subtype: "success".to_string(),
+                        response: Some(serde_json::json!({"behavior": "allow"})),
+                        error: None,
+                    })
+                    .await;
+            });
+            callback
+                .decide_async(&tool, &input, &context, &assistant, "toolu_1", Some(ask()))
+                .await
+                .unwrap();
+            responder.await.unwrap();
+            let sent = outbound.lock().unwrap()[0]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(take(), [format!("prompt {sent}"), "Running".to_string()]);
+
+            // Aborted while it waits.
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
+            let callback = create_can_use_tool(bridge.clone(), Some(on_permission_prompt.clone()));
+            let context = crate::tool::ToolUseContext::default();
+            let aborter = {
+                let abort = context.abort_controller.clone();
+                tokio::spawn(async move {
+                    next_outbound_control_request(&observed).await;
+                    abort.abort();
+                })
+            };
+            callback
+                .decide_async(&tool, &input, &context, &assistant, "toolu_2", Some(ask()))
+                .await
+                .unwrap();
+            aborter.await.unwrap();
+            let sent = outbound.lock().unwrap()[0]["request_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(take(), [format!("prompt {sent}"), "Running".to_string()]);
+
+            // Dropped while it waits.
+            let (bridge, outbound, observed) = bridge_with_observed_outbound();
+            let callback = create_can_use_tool(bridge.clone(), Some(on_permission_prompt.clone()));
+            let context = crate::tool::ToolUseContext::default();
+            {
+                let decide = callback.decide_async(
+                    &tool,
+                    &input,
+                    &context,
+                    &assistant,
+                    "toolu_3",
+                    Some(ask()),
+                );
+                tokio::pin!(decide);
+                tokio::select! {
+                    biased;
+                    _ = &mut decide => panic!("nothing answers this ask"),
+                    _ = next_outbound_control_request(&observed) => {}
+                }
+            }
+            let outbound = outbound.lock().unwrap().clone();
+            let sent = outbound[0]["request_id"].as_str().unwrap().to_string();
+            assert!(
+                outbound.iter().any(|message| {
+                    message["type"] == "control_cancel_request" && message["request_id"] == sent
+                }),
+                "{outbound:#?}"
+            );
+            assert_eq!(bridge.pending_permission_requests(), 0);
+            assert_eq!(take(), [format!("prompt {sent}"), "Running".to_string()]);
+        });
+        set_session_state_changed_listener(None);
     }
 
     /// CC assembles the race's hook set through
@@ -2129,11 +2453,13 @@ mod tests {
             let response = hook_race(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
                 &abort,
                 Some("agent-7"),
                 &crate::tool::AppStoreRef::default(),
             ))
-            .await;
+            .await
+            .response;
             session_hooks::clear_all_session_hooks();
             assert_eq!(
                 response.choice,
@@ -2194,11 +2520,13 @@ mod tests {
             let response = hook_race(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
                 &abort,
                 None,
                 &crate::tool::AppStoreRef::default(),
             ))
-            .await;
+            .await
+            .response;
             session_hooks::clear_all_session_hooks();
             assert_eq!(
                 response.choice,
@@ -2601,7 +2929,14 @@ mod tests {
             let elicitation_signal = crate::tool::AbortController::default();
             let (permission, hook, elicitation) = after_eof(async {
                 tokio::join!(
-                    request_sdk_tool_permission(&bridge, &request, &abort, None, &app_store),
+                    request_sdk_tool_permission(
+                        &bridge,
+                        &request,
+                        uuid::Uuid::new_v4().to_string(),
+                        &abort,
+                        None,
+                        &app_store,
+                    ),
                     request_sdk_hook_callback(
                         &bridge,
                         "cb-1",
@@ -2621,6 +2956,11 @@ mod tests {
             })
             .await;
             closer.await.unwrap();
+            // CC `:254-260` rejects without deleting; `sendRequest`'s
+            // `finally` deletes before the caller's `finally` counts.
+            assert!(permission.still_pending.is_none());
+            assert_eq!(bridge.pending_permission_requests(), 0);
+            let permission = permission.response;
 
             assert_eq!(
                 permission.choice,
@@ -2694,11 +3034,13 @@ mod tests {
             let permission = after_eof(request_sdk_tool_permission(
                 &bridge,
                 &sdk_test_request(),
+                uuid::Uuid::new_v4().to_string(),
                 &crate::tool::AbortController::default(),
                 None,
                 &crate::tool::AppStoreRef::default(),
             ))
-            .await;
+            .await
+            .response;
             assert_eq!(
                 permission.choice,
                 crate::types::permissions::PermissionPromptChoice::Deny

@@ -121,20 +121,32 @@ impl ReceivedMessageUuids {
     }
 }
 
+/// A user message [`duplicate_user_message_uuid`] found already received.
+#[derive(Debug, PartialEq)]
+struct DuplicateUserMessage<'a> {
+    uuid: &'a str,
+    /// The transcript holds it (`existsInSession`), as opposed to only this
+    /// session's received ids.
+    exists_in_session: bool,
+}
+
 /// CC `print.ts:4063-4097`: a user message whose id the transcript or this
 /// session already holds is a duplicate, acknowledged instead of run; a new
 /// id is tracked. An empty id is none.
 fn duplicate_user_message_uuid<'a>(
     uuid: Option<&'a str>,
     received: &mut ReceivedMessageUuids,
-) -> Option<&'a str> {
+) -> Option<DuplicateUserMessage<'a>> {
     let uuid = uuid.filter(|uuid| !uuid.is_empty())?;
     let session_id = crate::bootstrap::state::get_session_id();
-    if crate::utils::session_storage::does_message_exist_in_session(&session_id, uuid)
-        || received.has(uuid)
-    {
+    let exists_in_session =
+        crate::utils::session_storage::does_message_exist_in_session(&session_id, uuid);
+    if exists_in_session || received.has(uuid) {
         crate::utils::debug::log_for_debugging(&format!("Skipping duplicate user message: {uuid}"));
-        return Some(uuid);
+        return Some(DuplicateUserMessage {
+            uuid,
+            exists_in_session,
+        });
     }
     received.track(uuid);
     None
@@ -166,17 +178,37 @@ fn duplicate_user_message_ack(
     ack.into()
 }
 
+/// A line's top-level `uuid`, which the server injects into the events it
+/// relays and which closes their command lifecycle (`print.ts:2822-2828`,
+/// `structuredIO.ts:363-373`). An empty one is none, as print's truthiness
+/// check leaves it; a non-string one is none too, where print's check would
+/// pass a truthy one on (`structuredIO.ts:367-370` takes strings only).
+fn line_event_id(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("uuid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uuid| !uuid.is_empty())
+        .map(str::to_string)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum StructuredInput {
     User(UserInput),
-    Control(ControlInput),
-    ControlResponse(ControlResponseInput),
+    /// The request and the line's [`line_event_id`].
+    Control(ControlInput, Option<String>),
+    /// The response and the line's [`line_event_id`].
+    ControlResponse(ControlResponseInput, Option<String>),
     ControlCancel(String),
     KeepAlive,
     EnvironmentUpdate(indexmap::IndexMap<String, String>),
     /// A message taken in as history, and the line as it was sent: CC echoes
     /// an assistant line itself (`print.ts:4047-4049` `output.enqueue(message)`).
     History(Message, serde_json::Value),
+    /// A system line `toInternalMessages` maps to nothing — any but a compact
+    /// boundary (`mappers.ts:51-69`) — with the line's [`line_event_id`]: it
+    /// reaches the stdin loop, which closes its lifecycle (`print.ts:2819-2828`)
+    /// and has nothing to take in (`:4041-4046`).
+    UnmappedSystem(Option<String>),
 }
 
 pub fn run(config: &CliConfig) -> i32 {
@@ -374,7 +406,11 @@ pub fn run(config: &CliConfig) -> i32 {
         resume_seed,
         mcp_state: Some(mcp_state),
         output_sink: Some(headless_engine_sink(output.clone(), turn_result.clone())),
-        can_use_tool: get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &structured_io),
+        can_use_tool: get_can_use_tool_fn(
+            config.permission_prompt_tool.as_deref(),
+            &structured_io,
+            on_permission_prompt(),
+        ),
         handle_elicitation: handle_elicitation.clone(),
         user_specified_model,
         commands,
@@ -1079,9 +1115,13 @@ async fn headless_launch_commands(
 fn get_can_use_tool_fn(
     permission_prompt_tool: Option<&str>,
     structured_io: &SdkControlBridge,
+    on_permission_prompt: crate::cli::structured_io::OnPermissionPrompt,
 ) -> crate::tool::CanUseToolCallback {
     match permission_prompt_tool {
-        Some("stdio") => crate::cli::structured_io::create_can_use_tool(structured_io.clone()),
+        Some("stdio") => crate::cli::structured_io::create_can_use_tool(
+            structured_io.clone(),
+            Some(on_permission_prompt),
+        ),
         _ => crate::tool::CanUseToolCallback::new_async_fallible(
             |tool, input, context, assistant_message, tool_use_id, force_decision| {
                 Box::pin(async move {
@@ -1099,6 +1139,18 @@ fn get_can_use_tool_fn(
             },
         ),
     }
+}
+
+/// Maps to: CC `print.ts:808-819` `onPermissionPrompt`: a permission prompt
+/// sent to the SDK puts the session in `requires_action` with its details.
+/// (`COMMIT_ATTRIBUTION`'s prompt count, the gated half, is not ported.)
+fn on_permission_prompt() -> crate::cli::structured_io::OnPermissionPrompt {
+    std::sync::Arc::new(|details| {
+        crate::utils::session_state::notify_session_state_changed(
+            crate::utils::session_state::SessionState::RequiresAction,
+            Some(&details),
+        );
+    })
 }
 
 /// Maps to: CC `print.ts:2189-2198`, the `handleElicitation` print hands
@@ -1541,20 +1593,32 @@ impl HeadlessInput {
         if !user.text.is_empty() {
             self.engine_control.take_queued_user();
         }
-        if let Some(uuid) =
+        if let Some(duplicate) =
             duplicate_user_message_uuid(user.uuid.as_deref(), &mut self.received_user_uuids)
         {
             if self.replay_user_messages {
                 crate::utils::debug::log_for_debugging(&format!(
-                    "Sending acknowledgment for duplicate user message: {uuid}"
+                    "Sending acknowledgment for duplicate user message: {}",
+                    duplicate.uuid
                 ));
                 write_output(
                     &self.output,
-                    duplicate_user_message_ack(&user.message, uuid, user.timestamp.as_ref()),
+                    duplicate_user_message_ack(
+                        &user.message,
+                        duplicate.uuid,
+                        user.timestamp.as_ref(),
+                    ),
                 );
             }
-            // `notifyCommandLifecycle` has a listener only in remote IO
-            // (`cli/remoteIO.ts:159`), which the port does not run.
+            // `:4086-4093`: a duplicate the transcript holds ran, but its
+            // lifecycle was never closed; one received in this session is
+            // closed by its original's path.
+            if duplicate.exists_in_session {
+                crate::utils::command_lifecycle::notify_command_lifecycle(
+                    duplicate.uuid,
+                    crate::utils::command_lifecycle::CommandLifecycleState::Completed,
+                );
+            }
             return false;
         }
         // The port does not run an empty prompt; CC enqueues it.
@@ -1594,6 +1658,11 @@ struct HeadlessStreaming {
     input: HeadlessInput,
     /// CC's `subscribeToCommandQueue` for `'now'` commands (`:1858-1863`).
     queue_changes: async_channel::Receiver<()>,
+    /// CC `running` (`print.ts:1010`), which the idle timer reads.
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// CC `idleTimeout = createIdleTimeoutManager(() => !running)`
+    /// (`:1747`).
+    idle_timeout: crate::utils::idle_timeout::IdleTimeoutManager,
 }
 
 impl HeadlessStreaming {
@@ -1607,7 +1676,14 @@ impl HeadlessStreaming {
         replay_user_messages: bool,
     ) -> Self {
         let engine_control = engine.control_handle();
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let idle_timeout = crate::utils::idle_timeout::create_idle_timeout_manager({
+            let running = running.clone();
+            move || !running.load(std::sync::atomic::Ordering::SeqCst)
+        });
         Self {
+            running,
+            idle_timeout,
             input: HeadlessInput {
                 rx,
                 held: None,
@@ -1641,6 +1717,9 @@ impl HeadlessStreaming {
                 self.run().await?;
             }
         }
+        // `:4126-4138` and `run()`'s own close (`:2667-2674`): the hooks
+        // still running are settled before the output closes.
+        crate::utils::hooks::async_hook_registry::finalize_pending_async_hooks().await;
         Ok(())
     }
 
@@ -1649,6 +1728,8 @@ impl HeadlessStreaming {
     async fn handle_input(&mut self, input: Result<StructuredInput, String>) -> bool {
         match input {
             Ok(StructuredInput::User(user)) => self.input.take_user(user),
+            // An assistant or system line closed its lifecycle on arrival
+            // ([`take_on_arrival`]).
             Ok(StructuredInput::History(message, raw)) => {
                 match &message {
                     // CC runs `:4060-4100` for every user message; the port
@@ -1658,24 +1739,43 @@ impl HeadlessStreaming {
                     // leaves out tool results (`QueryEngine.ts:466-474`).
                     Message::User(_) => {
                         self.input.initialized = true;
-                        if let Some(uuid) = duplicate_user_message_uuid(
-                            raw.get("uuid").and_then(serde_json::Value::as_str),
+                        let event_id = line_event_id(&raw);
+                        if let Some(duplicate) = duplicate_user_message_uuid(
+                            event_id.as_deref(),
                             &mut self.input.received_user_uuids,
                         ) {
                             if self.input.replay_user_messages {
                                 crate::utils::debug::log_for_debugging(&format!(
-                                    "Sending acknowledgment for duplicate user message: {uuid}"
+                                    "Sending acknowledgment for duplicate user message: {}",
+                                    duplicate.uuid
                                 ));
                                 write_output(
                                     &self.output,
                                     duplicate_user_message_ack(
                                         raw.get("message").unwrap_or(&serde_json::Value::Null),
-                                        uuid,
+                                        duplicate.uuid,
                                         raw.get("timestamp"),
                                     ),
                                 );
                             }
+                            // `:4086-4093`.
+                            if duplicate.exists_in_session {
+                                crate::utils::command_lifecycle::notify_command_lifecycle(
+                                    duplicate.uuid,
+                                    crate::utils::command_lifecycle::CommandLifecycleState::Completed,
+                                );
+                            }
                             return false;
+                        }
+                        // The port's own: CC queues the line as a prompt and
+                        // closes it after its turn (`:2248-2250`); taken in
+                        // here, it closes as the events handled inline do
+                        // (`:2819-2828`).
+                        if let Some(uuid) = &event_id {
+                            crate::utils::command_lifecycle::notify_command_lifecycle(
+                                uuid,
+                                crate::utils::command_lifecycle::CommandLifecycleState::Completed,
+                            );
                         }
                     }
                     // `:4041-4050`: an assistant line is echoed as it was
@@ -1688,7 +1788,8 @@ impl HeadlessStreaming {
                 self.engine.push_history(message);
                 false
             }
-            Ok(StructuredInput::Control(control)) => {
+            // Its lifecycle closed on arrival ([`take_on_arrival`]).
+            Ok(StructuredInput::Control(control, _)) => {
                 let (registered, handle_elicitation, output) = (
                     &self.elicitation_registered,
                     &self.handle_elicitation,
@@ -1720,10 +1821,11 @@ impl HeadlessStreaming {
                 false
             }
             Ok(
-                StructuredInput::ControlResponse(_)
+                StructuredInput::ControlResponse(..)
                 | StructuredInput::ControlCancel(_)
                 | StructuredInput::KeepAlive
-                | StructuredInput::EnvironmentUpdate(_),
+                | StructuredInput::EnvironmentUpdate(_)
+                | StructuredInput::UnmappedSystem(_),
             ) => false,
             // The port's own arm (see `StreamInputError::Reported`): an error
             // result shaped like the catch's, and reading continues.
@@ -1746,8 +1848,18 @@ impl HeadlessStreaming {
     /// Maps to: CC `print.ts:1865-2495` `run()`, from the drain to the
     /// re-check of the queue. Its `running` mutex is this loop's structure:
     /// nothing calls it while it runs. `Err` is its catch (`:2424-2452`).
+    /// Each pass of the outer loop is one CC `run()`: the re-check's `void
+    /// run()` enters again.
     async fn run(&mut self) -> Result<(), String> {
         loop {
+            // `:1870-1873`.
+            self.running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::utils::session_state::notify_session_state_changed(
+                crate::utils::session_state::SessionState::Running,
+                None,
+            );
+            self.idle_timeout.stop();
             // `:2368-2406`: drain, then wait while background tasks run.
             loop {
                 // `:2372-2376`: progress goes out before the notification a
@@ -1776,12 +1888,21 @@ impl HeadlessStreaming {
             if let Some(result) = self.held_back_result.take() {
                 write_output(&self.output, result);
             }
-            // `:2458-2469`, the `finally`: what was queued during the
-            // background agents' teardown goes out before the loop waits for
-            // input, which may not come.
+            // `:2453-2473`, the `finally`: idle — after the held result, so
+            // an SDK can take it as the turn's end — and what was queued
+            // during the background agents' teardown goes out before the loop
+            // waits for input, which may not come. `flushInternalEvents` is
+            // remote IO's (`structuredIO.ts:190` is a no-op).
             if !crate::utils::graceful_shutdown::is_shutting_down() {
+                crate::utils::session_state::notify_session_state_changed(
+                    crate::utils::session_state::SessionState::Idle,
+                    None,
+                );
                 write_sdk_events(&self.output);
             }
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.idle_timeout.start();
             // `:2487-2495`: a command queued after the last dequeue runs now.
             if crate::utils::message_queue_manager::peek(is_main_thread).is_none() {
                 return Ok(());
@@ -1876,6 +1997,18 @@ impl HeadlessStreaming {
                 &self.handle_elicitation,
                 &self.output,
             );
+            // `:1962`, `:2006-2008`: every command of the batch that has a
+            // uuid, an empty one included.
+            let batch_uuids = batch
+                .iter()
+                .filter_map(|queued| queued.uuid.clone())
+                .collect::<Vec<_>>();
+            for uuid in &batch_uuids {
+                crate::utils::command_lifecycle::notify_command_lifecycle(
+                    uuid,
+                    crate::utils::command_lifecycle::CommandLifecycleState::Started,
+                );
+            }
             // `:2010-2094`: the SDK hears of a finished background task;
             // the model then sees the notification as the prompt.
             if command.mode == "task-notification" {
@@ -1910,6 +2043,13 @@ impl HeadlessStreaming {
                     self.held_back_result = None;
                     write_output(&self.output, result);
                 }
+            }
+            // `:2248-2250`; an ask that failed has left for the catch.
+            for uuid in &batch_uuids {
+                crate::utils::command_lifecycle::notify_command_lifecycle(
+                    uuid,
+                    crate::utils::command_lifecycle::CommandLifecycleState::Completed,
+                );
             }
         }
     }
@@ -1957,6 +2097,158 @@ impl HeadlessStreaming {
     }
 }
 
+/// Maps to: CC `structuredIO.ts:333-463` `processLine`, for one line the
+/// stdin reader read: parsed, with what `processLine` handles itself. A
+/// keep-alive and an environment update are taken here (`:343-360`); every
+/// control_response closes its lifecycle, a duplicate or an orphan too
+/// (`:362-373`), settles the request waiting for it and is echoed with replay
+/// on (`:374-430`). A `control_cancel_request` settles the request it names,
+/// the port's own (CC ignores the type, `:432-437`). `None` is CC's
+/// `undefined`: nothing goes on to the stdin loop. A line that cannot be
+/// parsed exits the process (`:457-462`).
+fn process_line(
+    line: std::io::Result<String>,
+    line_number: usize,
+    bridge: &SdkControlBridge,
+    replay_control_responses: bool,
+) -> Option<Result<StructuredInput, String>> {
+    let parsed = match line {
+        Ok(line) => parse_stream_json_line(&line, line_number),
+        Err(error) => Err(StreamInputError::Reported(format!(
+            "failed to read stream-json line {line_number}: {error}"
+        ))),
+    };
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        // CC `cli/structuredIO.ts:457-462` — `processLine`'s catch prints the
+        // offending line and `process.exit(1)`s, so a malformed stdin line
+        // ends the session rather than being reported as one bad turn.
+        // `exit_process` is this port's established `process.exit`
+        // (`main.rs`, `entrypoints/cli.rs`): it drains the cleanup registry,
+        // which Node's exit handlers do here too.
+        Err(StreamInputError::Fatal(message)) => {
+            eprintln!("{message}");
+            crate::utils::cleanup_registry::exit_process(1);
+        }
+        Err(StreamInputError::Reported(message)) => return Some(Err(message)),
+    };
+    match parsed {
+        StructuredInput::KeepAlive => None,
+        StructuredInput::EnvironmentUpdate(variables) => {
+            crate::cli::structured_io::apply_environment_update(&variables);
+            None
+        }
+        StructuredInput::ControlCancel(request_id) => {
+            let sender = bridge
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&request_id);
+            if let Some(sender) = sender {
+                let _ = sender.send_blocking(ControlResponseInput {
+                    request_id,
+                    subtype: "error".to_string(),
+                    response: None,
+                    error: Some("Control request cancelled by SDK host".to_string()),
+                });
+            }
+            None
+        }
+        StructuredInput::ControlResponse(response, uuid) => {
+            if let Some(uuid) = &uuid {
+                crate::utils::command_lifecycle::notify_command_lifecycle(
+                    uuid,
+                    crate::utils::command_lifecycle::CommandLifecycleState::Completed,
+                );
+            }
+            let sender = bridge
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&response.request_id);
+            if let Some(sender) = sender {
+                let _ = sender.send_blocking(response.clone());
+                if replay_control_responses {
+                    let mut payload = serde_json::Map::from_iter([
+                        ("subtype".to_string(), serde_json::json!(response.subtype)),
+                        (
+                            "request_id".to_string(),
+                            serde_json::json!(response.request_id),
+                        ),
+                    ]);
+                    if let Some(value) = &response.response {
+                        payload.insert("response".to_string(), value.clone());
+                    }
+                    if let Some(error) = &response.error {
+                        payload.insert("error".to_string(), error.clone().into());
+                    }
+                    json_line(serde_json::json!({
+                        "type": "control_response",
+                        "response": payload,
+                    }));
+                }
+            }
+            None
+        }
+        parsed => Some(Ok(parsed)),
+    }
+}
+
+/// What print's stdin loop does with an input as soon as it arrives
+/// (`print.ts:2816-2849`), done on the reader thread because the loop's
+/// other work waits while `run()` holds the main task. An event handled
+/// inline closes its lifecycle first (`:2819-2828`); a user line counts
+/// toward the prompts the engine has queued; `interrupt` and `end_session`
+/// abort the running ask, and an `interrupt` is answered here
+/// (`:2830-2849`). `false` when nothing goes on to the main loop.
+fn take_on_arrival(
+    input: &Result<StructuredInput, String>,
+    engine_control: &crate::query_engine::QueryEngineControl,
+) -> bool {
+    // A user line's history arm is the port's own; it closes on the main
+    // loop, after its duplicate check (see `HeadlessStreaming::handle_input`).
+    let event_id = match input {
+        Ok(StructuredInput::Control(_, uuid) | StructuredInput::UnmappedSystem(uuid)) => {
+            uuid.clone()
+        }
+        Ok(StructuredInput::History(message, raw)) if !matches!(message, Message::User(_)) => {
+            line_event_id(raw)
+        }
+        _ => None,
+    };
+    if let Some(uuid) = &event_id {
+        crate::utils::command_lifecycle::notify_command_lifecycle(
+            uuid,
+            crate::utils::command_lifecycle::CommandLifecycleState::Completed,
+        );
+    }
+    match input {
+        Ok(StructuredInput::User(user)) => {
+            if !user.text.is_empty() {
+                engine_control.queue_user();
+            }
+            true
+        }
+        Ok(StructuredInput::Control(control, _)) => {
+            let subtype = control
+                .request
+                .get("subtype")
+                .and_then(serde_json::Value::as_str);
+            if matches!(subtype, Some("interrupt" | "end_session")) {
+                engine_control.interrupt();
+            }
+            if subtype == Some("interrupt") {
+                control_success(&control.request_id, None);
+                return false;
+            }
+            true
+        }
+        // `:4041-4046` takes nothing in for it.
+        Ok(StructuredInput::UnmappedSystem(_)) => false,
+        _ => true,
+    }
+}
+
 async fn run_stream_json(
     config: &CliConfig,
     schema: Option<serde_json::Value>,
@@ -1991,8 +2283,11 @@ async fn run_stream_json(
     };
 
     let sdk_control = SdkControlBridge::default();
-    let can_use_tool =
-        get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &sdk_control);
+    let can_use_tool = get_can_use_tool_fn(
+        config.permission_prompt_tool.as_deref(),
+        &sdk_control,
+        on_permission_prompt(),
+    );
     // CC print.ts:2189-2198 — MCP elicitations forward to the SDK consumer as
     // `elicitation` control requests instead of queuing for a dialog that
     // headless mode never renders.
@@ -2042,99 +2337,18 @@ async fn run_stream_json(
             let mut line_number = 0usize;
             while let Some(line) = next_stream_json_line(&mut stdin) {
                 line_number += 1;
-                let parsed = match line {
-                    Ok(line) => parse_stream_json_line(&line, line_number),
-                    Err(error) => Err(StreamInputError::Reported(format!(
-                        "failed to read stream-json line {line_number}: {error}"
-                    ))),
+                let Some(input) = process_line(
+                    line,
+                    line_number,
+                    &reader_sdk_control,
+                    replay_control_responses,
+                ) else {
+                    continue;
                 };
-                let parsed = match parsed {
-                    Ok(parsed) => Ok(parsed),
-                    // CC `cli/structuredIO.ts:457-462` — `processLine`'s catch
-                    // prints the offending line and `process.exit(1)`s, so a
-                    // malformed stdin line ends the session rather than being
-                    // reported as one bad turn. `exit_process` is this port's
-                    // established `process.exit` (`main.rs`,
-                    // `entrypoints/cli.rs`): it drains the cleanup registry,
-                    // which Node's exit handlers do here too.
-                    Err(StreamInputError::Fatal(message)) => {
-                        eprintln!("{message}");
-                        crate::utils::cleanup_registry::exit_process(1);
-                    }
-                    Err(StreamInputError::Reported(message)) => Err(message),
-                };
-                if let Ok(StructuredInput::KeepAlive) = &parsed {
+                if !take_on_arrival(&input, &reader_engine_control) {
                     continue;
                 }
-                if let Ok(StructuredInput::EnvironmentUpdate(variables)) = &parsed {
-                    crate::cli::structured_io::apply_environment_update(variables);
-                    continue;
-                }
-                if let Ok(StructuredInput::ControlCancel(request_id)) = &parsed {
-                    let sender = reader_sdk_control
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(request_id);
-                    if let Some(sender) = sender {
-                        let _ = sender.send_blocking(ControlResponseInput {
-                            request_id: request_id.clone(),
-                            subtype: "error".to_string(),
-                            response: None,
-                            error: Some("Control request cancelled by SDK host".to_string()),
-                        });
-                    }
-                    continue;
-                }
-                if let Ok(StructuredInput::ControlResponse(response)) = &parsed {
-                    let sender = reader_sdk_control
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&response.request_id);
-                    if let Some(sender) = sender {
-                        let _ = sender.send_blocking(response.clone());
-                        if replay_control_responses {
-                            let mut payload = serde_json::Map::from_iter([
-                                ("subtype".to_string(), serde_json::json!(response.subtype)),
-                                (
-                                    "request_id".to_string(),
-                                    serde_json::json!(response.request_id),
-                                ),
-                            ]);
-                            if let Some(value) = &response.response {
-                                payload.insert("response".to_string(), value.clone());
-                            }
-                            if let Some(error) = &response.error {
-                                payload.insert("error".to_string(), error.clone().into());
-                            }
-                            json_line(serde_json::json!({
-                                "type": "control_response",
-                                "response": payload,
-                            }));
-                        }
-                    }
-                    continue;
-                }
-                if let Ok(StructuredInput::User(user)) = &parsed {
-                    if !user.text.is_empty() {
-                        reader_engine_control.queue_user();
-                    }
-                }
-                if let Ok(StructuredInput::Control(control)) = &parsed {
-                    let subtype = control
-                        .request
-                        .get("subtype")
-                        .and_then(serde_json::Value::as_str);
-                    if matches!(subtype, Some("interrupt" | "end_session")) {
-                        reader_engine_control.interrupt();
-                    }
-                    if subtype == Some("interrupt") {
-                        control_success(&control.request_id, None);
-                        continue;
-                    }
-                }
-                if input_tx.send_blocking(parsed).is_err() {
+                if input_tx.send_blocking(input).is_err() {
                     break;
                 }
             }
@@ -3530,10 +3744,13 @@ fn parse_stream_json_value(
                     "stream-json line {line_number} control request has no subtype"
                 ));
             }
-            Ok(StructuredInput::Control(ControlInput {
-                request_id: request_id.to_string(),
-                request: request.clone(),
-            }))
+            Ok(StructuredInput::Control(
+                ControlInput {
+                    request_id: request_id.to_string(),
+                    request: request.clone(),
+                },
+                line_event_id(value),
+            ))
         }
         Some("control_response") => {
             let payload = value
@@ -3553,15 +3770,18 @@ fn parse_stream_json_value(
                 .ok_or_else(|| {
                     format!("stream-json line {line_number} control response has no subtype")
                 })?;
-            Ok(StructuredInput::ControlResponse(ControlResponseInput {
-                request_id: request_id.to_string(),
-                subtype: subtype.to_string(),
-                response: payload.get("response").cloned(),
-                error: payload
-                    .get("error")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-            }))
+            Ok(StructuredInput::ControlResponse(
+                ControlResponseInput {
+                    request_id: request_id.to_string(),
+                    subtype: subtype.to_string(),
+                    response: payload.get("response").cloned(),
+                    error: payload
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                },
+                line_event_id(value),
+            ))
         }
         Some("assistant") => parse_stream_assistant_history(value, line_number)
             .map(|message| StructuredInput::History(message, value.clone())),
@@ -3571,7 +3791,7 @@ fn parse_stream_json_value(
         .into_iter()
         .next()
         .map(|message| StructuredInput::History(message, value.clone()))
-        .unwrap_or(StructuredInput::KeepAlive)),
+        .unwrap_or_else(|| StructuredInput::UnmappedSystem(line_event_id(value)))),
         Some("user") | None if stream_user_has_tool_result(value) => {
             parse_stream_user_history(value, line_number)
                 .map(|message| StructuredInput::History(message, value.clone()))
@@ -7072,7 +7292,7 @@ mod tests {
 
         let call = write.clone();
         let emitted = run_scripted_ask_with_resolver(
-            get_can_use_tool_fn(Some("stdio"), &structured_io),
+            get_can_use_tool_fn(Some("stdio"), &structured_io, on_permission_prompt()),
             move |request| {
                 if request.to_string().contains("tool_result") {
                     ApiReply::Text("Done.".to_string())
@@ -8418,10 +8638,13 @@ mod tests {
         });
         let stop = input.clone();
         let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
-            let _ = stop.try_send(Ok(StructuredInput::Control(ControlInput {
-                request_id: "stop-1".to_string(),
-                request: serde_json::json!({"subtype": "stop_task", "task_id": "bg-1"}),
-            })));
+            let _ = stop.try_send(Ok(StructuredInput::Control(
+                ControlInput {
+                    request_id: "stop-1".to_string(),
+                    request: serde_json::json!({"subtype": "stop_task", "task_id": "bg-1"}),
+                },
+                None,
+            )));
             stop.close();
             ApiReply::Text("Done.".to_string())
         });
@@ -8793,10 +9016,13 @@ mod tests {
                 return ApiReply::Text("Noted.".to_string());
             }
             // The agent stops, and its notification is queued.
-            let _ = stop.try_send(Ok(StructuredInput::Control(ControlInput {
-                request_id: "stop-1".to_string(),
-                request: serde_json::json!({"subtype": "stop_task", "task_id": "bg-1"}),
-            })));
+            let _ = stop.try_send(Ok(StructuredInput::Control(
+                ControlInput {
+                    request_id: "stop-1".to_string(),
+                    request: serde_json::json!({"subtype": "stop_task", "task_id": "bg-1"}),
+                },
+                None,
+            )));
             stop.close();
             queue::enqueue_pending_notification(queue::QueuedCommand {
                 priority: queue::QueuePriority::Later,
@@ -9004,6 +9230,7 @@ mod tests {
         let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
         queue::reset_command_queue();
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _emit = EnvVarGuard::set("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
         let (_fixture, runtime) = session_fixture("do-while-drain");
         let (_api, server) =
             spawn_scripted_messages_api(&runtime, |_| ApiReply::Text("Done.".to_string()));
@@ -9044,6 +9271,15 @@ mod tests {
         let closed = sdk_events(&written, "task_notification");
         assert_eq!(closed.len(), 1, "{written:#?}");
         assert!(closed[0].0 < result, "{written:#?}");
+        // `:2408-2410`, `:2457-2466`: the session goes idle only after the
+        // held result is out.
+        let idle = sdk_events(&written, "session_state_changed")
+            .into_iter()
+            .filter(|(_, event)| event["state"] == "idle")
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        assert_eq!(idle.len(), 1, "{written:#?}");
+        assert!(idle[0] > result, "{written:#?}");
     }
 
     /// CC `print.ts:2458-2469`: an event an input queued after `run()`'s
@@ -9106,10 +9342,13 @@ mod tests {
             })
         });
         input
-            .try_send(Ok(StructuredInput::Control(ControlInput {
-                request_id: "stop-1".to_string(),
-                request: serde_json::json!({"subtype": "stop_task", "task_id": "shell-1"}),
-            })))
+            .try_send(Ok(StructuredInput::Control(
+                ControlInput {
+                    request_id: "stop-1".to_string(),
+                    request: serde_json::json!({"subtype": "stop_task", "task_id": "shell-1"}),
+                },
+                None,
+            )))
             .unwrap();
         input.close();
         runtime.block_on(session.run()).unwrap();
@@ -9118,6 +9357,408 @@ mod tests {
         let closed = sdk_events(&written, "task_notification");
         assert_eq!(closed.len(), 1, "{written:#?}");
         assert_eq!(closed[0].1["task_id"], "shell-1");
+    }
+
+    /// CC `print.ts:4126-4138`: when the input closes with nothing running,
+    /// the async hooks still pending are settled — a running one killed —
+    /// and the registry is left empty.
+    #[test]
+    fn closing_the_input_settles_the_pending_async_hooks_like_official() {
+        use crate::utils::hooks::async_hook_registry as registry;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_fixture, runtime) = session_fixture("finalize-async-hooks");
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        registry::clear_all_async_hooks();
+        let process = registry::AsyncHookProcessHandle::running();
+        input.close();
+        runtime
+            .block_on(async {
+                registry::register_pending_async_hook(registry::RegisterPendingAsyncHookParams {
+                    process_id: "async-1".to_string(),
+                    hook_id: "hook-async-1".to_string(),
+                    async_response: registry::AsyncHookJsonOutput::default(),
+                    hook_name: "Async hook".to_string(),
+                    hook_event: "PostToolUse".to_string(),
+                    command: "sleep 30".to_string(),
+                    shell_command: Some(process.clone()),
+                    tool_name: Some("Bash".to_string()),
+                    plugin_id: None,
+                });
+                session.read_input().await
+            })
+            .unwrap();
+        assert!(registry::get_pending_async_hooks().is_empty());
+        assert_eq!(process.status(), registry::AsyncHookProcessStatus::Killed);
+    }
+
+    /// CC `print.ts:1869-1872`, `:2453-2473`: `run()` is running from its
+    /// entry — the event goes out at the do-while's first drain, ahead of
+    /// the turn — and goes idle after the result, with the event drained
+    /// before the session waits for input; then it counts as idle and its
+    /// idle timer is set (`:1747`).
+    #[test]
+    fn a_print_run_is_running_until_it_goes_idle_after_the_result_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        use crate::utils::session_state::{SessionState, get_session_state};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _emit = EnvVarGuard::set("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+        let _delay = EnvVarGuard::set("CLAUDE_CODE_EXIT_AFTER_STOP_DELAY", "600000");
+        let (_fixture, runtime) = session_fixture("running-idle");
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let running = session.running.clone();
+        let during_ask = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = during_ask.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
+            seen.lock().unwrap().push((
+                running.load(std::sync::atomic::Ordering::SeqCst),
+                get_session_state(),
+            ));
+            ApiReply::Text("Done.".to_string())
+        });
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(*during_ask.lock().unwrap(), [(true, SessionState::Running)]);
+        assert_eq!(get_session_state(), SessionState::Idle);
+        assert!(session.idle_timeout.is_idle_for_test());
+        assert!(session.idle_timeout.is_armed_for_test());
+        let written = written(&output);
+        let states = sdk_events(&written, "session_state_changed");
+        assert_eq!(
+            states
+                .iter()
+                .map(|(_, event)| event["state"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["running", "idle"],
+            "{written:#?}"
+        );
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert_eq!(states[0].0, 0, "{written:#?}");
+        assert!(states[1].0 > result, "{written:#?}");
+    }
+
+    /// CC `print.ts:2006-2008`, `:2248-2250`, `:2819-2828`, `:4086-4093`,
+    /// with each line taken as the stdin reader takes it ([`process_line`],
+    /// [`take_on_arrival`]): an event handled inline closes as it arrives —
+    /// an interrupt the reader answers and a system line with nothing to
+    /// take in included, an empty uuid not — a duplicate the transcript
+    /// holds closes without running, and the commands of a batch, an empty
+    /// uuid among them, start before their ask and complete after it.
+    #[test]
+    fn a_print_session_tells_each_command_lifecycle_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (fixture, runtime) = session_fixture("command-lifecycle");
+        let session_id = crate::bootstrap::state::get_session_id();
+        fixture.write_session(
+            &session_id,
+            &[serde_json::json!({"type": "user", "uuid": "stored-result",
+                "parentUuid": format!("{session_id}-user"), "sessionId": session_id,
+                "cwd": fixture.original, "timestamp": "2026-10-29T01:00:01Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_s", "content": "s"}]}})],
+        );
+        crate::utils::session_storage::clear_session_messages_cache();
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let asked = heard.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
+            asked.lock().unwrap().push("ask".to_string());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let sink = heard.clone();
+        crate::utils::command_lifecycle::set_command_lifecycle_listener(Some(std::sync::Arc::new(
+            move |uuid, state| {
+                sink.lock().unwrap().push(format!("{uuid} {state:?}"));
+            },
+        )));
+        let stored = format!("{session_id}-user");
+        let first = "11111111-1111-4111-8111-111111111111";
+        let bridge = SdkControlBridge::default();
+        // The interrupt comes first: with no prompt counted it has nothing
+        // to abort.
+        for (number, line) in [
+            serde_json::json!({"type": "control_request", "request_id": "c0",
+                "uuid": "ctl-interrupt", "request": {"subtype": "interrupt"}}),
+            serde_json::json!({"type": "control_request", "request_id": "c1",
+                "uuid": "ctl-1", "request": {"subtype": "mcp_status"}}),
+            serde_json::json!({"type": "control_request", "request_id": "c2",
+                "uuid": "", "request": {"subtype": "mcp_status"}}),
+            serde_json::json!({"type": "system", "subtype": "init", "uuid": "sys-1"}),
+            serde_json::json!({"type": "assistant", "uuid": "hist-1", "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_h", "name": "Read",
+                    "input": {"file_path": "/x"}}]}}),
+            serde_json::json!({"type": "user", "uuid": "result-1", "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_h", "content": "r"}]}}),
+            serde_json::json!({"type": "user", "uuid": "stored-result", "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_s", "content": "s"}]}}),
+            serde_json::json!({"type": "user", "uuid": stored,
+                "message": {"role": "user", "content": "again"}}),
+            serde_json::json!({"type": "user", "uuid": first,
+                "message": {"role": "user", "content": "first"}}),
+            serde_json::json!({"type": "user", "uuid": "",
+                "message": {"role": "user", "content": "second"}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let taken = process_line(Ok(line.to_string()), number + 1, &bridge, false)
+                .expect("each line reaches the stdin loop");
+            if take_on_arrival(&taken, &session.engine_control) {
+                input.try_send(taken).unwrap();
+            }
+        }
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        crate::utils::command_lifecycle::set_command_lifecycle_listener(None);
+        crate::utils::session_storage::clear_session_messages_cache();
+        outcome.unwrap();
+
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                "ctl-interrupt Completed".to_string(),
+                "ctl-1 Completed".to_string(),
+                "sys-1 Completed".to_string(),
+                "hist-1 Completed".to_string(),
+                "result-1 Completed".to_string(),
+                "stored-result Completed".to_string(),
+                format!("{stored} Completed"),
+                format!("{first} Started"),
+                " Started".to_string(),
+                "ask".to_string(),
+                format!("{first} Completed"),
+                " Completed".to_string(),
+            ]
+        );
+    }
+
+    /// CC `structuredIO.ts:362-402`: a control_response closes its
+    /// lifecycle by its own uuid whether or not a request waits for it, and
+    /// settles the request that does.
+    #[test]
+    fn every_control_response_closes_its_lifecycle_like_official() {
+        use crate::utils::command_lifecycle::{
+            CommandLifecycleState::Completed, set_command_lifecycle_listener,
+        };
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = heard.clone();
+        set_command_lifecycle_listener(Some(std::sync::Arc::new(move |uuid, state| {
+            sink.lock().unwrap().push((uuid.to_string(), state));
+        })));
+        let bridge = SdkControlBridge::default();
+        let (sender, receiver) = async_channel::bounded(1);
+        bridge
+            .pending
+            .lock()
+            .unwrap()
+            .insert("req-1".to_string(), sender);
+        let response = |request_id: &str, uuid: Option<&str>| {
+            let mut line = serde_json::json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": request_id, "response": {}}});
+            if let Some(uuid) = uuid {
+                line["uuid"] = uuid.into();
+            }
+            process_line(Ok(line.to_string()), 1, &bridge, false)
+        };
+
+        assert_eq!(response("orphan", Some("u-orphan")), None);
+        assert_eq!(receiver.try_recv().ok(), None);
+        assert_eq!(response("req-1", Some("u-1")), None);
+        assert_eq!(receiver.try_recv().unwrap().request_id, "req-1");
+        assert_eq!(response("req-1", Some("")), None);
+        set_command_lifecycle_listener(None);
+
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                ("u-orphan".to_string(), Completed),
+                ("u-1".to_string(), Completed),
+            ]
+        );
+    }
+
+    /// CC `structuredIO.ts:584-589`, `:650-656`, with print's
+    /// `onPermissionPrompt` (`print.ts:808-819`): the ask puts the session in
+    /// `requires_action` with what it asks, and once it has failed on the
+    /// closed stream, nothing else pending, the session runs again.
+    #[test]
+    fn a_stdio_ask_requires_action_then_the_session_runs_again_like_official() {
+        use crate::utils::session_state::{SessionState, set_session_state_changed_listener};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("stdio-ask-requires-action");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_write");
+        let structured_io = SdkControlBridge::default();
+        structured_io.close_input();
+        let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = states.clone();
+        set_session_state_changed_listener(Some(std::sync::Arc::new(move |state, details| {
+            sink.lock().unwrap().push((state, details.cloned()));
+        })));
+
+        let call = write.clone();
+        run_scripted_ask_with_resolver(
+            get_can_use_tool_fn(Some("stdio"), &structured_io, on_permission_prompt()),
+            move |request| {
+                if request.to_string().contains("tool_result") {
+                    ApiReply::Text("Done.".to_string())
+                } else {
+                    ApiReply::Blocks(vec![call.clone()])
+                }
+            },
+        );
+        set_session_state_changed_listener(None);
+
+        let states = states.lock().unwrap().clone();
+        assert_eq!(states.len(), 2, "{states:#?}");
+        assert_eq!(states[0].0, SessionState::RequiresAction);
+        let details = states[0].1.as_ref().unwrap();
+        assert_eq!(details.tool_name, "Write");
+        // The activity description comes first (`:103-106`); the path is
+        // what `getDisplayPath` makes of it here.
+        assert_eq!(
+            details.action_description,
+            format!(
+                "Writing {}",
+                crate::utils::file::get_display_path(write["input"]["file_path"].as_str().unwrap())
+            )
+        );
+        assert_eq!(details.tool_use_id, "toolu_write");
+        assert!(!details.request_id.is_empty());
+        assert_eq!(details.input.as_ref(), Some(&write["input"]));
+        assert_eq!(states[1], (SessionState::Running, None));
+    }
+
+    /// CC `structuredIO.ts:613-619`, `:650-656`: a PermissionRequest hook
+    /// that decides first aborts the SDK request, whose pending entry
+    /// `sendRequest`'s `finally` deletes only after the caller's `finally`
+    /// has counted it (`:524-530`), so the session stays in
+    /// `requires_action`.
+    #[test]
+    fn a_hook_decision_leaves_the_session_requiring_action_like_official() {
+        use crate::utils::session_state::{SessionState, set_session_state_changed_listener};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("hook-decision-requires-action");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let write = asking_write(&fixture, "toolu_write");
+        let target = fixture.original.join("toolu_write.txt");
+        let outbound = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let structured_io = SdkControlBridge::emitting_for_test({
+            let outbound = outbound.clone();
+            move |value| outbound.lock().unwrap().push(value)
+        });
+        let mut hooks = std::collections::HashMap::new();
+        hooks.insert(
+            "PermissionRequest".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                    crate::schemas::hooks::HookCallback {
+                        callback: std::sync::Arc::new(|_input, _tool_use_id| {
+                            Box::pin(async {
+                                serde_json::json!({"hookSpecificOutput": {
+                                    "hookEventName": "PermissionRequest",
+                                    "decision": {"behavior": "allow"}
+                                }})
+                            })
+                        }),
+                        timeout: Some(5),
+                    },
+                )],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        );
+        crate::bootstrap::state::clear_registered_hooks();
+        crate::bootstrap::state::register_hook_callbacks(hooks);
+        let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = states.clone();
+        set_session_state_changed_listener(Some(std::sync::Arc::new(move |state, details| {
+            sink.lock()
+                .unwrap()
+                .push((state, details.map(|details| details.request_id.clone())));
+        })));
+
+        let call = write.clone();
+        let emitted = run_scripted_ask_with_resolver(
+            get_can_use_tool_fn(Some("stdio"), &structured_io, on_permission_prompt()),
+            move |request| {
+                if request.to_string().contains("tool_result") {
+                    ApiReply::Text("Done.".to_string())
+                } else {
+                    ApiReply::Blocks(vec![call.clone()])
+                }
+            },
+        );
+        set_session_state_changed_listener(None);
+        crate::bootstrap::state::clear_registered_hooks();
+
+        assert!(
+            target.exists(),
+            "the hook's allow ran the write: {:#?} {:#?}",
+            emitted_tool_results(&emitted),
+            outbound.lock().unwrap()
+        );
+        assert!(
+            outbound
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message["type"] == "control_cancel_request"),
+            "the hook's decision cancelled the SDK request"
+        );
+        // The prompt is announced under the id the request went out with.
+        let sent = outbound.lock().unwrap()[0]["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            *states.lock().unwrap(),
+            [(SessionState::RequiresAction, Some(sent))]
+        );
     }
 
     /// A foreground subagent sent to the background (CC `AgentTool.tsx:
@@ -10333,7 +10974,7 @@ mod tests {
                 1,
             )
             .unwrap(),
-            StructuredInput::Control(ControlInput { request_id, .. }) if request_id == "1"
+            StructuredInput::Control(ControlInput { request_id, .. }, None) if request_id == "1"
         ));
         // Whitespace-only stays fatal on both, as it already was for LF.
         assert!(matches!(
@@ -10410,12 +11051,53 @@ mod tests {
         assert_eq!(duplicate_user_message_uuid(Some(&id), &mut received), None);
         assert_eq!(
             duplicate_user_message_uuid(Some(&id), &mut received),
-            Some(id.as_str())
+            Some(DuplicateUserMessage {
+                uuid: &id,
+                exists_in_session: false
+            })
         );
         assert_eq!(duplicate_user_message_uuid(Some(""), &mut received), None);
         assert_eq!(duplicate_user_message_uuid(Some(""), &mut received), None);
         assert_eq!(duplicate_user_message_uuid(None, &mut received), None);
         assert!(!received.has(""));
+    }
+
+    /// CC `print.ts:4067-4071`: a duplicate is told apart by where its id
+    /// was found — the transcript (`existsInSession`) or only this session.
+    #[test]
+    fn a_duplicate_tells_whether_the_transcript_holds_it_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = PrintResumeFixture::new("duplicate-in-session");
+        let session_id = crate::bootstrap::state::get_session_id();
+        fixture.write_session(&session_id, &[]);
+        crate::utils::session_storage::clear_session_messages_cache();
+
+        let mut received = ReceivedMessageUuids::default();
+        let stored = format!("{session_id}-user");
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let in_transcript = duplicate_user_message_uuid(Some(&stored), &mut received);
+        assert_eq!(
+            duplicate_user_message_uuid(Some(&fresh), &mut received),
+            None
+        );
+        let in_session = duplicate_user_message_uuid(Some(&fresh), &mut received);
+        crate::utils::session_storage::clear_session_messages_cache();
+        assert_eq!(
+            in_transcript,
+            Some(DuplicateUserMessage {
+                uuid: &stored,
+                exists_in_session: true
+            })
+        );
+        assert_eq!(
+            in_session,
+            Some(DuplicateUserMessage {
+                uuid: &fresh,
+                exists_in_session: false
+            })
+        );
     }
 
     /// CC `print.ts:4076-4084` (oracle `histdup`, Node and Bun): a duplicate
@@ -10636,7 +11318,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             parsed,
-            StructuredInput::Control(ControlInput { request_id, request })
+            StructuredInput::Control(ControlInput { request_id, request }, None)
                 if request_id == "1" && request["subtype"] == "set_model"
         ));
     }
@@ -11123,7 +11805,7 @@ mod tests {
                 subtype,
                 response: Some(response),
                 ..
-            }) if request_id == "permission-1"
+            }, None) if request_id == "permission-1"
                 && subtype == "success"
                 && response["behavior"] == "deny"
         ));
@@ -11314,10 +11996,15 @@ mod sdk_mapper_tests {
             "a"
         );
         assert_eq!(Message::System(message).uuid(), "compact-uuid");
-        assert!(matches!(
+        assert_eq!(
             parse_stream_json_line(r#"{"type":"system","subtype":"init"}"#, 1).unwrap(),
-            StructuredInput::KeepAlive
-        ));
+            StructuredInput::UnmappedSystem(None)
+        );
+        assert_eq!(
+            parse_stream_json_line(r#"{"type":"system","subtype":"init","uuid":"s-1"}"#, 1)
+                .unwrap(),
+            StructuredInput::UnmappedSystem(Some("s-1".to_string()))
+        );
     }
 
     #[test]
