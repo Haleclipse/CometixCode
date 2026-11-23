@@ -951,6 +951,7 @@ pub fn enqueue_agent_notification_xml(notification: String) {
     crate::utils::message_queue_manager::enqueue_pending_notification(
         crate::utils::message_queue_manager::QueuedCommand {
             value: notification,
+            value_blocks: None,
             pre_expansion_value: None,
             pasted_contents: Default::default(),
             mode: "task-notification".to_string(),

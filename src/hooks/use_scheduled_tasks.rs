@@ -48,6 +48,7 @@ pub fn scheduled_task_fire_content() -> String {
 pub fn enqueue_cron_fire_prompt(prompt: &str) {
     enqueue_pending_notification(QueuedCommand {
         value: prompt.to_string(),
+        value_blocks: None,
         pre_expansion_value: None,
         pasted_contents: Default::default(),
         mode: "prompt".to_string(),

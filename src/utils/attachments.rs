@@ -1975,12 +1975,13 @@ fn get_queued_command_attachments(
 /// Maps to: CC `utils/attachments.ts:1060-1081` — the per-command
 /// `queued_command` attachment payload. `pastedContents` image blocks
 /// (:1061-1071) have no Rust carrier yet (`QueuedCommand` lacks the field;
-/// paste/bridge seam), so `prompt` stays the plain string value.
+/// paste/bridge seam), so `prompt` is the command's value as queued: its
+/// blocks when it was sent as blocks, otherwise the string.
 fn queued_command_attachment(
     command: &crate::utils::message_queue_manager::QueuedCommand,
 ) -> AttachmentContinuation {
     attachment_continuation(AttachmentMessage::new(Attachment::QueuedCommand {
-        prompt: serde_json::Value::String(command.value.clone()),
+        prompt: command.prompt_value(),
         // CC `source_uuid: _.uuid` (:1075).
         source_uuid: command.uuid.clone(),
         // CC `imagePasteIds: getImagePasteIds(_.pastedContents)` (:1076) —
@@ -3969,6 +3970,7 @@ mod tests {
             crate::utils::message_queue_manager::QueuedCommand {
                 value: "<task-notification><status>completed</status></task-notification>"
                     .to_string(),
+                value_blocks: None,
                 pre_expansion_value: None,
                 pasted_contents: Default::default(),
                 mode: "task-notification".to_string(),
@@ -3982,6 +3984,7 @@ mod tests {
             // INLINE_NOTIFICATION_MODES filter (CC :1057-1059).
             crate::utils::message_queue_manager::QueuedCommand {
                 value: "ls".to_string(),
+                value_blocks: None,
                 pre_expansion_value: None,
                 pasted_contents: Default::default(),
                 mode: "bash".to_string(),
@@ -4376,6 +4379,7 @@ mod tests {
         crate::utils::message_queue_manager::enqueue_pending_notification(
             crate::utils::message_queue_manager::QueuedCommand {
                 value: "<task-notification/>".to_string(),
+                value_blocks: None,
                 pre_expansion_value: None,
                 pasted_contents: Default::default(),
                 mode: "task-notification".to_string(),

@@ -160,6 +160,7 @@ fn start_stall_watchdog(
             crate::utils::message_queue_manager::enqueue_pending_notification(
                 crate::utils::message_queue_manager::QueuedCommand {
                     value: message,
+                    value_blocks: None,
                     pre_expansion_value: None,
                     pasted_contents: Default::default(),
                     mode: "task-notification".to_string(),
@@ -229,6 +230,7 @@ fn enqueue_shell_notification(
     crate::utils::message_queue_manager::enqueue_pending_notification(
         crate::utils::message_queue_manager::QueuedCommand {
             value: message,
+            value_blocks: None,
             pre_expansion_value: None,
             pasted_contents: Default::default(),
             mode: "task-notification".to_string(),

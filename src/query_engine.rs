@@ -67,9 +67,13 @@ pub(crate) type QueryEngineOutputSink = Arc<dyn Fn(serde_json::Value) + Send + S
 #[derive(Default)]
 struct ActiveQueryState {
     abort_controller: Option<crate::tool::AbortController>,
+    /// User lines the stdin reader has read and print's loop has not taken
+    /// yet (Rust-only: the reader runs ahead of the loop on its own thread).
     queued_users: usize,
     starting_query: bool,
-    pending_abort: bool,
+    /// An abort for the ask that has not made its controller yet: `Some(None)`
+    /// a plain one, `Some(Some(reason))` one with a reason.
+    pending_abort: Option<Option<String>>,
 }
 
 type SharedActiveQueryState = Arc<std::sync::Mutex<ActiveQueryState>>;
@@ -81,6 +85,7 @@ pub(crate) struct QueryEngineControl {
 }
 
 impl QueryEngineControl {
+    /// The reader read a user line.
     pub(crate) fn queue_user(&self) {
         self.state
             .lock()
@@ -88,7 +93,11 @@ impl QueryEngineControl {
             .queued_users += 1;
     }
 
-    pub(crate) fn cancel_queued_user(&self) {
+    /// Print's loop took a user line the reader counted — queued as a
+    /// command or acknowledged as a duplicate. What happens to the command
+    /// after that is the command queue's: a turn may take it as an
+    /// attachment, a drain may merge it with others.
+    pub(crate) fn take_queued_user(&self) {
         let mut state = self
             .state
             .lock()
@@ -97,12 +106,32 @@ impl QueryEngineControl {
     }
 
     fn begin_user(&self) {
-        let mut state = self
-            .state
+        self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.queued_users = state.queued_users.saturating_sub(1);
-        state.starting_query = true;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .starting_query = true;
+    }
+
+    /// CC print's `'now'` subscription (`print.ts:1858-1863`):
+    /// `abortController.abort('interrupt')` — print's controller, made before
+    /// the ask starts (`:2133`). An ask that has not made its controller yet
+    /// takes the abort when it does; between asks the controller is a
+    /// finished one, so nothing happens.
+    pub(crate) fn abort_with_reason(&self, reason: &str) {
+        let abort = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let abort = state.abort_controller.clone();
+            if abort.is_none() && state.starting_query && state.pending_abort.is_none() {
+                state.pending_abort = Some(Some(reason.to_string()));
+            }
+            abort
+        };
+        if let Some(abort) = abort {
+            abort.abort_with_reason(reason);
+        }
     }
 
     /// Rust control-handle projection of CC `QueryEngine.ts:1158-1160` `interrupt()`.
@@ -113,8 +142,11 @@ impl QueryEngineControl {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let abort = state.abort_controller.clone();
-            if abort.is_none() && (state.queued_users > 0 || state.starting_query) {
-                state.pending_abort = true;
+            if abort.is_none()
+                && (state.queued_users > 0 || state.starting_query)
+                && state.pending_abort.is_none()
+            {
+                state.pending_abort = Some(None);
             }
             abort
         };
@@ -130,7 +162,17 @@ impl QueryEngineControl {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.abort_controller = None;
         state.starting_query = false;
-        state.pending_abort = false;
+        state.pending_abort = None;
+    }
+}
+
+/// An abort that came before the ask made its controller, applied to it:
+/// the first one wins, as a second `abort()` on a controller does nothing.
+fn apply_pending_abort(controller: &crate::tool::AbortController, pending: Option<Option<String>>) {
+    match pending {
+        Some(Some(reason)) => controller.abort_with_reason(reason),
+        Some(None) => controller.abort(),
+        None => {}
     }
 }
 
@@ -422,6 +464,20 @@ impl QueryEngine {
         &self,
     ) -> Option<Arc<crate::state::app_state_store::AppState>> {
         self.app_store.as_ref().map(|store| store.get())
+    }
+
+    /// The engine's store, made as the first submit or a control request
+    /// makes it, for tests that put state in it before the first ask.
+    #[cfg(test)]
+    pub(crate) async fn ensure_app_store_for_test(&mut self) -> crate::state::store::AppStore {
+        ensure_engine_app_store(
+            &mut self.app_store,
+            &self.config,
+            self.resume.as_ref(),
+            self.overrides.mcp_state.as_ref(),
+        )
+        .await
+        .expect("the headless store")
     }
 
     /// The thinking config the next submit would run with.
@@ -1271,16 +1327,14 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             // (`QueryEngine.ts:1158-1160`), one that came before it included.
             if let Some(active_abort) = active_abort {
                 let controller = compact_context.abort_controller.clone();
-                let should_abort = {
+                let pending = {
                     let mut state = active_abort
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     state.abort_controller = Some(controller.clone());
-                    std::mem::take(&mut state.pending_abort)
+                    state.pending_abort.take()
                 };
-                if should_abort {
-                    controller.abort();
-                }
+                apply_pending_abort(&controller, pending);
             }
             match run_compact_command(compact_context, custom_instructions).await {
                 Ok(command_result) => {
@@ -1446,7 +1500,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.abort_controller = None;
             state.starting_query = false;
-            state.pending_abort = false;
+            state.pending_abort = None;
         }
         // CC `QueryEngine.ts:556-606` (`!shouldQuery`): the input's local
         // output reaches the caller.
@@ -1482,17 +1536,15 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     emit_init(&base.tool_use_context);
     if let Some(active_abort) = active_abort {
         let controller = base.tool_use_context.abort_controller.clone();
-        let should_abort = {
+        let pending = {
             let mut state = active_abort
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.abort_controller = Some(controller.clone());
             state.starting_query = false;
-            std::mem::take(&mut state.pending_abort)
+            state.pending_abort.take()
         };
-        if should_abort {
-            controller.abort();
-        }
+        apply_pending_abort(&controller, pending);
     }
     // CC `QueryEngine.ts:466-474`: what this ask acknowledges — the submitted
     // users a person wrote (not meta, no tool result,
@@ -2028,7 +2080,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.abort_controller = None;
         state.starting_query = false;
-        state.pending_abort = false;
+        state.pending_abort = None;
     }
     let result = match ended {
         Some(ended) => ended?,
@@ -2878,6 +2930,32 @@ pub(crate) fn headless_commands_for_tests() -> Arc<Vec<crate::commands::Command>
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+
+    /// CC print's `'now'` abort (`print.ts:1858-1863`) reaches the
+    /// controller print makes before the ask starts (`:2133`): an ask that
+    /// has not made its controller yet takes it, reason included, when it
+    /// does; between asks nothing waits for the next one. The first abort
+    /// wins, as on a controller.
+    #[test]
+    fn an_abort_before_the_ask_has_a_controller_waits_with_its_reason() {
+        let control = QueryEngineControl {
+            state: SharedActiveQueryState::default(),
+        };
+        control.abort_with_reason("interrupt");
+        assert!(
+            control.state.lock().unwrap().pending_abort.is_none(),
+            "no ask is starting"
+        );
+
+        control.begin_user();
+        control.abort_with_reason("interrupt");
+        control.interrupt();
+        let pending = control.state.lock().unwrap().pending_abort.take();
+        let controller = crate::tool::AbortController::default();
+        apply_pending_abort(&controller, pending);
+        assert!(controller.is_aborted());
+        assert_eq!(controller.reason().as_deref(), Some("interrupt"));
+    }
 
     /// CC `wrappedCanUseTool` (`QueryEngine.ts:243-271`): each result other
     /// than `allow` is recorded under the tool's SDK name (`sdkCompatToolName`,

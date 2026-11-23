@@ -38,6 +38,12 @@ impl QueuePriority {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedCommand {
     pub value: String,
+    /// CC `value` when it is a `ContentBlockParam[]` rather than a string
+    /// (`types/textInputTypes.ts:300`): the blocks as sent. `value` then holds
+    /// their text, which is what the port's prompt paths read; the blocks are
+    /// what an SDK acknowledgment echoes (`print.ts:1972-1979`,
+    /// `QueryEngine.ts:735-750`). Only SDK user messages carry blocks.
+    pub value_blocks: Option<Vec<serde_json::Value>>,
     /// Expanded input sent to the model; the raw value remains available for
     /// hook and keyword checks, matching CC `preExpansionValue`.
     pub pre_expansion_value: Option<String>,
@@ -57,6 +63,7 @@ impl QueuedCommand {
     pub fn new(value: impl Into<String>, mode: impl Into<String>) -> Self {
         Self {
             value: value.into(),
+            value_blocks: None,
             pre_expansion_value: None,
             pasted_contents: BTreeMap::new(),
             mode: mode.into(),
@@ -66,6 +73,15 @@ impl QueuedCommand {
             uuid: None,
             skip_slash_commands: false,
         }
+    }
+
+    /// CC's `value` as queued (`PromptValue`, `print.ts:417`): the blocks
+    /// when it was sent as blocks, otherwise the string.
+    pub fn prompt_value(&self) -> serde_json::Value {
+        self.value_blocks.clone().map_or_else(
+            || serde_json::Value::String(self.value.clone()),
+            serde_json::Value::Array,
+        )
     }
 }
 
@@ -288,7 +304,7 @@ pub fn remove_by_filter(predicate: impl Fn(&QueuedCommand) -> bool) -> Vec<Queue
 /// CC's `PRIORITY_ORDER[cmd.priority ?? 'next']` fallback is already baked in
 /// here because the Rust field is non-optional with `Next` as the constructor
 /// default. Live CC consumers: the print-mode abort-on-'now' subscription
-/// (cli/print.ts:1860, print interrupt surface not yet ported) and the
+/// (cli/print.ts:1860, `HeadlessStreaming::ask` in cli/print.rs) and the
 /// mid-turn drain peek (query.ts:1569, projected in Rust as the single-step
 /// `drain_queued_commands_snapshot` in query.rs).
 pub fn get_commands_by_max_priority(max_priority: QueuePriority) -> Vec<QueuedCommand> {
@@ -348,7 +364,11 @@ pub fn is_queued_command_visible(command: &QueuedCommand) -> bool {
 /// `skipSlashCommands` for bridge/remote input; queueProcessor's private
 /// batching predicate only checks the value shape.
 pub fn is_slash_command(command: &QueuedCommand) -> bool {
-    command.value.trim_start().starts_with('/') && !command.skip_slash_commands
+    use crate::utils::string_utils::JsTrim as _;
+    // CC `typeof cmd.value === 'string'`: a value sent as blocks never is.
+    command.value_blocks.is_none()
+        && command.value.js_trim_start().starts_with('/')
+        && !command.skip_slash_commands
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -519,12 +539,30 @@ mod tests {
         assert!(!is_slash_command(&bridge));
     }
 
+    /// CC `messageQueueManager.ts:541-547`: only a string value is a slash
+    /// command, after JS `trim()` (which strips a BOM).
+    #[test]
+    fn manager_slash_predicate_takes_only_string_values_like_official() {
+        let blocks = QueuedCommand {
+            value_blocks: Some(vec![
+                serde_json::json!({"type": "text", "text": "/compact"}),
+            ]),
+            ..QueuedCommand::new("/compact", "prompt")
+        };
+        assert!(!is_slash_command(&blocks));
+        assert!(is_slash_command(&QueuedCommand::new(
+            "\u{feff}/help",
+            "prompt"
+        )));
+    }
+
     #[test]
     fn pop_all_editable_restores_queued_images() {
         let _lock = TEST_QUEUE_LOCK.lock().unwrap();
         clear_command_queue();
         enqueue(QueuedCommand {
             value: "[Image #4]".to_string(),
+            value_blocks: None,
             pre_expansion_value: Some("[Image #4]".to_string()),
             pasted_contents: std::collections::BTreeMap::from([(
                 4,

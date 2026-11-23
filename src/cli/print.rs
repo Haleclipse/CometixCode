@@ -77,11 +77,19 @@ pub(super) struct ControlResponseInput {
 #[derive(Clone, Debug, PartialEq)]
 struct UserInput {
     text: String,
+    /// The content when it was sent as blocks (CC's queued `value` is then
+    /// the array, `print.ts:4106`); `text` is their text.
+    blocks: Option<Vec<serde_json::Value>>,
     uuid: Option<String>,
     timestamp: Option<serde_json::Value>,
     /// The line's `message` as sent, which a duplicate's acknowledgment
     /// echoes (`print.ts:4080`).
     message: serde_json::Value,
+    /// The line's `priority` (`coreSchemas.ts:1280`), queued with it
+    /// (`print.ts:4108`); absent is the queue's `next`. A value outside the
+    /// three is taken as absent: CC would queue it as given, where no
+    /// priority lookup finds it.
+    priority: crate::utils::message_queue_manager::QueuePriority,
 }
 
 /// CC `print.ts:393-413`: the user message ids this session has received,
@@ -353,55 +361,65 @@ pub fn run(config: &CliConfig) -> i32 {
         Ok(commands) => commands,
         Err(error) => return fail(&error),
     };
-    let engine_output = output.clone();
     // CC wraps text input in a one-line stream (`print.ts:5207-5220`) that
     // `read()` has finished before the first ask (`structuredIO.ts:247-260`),
     // so a `stdio` ask or an SDK elicitation fails as it is sent (`:480-482`).
     let structured_io = SdkControlBridge::default();
     structured_io.close_input();
     let handle_elicitation = sdk_handle_elicitation(&structured_io);
-    match runtime.block_on(async {
-        let mut engine = QueryEngine::new(QueryEngineConfig {
-            cli_config: config.clone(),
-            schema: schema.clone(),
-            resume_seed,
-            mcp_state: Some(mcp_state),
-            output_sink: Some(QueryEngine::output_sink(move |message| {
-                write_output(&engine_output, message);
-            })),
-            can_use_tool: get_can_use_tool_fn(
-                config.permission_prompt_tool.as_deref(),
-                &structured_io,
-            ),
-            handle_elicitation: handle_elicitation.clone(),
-            user_specified_model,
-            commands,
-        });
-        crate::utils::process_signals::on(
-            crate::utils::process_signals::Signal::Int,
-            sigint_handler(engine.control_handle()),
-        );
-        // CC `print.ts:1988-1994`: the turn registers the elicitation
-        // handlers on the clients it reads (hooks can still answer; the SDK
-        // leg cancels on the closed input).
-        register_elicitation_handlers(
-            &engine.mcp_state().clients,
-            &ElicitationRegistered::default(),
-            &handle_elicitation,
-            &output,
-        );
-        crate::query_engine::ask(&mut engine, prompt, None).await
-    }) {
-        Ok(()) => {}
-        Err(error) => {
-            json_line(ask_error_result(&error));
-            return 1;
-        }
-    };
+    let turn_result = TurnResult::default();
+    let engine = QueryEngine::new(QueryEngineConfig {
+        cli_config: config.clone(),
+        schema: schema.clone(),
+        resume_seed,
+        mcp_state: Some(mcp_state),
+        output_sink: Some(headless_engine_sink(output.clone(), turn_result.clone())),
+        can_use_tool: get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &structured_io),
+        handle_elicitation: handle_elicitation.clone(),
+        user_specified_model,
+        commands,
+    });
+    crate::utils::process_signals::on(
+        crate::utils::process_signals::Signal::Int,
+        sigint_handler(engine.control_handle()),
+    );
+    let mut session = HeadlessStreaming::new(
+        engine,
+        output.clone(),
+        structured_io,
+        handle_elicitation,
+        turn_result,
+        text_input_stream(prompt),
+        config.replay_user_messages,
+    );
+    if let Err(error) = runtime.block_on(session.read_input()) {
+        json_line(ask_error_result(&error));
+        return 1;
+    }
     output
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .finish(config)
+}
+
+/// Maps to: CC `print.ts:5207-5225`, `getStructuredIO` with a string: the
+/// prompt as a one-line stream — a user message without a uuid — that ends
+/// after it, or no line at all when the prompt is only whitespace.
+fn text_input_stream(prompt: String) -> async_channel::Receiver<Result<StructuredInput, String>> {
+    use crate::utils::string_utils::JsTrim as _;
+    let (line, input) = async_channel::bounded(1);
+    if !prompt.js_trim().is_empty() {
+        let _ = line.try_send(Ok(StructuredInput::User(UserInput {
+            text: prompt.clone(),
+            blocks: None,
+            uuid: None,
+            timestamp: None,
+            message: serde_json::json!({"role": "user", "content": prompt}),
+            priority: crate::utils::message_queue_manager::QueuePriority::Next,
+        })));
+    }
+    // The only sender goes here, which ends the stream.
+    input
 }
 
 /// Maps to: CC `print.ts:2424-2452`, `run()`'s catch: the ask threw, so an
@@ -461,6 +479,9 @@ struct HeadlessOutput {
     verbose: bool,
     messages: Vec<serde_json::Value>,
     last_message: Option<serde_json::Value>,
+    /// Every message written, in order, for tests to read.
+    #[cfg(test)]
+    written: Vec<serde_json::Value>,
 }
 
 /// The one output queue of a session: the engine's sink and everything
@@ -520,10 +541,14 @@ impl HeadlessOutput {
             verbose,
             messages: Vec::new(),
             last_message: None,
+            #[cfg(test)]
+            written: Vec::new(),
         }
     }
 
     fn write(&mut self, message: serde_json::Value) {
+        #[cfg(test)]
+        self.written.push(message.clone());
         if self.format == "stream-json" && self.verbose {
             json_line(message.clone());
         }
@@ -1249,6 +1274,661 @@ fn register_elicitation_handlers(
     }
 }
 
+/// Maps to: CC `print.ts:428-434` `joinPromptValues`, over the commands that
+/// carry the values: one value stays as it is, strings join with newlines,
+/// and otherwise every value becomes blocks (`toBlocks`, `:419-421`: a string
+/// is one text block) and the blocks concatenate. The text the port's prompt
+/// paths read is the values' text joined with newlines either way.
+fn join_prompt_values(
+    commands: &[crate::utils::message_queue_manager::QueuedCommand],
+) -> (String, Option<Vec<serde_json::Value>>) {
+    if let [command] = commands {
+        return (command.value.clone(), command.value_blocks.clone());
+    }
+    let text = commands
+        .iter()
+        .map(|command| command.value.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if commands
+        .iter()
+        .all(|command| command.value_blocks.is_none())
+    {
+        return (text, None);
+    }
+    let blocks = commands
+        .iter()
+        .flat_map(|command| {
+            command
+                .value_blocks
+                .clone()
+                .unwrap_or_else(|| vec![serde_json::json!({"type": "text", "text": command.value})])
+        })
+        .collect();
+    (text, Some(blocks))
+}
+
+/// Maps to: CC `print.ts:443-455` `canBatchWith`: only a prompt joins the
+/// head's ask, and only with the head's `isMeta`. CC also requires the same
+/// `workload`, which the port's `QueuedCommand` does not carry yet; its only
+/// producer, the cron scheduler, is not ported to print.
+fn can_batch_with(
+    head: &crate::utils::message_queue_manager::QueuedCommand,
+    next: Option<&crate::utils::message_queue_manager::QueuedCommand>,
+) -> bool {
+    next.is_some_and(|next| next.mode == "prompt" && next.is_meta == head.is_meta)
+}
+
+/// CC `isMainThread` in `run()` (`print.ts:1924`): commands no agent is
+/// addressed by. A subagent's notifications are its own query's to drain.
+fn is_main_thread(command: &crate::utils::message_queue_manager::QueuedCommand) -> bool {
+    command.agent_id.is_none()
+}
+
+/// Maps to: CC `print.ts:2015-2092`: the SDK event a task notification
+/// becomes before the model sees it — only a terminal one, which carries a
+/// `<status>`; a status outside the four is `completed`, and `killed` is
+/// `stopped`. `usage` needs both the token and tool counts.
+fn task_notification_event(notification: &str) -> Option<serde_json::Value> {
+    use std::sync::LazyLock;
+    fn tag(name: &str) -> regex::Regex {
+        regex::Regex::new(&format!("<{name}>([^<]+)</{name}>")).expect("valid tag pattern")
+    }
+    static TASK_ID: LazyLock<regex::Regex> = LazyLock::new(|| tag("task-id"));
+    static TOOL_USE_ID: LazyLock<regex::Regex> = LazyLock::new(|| tag("tool-use-id"));
+    static OUTPUT_FILE: LazyLock<regex::Regex> = LazyLock::new(|| tag("output-file"));
+    static STATUS: LazyLock<regex::Regex> = LazyLock::new(|| tag("status"));
+    static SUMMARY: LazyLock<regex::Regex> = LazyLock::new(|| tag("summary"));
+    static USAGE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"<usage>([\s\S]*?)</usage>").expect("valid pattern"));
+    // JS `\d` is ASCII; Rust's is any Unicode digit.
+    fn count(name: &str) -> regex::Regex {
+        regex::Regex::new(&format!(r"<{name}>([0-9]+)</{name}>")).expect("valid count pattern")
+    }
+    static TOTAL_TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| count("total_tokens"));
+    static TOOL_USES: LazyLock<regex::Regex> = LazyLock::new(|| count("tool_uses"));
+    static DURATION_MS: LazyLock<regex::Regex> = LazyLock::new(|| count("duration_ms"));
+    let capture = |pattern: &regex::Regex, text: &str| {
+        pattern
+            .captures(text)
+            .and_then(|captures| captures.get(1))
+            .map(|matched| matched.as_str().to_string())
+    };
+    let raw_status = capture(&STATUS, notification)?;
+    let status = match raw_status.as_str() {
+        "killed" => "stopped",
+        status @ ("completed" | "failed" | "stopped") => status,
+        _ => "completed",
+    };
+    let usage_content = capture(&USAGE, notification).unwrap_or_default();
+    let number = |digits: String| {
+        crate::utils::zod::js_number_to_json(crate::utils::string_utils::js_parse_int(
+            &digits, None,
+        ))
+    };
+    let mut event = serde_json::Map::new();
+    event.insert("type".into(), "system".into());
+    event.insert("subtype".into(), "task_notification".into());
+    event.insert(
+        "task_id".into(),
+        capture(&TASK_ID, notification).unwrap_or_default().into(),
+    );
+    if let Some(tool_use_id) = capture(&TOOL_USE_ID, notification) {
+        event.insert("tool_use_id".into(), tool_use_id.into());
+    }
+    event.insert("status".into(), status.into());
+    event.insert(
+        "output_file".into(),
+        capture(&OUTPUT_FILE, notification)
+            .unwrap_or_default()
+            .into(),
+    );
+    event.insert(
+        "summary".into(),
+        capture(&SUMMARY, notification).unwrap_or_default().into(),
+    );
+    if let (Some(total_tokens), Some(tool_uses)) = (
+        capture(&TOTAL_TOKENS, &usage_content),
+        capture(&TOOL_USES, &usage_content),
+    ) {
+        event.insert(
+            "usage".into(),
+            serde_json::json!({
+                "total_tokens": number(total_tokens),
+                "tool_uses": number(tool_uses),
+                "duration_ms": capture(&DURATION_MS, &usage_content).map_or(0.into(), number),
+            }),
+        );
+    }
+    event.insert(
+        "session_id".into(),
+        crate::bootstrap::state::get_session_id().into(),
+    );
+    event.insert("uuid".into(), uuid::Uuid::new_v4().to_string().into());
+    Some(event.into())
+}
+
+/// The result the running ask yielded, which `run()` writes or holds back
+/// once the ask returns.
+type TurnResult = std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>;
+
+/// The engine's sink in print: CC's `for await` over `ask()` (`print.ts:
+/// 2147-2245`). A message goes to the output as it is yielded; the result
+/// waits in `turn_result`, because CC decides there whether to hold it back
+/// (`:2216-2236`). The result is the last thing an ask yields
+/// (`query_engine.rs` `run_query`), and nothing is awaited between it and the
+/// ask returning, so deciding after the return reads the same task state.
+fn headless_engine_sink(
+    output: SharedHeadlessOutput,
+    turn_result: TurnResult,
+) -> crate::query_engine::QueryEngineOutputSink {
+    QueryEngine::output_sink(move |message| {
+        if message.get("type").and_then(serde_json::Value::as_str) == Some("result") {
+            *turn_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+        } else {
+            write_output(&output, message);
+        }
+    })
+}
+
+/// What CC's stdin loop keeps beside the engine (`print.ts:2813-2815`,
+/// `:393-413`, `inputClosed`): the inputs, and what taking a user line needs.
+struct HeadlessInput {
+    rx: async_channel::Receiver<Result<StructuredInput, String>>,
+    /// An input that needs the engine, read while an ask held it; it and
+    /// everything after it wait for the ask to return.
+    held: Option<Result<StructuredInput, String>>,
+    /// CC `inputClosed`: the input ended, or `end_session` ended the loop.
+    closed: bool,
+    initialized: bool,
+    received_user_uuids: ReceivedMessageUuids,
+    engine_control: crate::query_engine::QueryEngineControl,
+    output: SharedHeadlessOutput,
+    replay_user_messages: bool,
+}
+
+impl HeadlessInput {
+    /// The next input: the one waiting first, then the next line; `None` once
+    /// the input has closed.
+    async fn next(&mut self) -> Option<Result<StructuredInput, String>> {
+        if let Some(input) = self.held.take() {
+            return Some(input);
+        }
+        if self.closed {
+            return None;
+        }
+        match self.rx.recv().await {
+            Ok(input) => Some(input),
+            Err(_) => {
+                self.closed = true;
+                None
+            }
+        }
+    }
+
+    /// The next input that has already arrived.
+    fn try_next(&mut self) -> Option<Result<StructuredInput, String>> {
+        if let Some(input) = self.held.take() {
+            return Some(input);
+        }
+        if self.closed {
+            return None;
+        }
+        match self.rx.try_recv() {
+            Ok(input) => Some(input),
+            Err(async_channel::TryRecvError::Empty) => None,
+            Err(async_channel::TryRecvError::Closed) => {
+                self.closed = true;
+                None
+            }
+        }
+    }
+
+    /// CC's stdin loop while an ask holds the engine: a user line is taken
+    /// as it arrives, so a turn in progress can pick it up as a queued
+    /// command (`query.ts:1566-1578`). The first input that needs the engine
+    /// waits, and everything after it with it, until the ask returns — CC
+    /// handles control requests while `run()` asks
+    /// (`qe4h-census-2026-11-09.md:91`). A line the port could not read
+    /// waits too: its error result is a `result`, which must not land inside
+    /// the turn, and CC has no such line (`structuredIO.ts:457-462` exits).
+    /// Each call takes at most one input; with one waiting, or the input
+    /// closed, it never completes.
+    async fn take_without_engine(&mut self) {
+        if self.held.is_some() || self.closed {
+            return std::future::pending().await;
+        }
+        match self.rx.recv().await {
+            Err(_) => self.closed = true,
+            Ok(Ok(StructuredInput::User(user))) => {
+                self.take_user(user);
+            }
+            Ok(input) => self.held = Some(input),
+        }
+    }
+
+    /// Maps to: CC `print.ts:4059-4122`, a user line: it initializes, a
+    /// duplicate is acknowledged instead of run, and the rest is queued as a
+    /// prompt. `true` when a command was queued — CC's `void run()`.
+    fn take_user(&mut self, user: UserInput) -> bool {
+        // No message and no text is the empty line, CC's `undefined`
+        // (`structuredIO.ts:336-339`).
+        if user.message.is_null() && user.text.is_empty() {
+            return false;
+        }
+        // `:4060`: any user message implicitly initializes.
+        self.initialized = true;
+        // The reader counted a non-empty prompt.
+        if !user.text.is_empty() {
+            self.engine_control.take_queued_user();
+        }
+        if let Some(uuid) =
+            duplicate_user_message_uuid(user.uuid.as_deref(), &mut self.received_user_uuids)
+        {
+            if self.replay_user_messages {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "Sending acknowledgment for duplicate user message: {uuid}"
+                ));
+                write_output(
+                    &self.output,
+                    duplicate_user_message_ack(&user.message, uuid, user.timestamp.as_ref()),
+                );
+            }
+            // `notifyCommandLifecycle` has a listener only in remote IO
+            // (`cli/remoteIO.ts:159`), which the port does not run.
+            return false;
+        }
+        // The port does not run an empty prompt; CC enqueues it.
+        if user.text.is_empty() {
+            return false;
+        }
+        // `:4102-4109`. `resolveAndPrepend` adds the web composer's
+        // `file_attachments`, which no input here carries.
+        crate::utils::message_queue_manager::enqueue(
+            crate::utils::message_queue_manager::QueuedCommand {
+                value_blocks: user.blocks,
+                uuid: user.uuid,
+                priority: user.priority,
+                ..crate::utils::message_queue_manager::QueuedCommand::new(user.text, "prompt")
+            },
+        );
+        true
+    }
+}
+
+/// CC `runHeadlessStreaming`'s session (`print.ts:1010-1260`, `:1746-1863`):
+/// what its stdin loop and `run()` share. Both run on this one task: the
+/// loop is [`Self::read_input`], and `run()` takes the inputs that arrive
+/// while it awaits — during an ask ([`HeadlessInput::take_without_engine`]),
+/// before each dequeue and while it waits for background tasks.
+struct HeadlessStreaming {
+    engine: QueryEngine,
+    engine_control: crate::query_engine::QueryEngineControl,
+    output: SharedHeadlessOutput,
+    sdk_control: SdkControlBridge,
+    handle_elicitation: crate::tool::HandleElicitationCallback,
+    /// CC `elicitationRegistered` (`print.ts:1254`).
+    elicitation_registered: ElicitationRegistered,
+    turn_result: TurnResult,
+    /// CC `heldBackResult`.
+    held_back_result: Option<serde_json::Value>,
+    input: HeadlessInput,
+    /// CC's `subscribeToCommandQueue` for `'now'` commands (`:1858-1863`).
+    queue_changes: async_channel::Receiver<()>,
+}
+
+impl HeadlessStreaming {
+    fn new(
+        engine: QueryEngine,
+        output: SharedHeadlessOutput,
+        sdk_control: SdkControlBridge,
+        handle_elicitation: crate::tool::HandleElicitationCallback,
+        turn_result: TurnResult,
+        rx: async_channel::Receiver<Result<StructuredInput, String>>,
+        replay_user_messages: bool,
+    ) -> Self {
+        let engine_control = engine.control_handle();
+        Self {
+            input: HeadlessInput {
+                rx,
+                held: None,
+                closed: false,
+                initialized: false,
+                received_user_uuids: ReceivedMessageUuids::default(),
+                engine_control: engine_control.clone(),
+                output: output.clone(),
+                replay_user_messages,
+            },
+            engine,
+            engine_control,
+            output,
+            sdk_control,
+            handle_elicitation,
+            elicitation_registered: ElicitationRegistered::default(),
+            turn_result,
+            held_back_result: None,
+            queue_changes: crate::utils::message_queue_manager::subscribe_to_command_queue(),
+        }
+    }
+
+    /// Maps to: CC `print.ts:2813-4124`, the stdin loop: each input is
+    /// handled as it arrives, and one that queues a command starts `run()`,
+    /// which takes what arrives while it runs. It returns when the input
+    /// closes (`inputClosed`, `:4124`) and `run()` is not running; `Err` is
+    /// `run()`'s catch.
+    async fn read_input(&mut self) -> Result<(), String> {
+        while let Some(input) = self.input.next().await {
+            if self.handle_input(input).await {
+                self.run().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// CC's stdin loop body (`print.ts:2816-4123`) for one input, with the
+    /// engine free. `true` when it queued a command.
+    async fn handle_input(&mut self, input: Result<StructuredInput, String>) -> bool {
+        match input {
+            Ok(StructuredInput::User(user)) => self.input.take_user(user),
+            Ok(StructuredInput::History(message, raw)) => {
+                match &message {
+                    // CC runs `:4060-4100` for every user message; the port
+                    // takes a tool-result one in as history, and it
+                    // initializes and dedupes the same, by the id the line
+                    // carries. It is not echoed: CC's acknowledgment set
+                    // leaves out tool results (`QueryEngine.ts:466-474`).
+                    Message::User(_) => {
+                        self.input.initialized = true;
+                        if let Some(uuid) = duplicate_user_message_uuid(
+                            raw.get("uuid").and_then(serde_json::Value::as_str),
+                            &mut self.input.received_user_uuids,
+                        ) {
+                            if self.input.replay_user_messages {
+                                crate::utils::debug::log_for_debugging(&format!(
+                                    "Sending acknowledgment for duplicate user message: {uuid}"
+                                ));
+                                write_output(
+                                    &self.output,
+                                    duplicate_user_message_ack(
+                                        raw.get("message").unwrap_or(&serde_json::Value::Null),
+                                        uuid,
+                                        raw.get("timestamp"),
+                                    ),
+                                );
+                            }
+                            return false;
+                        }
+                    }
+                    // `:4041-4050`: an assistant line is echoed as it was
+                    // sent ("so CCR displays them"); a system one is not.
+                    Message::Assistant(_) if self.input.replay_user_messages => {
+                        write_output(&self.output, raw.clone());
+                    }
+                    _ => {}
+                }
+                self.engine.push_history(message);
+                false
+            }
+            Ok(StructuredInput::Control(control)) => {
+                let (registered, handle_elicitation, output) = (
+                    &self.elicitation_registered,
+                    &self.handle_elicitation,
+                    &self.output,
+                );
+                let register_elicitation =
+                    |clients: &[crate::services::mcp::types::McpServerConnection]| {
+                        register_elicitation_handlers(
+                            clients,
+                            registered,
+                            handle_elicitation,
+                            output,
+                        );
+                    };
+                // `end_session` (`:2850-2862`) leaves the loop, which is
+                // the input closing.
+                if handle_control_request(
+                    control,
+                    &mut self.input.initialized,
+                    &mut self.engine,
+                    &self.sdk_control,
+                    registered,
+                    &register_elicitation,
+                )
+                .await
+                {
+                    self.input.closed = true;
+                }
+                false
+            }
+            Ok(
+                StructuredInput::ControlResponse(_)
+                | StructuredInput::ControlCancel(_)
+                | StructuredInput::KeepAlive
+                | StructuredInput::EnvironmentUpdate(_),
+            ) => false,
+            // The port's own arm (see `StreamInputError::Reported`): an error
+            // result shaped like the catch's, and reading continues.
+            Err(error) => {
+                write_output(&self.output, ask_error_result(&error));
+                false
+            }
+        }
+    }
+
+    /// Everything the stdin loop has read and not handled yet. CC handles
+    /// each input as it arrives, so by the time `run()` dequeues the next
+    /// command they are all in effect.
+    async fn handle_ready_inputs(&mut self) {
+        while let Some(input) = self.input.try_next() {
+            self.handle_input(input).await;
+        }
+    }
+
+    /// Maps to: CC `print.ts:1865-2495` `run()`, from the drain to the
+    /// re-check of the queue. Its `running` mutex is this loop's structure:
+    /// nothing calls it while it runs. `Err` is its catch (`:2424-2452`).
+    async fn run(&mut self) -> Result<(), String> {
+        loop {
+            // `:2368-2406`: drain, then wait while background tasks run.
+            loop {
+                self.drain_command_queue().await?;
+                // `:2381-2405`: teammates live for the whole session, so
+                // they are not waited for (gh-30008).
+                let has_running_bg = self.engine.app_store().is_some_and(|store| {
+                    let state = store.get();
+                    crate::utils::task::framework::get_running_tasks(&state).any(|task| {
+                        crate::tasks::types::is_background_task(task)
+                            && task.task_type() != "in_process_teammate"
+                    })
+                });
+                let has_main_thread_queued =
+                    crate::utils::message_queue_manager::peek(is_main_thread).is_some();
+                if !has_running_bg && !has_main_thread_queued {
+                    break;
+                }
+                if !has_main_thread_queued {
+                    self.wait_for_agents().await;
+                }
+            }
+            // `:2408-2423`.
+            if let Some(result) = self.held_back_result.take() {
+                write_output(&self.output, result);
+            }
+            // `:2487-2495`: a command queued after the last dequeue runs now.
+            if crate::utils::message_queue_manager::peek(is_main_thread).is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// CC's `await sleep(100)` while background tasks run (`:2399-2401`),
+    /// with the stdin loop taking what arrives meanwhile.
+    async fn wait_for_agents(&mut self) {
+        let sleep = tokio::time::sleep(std::time::Duration::from_millis(100));
+        tokio::pin!(sleep);
+        loop {
+            let input = tokio::select! {
+                biased;
+                () = &mut sleep => return,
+                input = self.input.next(), if !self.input.closed || self.input.held.is_some() => input,
+            };
+            if let Some(input) = input {
+                self.handle_input(input).await;
+            }
+        }
+    }
+
+    /// Maps to: CC `print.ts:1934-2366` `drainCommandQueue`: the main
+    /// thread's commands in priority order, consecutive prompts merged into
+    /// one ask.
+    async fn drain_command_queue(&mut self) -> Result<(), String> {
+        use crate::utils::message_queue_manager::{dequeue, peek};
+        loop {
+            self.handle_ready_inputs().await;
+            let Some(head) = dequeue(is_main_thread) else {
+                return Ok(());
+            };
+            if !matches!(
+                head.mode.as_str(),
+                "prompt" | "orphaned-permission" | "task-notification"
+            ) {
+                return Err("only prompt commands are supported in streaming mode".to_string());
+            }
+            // `:1946-1961`: a task notification or an orphaned permission
+            // runs alone; a prompt takes the prompts that can join it.
+            let mut batch = vec![head];
+            if batch[0].mode == "prompt" {
+                while let Some(next) =
+                    peek(is_main_thread).filter(|next| can_batch_with(&batch[0], Some(next)))
+                {
+                    // The command peeked, even if another thread queued
+                    // one ahead of it since.
+                    batch.extend(dequeue(|command| {
+                        is_main_thread(command) && *command == next
+                    }));
+                }
+            }
+            let mut command = batch[0].clone();
+            if batch.len() > 1 {
+                let (value, value_blocks) = join_prompt_values(&batch);
+                command.value = value;
+                command.value_blocks = value_blocks;
+                command.uuid = batch
+                    .iter()
+                    .rev()
+                    .find_map(|queued| queued.uuid.clone().filter(|uuid| !uuid.is_empty()))
+                    .or(command.uuid);
+            }
+            // `:1964-1982`: the engine acknowledges the merged prompt under
+            // its uuid; the others are acknowledged here.
+            if self.input.replay_user_messages && batch.len() > 1 {
+                for queued in &batch {
+                    let Some(uuid) = queued.uuid.as_deref().filter(|uuid| !uuid.is_empty()) else {
+                        continue;
+                    };
+                    if command.uuid.as_deref() != Some(uuid) {
+                        write_output(
+                            &self.output,
+                            serde_json::json!({
+                                "type": "user",
+                                "message": {"role": "user", "content": queued.prompt_value()},
+                                "session_id": crate::bootstrap::state::get_session_id(),
+                                "parent_tool_use_id": null,
+                                "uuid": uuid,
+                                "isReplay": true,
+                            }),
+                        );
+                    }
+                }
+            }
+            // `:1984-1994`: the clients read fresh for every command.
+            register_elicitation_handlers(
+                &self.engine.mcp_state().clients,
+                &self.elicitation_registered,
+                &self.handle_elicitation,
+                &self.output,
+            );
+            // `:2010-2094`: the SDK hears of a finished background task;
+            // the model then sees the notification as the prompt.
+            if command.mode == "task-notification" {
+                if let Some(event) = task_notification_event(&command.value) {
+                    write_output(&self.output, event);
+                }
+            }
+            let replay_input = QueryEngineReplayInput {
+                uuid: command.uuid.clone(),
+                message: serde_json::json!({"role": "user", "content": command.prompt_value()}),
+            };
+            self.ask(command.value, replay_input).await?;
+            // `:2216-2236`: the result waits while a background agent runs.
+            let result = self
+                .turn_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(result) = result {
+                let agent_running = self.engine.app_store().is_some_and(|store| {
+                    let state = store.get();
+                    crate::utils::task::framework::get_running_tasks(&state).any(|task| {
+                        matches!(task.task_type(), "local_agent" | "local_workflow")
+                            && crate::tasks::types::is_background_task(task)
+                    })
+                });
+                if agent_running {
+                    self.held_back_result = Some(result);
+                } else {
+                    self.held_back_result = None;
+                    write_output(&self.output, result);
+                }
+            }
+        }
+    }
+
+    /// One `ask()` (`print.ts:2133-2246`), while the stdin loop takes the
+    /// user lines that arrive, and a `'now'` command queued meanwhile aborts
+    /// it (`:1858-1863`).
+    async fn ask(
+        &mut self,
+        prompt: String,
+        replay_input: QueryEngineReplayInput,
+    ) -> Result<(), String> {
+        /// CC's queue subscription (`print.ts:1858-1863`). It runs inside
+        /// the `enqueue` that changed the queue, so a `'now'` line aborts the
+        /// turn before the turn can take it as an attachment: the loop checks
+        /// right after taking a line, in the same poll, and on every change
+        /// another producer makes.
+        fn abort_for_now_command(control: &crate::query_engine::QueryEngineControl) {
+            use crate::utils::message_queue_manager::{
+                QueuePriority, get_commands_by_max_priority,
+            };
+            if !get_commands_by_max_priority(QueuePriority::Now).is_empty() {
+                control.abort_with_reason("interrupt");
+            }
+        }
+        // Only a change while this ask runs can abort it.
+        while self.queue_changes.try_recv().is_ok() {}
+        let Self {
+            engine,
+            engine_control,
+            input,
+            queue_changes,
+            ..
+        } = self;
+        let ask = crate::query_engine::ask(engine, prompt, Some(replay_input));
+        tokio::pin!(ask);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut ask => return result,
+                () = input.take_without_engine() => abort_for_now_command(engine_control),
+                Ok(()) = queue_changes.recv() => abort_for_now_command(engine_control),
+            }
+        }
+    }
+}
+
 async fn run_stream_json(
     config: &CliConfig,
     schema: Option<serde_json::Value>,
@@ -1295,40 +1975,25 @@ async fn run_stream_json(
     let output: SharedHeadlessOutput = std::sync::Arc::new(std::sync::Mutex::new(
         HeadlessOutput::new("stream-json", true),
     ));
-    // CC's `registerElicitationHandlers` closure (`print.ts:1262`) and its
-    // `elicitationRegistered` set, for the session.
-    let elicitation_registered = ElicitationRegistered::default();
-    let register_elicitation = {
-        let (registered, handle_elicitation, output) = (
-            elicitation_registered.clone(),
-            handle_elicitation.clone(),
-            output.clone(),
-        );
-        move |clients: &[crate::services::mcp::types::McpServerConnection]| {
-            register_elicitation_handlers(clients, &registered, &handle_elicitation, &output);
-        }
-    };
     // CC `print.ts:1129-1140`: rate-limit events join the same queue.
     let listener_output = output.clone();
     let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
         write_output(&listener_output, event);
     }));
     register_permission_mode_status(&output);
-    let engine_output = output.clone();
     let commands = match headless_launch_commands(config, &initial_mcp).await {
         Ok(commands) => commands,
         Err(error) => return fail(&error),
     };
-    let mut engine = QueryEngine::new(QueryEngineConfig {
+    let turn_result = TurnResult::default();
+    let engine = QueryEngine::new(QueryEngineConfig {
         cli_config: config.clone(),
         schema,
         resume_seed,
         mcp_state: Some(initial_mcp),
-        output_sink: Some(QueryEngine::output_sink(move |message| {
-            write_output(&engine_output, message);
-        })),
+        output_sink: Some(headless_engine_sink(output.clone(), turn_result.clone())),
         can_use_tool,
-        handle_elicitation,
+        handle_elicitation: handle_elicitation.clone(),
         user_specified_model,
         commands,
     });
@@ -1461,127 +2126,20 @@ async fn run_stream_json(
         })
         .expect("failed to spawn SDK stdin reader");
 
-    let mut initialized = false;
-    let mut received_user_uuids = ReceivedMessageUuids::default();
-    while let Ok(input) = input_rx.recv().await {
-        let (prompt, replay_input) = match input {
-            // No message and no text is the empty line, CC's `undefined`
-            // (`structuredIO.ts:336-339`).
-            Ok(StructuredInput::User(user)) if !user.message.is_null() || !user.text.is_empty() => {
-                // CC `print.ts:4060`: any user message implicitly initializes.
-                initialized = true;
-                if let Some(uuid) =
-                    duplicate_user_message_uuid(user.uuid.as_deref(), &mut received_user_uuids)
-                {
-                    // The reader queued only a non-empty prompt.
-                    if !user.text.is_empty() {
-                        engine_control.cancel_queued_user();
-                    }
-                    if config.replay_user_messages {
-                        crate::utils::debug::log_for_debugging(&format!(
-                            "Sending acknowledgment for duplicate user message: {uuid}"
-                        ));
-                        write_output(
-                            &output,
-                            duplicate_user_message_ack(
-                                &user.message,
-                                uuid,
-                                user.timestamp.as_ref(),
-                            ),
-                        );
-                    }
-                    // `notifyCommandLifecycle` has a listener only in
-                    // remote IO (`cli/remoteIO.ts:159`), which the port
-                    // does not run.
-                    continue;
-                }
-                // The port does not run an empty prompt; CC enqueues it.
-                if user.text.is_empty() {
-                    continue;
-                }
-                let replay = QueryEngineReplayInput {
-                    uuid: user.uuid.clone(),
-                    message: user.message.clone(),
-                };
-                (user.text, Some(replay))
-            }
-            Ok(StructuredInput::User(_)) => continue,
-            Ok(StructuredInput::History(message, raw)) => {
-                match &message {
-                    // CC runs `:4060-4100` for every user message; the port
-                    // takes a tool-result one in as history, and it
-                    // initializes and dedupes the same, by the id the line
-                    // carries. It is not echoed: CC's acknowledgment set
-                    // leaves out tool results (`QueryEngine.ts:466-474`).
-                    Message::User(_) => {
-                        initialized = true;
-                        if let Some(uuid) = duplicate_user_message_uuid(
-                            raw.get("uuid").and_then(serde_json::Value::as_str),
-                            &mut received_user_uuids,
-                        ) {
-                            if config.replay_user_messages {
-                                crate::utils::debug::log_for_debugging(&format!(
-                                    "Sending acknowledgment for duplicate user message: {uuid}"
-                                ));
-                                write_output(
-                                    &output,
-                                    duplicate_user_message_ack(
-                                        raw.get("message").unwrap_or(&serde_json::Value::Null),
-                                        uuid,
-                                        raw.get("timestamp"),
-                                    ),
-                                );
-                            }
-                            continue;
-                        }
-                    }
-                    // `:4041-4050`: an assistant line is echoed as it was
-                    // sent ("so CCR displays them"); a system one is not.
-                    Message::Assistant(_) if config.replay_user_messages => {
-                        write_output(&output, raw.clone());
-                    }
-                    _ => {}
-                }
-                engine.push_history(message);
-                continue;
-            }
-            Ok(StructuredInput::Control(control)) => {
-                if handle_control_request(
-                    control,
-                    &mut initialized,
-                    &mut engine,
-                    &sdk_control,
-                    &elicitation_registered,
-                    &register_elicitation,
-                )
-                .await
-                {
-                    break;
-                }
-                continue;
-            }
-            Ok(
-                StructuredInput::ControlResponse(_)
-                | StructuredInput::ControlCancel(_)
-                | StructuredInput::KeepAlive
-                | StructuredInput::EnvironmentUpdate(_),
-            ) => continue,
-            // The port's own arm (see `StreamInputError::Reported`): an error
-            // result shaped like the catch's, and reading continues.
-            Err(error) => {
-                write_output(&output, ask_error_result(&error));
-                continue;
-            }
-        };
-        // CC `print.ts:1988-1994`: every turn reads the clients fresh and
-        // registers the ones not yet registered.
-        register_elicitation(&engine.mcp_state().clients);
-        if let Err(error) = crate::query_engine::ask(&mut engine, prompt, replay_input).await {
-            // `print.ts:2424-2452`: the ask threw; the result goes out and
-            // the session shuts down with 1.
-            json_line(ask_error_result(&error));
-            return 1;
-        }
+    let mut session = HeadlessStreaming::new(
+        engine,
+        output.clone(),
+        sdk_control,
+        handle_elicitation,
+        turn_result,
+        input_rx,
+        config.replay_user_messages,
+    );
+    if let Err(error) = session.read_input().await {
+        // `print.ts:2424-2452`: `run()` threw; the result goes out and the
+        // session shuts down with 1.
+        json_line(ask_error_result(&error));
+        return 1;
     }
     output
         .lock()
@@ -1934,9 +2492,22 @@ async fn handle_control_request(
             }
         }
         "cancel_async_message" => {
+            // CC `print.ts:3011-3016`: the queued commands under that uuid
+            // leave the queue. `cmd.uuid === targetUuid`, so a request
+            // without one takes the commands without one, and one that is
+            // not a string takes none.
+            let target = control.request.get("message_uuid");
+            let removed =
+                crate::utils::message_queue_manager::dequeue_all_matching(|command| match target {
+                    None => command.uuid.is_none(),
+                    Some(serde_json::Value::String(target)) => {
+                        command.uuid.as_deref() == Some(target.as_str())
+                    }
+                    Some(_) => false,
+                });
             control_success(
                 &control.request_id,
-                Some(serde_json::json!({"cancelled": false})),
+                Some(serde_json::json!({"cancelled": !removed.is_empty()})),
             );
         }
         "seed_read_state" => {
@@ -2854,9 +3425,11 @@ fn parse_stream_json_line(
     if line.is_empty() {
         return Ok(StructuredInput::User(UserInput {
             text: String::new(),
+            blocks: None,
             uuid: None,
             timestamp: None,
             message: serde_json::Value::Null,
+            priority: crate::utils::message_queue_manager::QueuePriority::Next,
         }));
     }
     // CC `:341` `jsonParse(line)` — the one failure inside `processLine`'s
@@ -2976,8 +3549,14 @@ fn parse_stream_json_value(
                 .map(|message| StructuredInput::History(message, value.clone()))
         }
         Some("user") | None => parse_stream_user_content(value, line_number).map(|text| {
+            use crate::utils::message_queue_manager::QueuePriority;
             StructuredInput::User(UserInput {
                 text,
+                blocks: value
+                    .pointer("/message/content")
+                    .or_else(|| value.get("content"))
+                    .and_then(serde_json::Value::as_array)
+                    .cloned(),
                 uuid: value
                     .get("uuid")
                     .and_then(serde_json::Value::as_str)
@@ -2987,6 +3566,11 @@ fn parse_stream_json_value(
                     .get("message")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null),
+                priority: match value.get("priority").and_then(serde_json::Value::as_str) {
+                    Some("now") => QueuePriority::Now,
+                    Some("later") => QueuePriority::Later,
+                    _ => QueuePriority::Next,
+                },
             })
         }),
         Some(kind) => Err(format!(
@@ -4436,6 +5020,16 @@ mod tests {
         /// `signature_delta`, `content_block_stop`) and stops before any
         /// other: the same stall as [`Self::StallInTextBlock`] after it.
         StallAfterThinking(String, std::sync::Arc<dyn Fn() + Send + Sync>),
+        /// The reply, written once the command queue holds a command with
+        /// this value (waited for on the queue's change events).
+        AfterQueued(String, Box<ApiReply>),
+        /// The reply, written once print's loop has taken everything sent on
+        /// this input. Taking it has no event, so this yields until the
+        /// channel is empty.
+        AfterInputTaken(
+            async_channel::Sender<Result<StructuredInput, String>>,
+            Box<ApiReply>,
+        ),
     }
 
     /// A fresh `message.id` for each scripted response, as the API gives one:
@@ -4573,7 +5167,30 @@ mod tests {
                 )
                 .unwrap_or_default();
                 let message_start = serde_json::json!({"type":"message_start","message":{"id":scripted_message_id("msg_stall"),"type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}});
-                let (reply, stall) = match reply(&body) {
+                let mut answer = reply(&body);
+                let answer = loop {
+                    answer = match answer {
+                        ApiReply::AfterQueued(value, then) => {
+                            let changes =
+                                crate::utils::message_queue_manager::subscribe_to_command_queue();
+                            while !crate::utils::message_queue_manager::get_command_queue()
+                                .iter()
+                                .any(|command| command.value == value)
+                            {
+                                let _ = changes.recv().await;
+                            }
+                            *then
+                        }
+                        ApiReply::AfterInputTaken(input, then) => {
+                            while !input.is_empty() {
+                                tokio::task::yield_now().await;
+                            }
+                            *then
+                        }
+                        ready => break ready,
+                    };
+                };
+                let (reply, stall) = match answer {
                     ApiReply::StallInTextBlock(text, then) => (
                         None,
                         Some((
@@ -4638,7 +5255,9 @@ mod tests {
                             ApiReply::Stopped(blocks, stop_reason) => (blocks, Some(stop_reason)),
                             ApiReply::Status(_)
                             | ApiReply::StallInTextBlock(..)
-                            | ApiReply::StallAfterThinking(..) => unreachable!(),
+                            | ApiReply::StallAfterThinking(..)
+                            | ApiReply::AfterQueued(..)
+                            | ApiReply::AfterInputTaken(..) => unreachable!(),
                         };
                         let body = streamed_reply(&blocks, stop_reason);
                         // The API's response header, which CC puts on each
@@ -4655,9 +5274,10 @@ mod tests {
                             body.len()
                         )
                     }
-                    ApiReply::StallInTextBlock(..) | ApiReply::StallAfterThinking(..) => {
-                        unreachable!()
-                    }
+                    ApiReply::StallInTextBlock(..)
+                    | ApiReply::StallAfterThinking(..)
+                    | ApiReply::AfterQueued(..)
+                    | ApiReply::AfterInputTaken(..) => unreachable!(),
                 };
                 let _ = stream.write_all(response.as_bytes()).await;
             }
@@ -7187,6 +7807,1050 @@ mod tests {
         );
     }
 
+    /// A print session (CC `runHeadlessStreaming`) reading `input`, with an
+    /// engine like [`collecting_engine`]'s. The output is json, so nothing
+    /// reaches stdout, and keeps every message written.
+    fn headless_session(
+        config: CliConfig,
+    ) -> (
+        HeadlessStreaming,
+        async_channel::Sender<Result<StructuredInput, String>>,
+        SharedHeadlessOutput,
+    ) {
+        let output: SharedHeadlessOutput =
+            std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("json", false)));
+        let turn_result = TurnResult::default();
+        let replay_user_messages = config.replay_user_messages;
+        let engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+            cli_config: config,
+            schema: None,
+            resume_seed: None,
+            mcp_state: Some(crate::state::app_state_store::McpState::default()),
+            output_sink: Some(headless_engine_sink(output.clone(), turn_result.clone())),
+            can_use_tool: crate::tool::CanUseToolCallback::default(),
+            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            user_specified_model: None,
+            commands: crate::query_engine::headless_commands_for_tests(),
+        });
+        let (input, rx) = async_channel::unbounded();
+        let session = HeadlessStreaming::new(
+            engine,
+            output.clone(),
+            SdkControlBridge::default(),
+            crate::tool::HandleElicitationCallback::default(),
+            turn_result,
+            rx,
+            replay_user_messages,
+        );
+        (session, input, output)
+    }
+
+    /// An SDK user line as the stdin reader parses it.
+    fn sdk_user_line(value: serde_json::Value) -> Result<StructuredInput, String> {
+        parse_stream_json_line(&value.to_string(), 1).map_err(String::from)
+    }
+
+    fn written(output: &SharedHeadlessOutput) -> Vec<serde_json::Value> {
+        output.lock().unwrap().written.clone()
+    }
+
+    fn results(written: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        written
+            .iter()
+            .filter(|value| value["type"] == "result")
+            .collect()
+    }
+
+    /// CC `print.ts:428-434`.
+    #[test]
+    fn join_prompt_values_joins_strings_and_otherwise_blocks_like_official() {
+        use crate::utils::message_queue_manager::QueuedCommand;
+        let text = |value: &str| QueuedCommand::new(value, "prompt");
+        let blocks = |value: &str, blocks: serde_json::Value| QueuedCommand {
+            value_blocks: Some(blocks.as_array().unwrap().clone()),
+            ..QueuedCommand::new(value, "prompt")
+        };
+        let one = blocks("a", serde_json::json!([{"type": "text", "text": "a"}]));
+        assert_eq!(
+            join_prompt_values(std::slice::from_ref(&one)),
+            ("a".to_string(), one.value_blocks.clone())
+        );
+        assert_eq!(
+            join_prompt_values(&[text("a"), text("b")]),
+            ("a\nb".to_string(), None)
+        );
+        assert_eq!(
+            join_prompt_values(&[
+                text("a"),
+                blocks(
+                    "b\nc",
+                    serde_json::json!([{"type": "text", "text": "b"}, {"type": "text", "text": "c"}])
+                ),
+            ]),
+            (
+                "a\nb\nc".to_string(),
+                Some(vec![
+                    serde_json::json!({"type": "text", "text": "a"}),
+                    serde_json::json!({"type": "text", "text": "b"}),
+                    serde_json::json!({"type": "text", "text": "c"}),
+                ])
+            )
+        );
+    }
+
+    /// CC `print.ts:443-455` (`workload` aside, which no queued command here
+    /// carries).
+    #[test]
+    fn only_a_prompt_with_the_heads_meta_flag_batches_like_official() {
+        use crate::utils::message_queue_manager::QueuedCommand;
+        let head = QueuedCommand::new("a", "prompt");
+        assert!(can_batch_with(
+            &head,
+            Some(&QueuedCommand::new("b", "prompt"))
+        ));
+        assert!(!can_batch_with(&head, None));
+        assert!(!can_batch_with(
+            &head,
+            Some(&QueuedCommand::new("b", "task-notification"))
+        ));
+        let meta = QueuedCommand {
+            is_meta: true,
+            ..QueuedCommand::new("b", "prompt")
+        };
+        assert!(!can_batch_with(&head, Some(&meta)));
+        assert!(can_batch_with(&meta, Some(&meta)));
+    }
+
+    /// CC `print.ts:2015-2092`: only a notification with a `<status>` is an
+    /// event; its fields come from the tags, in CC's key order.
+    #[test]
+    fn a_task_notification_event_reads_its_tags_like_official() {
+        let event = task_notification_event(
+            "<task-notification>\n<task-id>bg-1</task-id>\n<tool-use-id>toolu_9</tool-use-id>\n<output-file>/tmp/out</output-file>\n<status>killed</status>\n<summary>Agent stopped</summary>\n<usage><total_tokens>120</total_tokens><tool_uses>3</tool_uses><duration_ms>4500</duration_ms></usage>\n</task-notification>",
+        )
+        .unwrap();
+        assert_eq!(
+            keys(&event),
+            [
+                "type",
+                "subtype",
+                "task_id",
+                "tool_use_id",
+                "status",
+                "output_file",
+                "summary",
+                "usage",
+                "session_id",
+                "uuid",
+            ]
+        );
+        assert_eq!(event["subtype"], "task_notification");
+        assert_eq!(event["task_id"], "bg-1");
+        assert_eq!(event["tool_use_id"], "toolu_9");
+        // `killed` is reported as `stopped`.
+        assert_eq!(event["status"], "stopped");
+        assert_eq!(event["output_file"], "/tmp/out");
+        assert_eq!(event["summary"], "Agent stopped");
+        assert_eq!(
+            event["usage"],
+            serde_json::json!({"total_tokens": 120, "tool_uses": 3, "duration_ms": 4500})
+        );
+
+        // A status outside the four is `completed`; no tool use id, no
+        // usage without both counts, a missing duration is 0.
+        let event = task_notification_event(
+            "<task-id>bg-2</task-id><status>weird</status><usage><total_tokens>5</total_tokens></usage>",
+        )
+        .unwrap();
+        assert_eq!(event["status"], "completed");
+        assert_eq!(event["output_file"], "");
+        assert!(event.get("tool_use_id").is_none(), "{event}");
+        assert!(event.get("usage").is_none(), "{event}");
+        let event = task_notification_event(
+            "<status>completed</status><usage><total_tokens>5</total_tokens><tool_uses>1</tool_uses></usage>",
+        )
+        .unwrap();
+        assert_eq!(event["usage"]["duration_ms"], 0);
+
+        // A progress ping carries no status.
+        assert_eq!(
+            task_notification_event("<task-id>bg-3</task-id><summary>working</summary>"),
+            None
+        );
+    }
+
+    /// CC `print.ts:3011-3016`: `cancel_async_message` takes the queued
+    /// commands under the uuid out of the queue; without one it takes the
+    /// commands without one (`undefined === undefined`).
+    #[test]
+    fn cancel_async_message_takes_the_queued_command_out_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut engine, _) = collecting_engine(CliConfig::default());
+        let mut initialized = true;
+        let cancel = |request: serde_json::Value| ControlInput {
+            request_id: "cancel-1".to_string(),
+            request,
+        };
+        queue::enqueue(queue::QueuedCommand {
+            uuid: Some("u1".to_string()),
+            ..queue::QueuedCommand::new("first", "prompt")
+        });
+        queue::enqueue(queue::QueuedCommand {
+            uuid: Some("u2".to_string()),
+            ..queue::QueuedCommand::new("second", "prompt")
+        });
+        queue::enqueue(queue::QueuedCommand::new(
+            "<task-notification/>",
+            "task-notification",
+        ));
+
+        runtime.block_on(handle_control_request_for_test(
+            cancel(serde_json::json!({"subtype": "cancel_async_message", "message_uuid": "u1"})),
+            &mut initialized,
+            &mut engine,
+            &SdkControlBridge::default(),
+        ));
+        let values = |queue: Vec<queue::QueuedCommand>| {
+            queue
+                .into_iter()
+                .map(|command| command.value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(queue::get_command_queue()),
+            ["second", "<task-notification/>"]
+        );
+
+        // A uuid that is not a string equals no command's (`5 === "u2"`,
+        // `null === undefined` are false).
+        for message_uuid in [serde_json::json!(5), serde_json::Value::Null] {
+            runtime.block_on(handle_control_request_for_test(
+                cancel(serde_json::json!({
+                    "subtype": "cancel_async_message",
+                    "message_uuid": message_uuid,
+                })),
+                &mut initialized,
+                &mut engine,
+                &SdkControlBridge::default(),
+            ));
+        }
+        assert_eq!(queue::get_command_queue_length(), 2);
+
+        runtime.block_on(handle_control_request_for_test(
+            cancel(serde_json::json!({"subtype": "cancel_async_message"})),
+            &mut initialized,
+            &mut engine,
+            &SdkControlBridge::default(),
+        ));
+        let left = values(queue::get_command_queue());
+        queue::reset_command_queue();
+        assert_eq!(left, ["second"]);
+    }
+
+    /// CC `print.ts:1946-1982`: prompts queued before `run()` dequeues go to
+    /// the model as one prompt, joined by newlines under the last uuid. With
+    /// replay on, print acknowledges the others itself, before the ask, and
+    /// the engine acknowledges the merged one.
+    #[test]
+    fn prompts_queued_together_run_as_one_ask_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("batched-prompts");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(replay_config());
+        let first = "11111111-1111-4111-8111-111111111111";
+        let second = "22222222-2222-4222-8222-222222222222";
+        input
+            .try_send(sdk_user_line(
+                serde_json::json!({"type": "user", "uuid": first,
+                "message": {"role": "user", "content": "first"}}),
+            ))
+            .unwrap();
+        input
+            .try_send(sdk_user_line(
+                serde_json::json!({"type": "user", "uuid": second,
+                "message": {"role": "user", "content": [{"type": "text", "text": "second"}]}}),
+            ))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[0]), "first\nsecond");
+        let written = written(&output);
+        let acks = written
+            .iter()
+            .filter(|value| value["isReplay"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(acks.len(), 2, "{written:#?}");
+        // Print's own, for the one the merge left behind: its value as sent.
+        assert_eq!(acks[0]["uuid"], first);
+        assert_eq!(
+            acks[0]["message"],
+            serde_json::json!({"role": "user", "content": "first"})
+        );
+        assert_eq!(
+            keys(acks[0]),
+            [
+                "type",
+                "message",
+                "session_id",
+                "parent_tool_use_id",
+                "uuid",
+                "isReplay"
+            ]
+        );
+        // The engine's, for the merged prompt: one value was blocks, so all
+        // are.
+        assert_eq!(acks[1]["uuid"], second);
+        assert_eq!(
+            acks[1]["message"]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "first"},
+                {"type": "text", "text": "second"},
+            ])
+        );
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+    }
+
+    /// CC `print.ts:2010-2094`: a task notification queued by a background
+    /// task runs as its own turn after the prompt's: the SDK hears of it as
+    /// `system/task_notification`, then the model sees it as the prompt.
+    #[test]
+    fn a_queued_task_notification_runs_as_its_own_turn_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("notification-turn");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text(
+                if request.to_string().contains("bg-1") {
+                    "Noted."
+                } else {
+                    "Hi."
+                }
+                .to_string(),
+            )
+        });
+        // As `enqueueAgentNotification` queues it (`LocalAgentTask.tsx:345`).
+        queue::enqueue_pending_notification(queue::QueuedCommand {
+            priority: queue::QueuePriority::Later,
+            ..queue::QueuedCommand::new(
+                "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n</task-notification>",
+                "task-notification",
+            )
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let written = written(&output);
+        let turns = written
+            .iter()
+            .filter(|value| {
+                value["type"] == "result"
+                    || (value["type"] == "system" && value["subtype"] == "task_notification")
+            })
+            .map(|value| {
+                value["result"]
+                    .as_str()
+                    .map_or_else(|| value["task_id"].to_string(), str::to_string)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(turns, ["Hi.", "\"bg-1\"", "Noted."], "{written:#?}");
+        assert_eq!(queue::get_command_queue_length(), 0);
+    }
+
+    /// CC `query.ts:1566-1578` through print's loop: a user message that
+    /// arrives while a turn runs is queued at once, so the turn's next
+    /// attachment pass takes it — replayed as the user message it queued —
+    /// and it never becomes an ask of its own (oracle `out-queue-node`).
+    #[test]
+    fn a_user_message_sent_mid_turn_joins_the_turn_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("mid-turn-message");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut session, input, output) = headless_session(replay_config());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let mid_turn = input.clone();
+        let second = "22222222-2222-4222-8222-222222222222";
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("tool_result") {
+                return ApiReply::Text("Done.".to_string());
+            }
+            // Sent while the turn waits for the model; the reply waits until
+            // print's loop has queued it.
+            let _ = mid_turn.try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "uuid": second, "message": {"role": "user", "content": "second message"}})));
+            mid_turn.close();
+            ApiReply::AfterQueued(
+                "second message".to_string(),
+                Box::new(ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_read_1",
+                    "name": "Read",
+                    "input": {"file_path": "README.md"}
+                })])),
+            )
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "please read"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert!(
+            requests[1].to_string().contains("second message"),
+            "{:#}",
+            requests[1]
+        );
+        let written = written(&output);
+        let replays = written
+            .iter()
+            .filter(|value| value["isReplay"] == true && value["uuid"] == second)
+            .collect::<Vec<_>>();
+        assert_eq!(replays.len(), 1, "{written:#?}");
+        assert_eq!(replays[0]["message"]["content"], "second message");
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+        assert_eq!(queue::get_command_queue_length(), 0);
+    }
+
+    /// CC `print.ts:1858-1863`: a `'now'` message aborts the turn in
+    /// progress with the reason `interrupt`, which leaves no interruption
+    /// message behind (`query.ts`), and runs next.
+    #[test]
+    fn a_now_message_interrupts_the_turn_and_runs_next_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("now-message");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let urgent = input.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("right now") {
+                return ApiReply::Text("Done.".to_string());
+            }
+            let urgent = urgent.clone();
+            ApiReply::StallInTextBlock(
+                "Working".to_string(),
+                std::sync::Arc::new(move || {
+                    let _ = urgent.try_send(sdk_user_line(serde_json::json!({"type": "user",
+                        "priority": "now",
+                        "message": {"role": "user", "content": "right now"}})));
+                    urgent.close();
+                }),
+            )
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "slow task"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[1]), "right now");
+        assert!(
+            !requests[1]
+                .to_string()
+                .contains(crate::utils::messages::INTERRUPT_MESSAGE),
+            "{:#}",
+            requests[1]
+        );
+        let written = written(&output);
+        assert_eq!(results(&written).len(), 2, "{written:#?}");
+        assert_eq!(results(&written)[1]["result"], "Done.");
+    }
+
+    /// CC `print.ts:2216-2236`, `:2408-2423`: the result of a turn that
+    /// leaves a background agent running is held back; once the agent stops
+    /// — here by a `stop_task` the SDK sent during the turn, which waited
+    /// for the turn to end — the held result goes out.
+    #[test]
+    fn a_result_is_held_back_while_a_background_agent_runs_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("held-back-result");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test("bg-1", "running"),
+            ),
+            &store,
+        );
+        // How much had been written when the agent stopped.
+        let stopped_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let _unsubscribe = store.subscribe({
+            let (store, output, stopped_at) = (store.clone(), output.clone(), stopped_at.clone());
+            std::sync::Arc::new(move || {
+                let stopped = store
+                    .get()
+                    .tasks
+                    .get("bg-1")
+                    .is_some_and(|task| task.status() == "killed");
+                let mut stopped_at = stopped_at.lock().unwrap();
+                if stopped && stopped_at.is_none() {
+                    *stopped_at = Some(output.lock().unwrap().written.len());
+                }
+            })
+        });
+        let stop = input.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
+            let _ = stop.try_send(Ok(StructuredInput::Control(ControlInput {
+                request_id: "stop-1".to_string(),
+                request: serde_json::json!({"subtype": "stop_task", "task_id": "bg-1"}),
+            })));
+            stop.close();
+            ApiReply::Text("Done.".to_string())
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "start an agent"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        let stopped_at = stopped_at.lock().unwrap().expect("the agent was stopped");
+        assert!(
+            result >= stopped_at,
+            "the result went out before the agent stopped: {written:#?}"
+        );
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+    }
+
+    /// CC `print.ts:2368-2406`: with the input already closed, `run()` still
+    /// waits for a background shell to finish before the session ends — the
+    /// result itself goes out at once, only agents hold it — and a running
+    /// teammate is not waited for (gh-30008).
+    #[test]
+    fn the_session_waits_for_background_tasks_but_not_teammates_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("background-wait");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) =
+            spawn_scripted_messages_api(&runtime, |_| ApiReply::Text("Done.".to_string()));
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalShell(
+                crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                    id: "shell-1".to_string(),
+                    task_type: "local_bash".to_string(),
+                    status: "running".to_string(),
+                    description: "server".to_string(),
+                    command: "npm run dev".to_string(),
+                    result: None,
+                    notified: false,
+                    shell_command: None,
+                    unregister_cleanup: None,
+                    last_reported_total_lines: 0,
+                    is_backgrounded: true,
+                    agent_id: None,
+                    tool_use_id: None,
+                    kind: None,
+                    start_time_ms: 0,
+                    end_time_ms: None,
+                },
+            ),
+            &store,
+        );
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::Other(crate::tasks::types::TaskStateOther {
+                id: "mate-1".to_string(),
+                task_type: "in_process_teammate".to_string(),
+                status: "running".to_string(),
+                description: "teammate".to_string(),
+                is_backgrounded: Some(true),
+                notified: false,
+            }),
+            &store,
+        );
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let ended = std::cell::Cell::new(false);
+        let outcome = runtime.block_on(async {
+            let session_run = async {
+                let outcome = session.read_input().await;
+                ended.set(true);
+                outcome
+            };
+            let shell_exit = async {
+                // The session's own progress, which has no event to wait on.
+                while !written(&output)
+                    .iter()
+                    .any(|value| value["type"] == "result")
+                {
+                    tokio::task::yield_now().await;
+                }
+                // Nothing is awaited between the result and the end of a
+                // session that does not wait, so it would have ended here.
+                assert!(!ended.get(), "the session ended with the shell running");
+                crate::utils::task::framework::update_task_state("shell-1", &store, |task| {
+                    match task.as_ref() {
+                        crate::tasks::types::TaskState::LocalShell(shell) => {
+                            std::sync::Arc::new(crate::tasks::types::TaskState::LocalShell(
+                                crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                                    status: "completed".to_string(),
+                                    ..shell.clone()
+                                },
+                            ))
+                        }
+                        _ => std::sync::Arc::clone(task),
+                    }
+                });
+            };
+            let (outcome, ()) = tokio::join!(session_run, shell_exit);
+            outcome
+        });
+        server.abort();
+        outcome.unwrap();
+        assert!(ended.get());
+        assert_eq!(results(&written(&output)).len(), 1);
+    }
+
+    /// A test session's common setup: the locks, an empty queue, a fixture
+    /// project as the cwd, and a current-thread runtime.
+    fn session_fixture(name: &str) -> (PrintResumeFixture, tokio::runtime::Runtime) {
+        let fixture = PrintResumeFixture::new(name);
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        (fixture, runtime)
+    }
+
+    /// A line the port could not read, arriving while a turn runs, waits for
+    /// the turn: its error result is a `result`, and one inside the turn
+    /// would end it early for an SDK reading results as turn ends. CC has no
+    /// such line (`structuredIO.ts:457-462` exits).
+    #[test]
+    fn a_line_print_cannot_read_mid_turn_is_reported_after_the_turn() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("unreadable-mid-turn");
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let bad = input.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
+            let _ = bad.try_send(Err(
+                "stream-json line 2 contains unsupported non-text user content".to_string(),
+            ));
+            bad.close();
+            // Answered once print's loop has taken the line.
+            ApiReply::AfterInputTaken(bad.clone(), Box::new(ApiReply::Text("Done.".to_string())))
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let turn = written
+            .iter()
+            .position(|value| value["type"] == "result" && value["result"] == "Done.")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        let error = written
+            .iter()
+            .position(|value| value["subtype"] == "error_during_execution")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(turn < error, "{written:#?}");
+    }
+
+    /// CC `print.ts:5207-5225`: text input is a one-line stream of a user
+    /// message without a uuid, which ends after it; a prompt of only
+    /// whitespace is no line at all.
+    #[test]
+    fn text_input_is_a_one_line_stream_that_ends_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("text-input-stream");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+
+        let blank = text_input_stream(" \n\t".to_string());
+        assert!(blank.is_closed() && blank.is_empty());
+
+        let input = text_input_stream("hello".to_string());
+        assert!(input.is_closed(), "nothing else can be sent on it");
+        let line = runtime.block_on(input.recv()).unwrap();
+        assert!(
+            matches!(&line, Ok(StructuredInput::User(user)) if user.uuid.is_none()
+                && user.message == serde_json::json!({"role": "user", "content": "hello"})),
+            "{line:?}"
+        );
+
+        let (mut session, _input, output) = headless_session(CliConfig::default());
+        session.input.rx = text_input_stream("hello".to_string());
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(results(&written(&output)).len(), 1);
+    }
+
+    /// `cometix -p` end to end: the launch builds the session over the text
+    /// stream, one ask runs, and the process is done with exit code 0.
+    #[test]
+    fn print_text_mode_asks_once_and_ends() {
+        use crate::utils::message_queue_manager as queue;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let fixture = PrintResumeFixture::new("text-mode-end-to-end");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        // The launch drives its own runtime; the API answers from another.
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&server_runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let code = run(&CliConfig {
+            print: true,
+            prompt: Some("hello from text mode".to_string()),
+            ..CliConfig::default()
+        });
+        server.abort();
+        assert_eq!(code, 0);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[0]), "hello from text mode");
+    }
+
+    /// CC `print.ts:1924`, `:1935`: `run()` takes only the main thread's
+    /// commands; one addressed to a subagent stays for its own query.
+    #[test]
+    fn commands_addressed_to_an_agent_stay_queued_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("agent-addressed");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Hi.".to_string())
+        });
+        queue::enqueue_pending_notification(queue::QueuedCommand {
+            priority: queue::QueuePriority::Later,
+            agent_id: Some("sub-1".to_string()),
+            ..queue::QueuedCommand::new(
+                "<task-notification>\n<task-id>sub-task</task-id>\n<status>completed</status>\n</task-notification>",
+                "task-notification",
+            )
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        let left = queue::get_command_queue();
+        queue::reset_command_queue();
+        outcome.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(left.len(), 1, "{left:#?}");
+        assert_eq!(left[0].agent_id.as_deref(), Some("sub-1"));
+    }
+
+    /// CC `print.ts:1936-1944`: a main-thread command `run()` cannot run
+    /// throws, and the catch ends the session (`:2424-2452`).
+    #[test]
+    fn a_queued_command_print_cannot_run_ends_the_session_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("unsupported-mode");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Hi.".to_string())
+        });
+        queue::enqueue(queue::QueuedCommand::new("ls", "bash"));
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        queue::reset_command_queue();
+        assert_eq!(
+            outcome,
+            Err("only prompt commands are supported in streaming mode".to_string())
+        );
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    /// CC `print.ts:2232-2235`: a result that goes out clears the one held
+    /// back, so a turn held for an agent whose notification then runs its
+    /// own turn is never written — only the later result is.
+    #[test]
+    fn a_later_result_drops_the_held_one_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("held-result-dropped");
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test("bg-1", "running"),
+            ),
+            &store,
+        );
+        let stop = input.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            if request.to_string().contains("bg-1") {
+                return ApiReply::Text("Noted.".to_string());
+            }
+            // The agent stops, and its notification is queued.
+            let _ = stop.try_send(Ok(StructuredInput::Control(ControlInput {
+                request_id: "stop-1".to_string(),
+                request: serde_json::json!({"subtype": "stop_task", "task_id": "bg-1"}),
+            })));
+            stop.close();
+            queue::enqueue_pending_notification(queue::QueuedCommand {
+                priority: queue::QueuePriority::Later,
+                ..queue::QueuedCommand::new(
+                    "<task-notification>\n<task-id>bg-1</task-id>\n<status>killed</status>\n</task-notification>",
+                    "task-notification",
+                )
+            });
+            ApiReply::Text("First.".to_string())
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "start an agent"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let results = results(&written)
+            .iter()
+            .map(|result| result["result"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(results, [serde_json::json!("Noted.")], "{written:#?}");
+    }
+
+    /// CC `print.ts:1858-1863` is a queue subscription: a `'now'` command
+    /// any producer queues while a turn runs aborts it with `interrupt`.
+    #[test]
+    fn a_now_command_from_another_producer_interrupts_the_turn_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("now-from-queue");
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        // The input stays open until the urgent turn, so only the queue's
+        // change event can abort the first.
+        let closer = input.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("right now") {
+                closer.close();
+                return ApiReply::Text("Done.".to_string());
+            }
+            ApiReply::StallInTextBlock(
+                "Working".to_string(),
+                std::sync::Arc::new(|| {
+                    queue::enqueue(queue::QueuedCommand {
+                        priority: queue::QueuePriority::Now,
+                        ..queue::QueuedCommand::new("right now", "prompt")
+                    });
+                }),
+            )
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "slow task"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[1]), "right now");
+        assert!(
+            !requests[1]
+                .to_string()
+                .contains(crate::utils::messages::INTERRUPT_MESSAGE),
+            "{:#}",
+            requests[1]
+        );
+        assert_eq!(results(&written(&output)).len(), 2);
+    }
+
     /// CC's oracle with `--include-partial-messages` (Node and Bun): `claude.ts`
     /// yields each part after handling it (`:2299-2303`), so each block's
     /// assistant goes out before its `content_block_stop` event and before
@@ -8115,9 +9779,11 @@ mod tests {
             parse_stream_json_line(&lf[1], 2).unwrap(),
             StructuredInput::User(UserInput {
                 text: String::new(),
+                blocks: None,
                 uuid: None,
                 timestamp: None,
                 message: serde_json::Value::Null,
+                priority: crate::utils::message_queue_manager::QueuePriority::Next,
             }),
             "`!line` is true only for the empty string, which LF produces"
         );
@@ -8368,9 +10034,11 @@ mod tests {
             parse_stream_json_line("", 1).unwrap(),
             StructuredInput::User(UserInput {
                 text: String::new(),
+                blocks: None,
                 uuid: None,
                 timestamp: None,
                 message: serde_json::Value::Null,
+                priority: crate::utils::message_queue_manager::QueuePriority::Next,
             }),
             "`!line` is true for the empty string: CC yields no message, and an \
              empty-text user turn is what both consumers here skip"

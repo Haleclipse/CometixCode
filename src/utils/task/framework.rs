@@ -150,6 +150,19 @@ pub fn evict_terminal_task(task_id: &str, app_store: &AppStore) {
     });
 }
 
+/// Maps to: CC `utils/task/framework.ts:149-152` `getRunningTasks` — the
+/// tasks whose status is `running`. The map is ordered by task id, not by
+/// insertion as CC's `Object.values` is.
+pub fn get_running_tasks(
+    state: &crate::state::app_state_store::AppState,
+) -> impl Iterator<Item = &TaskState> {
+    state
+        .tasks
+        .values()
+        .map(AsRef::as_ref)
+        .filter(|task| task.status() == "running")
+}
+
 /// Unconditional removal of `task_id` from `AppState.tasks` — no CC framework
 /// counterpart symbol; it carries CC's inline
 /// `const {[taskId]: removed, ...rest} = prev.tasks` updater for the
@@ -219,6 +232,22 @@ mod tests {
             revision_before + 1,
             "value-equal NEW Arc → Replace like CC's spread"
         );
+    }
+
+    /// CC `framework.ts:151`: status `running` only — not `pending`, which
+    /// `isBackgroundTask` also counts.
+    #[test]
+    fn get_running_tasks_keeps_only_running_status() {
+        let store = store_with(vec![
+            ("a", other_task("a", "running", false)),
+            ("b", other_task("b", "pending", false)),
+            ("c", other_task("c", "completed", true)),
+        ]);
+        let state = store.get();
+        let running = get_running_tasks(&state)
+            .map(TaskState::id)
+            .collect::<Vec<_>>();
+        assert_eq!(running, ["a"]);
     }
 
     #[test]
