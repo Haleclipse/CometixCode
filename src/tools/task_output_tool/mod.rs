@@ -456,11 +456,11 @@ impl crate::tool::ToolCall for TaskOutputTool {
             let set_app_state = context
                 .app_store
                 .writable
-                .then_some(&context.app_store.store);
+                .then(|| context.app_store.store_for_set_app_state());
             match task_output_output(
                 args,
                 || context.get_app_state(),
-                set_app_state,
+                set_app_state.as_ref(),
                 &context.abort_controller,
                 on_progress,
                 Some(&request.tool_use_id),

@@ -132,9 +132,16 @@ impl PartialEq for GetAppStateCallback {
 /// [`QueryParams::tool_use_context`] can rebuild loop-local contexts without
 /// losing `createSubagentContext` semantics.
 /// Excluded from `PartialEq` (handle identity is not part of tool-context equality).
+///
+/// The store itself is private, so stepping around the [`Self::writable`]
+/// fence has to be spelled out: it is reached through CC's handles —
+/// [`Self::get_app_state`], [`Self::set_app_state`] and
+/// [`Self::set_app_state_decided`], [`Self::store_for_set_app_state`] where
+/// the `setAppState` is handed on as a value — or, fence-free, through
+/// [`Self::store_for_tasks`].
 #[derive(Clone)]
 pub struct AppStoreRef {
-    pub store: crate::state::store::AppStore,
+    store: crate::state::store::AppStore,
     /// Maps to: CC `shareSetAppState` (default true).
     pub writable: bool,
     /// Maps to: CC async getAppState `shouldAvoidPermissionPrompts` overlay.
@@ -181,6 +188,13 @@ impl AppStoreRef {
     /// root-reaching handle is this same store with the fence left off: a
     /// subagent whose `setAppState` is a no-op still registers its tasks in
     /// the root store.
+    ///
+    /// Two reads of the root store's own value come through here as well:
+    /// the REPL's `refreshTools` (`REPL.tsx:3211` `computeTools`, which reads
+    /// `store.getState()`, not the context's possibly wrapped `getAppState`),
+    /// and the permission updates' live-context read, which keeps the store's
+    /// own value instead of CC's `getAppState()` view (see
+    /// `permission_context::apply_permission_updates_to_live_context`).
     pub fn store_for_tasks(&self) -> &crate::state::store::AppStore {
         &self.store
     }

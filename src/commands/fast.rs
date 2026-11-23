@@ -42,14 +42,19 @@ fn apply_fast_mode(enable: bool, store: &AppStore) {
     });
 }
 
-/// Maps to: CC `fast.tsx:197-225` `handleFastModeShortcut`, the `/fast on`
-/// / `/fast off` path of `call` (`:241-250`).
-pub fn handle_fast_mode_shortcut(enable: bool, store: &AppStore) -> String {
+/// Maps to: CC `fast.tsx:197-225` `handleFastModeShortcut(enable,
+/// getAppState, setAppState)`, the `/fast on` / `/fast off` path of `call`
+/// (`:241-250`), which hands it the context's pair.
+pub fn handle_fast_mode_shortcut(
+    enable: bool,
+    get_app_state: impl FnOnce() -> std::sync::Arc<crate::state::app_state_store::AppState>,
+    set_app_state: &AppStore,
+) -> String {
     if let Some(reason) = crate::utils::fast_mode::get_fast_mode_unavailable_reason() {
         return format!("Fast mode unavailable: {reason}");
     }
-    let main_loop_model = store.get().main_loop_model.clone();
-    apply_fast_mode(enable, store);
+    let main_loop_model = get_app_state().main_loop_model.clone();
+    apply_fast_mode(enable, set_app_state);
     if enable {
         // CC `getFastIconString(true)` resolves the theme from the global
         // config (`FastIcon.tsx:28`), outside any React tree.
@@ -348,7 +353,7 @@ mod tests {
         let mut initial = crate::state::app_state_store::AppState::default();
         initial.main_loop_model = Some("sonnet".to_string());
         let store = AppStore::new(initial, None);
-        let on = handle_fast_mode_shortcut(true, &store);
+        let on = handle_fast_mode_shortcut(true, || store.get(), &store);
         match crate::utils::fast_mode::get_fast_mode_unavailable_reason() {
             Some(reason) => {
                 assert_eq!(on, format!("Fast mode unavailable: {reason}"));
@@ -366,7 +371,10 @@ mod tests {
                     )
                 );
                 assert!(store.get().fast_mode);
-                assert_eq!(handle_fast_mode_shortcut(false, &store), "Fast mode OFF");
+                assert_eq!(
+                    handle_fast_mode_shortcut(false, || store.get(), &store),
+                    "Fast mode OFF"
+                );
                 assert!(!store.get().fast_mode);
             }
         }

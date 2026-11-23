@@ -1654,8 +1654,9 @@ mod tests {
     }
 
     /// Registers the teammate in `store`, which must be the store the code
-    /// under test writes — the tool context's `app_store.store` when it takes
-    /// a context.
+    /// under test writes — for a writable context, the root store
+    /// `store_for_set_app_state()` gives the runner, which is
+    /// `app_store.store_for_tasks()`.
     fn register_task_in(name: &str, store: &crate::state::store::AppStore) -> String {
         let task_id = format!("task-{name}-{}", uuid::Uuid::new_v4());
         crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
@@ -1755,7 +1756,7 @@ mod tests {
     fn teammate_iteration_agent_definition_matches_official_default_and_custom_shape() {
         let identity = identity("reviewer");
         let context = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
-        let task_id = register_task_in("reviewer", &context.app_store.store);
+        let task_id = register_task_in("reviewer", context.app_store.store_for_tasks());
 
         let default_definition =
             teammate_iteration_agent_definition(&identity, &task_id, &context, None, None);
@@ -1779,7 +1780,7 @@ mod tests {
         // context's `getAppState()`.
         crate::tasks::in_process_teammate_task::update_task_state(
             &task_id,
-            &context.app_store.store,
+            context.app_store.store_for_tasks(),
             |task| {
                 Some(
                     crate::tasks::in_process_teammate_task::InProcessTeammateTaskState {
@@ -1901,7 +1902,7 @@ mod tests {
             .with_state(|state| state.seen_ids.insert("toolu_old".to_string()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
-        let store = context.app_store.store.clone();
+        let store = context.app_store.store_for_tasks().clone();
         let task_id = register_task_in("compact", &store);
         context.abort_controller.abort();
         let original_messages = all_messages.clone();
@@ -1957,7 +1958,7 @@ mod tests {
         let reported = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let mut context = ToolUseContext::default()
             .with_main_loop_model(crate::utils::model::model::get_main_loop_model());
-        let store = context.app_store.store.clone();
+        let store = context.app_store.store_for_tasks().clone();
         let task_id = register_task_in("compact-progress", &store);
         let progress = reported.clone();
         context.on_compact_progress = crate::tool::CompactProgressCallback::new(move |event| {
@@ -2103,7 +2104,7 @@ mod tests {
         let mut replacement_state = Some(before.clone());
         let leader = ToolUseContext::default().with_main_loop_model("claude-sonnet-4-6");
         // The teammate's task lives in the store the spawn site's copy shares.
-        let task_id = register_task_in("compact-reads", &leader.app_store.store);
+        let task_id = register_task_in("compact-reads", leader.app_store.store_for_tasks());
         // A file the leader read that no longer exists: a compaction that
         // cleared the cache could not read it back.
         let leader_read = std::env::temp_dir()
@@ -2135,14 +2136,14 @@ mod tests {
             &current_user_message,
             &mut teammate,
             &mut replacement_state,
-            &leader.app_store.store,
+            leader.app_store.store_for_tasks(),
         )
         .await
         .expect("the compaction succeeds");
         server.abort();
         // CC `:1116-1124` — the compacted history replaces the task's messages.
         assert!(
-            !task_in(&task_id, &leader.app_store.store)
+            !task_in(&task_id, leader.app_store.store_for_tasks())
                 .unwrap()
                 .messages
                 .is_empty()

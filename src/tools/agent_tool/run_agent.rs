@@ -2211,7 +2211,7 @@ mod tests {
         context: &mut ToolUseContext,
         confirm_tx: async_channel::Sender<crate::types::permissions::ToolUseConfirm>,
     ) {
-        let store = context.app_store.store.clone();
+        let store = context.app_store.store_for_tasks().clone();
         context.can_use_tool = crate::hooks::use_can_use_tool::use_can_use_tool(
             confirm_tx.into(),
             crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new(

@@ -839,9 +839,11 @@ pub fn abort_speculation_for_store(store: &crate::state::store::AppStore) -> boo
 /// Maps to CC `abortSpeculation(setAppState)` (`speculation.ts:802-833`): its
 /// callers pass the REPL's `setAppState` (`PromptInput.tsx:1162`, `:2245`,
 /// `:2480`, `usePromptSuggestion.ts:67`, `speculation.ts:412`), which is the
-/// store of the context they hand here.
+/// `setAppState` of the context they hand here.
 pub async fn abort_speculation(context: &ToolUseContext) {
-    if let Some(active) = take_active_speculation_from_store(&context.app_store.store) {
+    if let Some(active) =
+        take_active_speculation_from_store(&context.app_store.store_for_set_app_state())
+    {
         active.abort_controller.abort();
         safe_remove_overlay(&overlay_path(&active.id)).await;
     }

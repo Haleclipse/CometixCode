@@ -289,13 +289,14 @@ fn apply_repl_tool_use_context_options(
     // closure (`AgentTool.tsx:399` → `runAgent.ts:753`).
     context.can_use_tool = can_use_tool.clone();
     // Maps to CC REPL.tsx:3217-3227 getToolUseContext.updateFileHistoryState,
-    // over the REPL's own store, which is this context's.
-    context.update_file_history_state =
-        crate::tool::UpdateFileHistoryState::from_set_app_state(context.app_store.store.clone());
+    // over the REPL's own `setAppState`, which is this root context's.
+    context.update_file_history_state = crate::tool::UpdateFileHistoryState::from_set_app_state(
+        context.app_store.store_for_set_app_state(),
+    );
     // Maps to CC REPL.tsx:3246 getToolUseContext.addNotification. This is
-    // the REPL producer, over the REPL's own store, which is this context's;
-    // a context built elsewhere does not get one.
-    let store = context.app_store.store.clone();
+    // the REPL producer, over the REPL's own store, which is this root
+    // context's; a context built elsewhere does not get one.
+    let store = context.app_store.store_for_set_app_state();
     context.add_notification = crate::tool::AddNotification(Some(Arc::new(move |notification| {
         crate::context::notifications::NotificationsWriter::new(store.clone())
             .add_notification(notification);
@@ -492,8 +493,10 @@ mod repl_prompt_tools {
         // CC `REPL.tsx:3211` `refreshTools: computeTools` — the same
         // computation over the store, which the query loop re-runs between
         // turns (`query.ts:1659-1671`) "so newly-connected MCP servers become
-        // available".
-        let store = context.app_store.store.clone();
+        // available". `store.getState()` is the root store's own value, not
+        // the context's `getAppState()`, which the turn may have wrapped
+        // (the effort overlay, `REPL.tsx:3691-3696`).
+        let store = context.app_store.store_for_tasks().clone();
         let initial_tools = initial_tools.to_vec();
         let main_thread_agent_definition = main_thread_agent_definition.cloned();
         context.refresh_tools = crate::tool::RefreshToolsCallback::new(move || {
@@ -15145,7 +15148,7 @@ mod tests {
         );
 
         assert_eq!(context.messages, messages);
-        assert!(context.app_store.store.same_instance(&store));
+        assert!(context.app_store.store_for_tasks().same_instance(&store));
         assert!(context.main_loop_model.is_some());
         // CC `REPL.tsx:3244`, `:3254`, `:3303`: the REPL's own objects, not
         // copies.
@@ -15633,8 +15636,8 @@ mod tests {
         assert!(
             shell
                 .app_store
-                .store
-                .same_instance(&builder.app_store.store)
+                .store_for_tasks()
+                .same_instance(builder.app_store.store_for_tasks())
         );
         assert_eq!(
             shell.content_replacement_state,
@@ -26136,7 +26139,7 @@ mod tests {
                     params
                         .tool_use_context
                         .app_store
-                        .store
+                        .store_for_tasks()
                         .same_instance(&store)
                 );
                 let api = crate::utils::messages::normalize_messages_for_api(

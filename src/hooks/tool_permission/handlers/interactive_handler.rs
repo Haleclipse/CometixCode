@@ -344,8 +344,10 @@ fn run_permission_request_hooks_detached(
             };
             let prepared = run_hooks_on_disk(&request, &context).await;
             let decision = hook_decision(&prepared).filter(|_| claim());
+            // The root store's own value, not the context's `getAppState()`
+            // view (see `apply_permission_updates_to_live_context`).
             apply_permission_updates_to_live_context(
-                &context.app_store.store,
+                context.app_store.store_for_tasks(),
                 |next| {
                     set_tool_permission_context.call(
                         next,
@@ -1011,7 +1013,7 @@ mod tests {
         // The REPL's setter, writing this context's store.
         let set_tool_permission_context =
             crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new({
-                let store = context.app_store.store.clone();
+                let store = context.app_store.store_for_tasks().clone();
                 move |next, _| store.replace_with(|state| state.set_tool_permission_context(next))
             });
         let lost = run_permission_request_hooks_detached(
@@ -1597,8 +1599,7 @@ mod tests {
         let context = crate::tool::ToolUseContext::default();
         context
             .app_store
-            .store
-            .replace_with(|state| state.channel_permission_callbacks = Some(callbacks));
+            .set_app_state(|state| state.channel_permission_callbacks = Some(callbacks));
         assert!(start_channel_permission_relay(&context, &bash_request("toolu_123")).is_none());
         assert!(
             start_channel_permission_relay(

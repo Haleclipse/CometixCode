@@ -1075,10 +1075,13 @@ pub(crate) fn call_fast(
     // A headless session never reaches this: its command table holds no
     // local-jsx command (`main.tsx:3691-3699`, `main::headless_commands`).
     if matches!(arg.as_str(), "on" | "off") {
-        // The command's context is the main thread's; its store is the
-        // `getAppState`/`setAppState` CC hands `handleFastModeShortcut`.
-        let result =
-            commands::fast::handle_fast_mode_shortcut(arg == "on", &context.app_store.store);
+        // CC `fast.tsx:243-247` hands `handleFastModeShortcut` the context's
+        // `getAppState` and `setAppState`.
+        let result = commands::fast::handle_fast_mode_shortcut(
+            arg == "on",
+            || context.get_app_state(),
+            &context.app_store.store_for_set_app_state(),
+        );
         return local_command_ui_done_messages(
             uuid,
             invocation(command, args),

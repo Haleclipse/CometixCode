@@ -74,12 +74,12 @@ pub fn call(context: &ToolUseContext, args: &str) -> RenameCall {
     }
 
     // CC `rename.ts:77-83` `context.setAppState` — the command's context is
-    // the main thread's, whose store this is.
+    // the main thread's.
     match save_session_name(
         &session_id,
         new_name,
         full_path.as_deref(),
-        &context.app_store.store,
+        &context.app_store.store_for_set_app_state(),
     ) {
         Ok(()) => RenameCall::Output {
             text: format!("Session renamed to: {new_name}"),

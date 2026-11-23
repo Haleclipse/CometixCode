@@ -297,8 +297,10 @@ pub(crate) async fn run_hooks(
 ) -> Option<crate::types::permissions::PermissionDecision> {
     let prepared = run_hooks_on_disk(request, context).await;
     if !prepared.permission_updates.is_empty() {
+        // The root store's own value, not the context's `getAppState()`
+        // view (see `apply_permission_updates_to_live_context`).
         apply_permission_updates_to_live_context(
-            &context.app_store.store,
+            context.app_store.store_for_tasks(),
             |next| {
                 set_tool_permission_context.call(
                     next,

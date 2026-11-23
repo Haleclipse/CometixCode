@@ -5717,7 +5717,7 @@ mod tests {
             params
                 .tool_use_context
                 .app_store
-                .store
+                .store_for_tasks()
                 .same_instance(&store)
         );
     }
@@ -14855,7 +14855,7 @@ mod tests {
         // Whoever answers the ask writes its updates (CC `onAllow` →
         // `persistPermissions` → `setToolPermissionContext`); the loop only
         // reads them back.
-        let answering_store = tool_use_context.app_store.store.clone();
+        let answering_store = tool_use_context.app_store.store_for_tasks().clone();
         let answer_store = answering_store.clone();
         let (prompt_sink, prompts) = answering_can_use_tool(move |request| {
             let response = PermissionPromptResponse::new(PermissionPromptChoice::AlwaysAllow);

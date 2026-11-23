@@ -2601,7 +2601,7 @@ mod tests {
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
         let context = crate::tool::ToolUseContext::default();
-        let _tasks = TaskStateGuard(context.app_store.store.clone());
+        let _tasks = TaskStateGuard(context.app_store.store_for_tasks().clone());
         let output = bash_output(
             &serde_json::json!({
                 "command": "sleep 30",
@@ -2614,13 +2614,19 @@ mod tests {
         .expect("explicit background command starts");
         let task_id = output.background_task_id.expect("background task ID");
         assert!(matches!(
-            context.app_store.store.get().tasks.get(&task_id).map(|task| task.as_ref()),
+            context
+                .app_store
+                .store_for_tasks()
+                .get()
+                .tasks
+                .get(&task_id)
+                .map(|task| task.as_ref()),
             Some(crate::tasks::types::TaskState::LocalShell(task))
                 if task.status == "running" && task.is_backgrounded
         ));
 
         crate::tasks::local_shell_task::kill_shell_tasks::kill_running_shell_tasks_for_test(
-            &context.app_store.store,
+            context.app_store.store_for_tasks(),
         );
         let _ = std::fs::remove_file(crate::utils::task::disk_output::get_task_output_path(
             &task_id,

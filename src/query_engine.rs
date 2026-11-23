@@ -1034,8 +1034,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     context.append_system_prompt = append_system_prompt;
     // CC `QueryEngine.ts:376-384`, `:524`: the engine's
     // `updateFileHistoryState`, over its `setAppState`.
-    context.update_file_history_state =
-        crate::tool::UpdateFileHistoryState::from_set_app_state(context.app_store.store.clone());
+    context.update_file_history_state = crate::tool::UpdateFileHistoryState::from_set_app_state(
+        context.app_store.store_for_set_app_state(),
+    );
     // CC QueryEngine.ts:348/496 — the config's handleElicitation leg rides the
     // tool-use context so MCP URL-elicitation retries reach the SDK consumer.
     context.handle_elicitation = handle_elicitation;
@@ -1169,7 +1170,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             scratchpad_dir.as_deref(),
         ),
     );
-    let command_permission_store = context.app_store.store.clone();
+    let command_permission_store = context.app_store.clone();
     // The context a submit that ends without a query reports its init from.
     let context_before_input = context.clone();
     #[cfg(test)]
@@ -1364,7 +1365,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             )
         })
         .collect::<Vec<_>>();
-    command_permission_store.replace_with(|state| {
+    command_permission_store.set_app_state(|state| {
         let mut command_permission_context = (*state.tool_permission_context).clone();
         command_permission_context.always_allow_rules.insert(
             crate::types::permissions::PermissionRuleSource::Command,
@@ -1541,7 +1542,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     {
         // CC `:645-652`: an updater over the engine's `setAppState`.
         let update_file_history_state = crate::tool::UpdateFileHistoryState::from_set_app_state(
-            context.app_store.store.clone(),
+            context.app_store.store_for_set_app_state(),
         );
         for row in &base.messages {
             let crate::types::message::RenderableMessageKind::User { message } = &row.kind else {

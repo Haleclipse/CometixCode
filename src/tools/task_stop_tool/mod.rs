@@ -209,8 +209,8 @@ impl crate::tool::ToolCall for TaskStopTool {
             let set_app_state = context
                 .app_store
                 .writable
-                .then_some(&context.app_store.store);
-            match task_stop_output(args, &context.get_app_state(), set_app_state).await {
+                .then(|| context.app_store.store_for_set_app_state());
+            match task_stop_output(args, &context.get_app_state(), set_app_state.as_ref()).await {
                 Ok(output) => crate::tool::ToolResult {
                     data: crate::tool::ToolOutput::TaskStop(output),
                     new_messages: Vec::new(),
