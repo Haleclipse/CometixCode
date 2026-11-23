@@ -334,16 +334,18 @@ async fn request_sdk_hook_callback(
 }
 
 /// Maps to: CC `structuredIO.handleElicitation(...)` (structuredIO.ts:694-721)
-/// as consumed by the QueryEngine leg (print.ts:2189-2198) — sends an
-/// `elicitation` control request and awaits the SDK consumer's response. Any
-/// failure (closed channel, error subtype, malformed action) resolves to
-/// `{action: 'cancel'}`, matching CC's catch. The QueryEngine leg forwards
-/// message/mode/url/elicitation_id and drops the form's requestedSchema, as
-/// CC's does.
+/// over `sendRequest(…, signal)` (`:469-530`) — sends an `elicitation`
+/// control request and awaits the SDK consumer's response, for the tool
+/// call's -32042 leg (print.ts:2189-2198) and print's server-request handler
+/// (print.ts:1330-1338). A form request carries its `requested_schema` (the
+/// -32042 leg only ever has URL params). Any failure (closed channel, an
+/// aborted signal, error subtype, malformed action) resolves to
+/// `{action: 'cancel'}`, matching CC's catch.
 pub(super) async fn request_sdk_elicitation(
     bridge: &SdkControlBridge,
     server_name: &str,
     params: crate::services::mcp::elicitation_handler::ElicitationRequestParams,
+    signal: &crate::tool::AbortController,
 ) -> crate::services::mcp::elicitation_handler::ElicitationResult {
     use crate::services::mcp::elicitation_handler::{
         ElicitationAction, ElicitationRequestParams, ElicitationResult,
@@ -356,14 +358,30 @@ pub(super) async fn request_sdk_elicitation(
         // anything, and `handleElicitation`'s catch (`:718-720`) cancels.
         return ElicitationResult::new(ElicitationAction::Cancel);
     }
+    if signal.is_aborted() {
+        // CC `:483-485` — an aborted signal throws `Request aborted` before
+        // the write; the catch cancels.
+        bridge
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&request_id);
+        return ElicitationResult::new(ElicitationAction::Cancel);
+    }
     let mut request = serde_json::json!({
         "subtype": "elicitation",
         "mcp_server_name": server_name,
     });
     match params {
-        ElicitationRequestParams::Form { message, .. } => {
+        // CC `:704-712` sends `requested_schema` (the server request path
+        // passes `request.params.requestedSchema`, `print.ts:1311-1336`).
+        ElicitationRequestParams::Form {
+            message,
+            requested_schema,
+        } => {
             request["message"] = serde_json::json!(message);
             request["mode"] = serde_json::json!("form");
+            request["requested_schema"] = requested_schema;
         }
         ElicitationRequestParams::Url {
             message,
@@ -386,7 +404,35 @@ pub(super) async fn request_sdk_elicitation(
         "request": request,
     }));
 
-    let Ok(response) = receiver.recv().await else {
+    // CC `:490-509`: the abort listener enqueues `control_cancel_request`
+    // and rejects at once, without waiting for the host; the catch cancels.
+    let (aborted, on_abort) = tokio::sync::oneshot::channel::<()>();
+    let aborted = std::sync::Mutex::new(Some(aborted));
+    let _abort_listener = signal.add_abort_listener(move |_| {
+        if let Some(aborted) = aborted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = aborted.send(());
+        }
+    });
+    let response = tokio::select! {
+        response = receiver.recv() => response,
+        _ = on_abort => {
+            (bridge.emit)(serde_json::json!({
+                "type": "control_cancel_request",
+                "request_id": request_id,
+            }));
+            bridge
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&request_id);
+            return ElicitationResult::new(ElicitationAction::Cancel);
+        }
+    };
+    let Ok(response) = response else {
         return ElicitationResult::new(ElicitationAction::Cancel);
     };
     if response.subtype != "success" {
@@ -2166,6 +2212,72 @@ mod tests {
         });
     }
 
+    /// Maps to: CC `structuredIO.handleElicitation` (`:694-721`) over
+    /// `sendRequest(…, signal)` (`:469-530`): the request carries
+    /// `requested_schema`; an aborted signal throws before anything goes out;
+    /// an abort while waiting sends `control_cancel_request` and resolves at
+    /// once; the catch turns both into a cancel.
+    #[test]
+    fn sdk_elicitation_sends_the_schema_and_cancels_on_abort() {
+        use crate::services::mcp::elicitation_handler::{
+            ElicitationAction, ElicitationRequestParams,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": {"email": {"type": "string"}},
+            });
+            let form = || ElicitationRequestParams::Form {
+                message: "Fill in".to_string(),
+                requested_schema: schema.clone(),
+            };
+
+            let aborted = crate::tool::AbortController::default();
+            aborted.abort();
+            let result = request_sdk_elicitation(&bridge, "docs-server", form(), &aborted).await;
+            assert_eq!(result.action, ElicitationAction::Cancel);
+            assert!(observed.try_recv().is_err(), "nothing went out");
+            assert!(
+                bridge
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty()
+            );
+
+            let signal = crate::tool::AbortController::default();
+            let aborter = tokio::spawn({
+                let (observed, signal) = (observed.clone(), signal.clone());
+                async move {
+                    let request = next_outbound_control_request(&observed).await;
+                    signal.abort();
+                    request
+                }
+            });
+            let result = request_sdk_elicitation(&bridge, "docs-server", form(), &signal).await;
+            assert_eq!(result.action, ElicitationAction::Cancel);
+            let request = aborter.await.unwrap();
+            assert_eq!(request["request"]["requested_schema"], schema);
+            assert_eq!(request["request"]["mode"], "form");
+            let cancel = observed.try_recv().expect("a control_cancel_request");
+            assert_eq!(cancel["type"], "control_cancel_request");
+            assert_eq!(cancel["request_id"], request["request_id"]);
+            assert!(
+                bridge
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty(),
+                "the pending entry goes with the cancel"
+            );
+        });
+    }
+
     /// Maps to: CC `structuredIO.handleElicitation` — success responses map
     /// the validated action/content; every failure shape resolves to cancel.
     #[test]
@@ -2210,6 +2322,7 @@ mod tests {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: Some("elicit-1".to_string()),
                 },
+                &crate::tool::AbortController::default(),
             )
             .await;
             responder.await.unwrap();
@@ -2233,6 +2346,7 @@ mod tests {
                     message: "Fill in".to_string(),
                     requested_schema: serde_json::json!({}),
                 },
+                &crate::tool::AbortController::default(),
             )
             .await;
             responder.await.unwrap();
@@ -2256,6 +2370,7 @@ mod tests {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: None,
                 },
+                &crate::tool::AbortController::default(),
             )
             .await;
             responder.await.unwrap();
@@ -2396,6 +2511,7 @@ mod tests {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: Some("elicit-1".to_string()),
                 },
+                &crate::tool::AbortController::default(),
             )
             .await;
             responder.await.unwrap();
@@ -2482,6 +2598,7 @@ mod tests {
 
             let request = sdk_test_request();
             let app_store = crate::tool::AppStoreRef::default();
+            let elicitation_signal = crate::tool::AbortController::default();
             let (permission, hook, elicitation) = after_eof(async {
                 tokio::join!(
                     request_sdk_tool_permission(&bridge, &request, &abort, None, &app_store),
@@ -2498,6 +2615,7 @@ mod tests {
                             message: "Fill in".to_string(),
                             requested_schema: serde_json::json!({}),
                         },
+                        &elicitation_signal,
                     ),
                 )
             })
@@ -2608,6 +2726,7 @@ mod tests {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: None,
                 },
+                &crate::tool::AbortController::default(),
             ))
             .await;
             assert_eq!(elicitation.action, ElicitationAction::Cancel);

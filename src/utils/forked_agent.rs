@@ -131,6 +131,10 @@ pub fn create_subagent_context(
     child.abort_controller = abort_controller;
     // CC `forkedAgent.ts:432` `updateFileHistoryState: () => {}`.
     child.update_file_history_state = crate::tool::UpdateFileHistoryState::default();
+    // CC's returned object (`forkedAgent.ts:375-461`) names its fields and has
+    // no `handleElicitation`: a subagent's -32042 URL elicitation goes to the
+    // queue (a no-op write for an async agent), not to the SDK consumer.
+    child.handle_elicitation = crate::tool::HandleElicitationCallback::default();
     // CC `forkedAgent.ts:410-412` `shareSetAppState ? parentContext.setAppState
     // : () => {}`: sharing a parent whose setAppState is already a no-op shares
     // the no-op.
@@ -1146,6 +1150,23 @@ mod tests {
         assert!(shared.app_store.writable);
         let isolated = create_subagent_context(&parent, SubagentContextOverrides::default());
         assert!(!isolated.app_store.writable);
+    }
+
+    /// CC's `createSubagentContext` (`forkedAgent.ts:375-461`) builds its
+    /// result field by field without `handleElicitation`.
+    #[test]
+    fn a_subagent_context_does_not_inherit_handle_elicitation() {
+        let mut parent = ToolUseContext::default();
+        parent.handle_elicitation = crate::tool::HandleElicitationCallback::new(|_, _, _| {
+            Box::pin(async {
+                crate::services::mcp::elicitation_handler::ElicitationResult::new(
+                    crate::services::mcp::elicitation_handler::ElicitationAction::Accept,
+                )
+            })
+        });
+        assert!(parent.handle_elicitation.get().is_some());
+        let child = create_subagent_context(&parent, SubagentContextOverrides::default());
+        assert!(child.handle_elicitation.get().is_none());
     }
 
     #[test]

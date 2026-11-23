@@ -684,7 +684,12 @@ impl PartialEq for SetHasInterruptibleToolInProgress {
 /// Maps to: CC `ToolUseContext.handleElicitation` (`QueryEngine.ts:153`) —
 /// the print/SDK leg that forwards an MCP elicitation to the SDK consumer as
 /// an `elicitation` control request (wired from `cli/print.ts:2189`). Empty
-/// in REPL mode, where the ElicitationDialog queue serves instead.
+/// in REPL mode, where the ElicitationDialog queue serves instead. CC's
+/// signature is `(serverName, params, signal)` (`Tool.ts:198`, `client.ts:2947`):
+/// the third argument is the abort signal of whatever is waiting — the tool
+/// call's for a -32042 retry, the server request's (`extra.signal`) for
+/// print's request handler — and cancels the control request
+/// (`structuredIO.ts:469-530`).
 #[derive(Clone, Default)]
 pub struct HandleElicitationCallback(
     Option<
@@ -692,6 +697,7 @@ pub struct HandleElicitationCallback(
             dyn Fn(
                     String,
                     crate::services::mcp::elicitation_handler::ElicitationRequestParams,
+                    AbortController,
                 ) -> BoxFuture<
                     'static,
                     crate::services::mcp::elicitation_handler::ElicitationResult,
@@ -707,6 +713,7 @@ impl HandleElicitationCallback {
         F: Fn(
                 String,
                 crate::services::mcp::elicitation_handler::ElicitationRequestParams,
+                AbortController,
             )
                 -> BoxFuture<'static, crate::services::mcp::elicitation_handler::ElicitationResult>
             + Send
@@ -725,6 +732,7 @@ impl HandleElicitationCallback {
             dyn Fn(
                     String,
                     crate::services::mcp::elicitation_handler::ElicitationRequestParams,
+                    AbortController,
                 ) -> BoxFuture<
                     'static,
                     crate::services::mcp::elicitation_handler::ElicitationResult,

@@ -354,6 +354,12 @@ pub fn run(config: &CliConfig) -> i32 {
         Err(error) => return fail(&error),
     };
     let engine_output = output.clone();
+    // CC wraps text input in a one-line stream (`print.ts:5207-5220`) that
+    // `read()` has finished before the first ask (`structuredIO.ts:247-260`),
+    // so a `stdio` ask or an SDK elicitation fails as it is sent (`:480-482`).
+    let structured_io = SdkControlBridge::default();
+    structured_io.close_input();
+    let handle_elicitation = sdk_handle_elicitation(&structured_io);
     match runtime.block_on(async {
         let mut engine = QueryEngine::new(QueryEngineConfig {
             cli_config: config.clone(),
@@ -363,22 +369,26 @@ pub fn run(config: &CliConfig) -> i32 {
             output_sink: Some(QueryEngine::output_sink(move |message| {
                 write_output(&engine_output, message);
             })),
-            // CC wraps text input in a one-line stream (`print.ts:5207-5220`)
-            // that `read()` has finished before the first ask
-            // (`structuredIO.ts:247-260`), so a `stdio` ask fails as it is
-            // sent (`:480-482`).
-            can_use_tool: {
-                let structured_io = SdkControlBridge::default();
-                structured_io.close_input();
-                get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &structured_io)
-            },
-            handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+            can_use_tool: get_can_use_tool_fn(
+                config.permission_prompt_tool.as_deref(),
+                &structured_io,
+            ),
+            handle_elicitation: handle_elicitation.clone(),
             user_specified_model,
             commands,
         });
         crate::utils::process_signals::on(
             crate::utils::process_signals::Signal::Int,
             sigint_handler(engine.control_handle()),
+        );
+        // CC `print.ts:1988-1994`: the turn registers the elicitation
+        // handlers on the clients it reads (hooks can still answer; the SDK
+        // leg cancels on the closed input).
+        register_elicitation_handlers(
+            &engine.mcp_state().clients,
+            &ElicitationRegistered::default(),
+            &handle_elicitation,
+            &output,
         );
         crate::query_engine::ask(&mut engine, prompt, None).await
     }) {
@@ -1066,6 +1076,179 @@ fn get_can_use_tool_fn(
     }
 }
 
+/// Maps to: CC `print.ts:2189-2198`, the `handleElicitation` print hands
+/// every ask: `structuredIO.handleElicitation(serverName, params.message,
+/// undefined, elicitSignal, params.mode, params.url, elicitationId)`. With
+/// text input the bridge's input has already closed, so it cancels at once
+/// (`structuredIO.ts:480-482`).
+fn sdk_handle_elicitation(bridge: &SdkControlBridge) -> crate::tool::HandleElicitationCallback {
+    let bridge = bridge.clone();
+    crate::tool::HandleElicitationCallback::new(move |server_name, params, signal| {
+        let bridge = bridge.clone();
+        Box::pin(
+            async move { request_sdk_elicitation(&bridge, &server_name, params, &signal).await },
+        )
+    })
+}
+
+/// The servers [`register_elicitation_handlers`] has registered (CC
+/// `elicitationRegistered`, `print.ts`), for the life of the print session.
+type ElicitationRegistered = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+/// Maps to: CC `print.ts:1255-1385` `registerElicitationHandlers(clients)`.
+/// On each connected, non-SDK client it has not registered yet, it installs a
+/// request handler — the elicitation hooks first; when none answers, the SDK
+/// consumer through `handleElicitation` (≙ `structuredIO.handleElicitation`
+/// with `extra.signal`); then the result hooks — and a completion handler
+/// that runs the notification hooks and emits `system/elicitation_complete`.
+/// Print never goes through `onConnectionAttempt`, so these are the only
+/// elicitation handlers its connections get.
+fn register_elicitation_handlers(
+    clients: &[crate::services::mcp::types::McpServerConnection],
+    registered: &ElicitationRegistered,
+    handle_elicitation: &crate::tool::HandleElicitationCallback,
+    output: &SharedHeadlessOutput,
+) {
+    use crate::services::mcp::elicitation_handler::{
+        ELICITATION_COMPLETE_NOTIFICATION_METHOD, ElicitationAction, ElicitationRequestParams,
+        ElicitationResult, elicitation_complete_notification_message, elicitation_request_json,
+        elicitation_result_json, get_elicitation_mode, rmcp_elicitation_params_to_event_params,
+        run_elicitation_hooks, run_elicitation_result_hooks, spawn_elicitation_notification_hooks,
+    };
+    use futures::FutureExt as _;
+    let mut registered = registered
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for connection in clients {
+        let Some(connected) = connection.as_connected() else {
+            continue;
+        };
+        if registered.contains(connection.name()) {
+            continue;
+        }
+        // `:1270-1273`: SDK servers' elicitation flows through
+        // SdkControlClientTransport.
+        if connection.config().transport == crate::services::mcp::types::Transport::Sdk {
+            continue;
+        }
+        let server_name = connection.name().to_string();
+        {
+            let (server_name, handle_elicitation) =
+                (server_name.clone(), handle_elicitation.clone());
+            connected
+                .client
+                .set_elicitation_handler(move |request, _request_id, mut cancelled| {
+                    let (server_name, handle_elicitation) =
+                        (server_name.clone(), handle_elicitation.clone());
+                    async move {
+                        crate::utils::log::log_mcp_debug(
+                            &server_name,
+                            &format!(
+                                "Elicitation request received in print mode: {}",
+                                elicitation_request_json(&request)
+                            ),
+                        );
+                        // `:1294-1309`.
+                        if let Some(hook_response) =
+                            run_elicitation_hooks(&server_name, &request).await
+                        {
+                            crate::utils::log::log_mcp_debug(
+                                &server_name,
+                                &format!(
+                                    "Elicitation resolved by hook: {}",
+                                    elicitation_result_json(&hook_response)
+                                ),
+                            );
+                            return hook_response;
+                        }
+                        let params = rmcp_elicitation_params_to_event_params(&request);
+                        let mode = get_elicitation_mode(&params);
+                        let elicitation_id = match &params {
+                            ElicitationRequestParams::Url { elicitation_id, .. } => {
+                                elicitation_id.clone()
+                            }
+                            ElicitationRequestParams::Form { .. } => None,
+                        };
+                        // `:1330-1338`: `extra.signal` is the request's; its
+                        // cancellation aborts the control request. A request
+                        // cancelled already (during the hooks) is aborted
+                        // before it is handed on, so `sendRequest` sends
+                        // nothing (`structuredIO.ts:483-485`).
+                        let signal = crate::tool::AbortController::default();
+                        let already_cancelled = (&mut cancelled).now_or_never().is_some();
+                        if already_cancelled {
+                            signal.abort();
+                        }
+                        let raw_result = match handle_elicitation.get() {
+                            Some(handler) => {
+                                let mut sent = handler(server_name.clone(), params, signal.clone());
+                                if already_cancelled {
+                                    sent.await
+                                } else {
+                                    tokio::select! {
+                                        result = &mut sent => result,
+                                        _ = cancelled => {
+                                            signal.abort();
+                                            sent.await
+                                        }
+                                    }
+                                }
+                            }
+                            // Print always passes `handleElicitation`.
+                            None => ElicitationResult::new(ElicitationAction::Cancel),
+                        };
+                        // `:1340-1346`.
+                        run_elicitation_result_hooks(
+                            &server_name,
+                            raw_result,
+                            Some(mode),
+                            elicitation_id.as_deref(),
+                        )
+                        .await
+                    }
+                    .boxed()
+                });
+        }
+        // `:1355-1380`.
+        let (completion_server_name, output) = (server_name.clone(), output.clone());
+        connected.client.set_notification_handler(
+            ELICITATION_COMPLETE_NOTIFICATION_METHOD,
+            move |params| {
+                if let Some(elicitation_id) = params
+                    .as_ref()
+                    .and_then(|params| params.get("elicitationId"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    crate::utils::log::log_mcp_debug(
+                        &completion_server_name,
+                        &format!("Elicitation completion notification: {elicitation_id}"),
+                    );
+                    spawn_elicitation_notification_hooks(
+                        elicitation_complete_notification_message(
+                            &completion_server_name,
+                            elicitation_id,
+                        ),
+                        "elicitation_complete",
+                    );
+                    write_output(
+                        &output,
+                        serde_json::json!({
+                            "type": "system",
+                            "subtype": "elicitation_complete",
+                            "mcp_server_name": completion_server_name,
+                            "elicitation_id": elicitation_id,
+                            "uuid": uuid::Uuid::new_v4().to_string(),
+                            "session_id": crate::bootstrap::state::get_session_id(),
+                        }),
+                    );
+                }
+                futures::future::ready(()).boxed()
+            },
+        );
+        registered.insert(server_name);
+    }
+}
+
 async fn run_stream_json(
     config: &CliConfig,
     schema: Option<serde_json::Value>,
@@ -1102,24 +1285,29 @@ async fn run_stream_json(
     let sdk_control = SdkControlBridge::default();
     let can_use_tool =
         get_can_use_tool_fn(config.permission_prompt_tool.as_deref(), &sdk_control);
-    // CC print.ts:2189-2198 — with a stream-json SDK consumer on the other
-    // end, MCP elicitations forward as `elicitation` control requests instead
-    // of queuing for a dialog that headless mode never renders.
-    let handle_elicitation = if config.input_format.as_deref() == Some("stream-json") {
-        let bridge = sdk_control.clone();
-        crate::tool::HandleElicitationCallback::new(move |server_name, params| {
-            let bridge = bridge.clone();
-            Box::pin(async move { request_sdk_elicitation(&bridge, &server_name, params).await })
-        })
-    } else {
-        crate::tool::HandleElicitationCallback::default()
-    };
+    // CC print.ts:2189-2198 — MCP elicitations forward to the SDK consumer as
+    // `elicitation` control requests instead of queuing for a dialog that
+    // headless mode never renders.
+    let handle_elicitation = sdk_handle_elicitation(&sdk_control);
     // SDK input requires stream-json output, which requires `--verbose`:
     // every message is written as it comes, and the last one decides the
     // exit code (`print.ts:972-974`).
     let output: SharedHeadlessOutput = std::sync::Arc::new(std::sync::Mutex::new(
         HeadlessOutput::new("stream-json", true),
     ));
+    // CC's `registerElicitationHandlers` closure (`print.ts:1262`) and its
+    // `elicitationRegistered` set, for the session.
+    let elicitation_registered = ElicitationRegistered::default();
+    let register_elicitation = {
+        let (registered, handle_elicitation, output) = (
+            elicitation_registered.clone(),
+            handle_elicitation.clone(),
+            output.clone(),
+        );
+        move |clients: &[crate::services::mcp::types::McpServerConnection]| {
+            register_elicitation_handlers(clients, &registered, &handle_elicitation, &output);
+        }
+    };
     // CC `print.ts:1129-1140`: rate-limit events join the same queue.
     let listener_output = output.clone();
     let _rate_limit_listener = SdkRateLimitListener::new(std::sync::Arc::new(move |event| {
@@ -1363,6 +1551,8 @@ async fn run_stream_json(
                     &mut initialized,
                     &mut engine,
                     &sdk_control,
+                    &elicitation_registered,
+                    &register_elicitation,
                 )
                 .await
                 {
@@ -1383,6 +1573,9 @@ async fn run_stream_json(
                 continue;
             }
         };
+        // CC `print.ts:1988-1994`: every turn reads the clients fresh and
+        // registers the ones not yet registered.
+        register_elicitation(&engine.mcp_state().clients);
         if let Err(error) = crate::query_engine::ask(&mut engine, prompt, replay_input).await {
             // `print.ts:2424-2452`: the ask threw; the result goes out and
             // the session shuts down with 1.
@@ -1401,6 +1594,8 @@ async fn handle_control_request(
     initialized: &mut bool,
     engine: &mut QueryEngine,
     sdk_control: &SdkControlBridge,
+    elicitation_registered: &ElicitationRegistered,
+    register_elicitation: &dyn Fn(&[crate::services::mcp::types::McpServerConnection]),
 ) -> bool {
     let subtype = control
         .request
@@ -1612,6 +1807,11 @@ async fn handle_control_request(
                 control_error(&control.request_id, "serverName is required");
                 return false;
             };
+            // CC `print.ts:3136` `elicitationRegistered.delete(serverName)`.
+            elicitation_registered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(server_name);
             // CC `print.ts:3134` `const currentAppState = getAppState()` is
             // one of the sources the config is looked up in (`:3142-3150`).
             let config = engine
@@ -1636,6 +1836,11 @@ async fn handle_control_request(
             let error = mcp_reconnect_error(&server.server);
             // CC `print.ts:3154-3175`: the handler's `setAppState`.
             engine.set_app_state(|state| set_app_state_mcp_server(state, server_name, &server));
+            // CC `:3194-3195`: a connected result gets the elicitation
+            // handlers at once.
+            if server.server.as_connected().is_some() {
+                register_elicitation(std::slice::from_ref(&server.server));
+            }
             crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
                 engine.mcp_state_mut(),
                 server,
@@ -1654,6 +1859,11 @@ async fn handle_control_request(
                 control_error(&control.request_id, "serverName is required");
                 return false;
             };
+            // CC `print.ts:3209` `elicitationRegistered.delete(serverName)`.
+            elicitation_registered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(server_name);
             let Some(enabled) = control
                 .request
                 .get("enabled")
@@ -1706,6 +1916,11 @@ async fn handle_control_request(
                     engine.set_app_state(|state| {
                         set_app_state_mcp_server(state, server_name, &server)
                     });
+                    // CC `:3285-3286`: an enable that connected gets the
+                    // elicitation handlers at once, as `mcp_reconnect` does.
+                    if enabled && server.server.as_connected().is_some() {
+                        register_elicitation(std::slice::from_ref(&server.server));
+                    }
                     crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
                         engine.mcp_state_mut(),
                         server,
@@ -3439,6 +3654,357 @@ mod mcp_server_status_tests {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+
+    /// [`handle_control_request`] for tests that do not look at the
+    /// elicitation registration: a set of its own and no registration.
+    async fn handle_control_request_for_test(
+        control: ControlInput,
+        initialized: &mut bool,
+        engine: &mut QueryEngine,
+        sdk_control: &SdkControlBridge,
+    ) -> bool {
+        handle_control_request(
+            control,
+            initialized,
+            engine,
+            sdk_control,
+            &ElicitationRegistered::default(),
+            &|_| {},
+        )
+        .await
+    }
+
+    /// A `handleElicitation` that records what reaches it and answers with
+    /// `answer`.
+    fn recording_handle_elicitation(
+        calls: &std::sync::Arc<
+            std::sync::Mutex<
+                Vec<(
+                    String,
+                    crate::services::mcp::elicitation_handler::ElicitationRequestParams,
+                )>,
+            >,
+        >,
+        answer: crate::services::mcp::elicitation_handler::ElicitationAction,
+    ) -> crate::tool::HandleElicitationCallback {
+        let calls = std::sync::Arc::clone(calls);
+        crate::tool::HandleElicitationCallback::new(move |server_name, params, _signal| {
+            calls.lock().unwrap().push((server_name, params));
+            Box::pin(async move {
+                crate::services::mcp::elicitation_handler::ElicitationResult::new(answer)
+            })
+        })
+    }
+
+    fn form_elicit_request(message: &str) -> rmcp::model::ElicitRequestParams {
+        serde_json::from_value(serde_json::json!({
+            "mode": "form",
+            "message": message,
+            "requestedSchema": {"type": "object", "properties": {}},
+        }))
+        .expect("form params")
+    }
+
+    /// CC `print.ts:1262-1385`: only a connected, non-SDK client gets the
+    /// handlers, once (`elicitationRegistered`); the request handler hands an
+    /// unanswered request to `handleElicitation` with the server's name and
+    /// its params.
+    #[test]
+    fn print_registers_elicitation_handlers_once_per_connected_non_sdk_server() {
+        use crate::services::mcp::elicitation_handler::{
+            ElicitationAction, ElicitationRequestParams,
+        };
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig, Transport};
+        use futures::FutureExt as _;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let docs = McpServerConnection::connected_for_test(
+            "docs",
+            ScopedMcpServerConfig::stdio_for_test("docs"),
+        );
+        let mut sdk_config = ScopedMcpServerConfig::stdio_for_test("sdk");
+        sdk_config.transport = Transport::Sdk;
+        let sdk = McpServerConnection::connected_for_test("sdk", sdk_config);
+        let later =
+            McpServerConnection::pending("later", ScopedMcpServerConfig::stdio_for_test("later"));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let later_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registered = ElicitationRegistered::default();
+        let output: SharedHeadlessOutput =
+            std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("text", false)));
+
+        register_elicitation_handlers(
+            &[docs.clone(), sdk.clone(), later],
+            &registered,
+            &recording_handle_elicitation(&calls, ElicitationAction::Accept),
+            &output,
+        );
+        assert_eq!(
+            registered.lock().unwrap().iter().collect::<Vec<_>>(),
+            ["docs"]
+        );
+        assert!(
+            sdk.as_connected()
+                .unwrap()
+                .client
+                .elicitation_handler_for_test()
+                .is_none(),
+            "an SDK server's elicitation is not print's"
+        );
+        // A registered server keeps its first handler.
+        register_elicitation_handlers(
+            &[docs.clone()],
+            &registered,
+            &recording_handle_elicitation(&later_calls, ElicitationAction::Decline),
+            &output,
+        );
+
+        let handler = docs
+            .as_connected()
+            .unwrap()
+            .client
+            .elicitation_handler_for_test()
+            .expect("docs has the print handler");
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(handler(
+                form_elicit_request("Pick one"),
+                "1".to_string(),
+                futures::future::pending().boxed(),
+            ));
+        assert_eq!(result.action, ElicitationAction::Accept);
+        let calls = calls.lock().unwrap();
+        let [(server_name, ElicitationRequestParams::Form { message, .. })] = calls.as_slice()
+        else {
+            panic!("one form request reached handleElicitation: {calls:?}");
+        };
+        assert_eq!(server_name, "docs");
+        assert_eq!(message, "Pick one");
+        assert!(later_calls.lock().unwrap().is_empty());
+    }
+
+    /// CC `print.ts:1330-1338` passes `extra.signal`: the request's
+    /// cancellation aborts what `handleElicitation` is waiting on.
+    #[test]
+    fn a_cancelled_print_elicitation_aborts_the_sdk_request() {
+        use crate::services::mcp::elicitation_handler::{ElicitationAction, ElicitationResult};
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        use futures::FutureExt as _;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let docs = McpServerConnection::connected_for_test(
+            "docs",
+            ScopedMcpServerConfig::stdio_for_test("docs"),
+        );
+        // Answers only once its signal aborts, with a marker action.
+        let waits_for_abort = crate::tool::HandleElicitationCallback::new(
+            |_, _, signal: crate::tool::AbortController| {
+                Box::pin(async move {
+                    let (aborted, on_abort) = tokio::sync::oneshot::channel::<()>();
+                    let aborted = std::sync::Mutex::new(Some(aborted));
+                    let _listener = signal.add_abort_listener(move |_| {
+                        if let Some(aborted) = aborted.lock().unwrap().take() {
+                            let _ = aborted.send(());
+                        }
+                    });
+                    if !signal.is_aborted() {
+                        let _ = on_abort.await;
+                    }
+                    ElicitationResult::new(ElicitationAction::Decline)
+                })
+            },
+        );
+        register_elicitation_handlers(
+            std::slice::from_ref(&docs),
+            &ElicitationRegistered::default(),
+            &waits_for_abort,
+            &std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("text", false))),
+        );
+        let handler = docs
+            .as_connected()
+            .unwrap()
+            .client
+            .elicitation_handler_for_test()
+            .expect("docs has the print handler");
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(handler(
+                form_elicit_request("Pick one"),
+                "1".to_string(),
+                futures::future::ready(()).boxed(),
+            ));
+        assert_eq!(
+            result.action,
+            ElicitationAction::Decline,
+            "the abort reached it"
+        );
+    }
+
+    /// A request cancelled before it reaches the SDK leg (during the hooks)
+    /// is handed on with its signal already aborted, so `sendRequest` sends
+    /// nothing (`structuredIO.ts:483-485`; the bridge side is
+    /// `sdk_elicitation_sends_the_schema_and_cancels_on_abort`).
+    #[test]
+    fn an_already_cancelled_print_elicitation_reaches_the_sdk_leg_aborted() {
+        use crate::services::mcp::elicitation_handler::{ElicitationAction, ElicitationResult};
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        use futures::FutureExt as _;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let docs = McpServerConnection::connected_for_test(
+            "docs",
+            ScopedMcpServerConfig::stdio_for_test("docs"),
+        );
+        let aborted_on_arrival = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let records = crate::tool::HandleElicitationCallback::new({
+            let aborted_on_arrival = std::sync::Arc::clone(&aborted_on_arrival);
+            move |_, _, signal: crate::tool::AbortController| {
+                aborted_on_arrival.lock().unwrap().push(signal.is_aborted());
+                Box::pin(async { ElicitationResult::new(ElicitationAction::Cancel) })
+            }
+        });
+        register_elicitation_handlers(
+            std::slice::from_ref(&docs),
+            &ElicitationRegistered::default(),
+            &records,
+            &std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("text", false))),
+        );
+        let handler = docs
+            .as_connected()
+            .unwrap()
+            .client
+            .elicitation_handler_for_test()
+            .expect("docs has the print handler");
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(handler(
+                form_elicit_request("Pick one"),
+                "1".to_string(),
+                futures::future::ready(()).boxed(),
+            ));
+        assert_eq!(result.action, ElicitationAction::Cancel);
+        assert_eq!(aborted_on_arrival.lock().unwrap().as_slice(), [true]);
+    }
+
+    /// CC `print.ts:3209`: `mcp_toggle` forgets the server's registration
+    /// too.
+    #[tokio::test]
+    async fn mcp_toggle_forgets_the_servers_elicitation_registration() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (mut engine, _emitted) = collecting_engine(CliConfig::default());
+        let registered = ElicitationRegistered::default();
+        registered.lock().unwrap().insert("ghost".to_string());
+        let mut initialized = false;
+        handle_control_request(
+            ControlInput {
+                request_id: "r".to_string(),
+                request: serde_json::json!({
+                    "subtype": "mcp_toggle",
+                    "serverName": "ghost",
+                    "enabled": true,
+                }),
+            },
+            &mut initialized,
+            &mut engine,
+            &SdkControlBridge::default(),
+            &registered,
+            &|_| panic!("nothing connected"),
+        )
+        .await;
+        assert!(registered.lock().unwrap().is_empty());
+    }
+
+    /// CC `print.ts:1355-1380`: a completion notification becomes a
+    /// `system/elicitation_complete` event on the output queue.
+    #[test]
+    fn a_print_elicitation_completion_is_written_as_a_system_event() {
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let docs = McpServerConnection::connected_for_test(
+            "docs",
+            ScopedMcpServerConfig::stdio_for_test("docs"),
+        );
+        let output: SharedHeadlessOutput =
+            std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("text", false)));
+        register_elicitation_handlers(
+            std::slice::from_ref(&docs),
+            &ElicitationRegistered::default(),
+            &crate::tool::HandleElicitationCallback::default(),
+            &output,
+        );
+        let complete = docs
+            .as_connected()
+            .unwrap()
+            .client
+            .notification_handler_for_test(
+                crate::services::mcp::elicitation_handler::ELICITATION_COMPLETE_NOTIFICATION_METHOD,
+            )
+            .expect("docs has the completion handler");
+        futures::executor::block_on(complete(Some(serde_json::json!({"elicitationId": "e-1"}))));
+        let event = output
+            .lock()
+            .unwrap()
+            .last_message
+            .clone()
+            .expect("the event was written");
+        assert_eq!(event["type"], "system");
+        assert_eq!(event["subtype"], "elicitation_complete");
+        assert_eq!(event["mcp_server_name"], "docs");
+        assert_eq!(event["elicitation_id"], "e-1");
+        assert_eq!(
+            event["session_id"],
+            crate::bootstrap::state::get_session_id()
+        );
+    }
+
+    /// CC `print.ts:2189-2198` over text input: the input has closed, so
+    /// the SDK request cancels at once (`structuredIO.ts:480-482`).
+    #[test]
+    fn text_mode_sdk_elicitation_cancels_on_the_closed_input() {
+        use crate::services::mcp::elicitation_handler::{
+            ElicitationAction, ElicitationRequestParams,
+        };
+        let structured_io = SdkControlBridge::default();
+        structured_io.close_input();
+        let handle_elicitation = sdk_handle_elicitation(&structured_io);
+        let handler = handle_elicitation.get().expect("print always passes one");
+        let result = futures::executor::block_on(handler(
+            "docs".to_string(),
+            ElicitationRequestParams::Form {
+                message: "Pick one".to_string(),
+                requested_schema: serde_json::json!({}),
+            },
+            crate::tool::AbortController::default(),
+        ));
+        assert_eq!(result.action, ElicitationAction::Cancel);
+    }
+
+    /// CC `print.ts:3136`: `mcp_reconnect` forgets the server's
+    /// registration before it looks the server up.
+    #[tokio::test]
+    async fn mcp_reconnect_forgets_the_servers_elicitation_registration() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (mut engine, _emitted) = collecting_engine(CliConfig::default());
+        let registered = ElicitationRegistered::default();
+        registered.lock().unwrap().insert("ghost".to_string());
+        let mut initialized = false;
+        handle_control_request(
+            ControlInput {
+                request_id: "r".to_string(),
+                request: serde_json::json!({"subtype": "mcp_reconnect", "serverName": "ghost"}),
+            },
+            &mut initialized,
+            &mut engine,
+            &SdkControlBridge::default(),
+            &registered,
+            &|_| panic!("nothing connected"),
+        )
+        .await;
+        assert!(registered.lock().unwrap().is_empty());
+    }
 
     fn sdk_stream() -> Vec<serde_json::Value> {
         vec![
@@ -7322,7 +7888,7 @@ mod tests {
                 commands: crate::query_engine::headless_commands_for_tests(),
             });
             let mut initialized = false;
-            handle_control_request(
+            handle_control_request_for_test(
                 ControlInput {
                     request_id: "init".to_string(),
                     request: serde_json::json!({
@@ -7933,20 +8499,15 @@ mod tests {
             serde_json::json!(0),
             serde_json::Value::Null,
         ] {
-            handle_control_request(
-                set(tokens),
-                &mut initialized,
-                &mut budget,
-                &bridge,
-            )
-            .await;
+            handle_control_request_for_test(set(tokens), &mut initialized, &mut budget, &bridge)
+                .await;
             seen.push(budget.initial_thinking_config_for_test(&thinking_on));
         }
         seen.push(budget.initial_thinking_config_for_test(&thinking_off));
 
         let mut disabled = engine(&["-p", "--thinking", "disabled"]);
         seen.push(disabled.initial_thinking_config_for_test(&thinking_on));
-        handle_control_request(
+        handle_control_request_for_test(
             set(serde_json::Value::Null),
             &mut initialized,
             &mut disabled,
@@ -8118,7 +8679,7 @@ mod tests {
             request,
         };
 
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!(
                 {"subtype": "set_permission_mode", "mode": "plan", "ultraplan": true}
             )),
@@ -8131,7 +8692,7 @@ mod tests {
         assert_eq!(state.tool_permission_context.mode, PermissionMode::Plan);
         assert_eq!(state.is_ultraplan_mode, Some(true));
 
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!(
                 {"subtype": "set_permission_mode", "mode": "bogus", "ultraplan": false}
             )),
@@ -8144,7 +8705,7 @@ mod tests {
         assert_eq!(state.tool_permission_context.mode, PermissionMode::Plan);
         assert_eq!(state.is_ultraplan_mode, Some(false));
 
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!({"subtype": "set_permission_mode", "mode": "bubble"})),
             &mut initialized,
             &mut engine,
@@ -8154,7 +8715,7 @@ mod tests {
         let state = engine.app_state_for_test().unwrap();
         assert_eq!(state.tool_permission_context.mode, PermissionMode::Bubble);
 
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!({
                 "subtype": "initialize",
                 "agents": {"sdk-probe": {"description": "Probes", "prompt": "Probe."}}
@@ -8231,7 +8792,7 @@ mod tests {
             request,
         };
 
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!({"subtype": "set_model", "model": "opus"})),
             &mut initialized,
             &mut engine,
@@ -8241,7 +8802,7 @@ mod tests {
         assert_eq!(engine.user_specified_model_for_test(), Some("opus"));
         assert_eq!(get_main_loop_model(), "custom-opus");
 
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!({"subtype": "apply_flag_settings", "settings": {"model": "sonnet"}})),
             &mut initialized,
             &mut engine,
@@ -8256,7 +8817,7 @@ mod tests {
 
         // No switch: `activeUserSpecifiedModel` stays.
         engine.set_model("kept".to_string());
-        handle_control_request(
+        handle_control_request_for_test(
             control(serde_json::json!({"subtype": "apply_flag_settings", "settings": {"model": "sonnet"}})),
             &mut initialized,
             &mut engine,
@@ -8267,7 +8828,7 @@ mod tests {
 
         // `null` clears the override; on a switch the new model is adopted.
         engine.set_model("custom-sonnet".to_string());
-        handle_control_request(
+        handle_control_request_for_test(
             control(
                 serde_json::json!({"subtype": "apply_flag_settings", "settings": {"model": null}}),
             ),

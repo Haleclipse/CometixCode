@@ -286,10 +286,11 @@ pub fn reduce_elicitation_result_hook_results(
 }
 
 /// CC SDK `ElicitationCompleteNotificationSchema.method`.
-const ELICITATION_COMPLETE_NOTIFICATION_METHOD: &str = "notifications/elicitation/complete";
+pub(crate) const ELICITATION_COMPLETE_NOTIFICATION_METHOD: &str =
+    "notifications/elicitation/complete";
 
 /// CC `ElicitationRequestEvent.params`, which is the SDK request params.
-pub(super) fn rmcp_elicitation_params_to_event_params(
+pub(crate) fn rmcp_elicitation_params_to_event_params(
     params: &RmcpElicitRequestParams,
 ) -> ElicitationRequestParams {
     match params {
@@ -502,12 +503,12 @@ async fn queue_elicitation_request(
 
 /// CC `jsonStringify(request)` of an `elicitation/create` request; the
 /// default handler in client.rs logs the same.
-pub(super) fn elicitation_request_json(request: &RmcpElicitRequestParams) -> Value {
+pub(crate) fn elicitation_request_json(request: &RmcpElicitRequestParams) -> Value {
     serde_json::json!({ "method": "elicitation/create", "params": request })
 }
 
 /// CC `jsonStringify(result)` of an `ElicitResult`.
-fn elicitation_result_json(result: &ElicitationResult) -> Value {
+pub(crate) fn elicitation_result_json(result: &ElicitationResult) -> Value {
     let mut json = serde_json::json!({ "action": result.action.as_str() });
     if let Some(content) = &result.content {
         json["content"] = content.clone();
@@ -587,7 +588,7 @@ fn load_mcp_elicitation_hooks_config_and_env() -> Option<(
 }
 
 /// Maps to: CC `runElicitationHooks` (`elicitationHandler.ts:214-257`).
-pub(super) async fn run_elicitation_hooks(
+pub(crate) async fn run_elicitation_hooks(
     server_name: &str,
     request: &RmcpElicitRequestParams,
 ) -> Option<ElicitationResult> {
@@ -614,7 +615,10 @@ pub(super) async fn run_elicitation_hooks(
     }
 }
 
-fn elicitation_complete_notification_message(server_name: &str, elicitation_id: &str) -> String {
+pub(crate) fn elicitation_complete_notification_message(
+    server_name: &str,
+    elicitation_id: &str,
+) -> String {
     // Maps to: CC `registerElicitationHandler(...)` completion
     // notification hook message.
     format!("MCP server \"{server_name}\" confirmed elicitation {elicitation_id} complete")
@@ -629,7 +633,10 @@ fn elicitation_response_notification_message(server_name: &str, action: &str) ->
 /// CC `void executeNotificationHooks({message, notificationType})`: detached
 /// for the life of the process. A -32042 retry runs this on a query's private
 /// runtime, which the turn's end would tear down (PORTING.md A2/A3).
-fn spawn_elicitation_notification_hooks(message: String, notification_type: &'static str) {
+pub(crate) fn spawn_elicitation_notification_hooks(
+    message: String,
+    notification_type: &'static str,
+) {
     let Some((config, _, base_env)) = load_mcp_elicitation_hooks_config_and_env() else {
         return;
     };
@@ -653,7 +660,7 @@ fn spawn_elicitation_notification_hooks(message: String, notification_type: &'st
 
 /// Maps to: CC `runElicitationResultHooks(serverName, result, signal, mode?,
 /// elicitationId?)` (`elicitationHandler.ts:264-313`), minus the signal.
-pub(super) async fn run_elicitation_result_hooks(
+pub(crate) async fn run_elicitation_result_hooks(
     server_name: &str,
     result: ElicitationResult,
     mode: Option<ElicitationMode>,

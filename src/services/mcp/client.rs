@@ -1031,7 +1031,7 @@ mod runtime {
     /// A handler [`McpClient::set_notification_handler`] registers: it gets
     /// the notification's params, and its work is the future it returns, as
     /// an SDK handler's is the promise it returns.
-    pub(super) type NotificationHandler =
+    pub(crate) type NotificationHandler =
         Arc<dyn Fn(Option<Value>) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
     /// A handler [`McpClient::set_onclose`] assigns.
@@ -1237,6 +1237,21 @@ mod runtime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
+        }
+
+        /// The handlers a test installs through another module, which it
+        /// calls as the SDK dispatch would.
+        #[cfg(test)]
+        pub(crate) fn elicitation_handler_for_test(&self) -> Option<ElicitationHandler> {
+            self.elicitation_handler()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn notification_handler_for_test(
+            &self,
+            method: &str,
+        ) -> Option<NotificationHandler> {
+            self.notification_handler(method)
         }
 
         /// What a handler stored on this connection may hold of it.
@@ -3143,11 +3158,13 @@ mod runtime {
             }
 
             // Resolve via callback (print/SDK mode) or queue (REPL mode) —
-            // CC client.ts:2944-2947.
+            // CC client.ts:2944-2947, the callback taking the tool call's
+            // signal.
             let user_result = if let Some(handler) = handle_elicitation.get() {
                 handler(
                     server_name.to_string(),
                     rmcp_elicitation_params_to_event_params(&elicitation),
+                    signal.clone(),
                 )
                 .await
             } else {
@@ -6348,9 +6365,14 @@ rl.on('line', line => {
                 );
                 let signal = crate::tool::AbortController::default();
                 // Accepting handler: retry proceeds (None) without any queued
-                // dialog event.
-                let accept_handler = crate::tool::HandleElicitationCallback::new(|_, _| {
-                    Box::pin(async { ElicitationResult::new(ElicitationAction::Accept) })
+                // dialog event. It gets the tool call's signal (`:2947`).
+                let received = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let accept_handler = crate::tool::HandleElicitationCallback::new({
+                    let received = std::sync::Arc::clone(&received);
+                    move |_, _, handler_signal| {
+                        *received.lock().unwrap() = Some(handler_signal);
+                        Box::pin(async { ElicitationResult::new(ElicitationAction::Accept) })
+                    }
                 });
                 let result = runtime::process_url_elicitation_required(
                     "sdk-elicit-server",
@@ -6366,9 +6388,17 @@ rl.on('line', line => {
                     store.get().elicitation.queue.is_empty(),
                     "the SDK handler bypasses the dialog queue"
                 );
+                assert!(
+                    received
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|handler_signal| handler_signal.same_identity(&signal)),
+                    "the handler gets the tool call's signal"
+                );
 
                 // Declining handler: the tool result carries CC's copy.
-                let decline_handler = crate::tool::HandleElicitationCallback::new(|_, _| {
+                let decline_handler = crate::tool::HandleElicitationCallback::new(|_, _, _| {
                     Box::pin(async { ElicitationResult::new(ElicitationAction::Decline) })
                 });
                 let result = runtime::process_url_elicitation_required(
