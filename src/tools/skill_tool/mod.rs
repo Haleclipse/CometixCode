@@ -371,6 +371,8 @@ async fn execute_forked_skill(
         parent_tool_use_id,
         on_progress,
         background_task_id: None,
+        background_start_time_ms: None,
+        background_progress_messages: &[],
         content_replacement_state: None,
         background_signal: None,
         on_message: None,

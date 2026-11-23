@@ -58,6 +58,9 @@ pub async fn resume_agent_background(
     params: ResumeAgentBackgroundParams<'_>,
 ) -> anyhow::Result<ResumeAgentResult> {
     let _invoking_request_id = params.invoking_request_id;
+    // CC `resumeAgent.ts:55` `const startTime = Date.now()`, what the resumed
+    // run's progress is timed from (`metadata.startTime`, `:211`).
+    let start_time_ms = crate::utils::task::framework::now_ms();
     // Maps to CC `resumeAgent.ts:56` `const appState = toolUseContext
     // .getAppState()` — the one entry read the worker pool is assembled from
     // (`:158-164`).
@@ -283,6 +286,8 @@ pub async fn resume_agent_background(
                     parent_tool_use_id: None,
                     on_progress: None,
                     background_task_id: Some(&agent_id_for_run),
+                    background_start_time_ms: Some(start_time_ms),
+                    background_progress_messages: &[],
                     // Maps to CC `resumeAgent.ts:194` `contentReplacementState:
                     // resumedReplacementState`.
                     content_replacement_state: resumed_replacement_state,

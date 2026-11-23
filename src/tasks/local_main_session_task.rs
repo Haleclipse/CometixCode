@@ -191,9 +191,8 @@ pub fn complete_main_session_task(task_id: &str, success: bool, store: &AppStore
         );
     } else {
         // CC `:207-218` — foregrounded: user is watching, no XML
-        // notification, but set notified so eviction guards pass.
-        // SEAM (sdk queue missing): CC also emits `emitTaskTerminatedSdk`
-        // (`utils/sdkEventQueue.ts`), which has no Rust port.
+        // notification, but set notified so eviction guards pass, and the
+        // SDK still sees the task close.
         // CC `:213` — an unconditional new object.
         local_agent_task::update_task_state(task_id, store, |task| {
             Some(LocalAgentTaskState {
@@ -201,6 +200,19 @@ pub fn complete_main_session_task(task_id: &str, success: bool, store: &AppStore
                 ..task.clone()
             })
         });
+        crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+            task_id,
+            if success {
+                crate::utils::sdk_event_queue::SdkTaskStatus::Completed
+            } else {
+                crate::utils::sdk_event_queue::SdkTaskStatus::Failed
+            },
+            crate::utils::sdk_event_queue::TaskTerminatedSdkOptions {
+                tool_use_id: tool_use_id.clone(),
+                summary: Some("Background session".to_string()),
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -405,8 +417,20 @@ mod tests {
         assert!(!entry(&store, &second.task_id).is_backgrounded);
 
         // CC :199-218 — a foregrounded completion sets notified WITHOUT an
-        // XML notification.
+        // XML notification, and closes the task for the SDK instead.
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
         complete_main_session_task(&second.task_id, false, &store);
+        let closed = crate::utils::sdk_event_queue::drain_sdk_events();
+        assert_eq!(closed.len(), 1, "{closed:#?}");
+        assert_eq!(closed[0]["subtype"], "task_notification");
+        assert_eq!(closed[0]["task_id"], second.task_id.as_str());
+        assert_eq!(closed[0]["status"], "failed");
+        assert_eq!(closed[0]["summary"], "Background session");
         let task = entry(&store, &second.task_id);
         assert_eq!(task.status, "failed");
         assert!(task.notified);

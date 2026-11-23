@@ -53,12 +53,22 @@ fn task_notified(task: &TaskState) -> bool {
 /// elapsed time, the viewed transcript and messages queued via SendMessage
 /// survive the replace.
 ///
-/// The `task_started` SDK event (:104-116, the `enqueueSdkEvent` call)
-/// remains the SDK-queue owner's seam.
+/// A first registration queues the `task_started` SDK event (:101-116); a
+/// replacement (resume) does not, so the task is not started twice.
+/// `workflow_name` is absent: workflows are not ported.
 pub fn register_task(task: TaskState, app_store: &AppStore) {
     let id = task.id().to_string();
-    app_store.replace_with(|state| {
+    let started = crate::utils::sdk_event_queue::SdkEvent::TaskStarted {
+        task_id: id.clone(),
+        tool_use_id: task.tool_use_id().map(str::to_string),
+        description: task.description().to_string(),
+        task_type: Some(task.task_type().to_string()),
+        workflow_name: None,
+        prompt: task.prompt().map(str::to_string),
+    };
+    let is_replacement = app_store.replace_with(|state| {
         let map = Arc::make_mut(&mut state.tasks);
+        let is_replacement = map.contains_key(&id);
         let merged = match (map.get(&id).map(|existing| existing.as_ref()), task) {
             // CC :87-97 — `'retain' in existing`.
             (Some(TaskState::LocalAgent(existing)), TaskState::LocalAgent(mut incoming)) => {
@@ -72,7 +82,11 @@ pub fn register_task(task: TaskState, app_store: &AppStore) {
             (_, task) => task,
         };
         map.insert(id, Arc::new(merged));
+        is_replacement
     });
+    if !is_replacement {
+        crate::utils::sdk_event_queue::enqueue_sdk_event(started);
+    }
 }
 
 /// Maps to: CC `utils/task/framework.ts:48-72` `updateTaskState`.
@@ -248,6 +262,37 @@ mod tests {
             .map(TaskState::id)
             .collect::<Vec<_>>();
         assert_eq!(running, ["a"]);
+    }
+
+    /// CC `framework.ts:101-116`: a first registration is `task_started`
+    /// with the task's tool use, description, type and prompt; registering
+    /// the same id again (a resume) is not.
+    #[test]
+    fn register_task_starts_a_task_once_like_official() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        let store = store_with(vec![]);
+        let agent = || {
+            let mut task = local_agent_task_state_for_test("a1", "running");
+            task.tool_use_id = Some("toolu_1".to_string());
+            task.description = "explore".to_string();
+            task.prompt = "look around".to_string();
+            TaskState::LocalAgent(task)
+        };
+        register_task(agent(), &store);
+        register_task(agent(), &store);
+        let events = crate::utils::sdk_event_queue::drain_sdk_events();
+        assert_eq!(events.len(), 1, "{events:#?}");
+        assert_eq!(events[0]["subtype"], "task_started");
+        assert_eq!(events[0]["task_id"], "a1");
+        assert_eq!(events[0]["tool_use_id"], "toolu_1");
+        assert_eq!(events[0]["description"], "explore");
+        assert_eq!(events[0]["task_type"], "local_agent");
+        assert_eq!(events[0]["prompt"], "look around");
     }
 
     #[test]

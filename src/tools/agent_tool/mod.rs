@@ -1006,6 +1006,8 @@ fn continue_backgrounded_agent(
     // CC `:1240` `...runAgentParams`: the continuation runs on the pool the
     // sync branch was started with.
     available_tools: Option<Vec<crate::types::tools::Tool>>,
+    // CC `:1281` `startTime`: `call()`'s start, not the foreground loop's.
+    start_time_ms: u64,
 ) -> crate::tool::ToolResult {
     let cleanup_metadata = WorktreeCleanupMetadata::new(
         &backgrounded.agent_id,
@@ -1136,6 +1138,10 @@ fn continue_backgrounded_agent(
             parent_tool_use_id: None,
             on_progress: None,
             background_task_id: Some(&agent_id_for_run),
+            background_start_time_ms: Some(start_time_ms),
+            // CC `:1224-1238`: the fresh tracker replays the foreground
+            // phase's messages first.
+            background_progress_messages: &foreground_messages,
             // The original params carry none (`:875-911`), so the re-run's
             // context clones the parent's again (`forkedAgent.ts:399-402`).
             content_replacement_state: None,
@@ -1656,6 +1662,8 @@ fn launch_background_agent(
     worktree_info: Option<crate::utils::worktree::AgentWorktreeInfo>,
     plan: AgentSpawnPlan,
     cwd_override_path: Option<std::path::PathBuf>,
+    // CC `metadata.startTime` (`AgentTool.tsx:797`), `call()`'s start.
+    start_time_ms: u64,
 ) -> crate::tool::ToolResult {
     let cleanup_metadata =
         WorktreeCleanupMetadata::new(&agent_id, &agent_definition.agent_type, description);
@@ -1793,6 +1801,8 @@ fn launch_background_agent(
                     parent_tool_use_id: None,
                     on_progress: None,
                     background_task_id: Some(&agent_id_for_run),
+                    background_start_time_ms: Some(start_time_ms),
+                    background_progress_messages: &[],
                     content_replacement_state: None,
                     background_signal: None,
                     on_message: None,
@@ -2015,6 +2025,11 @@ impl crate::tool::ToolCall for AgentTool {
         on_progress: Option<crate::tool::ToolCallProgressFn<'a>>,
     ) -> futures::future::BoxFuture<'a, crate::tool::ToolResult> {
         Box::pin(async move {
+            // CC `AgentTool.tsx:403` `const startTime = Date.now()`: what an
+            // async or backgrounded run's progress is timed from
+            // (`metadata.startTime`, `:797`; the closure's `startTime`,
+            // `:1281`).
+            let start_time_ms = crate::utils::task::framework::now_ms();
             // CC has no runtime check here: `prompt` is a required `z.string()`
             // so an absent one is rejected by the schema before `call()` runs,
             // while `prompt: ''` is a legal input that reaches the agent
@@ -2307,6 +2322,7 @@ impl crate::tool::ToolCall for AgentTool {
                     worktree_info,
                     spawn_plan,
                     cwd_override,
+                    start_time_ms,
                 );
             }
             // Everything below is CC's SYNCHRONOUS branch (`:1045-1150`). It is
@@ -2386,16 +2402,15 @@ impl crate::tool::ToolCall for AgentTool {
                     } = spawn_plan;
                     // CC `:1067`.
                     let agent_start_time = std::time::Instant::now();
-                    // CC `:1073-1094`, emitted before `registerAgentForeground(...)`.
-                    emit_initial_agent_progress(
-                        &prompt_messages,
-                        prompt,
-                        &sync_agent_id,
-                        &request.tool_use_id,
-                        on_progress,
-                    );
+                    let agent_start_time_ms = crate::utils::task::framework::now_ms();
                     // CC `:1104` `if (!isBackgroundTasksDisabled)`, the module-level
-                    // constant.
+                    // constant. CC calls this after the initial progress
+                    // (`:1073-1094`), but that progress reaches print's stream
+                    // only when its `for await` next pulls, behind the
+                    // `task_started` this registration queues
+                    // (`framework.ts:101-116`). Here the progress goes to
+                    // print on another thread at once, so registering first
+                    // is what keeps that order.
                     let foreground_registration = (!is_background_tasks_disabled()).then(|| {
                         crate::tasks::local_agent_task::register_agent_foreground(
                             crate::tasks::local_agent_task::RegisterAgentForegroundParams {
@@ -2415,6 +2430,14 @@ impl crate::tool::ToolCall for AgentTool {
                             context.app_store.store_for_tasks(),
                         )
                     });
+                    // CC `:1073-1094`.
+                    emit_initial_agent_progress(
+                        &prompt_messages,
+                        prompt,
+                        &sync_agent_id,
+                        &request.tool_use_id,
+                        on_progress,
+                    );
                     // Maps to CC `:1114` `foregroundTaskId = registration.taskId`, which
                     // is `undefined` when background tasks are disabled (`:1098`,
                     // `:1104`). Only the auto-background race and the progress mirror
@@ -2512,6 +2535,9 @@ impl crate::tool::ToolCall for AgentTool {
                         parent_tool_use_id: Some(&request.tool_use_id),
                         on_progress,
                         background_task_id: foreground_background_task_id.as_deref(),
+                        // CC `:1439` `agentStartTime`.
+                        background_start_time_ms: Some(agent_start_time_ms),
+                        background_progress_messages: &[],
                         content_replacement_state: None,
                         background_signal: foreground_background_signal,
                         on_message: Some(&show_background_hint),
@@ -2527,11 +2553,66 @@ impl crate::tool::ToolCall for AgentTool {
                         if let Some(cancel) = &registration.cancel_auto_background {
                             cancel.cancel();
                         }
+                        // CC `:1554` `getProgressUpdate(syncTracker)`: what the
+                        // run last wrote into the task, read before the task
+                        // leaves. Two premises: the port's tracker writes the
+                        // foreground task's progress on every message, where CC
+                        // writes it only with SDK progress summaries on
+                        // (`:1441-1447`); and the write needs the task still
+                        // running (`update_agent_progress`), so a foreground
+                        // task the SDK stopped (`stop_task`) while the run went
+                        // on keeps its counts from that moment, where CC's
+                        // tracker keeps counting.
+                        let progress = context
+                            .app_store
+                            .store_for_tasks()
+                            .get()
+                            .tasks
+                            .get(&registration.task_id)
+                            .and_then(|task| {
+                                crate::tasks::local_agent_task::is_local_agent_task(task)
+                            })
+                            .and_then(|task| task.progress.clone())
+                            .unwrap_or_default();
                         // CC `AgentTool.tsx:1549` `rootSetAppState`.
                         crate::tasks::local_agent_task::unregister_agent_foreground(
                             &registration.task_id,
                             context.app_store.store_for_tasks(),
                         );
+                        // CC `:1550-1572`: an agent that finished in the
+                        // foreground closes its task for the SDK. This goes
+                        // straight to the event stream, not through the XML
+                        // notification print turns into a turn of its own.
+                        if !matches!(run_result, Ok(run_agent::RunAgentOutcome::Backgrounded(_))) {
+                            use crate::utils::sdk_event_queue::{SdkEvent, SdkTaskStatus};
+                            let status = match &run_result {
+                                Err(error)
+                                    if error
+                                        .downcast_ref::<run_agent::AgentExecutionAborted>()
+                                        .is_some() =>
+                                {
+                                    SdkTaskStatus::Stopped
+                                }
+                                Err(_) => SdkTaskStatus::Failed,
+                                Ok(_) => SdkTaskStatus::Completed,
+                            };
+                            crate::utils::sdk_event_queue::enqueue_sdk_event(
+                                SdkEvent::TaskNotification {
+                                    task_id: registration.task_id.clone(),
+                                    tool_use_id: Some(request.tool_use_id.clone()),
+                                    status,
+                                    output_file: String::new(),
+                                    summary: input_string(args, "description")
+                                        .unwrap_or("agent task")
+                                        .to_string(),
+                                    usage: Some(crate::utils::sdk_event_queue::SdkTaskUsage {
+                                        total_tokens: progress.token_count,
+                                        tool_uses: progress.tool_use_count as u64,
+                                        duration_ms: agent_start_time.elapsed().as_millis() as u64,
+                                    }),
+                                },
+                            );
+                        }
                     }
                     // Maps to CC `AgentTool.tsx:1576-1583` — the sync branch's own
                     // release, which sits INSIDE the `finally` (`:1567-1593`) and so
@@ -2600,6 +2681,7 @@ impl crate::tool::ToolCall for AgentTool {
                                 worktree_info,
                                 continuation_cwd_override,
                                 available_tools,
+                                start_time_ms,
                             )
                         }
                         Err(error) => {
@@ -4487,6 +4569,8 @@ mod tests {
             parent_tool_use_id: None,
             on_progress: None,
             background_task_id: None,
+            background_start_time_ms: None,
+            background_progress_messages: &[],
             content_replacement_state: Some(holder.clone()),
             background_signal: None,
             on_message: None,

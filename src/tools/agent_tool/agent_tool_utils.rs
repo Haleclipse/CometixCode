@@ -392,7 +392,10 @@ pub fn extract_partial_result(messages: &[Message]) -> Option<String> {
     None
 }
 
-/// Maps to: CC `agentToolUtils.ts#emitTaskProgress`.
+/// Maps to: CC `agentToolUtils.ts:369-387` `emitTaskProgress`: the tracker's
+/// counts, its last activity's description over the task's, and the tool
+/// just called — no summary (that is `updateAgentSummary`'s report,
+/// `LocalAgentTask.tsx:494`).
 pub fn emit_agent_task_progress(
     tracker: &ProgressTracker,
     task_id: &str,
@@ -415,7 +418,7 @@ pub fn emit_agent_task_progress(
         total_tokens: progress.token_count,
         tool_uses: progress.tool_use_count,
         last_tool_name: Some(last_tool_name),
-        summary: progress.summary.as_deref(),
+        summary: None,
     });
 }
 

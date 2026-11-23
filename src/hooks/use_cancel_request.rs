@@ -72,8 +72,19 @@ fn kill_all_agents_and_notify(
     if killed.is_empty() {
         return false;
     }
-    // SEAM: CC `:184-187` emits `emitTaskTerminatedSdk` per agent; there is
-    // no SDK event queue (`local_main_session_task.rs` has the same seam).
+    // CC `:183-187`: each stopped agent's `task_started` is closed for the
+    // SDK, its XML notification being suppressed.
+    for task in &killed {
+        crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+            &task.task_id,
+            crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+            crate::utils::sdk_event_queue::TaskTerminatedSdkOptions {
+                tool_use_id: task.tool_use_id.clone(),
+                summary: Some(task.description.clone()),
+                ..Default::default()
+            },
+        );
+    }
     let descriptions = killed
         .iter()
         .map(|task| format!("\"{}\"", task.description))
@@ -313,6 +324,12 @@ mod tests {
     #[test]
     fn killing_the_agents_stops_them_with_one_summary_like_official() {
         crate::utils::message_queue_manager::reset_pending_notifications();
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
         let mut state = crate::state::app_state_store::AppState::default();
         for (id, description, status) in [
             ("agent-1", "lint", "running"),
@@ -362,6 +379,34 @@ mod tests {
             ["2 background agents were stopped by the user: \"lint\", \"test\"."]
         );
         assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // CC `:183-187`: each stopped agent's task is closed for the SDK.
+        let closed = crate::utils::sdk_event_queue::drain_sdk_events()
+            .into_iter()
+            .map(|event| {
+                (
+                    event["task_id"].as_str().unwrap().to_string(),
+                    event["status"].as_str().unwrap().to_string(),
+                    event["summary"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            closed,
+            [
+                (
+                    "agent-1".to_string(),
+                    "stopped".to_string(),
+                    "lint".to_string()
+                ),
+                (
+                    "agent-2".to_string(),
+                    "stopped".to_string(),
+                    "test".to_string()
+                ),
+            ]
+            .into_iter()
+            .collect()
+        );
 
         assert!(!kill_all_agents_and_notify(
             &store,

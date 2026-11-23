@@ -567,48 +567,69 @@ fn clear_for_terminal_state(
     task.unregister_cleanup.take()
 }
 
-/// Maps to CC `utils/swarm/inProcessRunner.ts:1419-1453` — when the teammate's
+/// Maps to CC `utils/swarm/inProcessRunner.ts:1419-1461` — when the teammate's
 /// loop exits, a still-running task is marked completed (`notified: true`
 /// pre-set: no XML notification); a task the kill already moved keeps the
 /// kill's fields. Either way the task is then evicted: CC's
 /// `evictTerminalTask` (`:1453`) is outside the updater and unconditional, so
 /// a killed in-process teammate leaves as soon as its runner exits, not after
-/// `STOPPED_DISPLAY_MS`. Returns whether this call made the transition.
-pub fn complete_in_process_teammate_task(task_id: &str, store: &AppStore) -> bool {
+/// `STOPPED_DISPLAY_MS`. With no XML notification, the task is closed for the
+/// SDK here (`:1455-1461`), summarized by the teammate's `agent_id`, unless
+/// it was found already terminal (`alreadyTerminal`). A task no longer in the
+/// store — the kill's timer evicted it before the runner exited — is not
+/// found terminal, so CC closes it again, with no tool use id; so does this.
+/// Returns whether this call made the transition.
+pub fn complete_in_process_teammate_task(task_id: &str, agent_id: &str, store: &AppStore) -> bool {
     let mut outcome = None;
+    let mut already_terminal = false;
     update_task_state(task_id, store, |task| {
         if task.status != "running" {
+            already_terminal = true;
             return None;
         }
         let mut next = task.clone();
         next.status = "completed".to_string();
         next.notified = true;
         next.end_time_ms = Some(now_ms());
-        outcome = Some(clear_for_terminal_state(&mut next));
+        outcome = Some((
+            task.tool_use_id.clone(),
+            clear_for_terminal_state(&mut next),
+        ));
         Some(next)
     });
     let completed = outcome.is_some();
+    let tool_use_id = outcome
+        .as_mut()
+        .and_then(|(tool_use_id, _)| tool_use_id.take());
     // CC `:1434`.
-    if let Some(Some(cleanup)) = outcome {
+    if let Some((_, Some(cleanup))) = outcome {
         cleanup.unregister();
     }
     // CC `:1453`.
     crate::utils::task::framework::evict_terminal_task(task_id, store);
+    if !already_terminal {
+        emit_teammate_terminated(task_id, agent_id, tool_use_id, true);
+    }
     completed
 }
 
-/// Maps to CC `utils/swarm/inProcessRunner.ts:1474-1506` — the failure
+/// Maps to CC `utils/swarm/inProcessRunner.ts:1474-1513` — the failure
 /// transition: `notified: true` pre-set, `isIdle: true`, the terminal clears,
-/// then an immediate `evictTerminalTask`.
+/// then an immediate `evictTerminalTask`, and the SDK's closing event
+/// (`:1507-1513`) unless the task was found already terminal (a task no
+/// longer in the store is closed again, as on completion).
 pub fn fail_in_process_teammate_task(
     task_id: &str,
+    agent_id: &str,
     error: impl Into<String>,
     store: &AppStore,
 ) -> bool {
     let error = error.into();
     let mut outcome = None;
+    let mut already_terminal = false;
     update_task_state(task_id, store, |task| {
         if task.status != "running" {
+            already_terminal = true;
             return None;
         }
         let mut next = task.clone();
@@ -617,17 +638,52 @@ pub fn fail_in_process_teammate_task(
         next.error = Some(error);
         next.is_idle = true;
         next.end_time_ms = Some(now_ms());
-        outcome = Some(clear_for_terminal_state(&mut next));
+        outcome = Some((
+            task.tool_use_id.clone(),
+            clear_for_terminal_state(&mut next),
+        ));
         Some(next)
     });
     let failed = outcome.is_some();
+    let tool_use_id = outcome
+        .as_mut()
+        .and_then(|(tool_use_id, _)| tool_use_id.take());
     // CC `:1485`.
-    if let Some(Some(cleanup)) = outcome {
+    if let Some((_, Some(cleanup))) = outcome {
         cleanup.unregister();
     }
     // CC `:1506` — outside the updater, unconditional.
     crate::utils::task::framework::evict_terminal_task(task_id, store);
+    if !already_terminal {
+        emit_teammate_terminated(task_id, agent_id, tool_use_id, false);
+    }
     failed
+}
+
+/// CC `inProcessRunner.ts:1455-1461`, `:1507-1513`:
+/// `emitTaskTerminatedSdk(taskId, status, { toolUseId, summary: agentId })`.
+fn emit_teammate_terminated(
+    task_id: &str,
+    agent_id: &str,
+    tool_use_id: Option<String>,
+    completed: bool,
+) {
+    use crate::utils::sdk_event_queue::{
+        SdkTaskStatus, TaskTerminatedSdkOptions, emit_task_terminated_sdk,
+    };
+    emit_task_terminated_sdk(
+        task_id,
+        if completed {
+            SdkTaskStatus::Completed
+        } else {
+            SdkTaskStatus::Failed
+        },
+        TaskTerminatedSdkOptions {
+            tool_use_id,
+            summary: Some(agent_id.to_string()),
+            ..Default::default()
+        },
+    );
 }
 
 /// Maps to CC `InProcessTeammateTask.tsx#injectUserMessageToTeammate(taskId,
@@ -770,6 +826,10 @@ pub fn kill_in_process_teammate(task_id: &str, store: &AppStore) -> bool {
         let cleanup = clear_for_terminal_state(&mut killed_task);
         let team_name = killed_task.identity.team_name.clone();
         let agent_id = killed_task.identity.agent_id.clone();
+        let closed = (
+            killed_task.tool_use_id.clone(),
+            killed_task.description.clone(),
+        );
         let mut next = (**prev).clone();
         if let Some(team_context) = next.team_context.as_mut() {
             if team_context.teammates.contains_key(&agent_id) {
@@ -782,10 +842,10 @@ pub fn kill_in_process_teammate(task_id: &str, store: &AppStore) -> bool {
         );
         UpdateDecision::Replace {
             next: Arc::new(next),
-            result: Some((cleanup, team_name, agent_id)),
+            result: Some((cleanup, team_name, agent_id, closed)),
         }
     });
-    let Some((cleanup, team_name, agent_id)) = killed else {
+    let Some((cleanup, team_name, agent_id, (tool_use_id, description))) = killed else {
         return false;
     };
     // CC `:259`, called inside the updater there.
@@ -796,6 +856,19 @@ pub fn kill_in_process_teammate(task_id: &str, store: &AppStore) -> bool {
     if !team_name.is_empty() && !agent_id.is_empty() {
         crate::utils::swarm::team_helpers::remove_member_by_agent_id(&team_name, &agent_id);
     }
+    // CC `:308-315` — `notified: true` pre-set, so no XML notification and
+    // no event print parses out of one: the SDK hears of the stop directly.
+    // The runner's own completion or failure finds the task no longer
+    // running and emits nothing.
+    crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+        task_id,
+        crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+        crate::utils::sdk_event_queue::TaskTerminatedSdkOptions {
+            tool_use_id,
+            summary: Some(description),
+            ..Default::default()
+        },
+    );
     // CC `:316-319` `setTimeout(evictTerminalTask.bind(null, taskId,
     // setAppState), STOPPED_DISPLAY_MS)` — what removes a pane-backed
     // teammate, which has no runner to evict it on exit.
@@ -1051,7 +1124,12 @@ mod tests {
         assert_eq!(state.total_paused_ms, Some(2_000));
 
         // A terminal task is not written (and a failed one is evicted).
-        assert!(fail_in_process_teammate_task(&task_id, "boom", &store));
+        assert!(fail_in_process_teammate_task(
+            &task_id,
+            "paused@team",
+            "boom",
+            &store
+        ));
         assert!(!record_teammate_permission_wait_ms(&task_id, 500, &store));
     }
 
@@ -1316,7 +1394,11 @@ mod tests {
 
         let (completed, registration) = register_with_cleanup("erin", &store);
         let (states, _unsubscribe) = record_states(&store, &completed);
-        assert!(complete_in_process_teammate_task(&completed, &store));
+        assert!(complete_in_process_teammate_task(
+            &completed,
+            "erin@team",
+            &store
+        ));
         let task = states.lock().unwrap().last().cloned().unwrap();
         assert_eq!(task.status, "completed");
         assert!(task.notified);
@@ -1330,7 +1412,12 @@ mod tests {
 
         let (failed, registration) = register_with_cleanup("finn", &store);
         let (states, _unsubscribe) = record_states(&store, &failed);
-        assert!(fail_in_process_teammate_task(&failed, "boom", &store));
+        assert!(fail_in_process_teammate_task(
+            &failed,
+            "finn@team",
+            "boom",
+            &store
+        ));
         let task = states.lock().unwrap().last().cloned().unwrap();
         assert_eq!(task.status, "failed");
         assert_eq!(task.error.as_deref(), Some("boom"));
@@ -1343,7 +1430,11 @@ mod tests {
         assert!(kill_in_process_teammate(&killed, &store));
         assert!(store.get().tasks.contains_key(&killed));
         let revision = store.revision();
-        assert!(!complete_in_process_teammate_task(&killed, &store));
+        assert!(!complete_in_process_teammate_task(
+            &killed,
+            "gwen@team",
+            &store
+        ));
         assert_eq!(
             store.revision(),
             revision + 1,
@@ -1352,6 +1443,69 @@ mod tests {
         assert!(
             !store.get().tasks.contains_key(&killed),
             "the runner's exit evicts the killed teammate (CC `:1453`)"
+        );
+    }
+
+    /// CC `inProcessRunner.ts:1455-1461`, `:1507-1513`,
+    /// `spawnInProcess.ts:308-315`: with `notified` pre-set there is no XML
+    /// notification, so each terminal transition closes the task for the SDK
+    /// itself — completed and failed summarized by the agent id, a kill by
+    /// the description — and the runner's exit after a kill adds nothing.
+    #[test]
+    fn terminal_transitions_close_the_task_for_the_sdk_like_official() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let store = test_store();
+        let completed = register("ivy", None, &store);
+        let failed = register("jon", None, &store);
+        let killed = register("kim", None, &store);
+        let evicted = register("lee", None, &store);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+
+        assert!(complete_in_process_teammate_task(
+            &completed, "ivy@team", &store
+        ));
+        assert!(fail_in_process_teammate_task(
+            &failed, "jon@team", "boom", &store
+        ));
+        assert!(kill_in_process_teammate(&killed, &store));
+        assert!(!complete_in_process_teammate_task(
+            &killed, "kim@team", &store
+        ));
+        // The kill's timer evicts it before the runner exits: no longer
+        // found terminal, it is closed again (`alreadyTerminal` stays false).
+        assert!(kill_in_process_teammate(&evicted, &store));
+        crate::utils::task::framework::evict_terminal_task(&evicted, &store);
+        assert!(!complete_in_process_teammate_task(
+            &evicted, "lee@team", &store
+        ));
+
+        let events = crate::utils::sdk_event_queue::drain_sdk_events()
+            .into_iter()
+            .map(|event| {
+                (
+                    event["task_id"].as_str().unwrap().to_string(),
+                    event["status"].as_str().unwrap().to_string(),
+                    event["summary"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                (completed, "completed".to_string(), "ivy@team".to_string()),
+                (failed, "failed".to_string(), "jon@team".to_string()),
+                (killed, "stopped".to_string(), "kim teammate".to_string()),
+                (
+                    evicted.clone(),
+                    "stopped".to_string(),
+                    "lee teammate".to_string()
+                ),
+                (evicted, "completed".to_string(), "lee@team".to_string()),
+            ]
         );
     }
 
@@ -1369,7 +1523,11 @@ mod tests {
         assert!(!store.get().tasks.contains_key(&task_id));
 
         assert!(!clear_teammate_current_work(&task_id, &store));
-        assert!(!complete_in_process_teammate_task(&task_id, &store));
+        assert!(!complete_in_process_teammate_task(
+            &task_id,
+            "hana@team",
+            &store
+        ));
         assert!(!kill_in_process_teammate(&task_id, &store));
         assert!(
             !store.get().tasks.contains_key(&task_id),

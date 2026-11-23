@@ -194,6 +194,19 @@ pub struct RunAgentInput<'a> {
     /// Maps to CC `AgentTool.tsx#runAsyncAgentLifecycle` progress tracker
     /// updates for background LocalAgentTask state.
     pub background_task_id: Option<&'a str>,
+    /// Maps to CC the `startTime` the caller tracking the run hands
+    /// `emitTaskProgress`: `metadata.startTime` (`agentToolUtils.ts:589`) —
+    /// AgentTool `call()`'s start (`AgentTool.tsx:403`) or the resume's
+    /// (`resumeAgent.ts:55`) — the backgrounded closure's `startTime`
+    /// (`AgentTool.tsx:1281`, `call()`'s again), the foreground loop's
+    /// `agentStartTime` (`:1067`, `:1439`). Read with
+    /// [`Self::background_task_id`]; a caller that passes none counts from
+    /// the task's start.
+    pub background_start_time_ms: Option<u64>,
+    /// Maps to CC `AgentTool.tsx:1224-1238`: the messages the backgrounded
+    /// continuation's fresh tracker replays before the re-run, so its counts
+    /// go on from the foreground phase's.
+    pub background_progress_messages: &'a [Message],
     /// Maps to CC `runAgent.ts` `contentReplacementState` (`:308`): a
     /// reconstructed or sustained object the caller holds, which the agent's
     /// query records its decisions into in place, so resumed and later turns
@@ -1122,9 +1135,13 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
 
     let mut agent_messages = Vec::<Message>::new();
     let mut background_signal = input.background_signal.clone();
-    let mut background_progress_tracker = input
-        .background_task_id
-        .map(|_| crate::tasks::local_agent_task::create_progress_tracker());
+    let mut background_progress_tracker = input.background_task_id.map(|_| {
+        let mut tracker = crate::tasks::local_agent_task::create_progress_tracker();
+        for message in input.background_progress_messages {
+            crate::tasks::local_agent_task::update_progress_from_message(&mut tracker, message);
+        }
+        tracker
+    });
     let mut terminal_reason: Option<String> = None;
     loop {
         let event = if let Some(signal) = background_signal.as_mut() {
@@ -1233,12 +1250,12 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                 if !matches!(message, Message::Attachment(_)) && !is_recordable_message(&message) {
                     continue;
                 }
-                forward_subagent_progress_from_message(
-                    &message,
-                    input.parent_tool_use_id,
-                    &agent_id,
-                    input.on_progress,
-                );
+                // The task's bookkeeping, its SDK progress event included,
+                // comes before the message goes to the parent row, as in CC's
+                // foreground loop (`AgentTool.tsx:1431-1440` before the
+                // `onProgress` at `:1480-1493`). The forwarded message
+                // reaches print's output on another thread; queuing the event
+                // first is what keeps it ahead on the stream.
                 if let (Some(task_id), Some(tracker)) = (
                     input.background_task_id,
                     background_progress_tracker.as_mut(),
@@ -1283,7 +1300,38 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
                         crate::tasks::local_agent_task::get_progress_update(tracker),
                         root_store,
                     );
+                    // CC `agentToolUtils.ts:582-593`, and the same report on
+                    // the foreground (`AgentTool.tsx:1426-1440`) and
+                    // backgrounded (`:1268-1285`) runs: a message that called
+                    // a tool reports progress to the SDK, timed from the
+                    // caller's start. The tool use id is the task's: CC's
+                    // `toolUseContext.toolUseId` is the call the task was
+                    // registered for, and an async run here has no parent
+                    // row to read it from.
+                    if let Some(last_tool_name) =
+                        crate::tools::agent_tool::agent_tool_utils::get_last_tool_use_name(&message)
+                    {
+                        let state = root_store.get();
+                        if let Some(task) = state.tasks.get(task_id).and_then(|task| {
+                            crate::tasks::local_agent_task::is_local_agent_task(task)
+                        }) {
+                            crate::tools::agent_tool::agent_tool_utils::emit_agent_task_progress(
+                                tracker,
+                                task_id,
+                                task.tool_use_id.as_deref(),
+                                input.description.unwrap_or(&task.description),
+                                input.background_start_time_ms.unwrap_or(task.start_time_ms),
+                                &last_tool_name,
+                            );
+                        }
+                    }
                 }
+                forward_subagent_progress_from_message(
+                    &message,
+                    input.parent_tool_use_id,
+                    &agent_id,
+                    input.on_progress,
+                );
                 if let Some(on_message) = input.on_message {
                     on_message(&message);
                 }
@@ -5406,6 +5454,8 @@ mod input_contract_tests {
                 parent_tool_use_id: None,
                 on_progress: None,
                 background_task_id: None,
+                background_start_time_ms: None,
+                background_progress_messages: &[],
                 content_replacement_state: None,
                 background_signal: None,
                 on_message: None,
@@ -5598,6 +5648,8 @@ mod input_contract_tests {
             parent_tool_use_id: None,
             on_progress: None,
             background_task_id: None,
+            background_start_time_ms: None,
+            background_progress_messages: &[],
             content_replacement_state: None,
             background_signal: None,
             on_message: Some(&on_message),
@@ -5783,6 +5835,8 @@ mod input_contract_tests {
                         parent_tool_use_id: None,
                         on_progress: None,
                         background_task_id: None,
+                        background_start_time_ms: None,
+                        background_progress_messages: &[],
                         content_replacement_state: None,
                         background_signal: None,
                         on_message: None,

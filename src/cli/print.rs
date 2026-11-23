@@ -1413,24 +1413,41 @@ fn task_notification_event(notification: &str) -> Option<serde_json::Value> {
 type TurnResult = std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>;
 
 /// The engine's sink in print: CC's `for await` over `ask()` (`print.ts:
-/// 2147-2245`). A message goes to the output as it is yielded; the result
-/// waits in `turn_result`, because CC decides there whether to hold it back
-/// (`:2216-2236`). The result is the last thing an ask yields
-/// (`query_engine.rs` `run_query`), and nothing is awaited between it and the
-/// ask returning, so deciding after the return reads the same task state.
+/// 2147-2245`). A message goes to the output as it is yielded, after the SDK
+/// events queued so far (`:2238-2243`), so background progress streams in
+/// real time; the result waits in `turn_result`, because CC decides there
+/// whether to hold it back (`:2216-2236`). The result is the last thing an
+/// ask yields (`query_engine.rs` `run_query`), and nothing is awaited between
+/// it and the ask returning, so deciding after the return reads the same task
+/// state. A `system/status` message is `setSDKStatus` (`:2201-2209`), which
+/// writes to the output directly rather than through the `for await`, so it
+/// drains nothing.
 fn headless_engine_sink(
     output: SharedHeadlessOutput,
     turn_result: TurnResult,
 ) -> crate::query_engine::QueryEngineOutputSink {
     QueryEngine::output_sink(move |message| {
-        if message.get("type").and_then(serde_json::Value::as_str) == Some("result") {
+        let message_type = message.get("type").and_then(serde_json::Value::as_str);
+        if message_type == Some("result") {
             *turn_result
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
-        } else {
-            write_output(&output, message);
+            return;
         }
+        let is_sdk_status = message_type == Some("system")
+            && message.get("subtype").and_then(serde_json::Value::as_str) == Some("status");
+        if !is_sdk_status {
+            write_sdk_events(&output);
+        }
+        write_output(&output, message);
     })
+}
+
+/// CC's `for (const event of drainSdkEvents()) output.enqueue(event)`.
+fn write_sdk_events(output: &SharedHeadlessOutput) {
+    for event in crate::utils::sdk_event_queue::drain_sdk_events() {
+        write_output(output, event);
+    }
 }
 
 /// What CC's stdin loop keeps beside the engine (`print.ts:2813-2815`,
@@ -1733,6 +1750,9 @@ impl HeadlessStreaming {
         loop {
             // `:2368-2406`: drain, then wait while background tasks run.
             loop {
+                // `:2372-2376`: progress goes out before the notification a
+                // finished task queued.
+                write_sdk_events(&self.output);
                 self.drain_command_queue().await?;
                 // `:2381-2405`: teammates live for the whole session, so
                 // they are not waited for (gh-30008).
@@ -1755,6 +1775,12 @@ impl HeadlessStreaming {
             // `:2408-2423`.
             if let Some(result) = self.held_back_result.take() {
                 write_output(&self.output, result);
+            }
+            // `:2458-2469`, the `finally`: what was queued during the
+            // background agents' teardown goes out before the loop waits for
+            // input, which may not come.
+            if !crate::utils::graceful_shutdown::is_shutting_down() {
+                write_sdk_events(&self.output);
             }
             // `:2487-2495`: a command queued after the last dequeue runs now.
             if crate::utils::message_queue_manager::peek(is_main_thread).is_none() {
@@ -1862,13 +1888,15 @@ impl HeadlessStreaming {
                 message: serde_json::json!({"role": "user", "content": command.prompt_value()}),
             };
             self.ask(command.value, replay_input).await?;
-            // `:2216-2236`: the result waits while a background agent runs.
+            // `:2216-2236`: the events queued so far go out before the
+            // result, which waits while a background agent runs.
             let result = self
                 .turn_result
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some(result) = result {
+                write_sdk_events(&self.output);
                 let agent_running = self.engine.app_store().is_some_and(|store| {
                     let state = store.get();
                     crate::utils::task::framework::get_running_tasks(&state).any(|task| {
@@ -8849,6 +8877,500 @@ mod tests {
             requests[1]
         );
         assert_eq!(results(&written(&output)).len(), 2);
+    }
+
+    /// The SDK events print writes, by subtype.
+    fn sdk_events<'a>(
+        written: &'a [serde_json::Value],
+        subtype: &str,
+    ) -> Vec<(usize, &'a serde_json::Value)> {
+        written
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value["type"] == "system" && value["subtype"] == subtype)
+            .collect()
+    }
+
+    /// A foreground subagent through print (CC `framework.ts:101-116`,
+    /// `agentToolUtils.ts:582-593` via `AgentTool.tsx:1426-1440`,
+    /// `AgentTool.tsx:1550-1572`, drained by `print.ts:2238-2243`): its
+    /// registration starts a task, its tool call reports progress, and
+    /// finishing in the foreground closes the task — each on the stream
+    /// before the turn's result.
+    #[test]
+    fn a_foreground_subagent_reports_its_task_to_the_sdk_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let (fixture, runtime) = session_fixture("foreground-subagent-events");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        let (_api, server) = spawn_scripted_messages_api(
+            &runtime,
+            subagent_script(serde_json::json!({
+                "type": "tool_use",
+                "id": "toolu_sub_write",
+                "name": "Read",
+                "input": {"file_path": "README.md"}
+            })),
+        );
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let started = sdk_events(&written, "task_started");
+        let progress = sdk_events(&written, "task_progress");
+        let closed = sdk_events(&written, "task_notification");
+        let result = written
+            .iter()
+            .rposition(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert_eq!(started.len(), 1, "{written:#?}");
+        assert_eq!(closed.len(), 1, "{written:#?}");
+        assert!(!progress.is_empty(), "{written:#?}");
+        let (started_at, started) = started[0];
+        let (closed_at, closed) = closed[0];
+        assert!(started_at < progress[0].0 && progress[0].0 < closed_at && closed_at < result);
+        assert_eq!(started["task_type"], "local_agent");
+        assert_eq!(started["tool_use_id"], "toolu_agent");
+        assert_eq!(started["description"], "probe");
+        assert_eq!(started["prompt"], "probe the file");
+        assert_eq!(progress[0].1["last_tool_name"], "Read");
+        assert_eq!(progress[0].1["tool_use_id"], "toolu_agent");
+        assert_eq!(closed["task_id"], started["task_id"]);
+        assert_eq!(closed["tool_use_id"], "toolu_agent");
+        assert_eq!(closed["status"], "completed");
+        assert_eq!(closed["summary"], "probe");
+        assert_eq!(closed["output_file"], "");
+        assert_eq!(closed["usage"]["tool_uses"], 1);
+        assert!(closed.get("uuid").is_some() && closed.get("session_id").is_some());
+        // Where they land on the stream (CC's oracle, Node): the task starts
+        // before anything of the subagent's, its progress goes out before
+        // the subagent call it reports, and it closes before the Agent's own
+        // result.
+        let subagent = |value: &serde_json::Value| value["parent_tool_use_id"] == "toolu_agent";
+        let first_subagent = written
+            .iter()
+            .position(subagent)
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(started_at < first_subagent, "{written:#?}");
+        let subagent_read = written
+            .iter()
+            .position(|value| {
+                subagent(value)
+                    && value["type"] == "assistant"
+                    && value["message"]["content"][0]["name"] == "Read"
+            })
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(progress[0].0 < subagent_read, "{written:#?}");
+        let agent_tool_result = written
+            .iter()
+            .position(|value| {
+                value["type"] == "user"
+                    && value["message"]["content"]
+                        .as_array()
+                        .is_some_and(|blocks| {
+                            blocks
+                                .iter()
+                                .any(|block| block["tool_use_id"] == "toolu_agent")
+                        })
+            })
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(closed_at < agent_tool_result, "{written:#?}");
+    }
+
+    /// CC `print.ts:2372-2376`: the do-while's drain writes what was queued
+    /// while the result was held, ahead of the held result.
+    #[test]
+    fn the_do_while_drain_writes_events_before_the_held_result_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("do-while-drain");
+        let (_api, server) =
+            spawn_scripted_messages_api(&runtime, |_| ApiReply::Text("Done.".to_string()));
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test("bg-1", "running"),
+            ),
+            &store,
+        );
+        runtime.block_on(async {
+            assert!(
+                session
+                    .handle_input(sdk_user_line(serde_json::json!({"type": "user",
+                        "message": {"role": "user", "content": "hello"}})))
+                    .await
+            );
+            session.drain_command_queue().await.unwrap();
+        });
+        assert!(results(&written(&output)).is_empty(), "the result is held");
+        crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+            "bg-1",
+            crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+            crate::utils::sdk_event_queue::TaskTerminatedSdkOptions::default(),
+        );
+        assert!(crate::tasks::local_agent_task::kill_async_agent(
+            "bg-1", &store
+        ));
+        input.close();
+        runtime.block_on(session.run()).unwrap();
+        server.abort();
+        let written = written(&output);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        let closed = sdk_events(&written, "task_notification");
+        assert_eq!(closed.len(), 1, "{written:#?}");
+        assert!(closed[0].0 < result, "{written:#?}");
+    }
+
+    /// CC `print.ts:2458-2469`: an event an input queued after `run()`'s
+    /// last do-while drain — here a stop of a shell the SDK sent, whose kill
+    /// the test answers with a closing event — still goes out before `run()`
+    /// returns.
+    #[test]
+    fn the_end_of_run_drain_writes_what_the_last_input_queued_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("end-of-run-drain");
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalShell(
+                crate::tasks::local_shell_task::guards::LocalShellTaskState {
+                    id: "shell-1".to_string(),
+                    task_type: "local_bash".to_string(),
+                    command: "sleep 30".to_string(),
+                    description: "wait".to_string(),
+                    status: "running".to_string(),
+                    result: None,
+                    notified: false,
+                    shell_command: None,
+                    unregister_cleanup: None,
+                    last_reported_total_lines: 0,
+                    is_backgrounded: true,
+                    agent_id: None,
+                    tool_use_id: None,
+                    kind: None,
+                    start_time_ms: 0,
+                    end_time_ms: None,
+                },
+            ),
+            &store,
+        );
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        let emitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _unsubscribe = store.subscribe({
+            let (store, emitted) = (store.clone(), emitted.clone());
+            std::sync::Arc::new(move || {
+                let killed = store
+                    .get()
+                    .tasks
+                    .get("shell-1")
+                    .is_some_and(|task| task.status() == "killed");
+                if killed && !emitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+                        "shell-1",
+                        crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+                        crate::utils::sdk_event_queue::TaskTerminatedSdkOptions::default(),
+                    );
+                }
+            })
+        });
+        input
+            .try_send(Ok(StructuredInput::Control(ControlInput {
+                request_id: "stop-1".to_string(),
+                request: serde_json::json!({"subtype": "stop_task", "task_id": "shell-1"}),
+            })))
+            .unwrap();
+        input.close();
+        runtime.block_on(session.run()).unwrap();
+        assert!(emitted.load(std::sync::atomic::Ordering::SeqCst));
+        let written = written(&output);
+        let closed = sdk_events(&written, "task_notification");
+        assert_eq!(closed.len(), 1, "{written:#?}");
+        assert_eq!(closed[0].1["task_id"], "shell-1");
+    }
+
+    /// A foreground subagent sent to the background (CC `AgentTool.tsx:
+    /// 1199-1290`): its continuation's tracker replays the foreground phase
+    /// first (`:1224-1238`), so progress counts on from it; and having been
+    /// backgrounded it is not closed as a foreground one (`:1553`), only by
+    /// the notification its continuation queues.
+    #[test]
+    fn a_backgrounded_subagent_counts_on_and_closes_once_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let (fixture, runtime) = session_fixture("backgrounded-subagent-events");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        let backgrounded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read = serde_json::json!({
+            "type": "tool_use",
+            "id": "toolu_sub_1",
+            "name": "Read",
+            "input": {"file_path": "README.md"}
+        });
+        let (_api, server) = spawn_scripted_messages_api(&runtime, {
+            let store = store.clone();
+            move |request| {
+                let text = request.to_string();
+                if request["stream"] != true {
+                    return ApiReply::Text("ok".to_string());
+                }
+                if text.contains("<task-notification>") {
+                    return ApiReply::Text("Noted.".to_string());
+                }
+                if text.contains(r#""tool_use_id":"toolu_agent""#) {
+                    return ApiReply::Text("Launched.".to_string());
+                }
+                if last_user_text(request) != "probe the file" {
+                    return ApiReply::Blocks(vec![serde_json::json!({
+                        "type": "tool_use",
+                        "id": "toolu_agent",
+                        "name": "Agent",
+                        "input": {
+                            "description": "probe",
+                            "prompt": "probe the file",
+                            "subagent_type": "general-purpose"
+                        }
+                    })]);
+                }
+                if !text.contains(r#""tool_use_id":"toolu_sub_1""#) {
+                    return ApiReply::Blocks(vec![read.clone()]);
+                }
+                if backgrounded.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return ApiReply::Text("sub done".to_string());
+                }
+                // The foreground phase's second request: the user sends the
+                // subagent to the background, and this reply never comes, so
+                // only the background signal can end the foreground run.
+                let foreground = store
+                    .get()
+                    .tasks
+                    .values()
+                    .find_map(|task| {
+                        crate::tasks::local_agent_task::is_local_agent_task(task)
+                            .filter(|task| !task.is_backgrounded)
+                            .map(|task| task.task_id.clone())
+                    })
+                    .expect("the foreground subagent's task");
+                assert!(crate::tasks::local_agent_task::background_agent_task(
+                    &foreground,
+                    &store
+                ));
+                ApiReply::StallInTextBlock("Working".to_string(), std::sync::Arc::new(|| {}))
+            }
+        });
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let tool_uses = sdk_events(&written, "task_progress")
+            .into_iter()
+            .map(|(_, event)| event["usage"]["tool_uses"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tool_uses,
+            [serde_json::json!(1), serde_json::json!(2)],
+            "{written:#?}"
+        );
+        let closed = sdk_events(&written, "task_notification");
+        assert_eq!(closed.len(), 1, "{written:#?}");
+        assert_eq!(closed[0].1["status"], "completed");
+        assert_ne!(
+            closed[0].1["output_file"], "",
+            "the notification's own event: {written:#?}"
+        );
+        assert_eq!(
+            results(&written)
+                .last()
+                .map(|result| result["result"].clone()),
+            Some(serde_json::json!("Noted."))
+        );
+    }
+
+    /// CC `AgentTool.tsx:1510-1515`, `:1559-1563`: a foreground subagent the
+    /// turn's abort stops is closed as `stopped` — here a `'now'` message
+    /// aborts the turn while the subagent waits for the model.
+    #[test]
+    fn a_foreground_subagent_stopped_by_an_abort_closes_as_stopped_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let (_fixture, runtime) = session_fixture("foreground-subagent-stopped");
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let urgent = input.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            if last_user_text(request) == "right now" {
+                urgent.close();
+                return ApiReply::Text("Done.".to_string());
+            }
+            if last_user_text(request) == "probe the file" {
+                let urgent = urgent.clone();
+                return ApiReply::StallInTextBlock(
+                    "Working".to_string(),
+                    std::sync::Arc::new(move || {
+                        let _ = urgent.try_send(sdk_user_line(serde_json::json!({"type": "user",
+                            "priority": "now",
+                            "message": {"role": "user", "content": "right now"}})));
+                    }),
+                );
+            }
+            ApiReply::Blocks(vec![serde_json::json!({
+                "type": "tool_use",
+                "id": "toolu_agent",
+                "name": "Agent",
+                "input": {
+                    "description": "probe",
+                    "prompt": "probe the file",
+                    "subagent_type": "general-purpose"
+                }
+            })])
+        });
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let closed = sdk_events(&written, "task_notification");
+        assert_eq!(closed.len(), 1, "{written:#?}");
+        assert_eq!(closed[0].1["status"], "stopped");
+        assert_eq!(closed[0].1["tool_use_id"], "toolu_agent");
+    }
+
+    /// CC `print.ts:2372-2376`, `:2458-2469`: what was queued while `run()`
+    /// waited — a background task's closing event — goes out before the
+    /// session ends, though no message follows it. The do-while's drain
+    /// writes it here; the `finally` drain has no deterministic producer
+    /// between the two (the census registers it).
+    #[test]
+    fn events_queued_while_waiting_go_out_before_the_session_ends_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("events-before-end");
+        let (_api, server) =
+            spawn_scripted_messages_api(&runtime, |_| ApiReply::Text("Done.".to_string()));
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::Other(crate::tasks::types::TaskStateOther {
+                id: "shell-1".to_string(),
+                task_type: "local_bash".to_string(),
+                status: "running".to_string(),
+                description: "server".to_string(),
+                is_backgrounded: Some(true),
+                notified: false,
+            }),
+            &store,
+        );
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(async {
+            let session_run = session.read_input();
+            let teardown = async {
+                // The session's own progress, which has no event to wait on.
+                while !written(&output)
+                    .iter()
+                    .any(|value| value["type"] == "result")
+                {
+                    tokio::task::yield_now().await;
+                }
+                crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+                    "shell-1",
+                    crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+                    crate::utils::sdk_event_queue::TaskTerminatedSdkOptions::default(),
+                );
+                crate::utils::task::framework::update_task_state("shell-1", &store, |task| {
+                    std::sync::Arc::new(crate::tasks::types::TaskState::Other(
+                        crate::tasks::types::TaskStateOther {
+                            status: "killed".to_string(),
+                            ..match task.as_ref() {
+                                crate::tasks::types::TaskState::Other(task) => task.clone(),
+                                _ => unreachable!(),
+                            }
+                        },
+                    ))
+                });
+            };
+            let (outcome, ()) = tokio::join!(session_run, teardown);
+            outcome
+        });
+        server.abort();
+        outcome.unwrap();
+
+        let written = written(&output);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap();
+        let closed = sdk_events(&written, "task_notification");
+        assert_eq!(closed.len(), 1, "{written:#?}");
+        assert!(closed[0].0 > result, "{written:#?}");
+        assert_eq!(closed[0].1["task_id"], "shell-1");
     }
 
     /// CC's oracle with `--include-partial-messages` (Node and Bun): `claude.ts`

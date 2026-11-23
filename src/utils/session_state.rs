@@ -217,18 +217,13 @@ pub fn notify_session_state_changed(state: SessionState, details: Option<&Requir
         }
     }
 
-    // SEAM: CC `:127-133` mirrors the transition onto the SDK event stream
-    // behind `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`, via
-    // `enqueueSdkEvent({type: 'system', subtype: 'session_state_changed', state})`.
-    // `utils/sdkEventQueue.ts` has no Rust counterpart yet, so the gate is read
-    // but the emit cannot be made. The env check is kept so the seam is visible
-    // at the exact branch CC emits from rather than only in this comment.
+    // CC `:127-133`: the transition reaches the SDK event stream too, opt-in
+    // through `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`.
     if crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS").as_deref(),
     ) {
-        tracing::debug!(
-            state = state.as_str(),
-            "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS is set but utils/sdkEventQueue.ts is unported"
+        crate::utils::sdk_event_queue::enqueue_sdk_event(
+            crate::utils::sdk_event_queue::SdkEvent::SessionStateChanged { state },
         );
     }
 }
@@ -294,6 +289,33 @@ mod tests {
             request_id: "req_1".to_string(),
             input: None,
         }
+    }
+
+    /// Maps to: CC `:127-133` — the transition goes onto the SDK event stream
+    /// only with `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`.
+    #[test]
+    fn the_transition_reaches_the_sdk_stream_only_when_opted_in() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        reset();
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        {
+            let _off =
+                crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS");
+            notify_session_state_changed(SessionState::Running, None);
+            assert!(crate::utils::sdk_event_queue::drain_sdk_events().is_empty());
+        }
+        let _on =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1");
+        notify_session_state_changed(SessionState::Idle, None);
+        let events = crate::utils::sdk_event_queue::drain_sdk_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["subtype"], "session_state_changed");
+        assert_eq!(events[0]["state"], "idle");
     }
 
     /// Maps to: CC `:97` + `:88-90` — the notify writes the state the getter

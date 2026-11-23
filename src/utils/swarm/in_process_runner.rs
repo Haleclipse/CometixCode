@@ -565,7 +565,7 @@ fn teammate_run_failed(
     error_message: &str,
     store: &crate::state::store::AppStore,
 ) {
-    fail_in_process_teammate_task(task_id, error_message, store);
+    fail_in_process_teammate_task(task_id, &identity.agent_id, error_message, store);
     send_idle_notification(
         &identity.agent_name,
         identity.color.as_deref(),
@@ -1179,6 +1179,7 @@ fn finish_teammate_turn(
         Ok(crate::tools::agent_tool::run_agent::RunAgentOutcome::Backgrounded(_)) => {
             fail_in_process_teammate_task(
                 task_id,
+                &identity.agent_id,
                 "In-process teammate unexpectedly requested foreground background transfer",
                 store,
             );
@@ -1548,6 +1549,8 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
                         parent_tool_use_id: None,
                         on_progress: None,
                         background_task_id: None,
+                        background_start_time_ms: None,
+                        background_progress_messages: &[],
                         content_replacement_state: teammate_replacement_state.clone(),
                         background_signal: None,
                         on_message: Some(&on_agent_message),
@@ -1621,7 +1624,11 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
 
     // CC `:1419-1453` — leaving the loop marks a still-running teammate
     // completed; a kill already wrote `killed`.
-    crate::tasks::in_process_teammate_task::complete_in_process_teammate_task(&task_id, &store);
+    crate::tasks::in_process_teammate_task::complete_in_process_teammate_task(
+        &task_id,
+        &identity.agent_id,
+        &store,
+    );
     Ok(())
 }
 
@@ -2411,7 +2418,9 @@ mod tests {
             crate::tasks::in_process_teammate_task::record_teammate_states(&store, &task_id);
         assert!(
             crate::tasks::in_process_teammate_task::complete_in_process_teammate_task(
-                &task_id, &store
+                &task_id,
+                "worker@team",
+                &store
             )
         );
         assert_eq!(states.lock().unwrap().last().unwrap().status, "completed");

@@ -8,8 +8,9 @@
 //! `RemoteAgentTask.kill` (archiveRemoteSession), the remote-agent metadata
 //! sidecar, and the notifications — sits on `utils/teleport.ts` +
 //! `utils/teleport/api.ts` (session polling/fetch/archive), the
-//! `SDKMessage` log types, the sessionStorage remote-agent sidecar, and
-//! `emitTaskTerminatedSdk`, none of which are ported. `RemoteAgentTaskState`
+//! `SDKMessage` log types and the sessionStorage remote-agent sidecar, none
+//! of which are ported (`emitTaskTerminatedSdk` is,
+//! `crate::utils::sdk_event_queue`). `RemoteAgentTaskState`
 //! itself (CC `:58-95`, with `todoList`/`log`/`reviewProgress`/ultraplan
 //! fields) therefore has no `TaskState` union variant yet; the UI consumes the
 //! prop-level `RemoteSessionDetailData` / `RemoteSessionProgressData`

@@ -73,6 +73,27 @@ impl TaskState {
         }
     }
 
+    /// CC `TaskStateBase.toolUseId` (`Task.ts:50`), which only some task
+    /// types set.
+    pub fn tool_use_id(&self) -> Option<&str> {
+        match self {
+            Self::InProcessTeammate(task) => task.tool_use_id.as_deref(),
+            Self::LocalShell(task) => task.tool_use_id.as_deref(),
+            Self::LocalAgent(task) => task.tool_use_id.as_deref(),
+            Self::Dream(_) | Self::Other(_) => None,
+        }
+    }
+
+    /// CC `'prompt' in task ? task.prompt : undefined`
+    /// (`utils/task/framework.ts:115`): the task types that hold a prompt.
+    pub fn prompt(&self) -> Option<&str> {
+        match self {
+            Self::InProcessTeammate(task) => Some(task.prompt.as_str()),
+            Self::LocalAgent(task) => Some(task.prompt.as_str()),
+            Self::LocalShell(_) | Self::Dream(_) | Self::Other(_) => None,
+        }
+    }
+
     /// CC `TaskStateBase.description`.
     pub fn description(&self) -> &str {
         match self {

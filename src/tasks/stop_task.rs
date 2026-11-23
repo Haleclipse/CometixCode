@@ -119,14 +119,16 @@ pub async fn stop_task(
     // CC `:70-95` — a shell task not already marked by the kill is marked
     // notified, so its "exit code 137" notification is suppressed. CC's
     // updater checks only `!prevTask || prevTask.notified`; the variant
-    // match here is the same test, as a task id never changes type. The
-    // `emitTaskTerminatedSdk` that follows when this writes is the SDK event
-    // queue's (not ported).
+    // match here is the same test, as a task id never changes type.
+    // Suppressing the XML notification suppresses the event print parses out
+    // of it, so the SDK hears of the stop directly.
     let shell = crate::tasks::local_shell_task::guards::is_local_shell_task(task);
-    if let (Some(_), Some(store)) = (shell, set_app_state) {
+    if let (Some(shell), Some(store)) = (shell, set_app_state) {
+        let mut suppressed = false;
         crate::utils::task::framework::update_task_state(task_id, store, |current| {
             match current.as_ref() {
                 TaskState::LocalShell(current) if !current.notified => {
+                    suppressed = true;
                     Arc::new(TaskState::LocalShell(
                         crate::tasks::local_shell_task::guards::LocalShellTaskState {
                             notified: true,
@@ -137,6 +139,17 @@ pub async fn stop_task(
                 _ => Arc::clone(current),
             }
         });
+        if suppressed {
+            crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+                task_id,
+                crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+                crate::utils::sdk_event_queue::TaskTerminatedSdkOptions {
+                    tool_use_id: shell.tool_use_id.clone(),
+                    summary: Some(shell.description.clone()),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     // CC `:97`.
@@ -188,6 +201,12 @@ mod tests {
             );
         });
 
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
         let result = stop_task(&task_id, &store.get(), Some(&store))
             .await
             .unwrap();
@@ -201,6 +220,10 @@ mod tests {
         };
         assert_eq!(task.status, "killed");
         assert!(task.notified);
+        // `killTask` already marked it notified (`killShellTasks.ts:34-41`),
+        // so `stopTask`'s own mark finds nothing to suppress and emits no
+        // terminal event (`stopTask.ts:72-94`).
+        assert!(crate::utils::sdk_event_queue::drain_sdk_events().is_empty());
     }
 
     #[tokio::test]
@@ -291,9 +314,15 @@ mod tests {
 
     /// CC `stopTask.ts:65-95`: the kill's result is not looked at, and a
     /// shell the kill left unmarked — here one that finished between the
-    /// `getAppState()` read and the kill — is marked notified afterwards.
+    /// `getAppState()` read and the kill — is marked notified afterwards,
+    /// which suppresses its XML notification, so the SDK hears of the stop
+    /// directly. (CC reads and kills in one synchronous run, so it never
+    /// meets this; the port's read is the caller's snapshot.)
     #[tokio::test]
     async fn stop_task_marks_a_shell_the_kill_left_unmarked() {
+        let _env = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
         let shell = |status: &str| {
             Arc::new(TaskState::LocalShell(
@@ -327,9 +356,16 @@ mod tests {
             Arc::make_mut(&mut state.tasks).insert(task_id.clone(), shell("completed"));
         });
 
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
         let result = stop_task(&task_id, &read_while_running, Some(&store))
             .await
             .expect("CC does not look at the kill's result");
+        let closed = crate::utils::sdk_event_queue::drain_sdk_events();
+        assert_eq!(closed.len(), 1, "{closed:#?}");
+        assert_eq!(closed[0]["status"], "stopped");
+        assert_eq!(closed[0]["summary"], "wait");
         assert_eq!(result.command.as_deref(), Some("sleep 30"));
         let state = store.get();
         let TaskState::LocalShell(task) = state.tasks.get(&task_id).unwrap().as_ref() else {
