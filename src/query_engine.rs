@@ -382,9 +382,8 @@ impl QueryEngine {
     }
 
     /// Maps to CC `QueryEngine.ts:1162-1164` `QueryEngine.getMessages()`;
-    /// print reads the same array as its `mutableMessages`.
-    // CC public API (QueryEngine.ts:1158-1172); CC has no internal caller either.
-    #[allow(dead_code)]
+    /// print reads the same array as its `mutableMessages` (the prompt
+    /// suggestion's, `print.ts:2302`).
     pub(crate) fn get_messages(&self) -> &[Message] {
         &self.mutable_messages
     }
@@ -511,6 +510,31 @@ impl QueryEngine {
                 );
             store.replace_with(|state| state.agent_definitions = Arc::new(definitions));
         }
+    }
+
+    /// Maps to: CC `print.ts:2897-2902`, the `setAppState` that turns
+    /// `promptSuggestionEnabled` on for an SDK that asked for suggestions,
+    /// leaving the state as it is when the flag is already on.
+    pub(crate) async fn enable_prompt_suggestions(&mut self) -> Result<(), String> {
+        let store = ensure_engine_app_store(
+            &mut self.app_store,
+            &self.config,
+            self.resume.as_ref(),
+            self.overrides.mcp_state.as_ref(),
+        )
+        .await?;
+        store.set_state(|prev| {
+            if prev.prompt_suggestion_enabled {
+                return crate::state::store::UpdateDecision::Same(());
+            }
+            let mut next = (**prev).clone();
+            next.prompt_suggestion_enabled = true;
+            crate::state::store::UpdateDecision::Replace {
+                next: Arc::new(next),
+                result: (),
+            }
+        });
+        Ok(())
     }
 
     /// Maps to: CC `print.ts:2918-2932` with `handleSetPermissionMode`

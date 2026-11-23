@@ -167,17 +167,13 @@ pub fn get_parent_cache_suppress_reason(
     (uncached > MAX_PARENT_UNCACHED_TOKENS).then_some("cache_cold")
 }
 
+/// Maps to: CC `promptSuggestion.ts:146-151`: the last assistant message is
+/// the API error a failed request ends in (`isApiErrorMessage`,
+/// `utils/messages.ts:453`), not the retry notices before it.
 fn last_response_is_api_error(messages: &[Message]) -> bool {
-    let last_assistant_index = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::Assistant(_)));
-    messages.iter().enumerate().any(|(index, message)| {
-        last_assistant_index.is_none_or(|assistant_index| index >= assistant_index)
-            && matches!(
-                message,
-                Message::System(crate::types::message::SystemMessage::ApiError { .. })
-            )
-    })
+    last_assistant(messages)
+        .and_then(crate::types::message::AssistantMessage::identity)
+        .is_some_and(|identity| identity.is_api_error_message)
 }
 
 fn last_assistant(messages: &[Message]) -> Option<&crate::types::message::AssistantMessage> {
@@ -187,14 +183,19 @@ fn last_assistant(messages: &[Message]) -> Option<&crate::types::message::Assist
     })
 }
 
+/// Maps to: CC `tryGenerateSuggestion` (`promptSuggestion.ts:125-182`).
+/// `get_app_state` is the caller's: print's for the SDK path
+/// (`print.ts:2300-2306`), the stop hook context's for the CLI one (`:193-199`).
 pub async fn try_generate_suggestion(
     abort_controller: AbortController,
     messages: &[Message],
+    get_app_state: &(dyn Fn() -> std::sync::Arc<AppState> + Send + Sync),
     cache_safe_params: CacheSafeParams,
 ) -> anyhow::Result<Option<GeneratedSuggestion>> {
     try_generate_suggestion_with_deps(
         abort_controller,
         messages,
+        get_app_state,
         cache_safe_params,
         crate::query::deps::production_deps(),
     )
@@ -204,6 +205,7 @@ pub async fn try_generate_suggestion(
 pub(crate) async fn try_generate_suggestion_with_deps<D>(
     abort_controller: AbortController,
     messages: &[Message],
+    get_app_state: &(dyn Fn() -> std::sync::Arc<AppState> + Send + Sync),
     cache_safe_params: CacheSafeParams,
     deps: D,
 ) -> anyhow::Result<Option<GeneratedSuggestion>>
@@ -228,7 +230,7 @@ where
     if get_parent_cache_suppress_reason(last_assistant).is_some() {
         return Ok(None);
     }
-    let app_state = cache_safe_params.tool_use_context.get_app_state();
+    let app_state = get_app_state();
     if get_suggestion_suppress_reason(&app_state).is_some() {
         return Ok(None);
     }
@@ -431,9 +433,11 @@ pub async fn execute_prompt_suggestion(cache_safe_params: CacheSafeParams) {
         }
     }
     let messages = cache_safe_params.fork_context_messages.clone();
+    let tool_use_context = cache_safe_params.tool_use_context.clone();
     let result = try_generate_suggestion(
         abort_controller.clone(),
         messages.as_slice(),
+        &move || tool_use_context.get_app_state(),
         cache_safe_params.clone(),
     )
     .await;
@@ -609,20 +613,44 @@ mod tests {
         ));
     }
 
+    /// CC `promptSuggestion.ts:146-151`: a turn that ended in an API error
+    /// suppresses the suggestion; a retry notice after a good answer does
+    /// not.
     #[test]
     fn last_api_error_suppresses_generation() {
-        let messages = vec![
+        let api_error = Message::Assistant(crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![
+                AssistantContent::Text("API Error: 529 overloaded".to_string()),
+                AssistantContent::MessageIdentity(
+                    crate::types::message::AssistantMessageIdentity {
+                        is_api_error_message: true,
+                        ..Default::default()
+                    },
+                ),
+            ],
+            model: None,
+            stop_reason: None,
+            usage: None,
+        });
+        let retry_notice = Message::System(crate::types::message::SystemMessage::ApiError {
+            base: crate::types::message::SystemBase::new(),
+            error: "API Error".to_string(),
+            retry_in_ms: 0,
+            retry_attempt: 0,
+            max_retries: 0,
+        });
+        assert!(last_response_is_api_error(&[
+            assistant("first", None),
+            retry_notice.clone(),
+            api_error,
+        ]));
+        assert!(!last_response_is_api_error(&[
             assistant("first", None),
             assistant("second", None),
-            Message::System(crate::types::message::SystemMessage::ApiError {
-                base: crate::types::message::SystemBase::new(),
-                error: "API Error".to_string(),
-                retry_in_ms: 0,
-                retry_attempt: 0,
-                max_retries: 0,
-            }),
-        ];
-        assert!(last_response_is_api_error(&messages));
+            retry_notice,
+        ]));
     }
 
     #[test]

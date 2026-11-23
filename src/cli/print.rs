@@ -425,6 +425,7 @@ pub fn run(config: &CliConfig) -> i32 {
         structured_io,
         handle_elicitation,
         turn_result,
+        SharedSuggestionState::default(),
         text_input_stream(prompt),
         config.replay_user_messages,
     );
@@ -1464,6 +1465,28 @@ fn task_notification_event(notification: &str) -> Option<serde_json::Value> {
 /// once the ask returns.
 type TurnResult = std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>;
 
+/// CC `heldBackResult` (`print.ts:1019`): the result held while a background
+/// agent runs. Shared, because a prompt suggestion's generation reads it when
+/// it ends (`:2318-2326`). Lock it before [`SharedSuggestionState`] when
+/// holding both.
+type HeldBackResult = std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>;
+
+/// CC `suggestionState` (`print.ts:1082-1107`), for SDK prompt suggestions.
+/// `lastEmitted` and `pendingLastEmittedEntry` only feed
+/// `logSuggestionOutcome`, an analytics event, and are not carried.
+#[derive(Default)]
+struct SuggestionState {
+    abort_controller: Option<crate::tool::AbortController>,
+    /// CC `inflightPromise`: the generation still running, if any.
+    inflight: Option<tokio::task::JoinHandle<()>>,
+    /// A suggestion that ended while a result was held, written after it.
+    pending_suggestion: Option<serde_json::Value>,
+}
+
+/// Shared by `run()`, the generation it starts, and the stdin reader, which
+/// aborts on an interrupt or end_session as it arrives.
+type SharedSuggestionState = std::sync::Arc<std::sync::Mutex<SuggestionState>>;
+
 /// The engine's sink in print: CC's `for await` over `ask()` (`print.ts:
 /// 2147-2245`). A message goes to the output as it is yielded, after the SDK
 /// events queued so far (`:2238-2243`), so background progress streams in
@@ -1653,8 +1676,11 @@ struct HeadlessStreaming {
     /// CC `elicitationRegistered` (`print.ts:1254`).
     elicitation_registered: ElicitationRegistered,
     turn_result: TurnResult,
-    /// CC `heldBackResult`.
-    held_back_result: Option<serde_json::Value>,
+    held_back_result: HeldBackResult,
+    /// CC `options.promptSuggestions` (`print.ts:1005`), which only the
+    /// initialize request sets (`:4376-4377`).
+    prompt_suggestions: bool,
+    suggestion: SharedSuggestionState,
     input: HeadlessInput,
     /// CC's `subscribeToCommandQueue` for `'now'` commands (`:1858-1863`).
     queue_changes: async_channel::Receiver<()>,
@@ -1672,6 +1698,7 @@ impl HeadlessStreaming {
         sdk_control: SdkControlBridge,
         handle_elicitation: crate::tool::HandleElicitationCallback,
         turn_result: TurnResult,
+        suggestion: SharedSuggestionState,
         rx: async_channel::Receiver<Result<StructuredInput, String>>,
         replay_user_messages: bool,
     ) -> Self {
@@ -1701,7 +1728,9 @@ impl HeadlessStreaming {
             handle_elicitation,
             elicitation_registered: ElicitationRegistered::default(),
             turn_result,
-            held_back_result: None,
+            held_back_result: HeldBackResult::default(),
+            prompt_suggestions: false,
+            suggestion,
             queue_changes: crate::utils::message_queue_manager::subscribe_to_command_queue(),
         }
     }
@@ -1714,11 +1743,45 @@ impl HeadlessStreaming {
     async fn read_input(&mut self) -> Result<(), String> {
         while let Some(input) = self.input.next().await {
             if self.handle_input(input).await {
-                self.run().await?;
+                if let Err(error) = self.run().await {
+                    // `:2450`, in the catch.
+                    if let Some(abort) = self
+                        .suggestion
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .abort_controller
+                        .as_ref()
+                    {
+                        abort.abort();
+                    }
+                    return Err(error);
+                }
             }
         }
-        // `:4126-4138` and `run()`'s own close (`:2667-2674`): the hooks
-        // still running are settled before the output closes.
+        // `:4126-4138` and `run()`'s own close (`:2667-2674`): a suggestion
+        // still being generated gets up to 5 s to go out, then is aborted;
+        // the hooks still running are settled before the output closes.
+        let inflight = self
+            .suggestion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inflight
+            .take();
+        if let Some(inflight) = inflight {
+            tokio::select! {
+                _ = inflight => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        }
+        if let Some(abort) = self
+            .suggestion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_controller
+            .take()
+        {
+            abort.abort();
+        }
         crate::utils::hooks::async_hook_registry::finalize_pending_async_hooks().await;
         Ok(())
     }
@@ -1809,6 +1872,7 @@ impl HeadlessStreaming {
                 if handle_control_request(
                     control,
                     &mut self.input.initialized,
+                    &mut self.prompt_suggestions,
                     &mut self.engine,
                     &self.sdk_control,
                     registered,
@@ -1884,9 +1948,26 @@ impl HeadlessStreaming {
                     self.wait_for_agents().await;
                 }
             }
-            // `:2408-2423`.
-            if let Some(result) = self.held_back_result.take() {
-                write_output(&self.output, result);
+            // `:2408-2423`: the held result, then a suggestion deferred
+            // behind it. The lock is held throughout, so a generation ending
+            // meanwhile cannot write ahead of the result.
+            {
+                let mut held = self
+                    .held_back_result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(result) = held.take() {
+                    write_output(&self.output, result);
+                    let pending = self
+                        .suggestion
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .pending_suggestion
+                        .take();
+                    if let Some(suggestion) = pending {
+                        write_output(&self.output, suggestion);
+                    }
+                }
             }
             // `:2453-2473`, the `finally`: idle — after the held result, so
             // an SDK can take it as the turn's end — and what was queued
@@ -2016,6 +2097,19 @@ impl HeadlessStreaming {
                     write_output(&self.output, event);
                 }
             }
+            // `:2104-2130`: a suggestion still being generated is aborted and
+            // one deferred behind a held result dropped. The outcome of the
+            // last one delivered is `logSuggestionOutcome`, analytics only.
+            {
+                let mut suggestion = self
+                    .suggestion
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(abort) = suggestion.abort_controller.take() {
+                    abort.abort();
+                }
+                suggestion.pending_suggestion = None;
+            }
             let replay_input = QueryEngineReplayInput {
                 uuid: command.uuid.clone(),
                 message: serde_json::json!({"role": "user", "content": command.prompt_value()}),
@@ -2037,10 +2131,14 @@ impl HeadlessStreaming {
                             && crate::tasks::types::is_background_task(task)
                     })
                 });
+                let mut held = self
+                    .held_back_result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if agent_running {
-                    self.held_back_result = Some(result);
+                    *held = Some(result);
                 } else {
-                    self.held_back_result = None;
+                    *held = None;
                     write_output(&self.output, result);
                 }
             }
@@ -2051,7 +2149,102 @@ impl HeadlessStreaming {
                     crate::utils::command_lifecycle::CommandLifecycleState::Completed,
                 );
             }
+            // `:2274-2359`: what the user might type next, generated in the
+            // background for an SDK that asked for it.
+            if self.prompt_suggestions
+                && !crate::utils::env_utils::is_env_defined_falsy(
+                    crate::utils::process_env::var("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION")
+                        .as_deref(),
+                )
+            {
+                self.generate_suggestion();
+            }
         }
+    }
+
+    /// Maps to: CC `print.ts:2278-2358`. The previous generation is aborted
+    /// and the new one's controller kept; without saved cache-safe params
+    /// nothing is generated (`sdk_no_params` is an analytics event). The
+    /// generation — CC's IIFE, here a task on this runtime — reads whether a
+    /// result is held when it ends: then its suggestion waits behind it,
+    /// otherwise it goes out at once. An aborted one emits nothing (its
+    /// `logSuggestionSuppressed` is analytics); another failure is logged.
+    fn generate_suggestion(&mut self) {
+        let local_abort = crate::tool::AbortController::default();
+        if let Some(previous) = self
+            .suggestion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_controller
+            .replace(local_abort.clone())
+        {
+            previous.abort();
+        }
+        let Some(cache_safe_params) = crate::utils::forked_agent::get_last_cache_safe_params()
+        else {
+            return;
+        };
+        // `mutableMessages` as the call reads them.
+        let messages = self.engine.get_messages().to_vec();
+        let store = self.engine.app_store().cloned();
+        let (output, held_back_result, suggestion) = (
+            self.output.clone(),
+            self.held_back_result.clone(),
+            self.suggestion.clone(),
+        );
+        let inflight = tokio::spawn(async move {
+            // Print's `getAppState`.
+            let get_app_state = move || store.as_ref().map(|store| store.get()).unwrap_or_default();
+            let generated =
+                crate::services::prompt_suggestion::prompt_suggestion::try_generate_suggestion(
+                    local_abort.clone(),
+                    &messages,
+                    &get_app_state,
+                    std::sync::Arc::unwrap_or_clone(cache_safe_params),
+                )
+                .await;
+            match generated {
+                Ok(Some(generated)) => {
+                    // `:2318-2334`: so that a suggestion always follows its
+                    // result. Both locks are held while the abort is checked
+                    // and the suggestion written or deferred: the stdin
+                    // reader aborts under the second one, and CC's check
+                    // and write cannot be interleaved by an interrupt.
+                    let held = held_back_result
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut state = suggestion
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // `:2307`.
+                    if local_abort.is_aborted() {
+                        return;
+                    }
+                    let message = serde_json::json!({
+                        "type": "prompt_suggestion",
+                        "suggestion": generated.suggestion,
+                        "uuid": uuid::Uuid::new_v4().to_string(),
+                        "session_id": crate::bootstrap::state::get_session_id(),
+                    });
+                    if held.is_some() {
+                        state.pending_suggestion = Some(message);
+                    } else {
+                        write_output(&output, message);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) if local_abort.is_aborted() => {}
+                Err(error) => {
+                    crate::utils::log::log_error(crate::utils::log::LogError::new(
+                        error.to_string(),
+                    ));
+                }
+            }
+        });
+        self.suggestion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inflight = Some(inflight);
     }
 
     /// One `ask()` (`print.ts:2133-2246`), while the stdin loop takes the
@@ -2199,11 +2392,13 @@ fn process_line(
 /// other work waits while `run()` holds the main task. An event handled
 /// inline closes its lifecycle first (`:2819-2828`); a user line counts
 /// toward the prompts the engine has queued; `interrupt` and `end_session`
-/// abort the running ask, and an `interrupt` is answered here
-/// (`:2830-2849`). `false` when nothing goes on to the main loop.
+/// abort the running ask and a suggestion being generated, and drop one
+/// deferred behind a held result, and an `interrupt` is answered here
+/// (`:2830-2862`). `false` when nothing goes on to the main loop.
 fn take_on_arrival(
     input: &Result<StructuredInput, String>,
     engine_control: &crate::query_engine::QueryEngineControl,
+    suggestion: &SharedSuggestionState,
 ) -> bool {
     // A user line's history arm is the port's own; it closes on the main
     // loop, after its duplicate check (see `HeadlessStreaming::handle_input`).
@@ -2236,6 +2431,13 @@ fn take_on_arrival(
                 .and_then(serde_json::Value::as_str);
             if matches!(subtype, Some("interrupt" | "end_session")) {
                 engine_control.interrupt();
+                let mut suggestion = suggestion
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(abort) = suggestion.abort_controller.take() {
+                    abort.abort();
+                }
+                suggestion.pending_suggestion = None;
             }
             if subtype == Some("interrupt") {
                 control_success(&control.request_id, None);
@@ -2330,6 +2532,8 @@ async fn run_stream_json(
     let reader_engine_control = engine_control.clone();
     let reader_sdk_control = sdk_control.clone();
     let replay_control_responses = config.replay_user_messages;
+    let suggestion = SharedSuggestionState::default();
+    let reader_suggestion = suggestion.clone();
     std::thread::Builder::new()
         .name("sdk-stdin-reader".to_string())
         .spawn(move || {
@@ -2345,7 +2549,7 @@ async fn run_stream_json(
                 ) else {
                     continue;
                 };
-                if !take_on_arrival(&input, &reader_engine_control) {
+                if !take_on_arrival(&input, &reader_engine_control, &reader_suggestion) {
                     continue;
                 }
                 if input_tx.send_blocking(input).is_err() {
@@ -2374,6 +2578,7 @@ async fn run_stream_json(
         sdk_control,
         handle_elicitation,
         turn_result,
+        suggestion,
         input_rx,
         config.replay_user_messages,
     );
@@ -2392,6 +2597,7 @@ async fn run_stream_json(
 async fn handle_control_request(
     control: ControlInput,
     initialized: &mut bool,
+    prompt_suggestions: &mut bool,
     engine: &mut QueryEngine,
     sdk_control: &SdkControlBridge,
     elicitation_registered: &ElicitationRegistered,
@@ -2404,8 +2610,21 @@ async fn handle_control_request(
         .unwrap_or_default();
     match subtype {
         "initialize" => {
+            // `:2894-2902`, after `handleInitializeRequest` returns — an
+            // "Already initialized" one included: an SDK that asked for
+            // suggestions gets them, which a non-interactive session's
+            // `shouldEnablePromptSuggestion()` does not allow on its own.
+            // The field is a boolean (`controlSchemas.ts:69`).
+            let suggestions_requested = control
+                .request
+                .get("promptSuggestions")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
             if *initialized {
                 control_error(&control.request_id, "Already initialized");
+                if suggestions_requested {
+                    let _ = engine.enable_prompt_suggestions().await;
+                }
                 return false;
             }
             if let Some(prompt) = control
@@ -2421,6 +2640,14 @@ async fn handle_control_request(
                 .and_then(serde_json::Value::as_str)
             {
                 engine.set_append_system_prompt(prompt.to_string());
+            }
+            // `:4376-4377`.
+            if let Some(enabled) = control
+                .request
+                .get("promptSuggestions")
+                .and_then(serde_json::Value::as_bool)
+            {
+                *prompt_suggestions = enabled;
             }
             let mut stdin_agents = Vec::new();
             if let Some(agents) = control
@@ -2517,6 +2744,9 @@ async fn handle_control_request(
                     *initialized = true;
                 }
                 Err(error) => control_error(&control.request_id, &error.to_string()),
+            }
+            if suggestions_requested {
+                let _ = engine.enable_prompt_suggestions().await;
             }
         }
         "set_model" => {
@@ -4488,7 +4718,8 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
 
     /// [`handle_control_request`] for tests that do not look at the
-    /// elicitation registration: a set of its own and no registration.
+    /// elicitation registration or the prompt-suggestion option: a set and
+    /// an option of its own, and no registration.
     async fn handle_control_request_for_test(
         control: ControlInput,
         initialized: &mut bool,
@@ -4498,6 +4729,7 @@ mod tests {
         handle_control_request(
             control,
             initialized,
+            &mut false,
             engine,
             sdk_control,
             &ElicitationRegistered::default(),
@@ -4740,6 +4972,7 @@ mod tests {
                 }),
             },
             &mut initialized,
+            &mut false,
             &mut engine,
             &SdkControlBridge::default(),
             &registered,
@@ -4829,6 +5062,7 @@ mod tests {
                 request: serde_json::json!({"subtype": "mcp_reconnect", "serverName": "ghost"}),
             },
             &mut initialized,
+            &mut false,
             &mut engine,
             &SdkControlBridge::default(),
             &registered,
@@ -5278,6 +5512,9 @@ mod tests {
             async_channel::Sender<Result<StructuredInput, String>>,
             Box<ApiReply>,
         ),
+        /// The reply, written once the test sends on this channel. No other
+        /// request is accepted meanwhile.
+        AfterSignal(async_channel::Receiver<()>, Box<ApiReply>),
     }
 
     /// A fresh `message.id` for each scripted response, as the API gives one:
@@ -5435,6 +5672,10 @@ mod tests {
                             }
                             *then
                         }
+                        ApiReply::AfterSignal(signal, then) => {
+                            let _ = signal.recv().await;
+                            *then
+                        }
                         ready => break ready,
                     };
                 };
@@ -5505,7 +5746,8 @@ mod tests {
                             | ApiReply::StallInTextBlock(..)
                             | ApiReply::StallAfterThinking(..)
                             | ApiReply::AfterQueued(..)
-                            | ApiReply::AfterInputTaken(..) => unreachable!(),
+                            | ApiReply::AfterInputTaken(..)
+                            | ApiReply::AfterSignal(..) => unreachable!(),
                         };
                         let body = streamed_reply(&blocks, stop_reason);
                         // The API's response header, which CC puts on each
@@ -5525,7 +5767,8 @@ mod tests {
                     ApiReply::StallInTextBlock(..)
                     | ApiReply::StallAfterThinking(..)
                     | ApiReply::AfterQueued(..)
-                    | ApiReply::AfterInputTaken(..) => unreachable!(),
+                    | ApiReply::AfterInputTaken(..)
+                    | ApiReply::AfterSignal(..) => unreachable!(),
                 };
                 let _ = stream.write_all(response.as_bytes()).await;
             }
@@ -8087,6 +8330,7 @@ mod tests {
             SdkControlBridge::default(),
             crate::tool::HandleElicitationCallback::default(),
             turn_result,
+            SharedSuggestionState::default(),
             rx,
             replay_user_messages,
         );
@@ -9532,7 +9776,7 @@ mod tests {
         {
             let taken = process_line(Ok(line.to_string()), number + 1, &bridge, false)
                 .expect("each line reaches the stdin loop");
-            if take_on_arrival(&taken, &session.engine_control) {
+            if take_on_arrival(&taken, &session.engine_control, &session.suggestion) {
                 input.try_send(taken).unwrap();
             }
         }
@@ -9759,6 +10003,593 @@ mod tests {
             *states.lock().unwrap(),
             [(SessionState::RequiresAction, Some(sent))]
         );
+    }
+
+    /// CC `print.ts:4376-4377`, `:2894-2902`: initialize sets the option as
+    /// the request has it and turns the AppState flag on when it is true; an
+    /// initialize after the first is refused, leaves the option, and still
+    /// turns the flag on.
+    #[tokio::test]
+    async fn initialize_turns_prompt_suggestions_on_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("initialize-prompt-suggestions");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        // A truthy one would turn the flag on in the initial state.
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let bridge = SdkControlBridge::default();
+        let initialize = |suggestions: bool| ControlInput {
+            request_id: "init".to_string(),
+            request: serde_json::json!(
+                {"subtype": "initialize", "promptSuggestions": suggestions}
+            ),
+        };
+        let handle = async |engine: &mut QueryEngine,
+                            initialized: &mut bool,
+                            option: &mut bool,
+                            control: ControlInput| {
+            handle_control_request(
+                control,
+                initialized,
+                option,
+                engine,
+                &bridge,
+                &ElicitationRegistered::default(),
+                &|_| {},
+            )
+            .await;
+            // A store not made yet is CC's initial state, with the flag off.
+            engine
+                .app_state_for_test()
+                .is_some_and(|state| state.prompt_suggestion_enabled)
+        };
+
+        let (mut engine, _emitted) = collecting_engine(CliConfig::default());
+        let (mut initialized, mut option) = (false, true);
+        assert!(
+            !handle(
+                &mut engine,
+                &mut initialized,
+                &mut option,
+                initialize(false)
+            )
+            .await
+        );
+        assert!(initialized);
+        assert!(!option);
+        assert!(handle(&mut engine, &mut initialized, &mut option, initialize(true)).await);
+        assert!(!option, "a refused initialize leaves the option");
+
+        let (mut engine, _emitted) = collecting_engine(CliConfig::default());
+        let (mut initialized, mut option) = (false, false);
+        assert!(handle(&mut engine, &mut initialized, &mut option, initialize(true)).await);
+        assert!(option);
+    }
+
+    /// The lines of a print session whose SDK asked for suggestions and
+    /// whose conversation already has an assistant turn, so the next one is
+    /// the second (`promptSuggestion.ts:140-144`).
+    fn suggestion_session_lines() -> [serde_json::Value; 3] {
+        [
+            serde_json::json!({"type": "control_request", "request_id": "init",
+                "request": {"subtype": "initialize", "promptSuggestions": true}}),
+            serde_json::json!({"type": "assistant", "uuid": "hist-1", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "Earlier."}]}}),
+            serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}}),
+        ]
+    }
+
+    /// A scripted API that answers a suggestion request with the next of
+    /// `suggestions` and any other with `Done.`, recording which it served.
+    fn suggestion_api(
+        runtime: &tokio::runtime::Runtime,
+        suggestions: &'static [&'static str],
+    ) -> (
+        Vec<EnvVarGuard>,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let served = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = served.clone();
+        let (api, server) = spawn_scripted_messages_api(runtime, move |request| {
+            let mut log = log.lock().unwrap();
+            if request.to_string().contains("[SUGGESTION MODE") {
+                let suggestion = suggestions[log.iter().filter(|served| *served != "turn").count()];
+                log.push(suggestion.to_string());
+                ApiReply::Text(suggestion.to_string())
+            } else {
+                log.push("turn".to_string());
+                ApiReply::Text("Done.".to_string())
+            }
+        });
+        (api, server, served)
+    }
+
+    /// CC `print.ts:2274-2359`, `:4127-4133`: with suggestions on, a turn
+    /// in a conversation with two assistant turns is followed by what the
+    /// user might type next, after its result, and the session waits for it
+    /// before it ends.
+    #[test]
+    fn a_print_session_suggests_the_next_prompt_after_the_result_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion");
+        let (_api, server, served) = suggestion_api(&runtime, &["run the tests"]);
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        for line in suggestion_session_lines() {
+            input.try_send(sdk_user_line(line)).unwrap();
+        }
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(*served.lock().unwrap(), ["turn", "run the tests"]);
+        let written = written(&output);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        let suggestions = written
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| value["type"] == "prompt_suggestion")
+            .collect::<Vec<_>>();
+        assert_eq!(suggestions.len(), 1, "{written:#?}");
+        let (position, suggestion) = suggestions[0];
+        assert!(position > result, "{written:#?}");
+        assert_eq!(
+            keys(suggestion),
+            ["type", "suggestion", "uuid", "session_id"]
+        );
+        assert_eq!(suggestion["suggestion"], "run the tests");
+        assert_eq!(
+            suggestion["session_id"],
+            crate::bootstrap::state::get_session_id()
+        );
+    }
+
+    /// CC `print.ts:2275-2277`: `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION` set
+    /// falsy keeps an SDK that asked for suggestions from getting any.
+    #[test]
+    fn a_falsy_enable_variable_turns_sdk_suggestions_off_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::set("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-off");
+        let (_api, server, served) = suggestion_api(&runtime, &["run the tests"]);
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        for line in suggestion_session_lines() {
+            input.try_send(sdk_user_line(line)).unwrap();
+        }
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(*served.lock().unwrap(), ["turn"]);
+        assert!(
+            !written(&output)
+                .iter()
+                .any(|value| value["type"] == "prompt_suggestion")
+        );
+    }
+
+    /// CC `print.ts:2318-2334`, `:2104-2108`: a suggestion that ends while
+    /// its result is held waits behind it, and a new command drops the one
+    /// waiting — here the next turn's suggestion is filtered out
+    /// (`promptSuggestion.ts:368`), so nothing follows the result.
+    #[test]
+    fn a_new_command_drops_the_suggestion_waiting_behind_a_held_result_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-held");
+        let (_api, server, served) = suggestion_api(&runtime, &["run the tests", "done"]);
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test("bg-1", "running"),
+            ),
+            &store,
+        );
+        let take_inflight = |session: &HeadlessStreaming| {
+            session
+                .suggestion
+                .lock()
+                .unwrap()
+                .inflight
+                .take()
+                .expect("a generation started")
+        };
+        runtime.block_on(async {
+            for line in suggestion_session_lines() {
+                session.handle_input(sdk_user_line(line)).await;
+            }
+            session.drain_command_queue().await.unwrap();
+            take_inflight(&session).await.unwrap();
+            assert!(results(&written(&output)).is_empty(), "the result is held");
+            assert!(
+                session
+                    .suggestion
+                    .lock()
+                    .unwrap()
+                    .pending_suggestion
+                    .is_some(),
+                "the suggestion waits behind it"
+            );
+            assert!(
+                session
+                    .handle_input(sdk_user_line(serde_json::json!({"type": "user",
+                        "message": {"role": "user", "content": "again"}})))
+                    .await
+            );
+            session.drain_command_queue().await.unwrap();
+            take_inflight(&session).await.unwrap();
+        });
+        assert!(crate::tasks::local_agent_task::kill_async_agent(
+            "bg-1", &store
+        ));
+        input.close();
+        runtime.block_on(session.run()).unwrap();
+        server.abort();
+
+        assert_eq!(
+            *served.lock().unwrap(),
+            ["turn", "run the tests", "turn", "done"]
+        );
+        let written = written(&output);
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+        assert!(
+            !written
+                .iter()
+                .any(|value| value["type"] == "prompt_suggestion"),
+            "{written:#?}"
+        );
+    }
+
+    /// CC `print.ts:2318-2334`, `:2408-2422`: a suggestion that ends while
+    /// its result is held waits behind it and goes out right after it.
+    #[test]
+    fn a_suggestion_waits_behind_a_held_result_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-behind");
+        let (_api, server, _served) = suggestion_api(&runtime, &["run the tests"]);
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test("bg-1", "running"),
+            ),
+            &store,
+        );
+        runtime.block_on(async {
+            for line in suggestion_session_lines() {
+                session.handle_input(sdk_user_line(line)).await;
+            }
+            session.drain_command_queue().await.unwrap();
+            let inflight = session.suggestion.lock().unwrap().inflight.take();
+            inflight.expect("a generation started").await.unwrap();
+        });
+        assert!(results(&written(&output)).is_empty(), "the result is held");
+        assert!(
+            session
+                .suggestion
+                .lock()
+                .unwrap()
+                .pending_suggestion
+                .is_some(),
+            "the suggestion waits behind it"
+        );
+        assert!(crate::tasks::local_agent_task::kill_async_agent(
+            "bg-1", &store
+        ));
+        input.close();
+        runtime.block_on(session.run()).unwrap();
+        server.abort();
+
+        let written = written(&output);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert_eq!(
+            written[result + 1]["type"],
+            "prompt_suggestion",
+            "{written:#?}"
+        );
+        assert_eq!(written[result + 1]["suggestion"], "run the tests");
+    }
+
+    /// CC `print.ts:2318-2334` reads `heldBackResult` when the generation
+    /// ends: one that ends after the held result went out follows it at once
+    /// rather than waiting behind a result already gone.
+    #[test]
+    fn a_suggestion_ending_after_its_result_went_out_follows_it_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-after-release");
+        let (release, gate) = async_channel::bounded::<()>(1);
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            if request.to_string().contains("[SUGGESTION MODE") {
+                ApiReply::AfterSignal(
+                    gate.clone(),
+                    Box::new(ApiReply::Text("run the tests".to_string())),
+                )
+            } else {
+                ApiReply::Text("Done.".to_string())
+            }
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::LocalAgent(
+                crate::tasks::local_agent_task::local_agent_task_state_for_test("bg-1", "running"),
+            ),
+            &store,
+        );
+        let inflight = runtime.block_on(async {
+            for line in suggestion_session_lines() {
+                session.handle_input(sdk_user_line(line)).await;
+            }
+            session.drain_command_queue().await.unwrap();
+            session.suggestion.lock().unwrap().inflight.take()
+        });
+        assert!(crate::tasks::local_agent_task::kill_async_agent(
+            "bg-1", &store
+        ));
+        input.close();
+        runtime.block_on(session.run()).unwrap();
+        assert_eq!(results(&written(&output)).len(), 1, "the result went out");
+        release.try_send(()).unwrap();
+        runtime
+            .block_on(inflight.expect("a generation started"))
+            .unwrap();
+        server.abort();
+
+        let written = written(&output);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "result")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        let suggestion = written
+            .iter()
+            .position(|value| value["type"] == "prompt_suggestion")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(suggestion > result, "{written:#?}");
+    }
+
+    /// CC `print.ts:2104-2108`: a new command aborts a suggestion still being
+    /// generated before its ask, so it never goes out mid-turn — checked when
+    /// the new turn's request reaches the API, before the turn's own
+    /// generation would replace it.
+    #[test]
+    fn a_new_command_aborts_a_suggestion_still_generating_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-aborted");
+        // The first turn's generation, and whether it was aborted when each
+        // turn's request came in.
+        let first =
+            std::sync::Arc::new(std::sync::Mutex::new(None::<crate::tool::AbortController>));
+        let aborted_at_turn = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_api, server) = spawn_scripted_messages_api(&runtime, {
+            let (first, aborted_at_turn) = (first.clone(), aborted_at_turn.clone());
+            move |request| {
+                if request.to_string().contains("[SUGGESTION MODE") {
+                    // A suggestion request never completes.
+                    return ApiReply::StallInTextBlock(
+                        "run".to_string(),
+                        std::sync::Arc::new(|| {}),
+                    );
+                }
+                aborted_at_turn.lock().unwrap().push(
+                    first
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(crate::tool::AbortController::is_aborted),
+                );
+                ApiReply::Text("Done.".to_string())
+            }
+        });
+        let (mut session, _input, output) = headless_session(CliConfig::default());
+        runtime.block_on(async {
+            for line in suggestion_session_lines() {
+                session.handle_input(sdk_user_line(line)).await;
+            }
+            session.drain_command_queue().await.unwrap();
+            *first.lock().unwrap() = Some(
+                session
+                    .suggestion
+                    .lock()
+                    .unwrap()
+                    .abort_controller
+                    .clone()
+                    .expect("the generation's controller is kept"),
+            );
+            assert!(
+                session
+                    .handle_input(sdk_user_line(serde_json::json!({"type": "user",
+                        "message": {"role": "user", "content": "again"}})))
+                    .await
+            );
+            session.drain_command_queue().await.unwrap();
+        });
+        server.abort();
+        assert_eq!(*aborted_at_turn.lock().unwrap(), [None, Some(true)]);
+        assert!(
+            !written(&output)
+                .iter()
+                .any(|value| value["type"] == "prompt_suggestion")
+        );
+    }
+
+    /// CC `print.ts:2450`, `:4129-4133`: `run()` failing, and the input
+    /// closing, each abort the generation in flight.
+    #[test]
+    fn a_failed_run_and_the_closed_input_abort_the_suggestion_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-run-ends");
+
+        // A command `run()` refuses (`:1940-1944`).
+        queue::enqueue(queue::QueuedCommand::new("ls", "bash"));
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let failed = crate::tool::AbortController::default();
+        session.suggestion.lock().unwrap().abort_controller = Some(failed.clone());
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "hello"}})))
+            .unwrap();
+        input.close();
+        assert!(runtime.block_on(session.read_input()).is_err());
+        queue::reset_command_queue();
+        assert!(failed.is_aborted());
+
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let closed = crate::tool::AbortController::default();
+        session.suggestion.lock().unwrap().abort_controller = Some(closed.clone());
+        input.close();
+        runtime.block_on(session.read_input()).unwrap();
+        assert!(closed.is_aborted());
+        assert!(
+            session
+                .suggestion
+                .lock()
+                .unwrap()
+                .abort_controller
+                .is_none()
+        );
+    }
+
+    /// CC `print.ts:2275-2276`: suggestions need the SDK's own request; the
+    /// AppState flag the environment turns on (`promptSuggestion.ts:48`) is
+    /// not enough.
+    #[test]
+    fn an_sdk_that_did_not_ask_gets_no_suggestions_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::set("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "1");
+        let (_fixture, runtime) = session_fixture("prompt-suggestion-not-asked");
+        let (_api, server, served) = suggestion_api(&runtime, &["run the tests"]);
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let [_, history, prompt] = suggestion_session_lines();
+        for line in [
+            serde_json::json!({"type": "control_request", "request_id": "init",
+                "request": {"subtype": "initialize"}}),
+            history,
+            prompt,
+        ] {
+            input.try_send(sdk_user_line(line)).unwrap();
+        }
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert!(
+            session
+                .engine
+                .app_state_for_test()
+                .is_some_and(|state| state.prompt_suggestion_enabled),
+            "the environment turned the flag on"
+        );
+        assert_eq!(*served.lock().unwrap(), ["turn"]);
+        assert!(
+            !written(&output)
+                .iter()
+                .any(|value| value["type"] == "prompt_suggestion")
+        );
+    }
+
+    /// CC `print.ts:2845-2848`, `:2857-2860`: an interrupt or end_session
+    /// aborts a suggestion being generated and drops one waiting, as soon as
+    /// it arrives.
+    #[test]
+    fn interrupt_and_end_session_abort_the_suggestion_on_arrival_like_official() {
+        let (session, _input, _output) = headless_session(CliConfig::default());
+        for (subtype, goes_on) in [("interrupt", false), ("end_session", true)] {
+            let abort = crate::tool::AbortController::default();
+            {
+                let mut suggestion = session.suggestion.lock().unwrap();
+                suggestion.abort_controller = Some(abort.clone());
+                suggestion.pending_suggestion =
+                    Some(serde_json::json!({"type": "prompt_suggestion"}));
+            }
+            let control = Ok(StructuredInput::Control(
+                ControlInput {
+                    request_id: "c".to_string(),
+                    request: serde_json::json!({"subtype": subtype}),
+                },
+                None,
+            ));
+            assert_eq!(
+                take_on_arrival(&control, &session.engine_control, &session.suggestion),
+                goes_on
+            );
+            assert!(abort.is_aborted(), "{subtype}");
+            let suggestion = session.suggestion.lock().unwrap();
+            assert!(suggestion.abort_controller.is_none(), "{subtype}");
+            assert!(suggestion.pending_suggestion.is_none(), "{subtype}");
+        }
     }
 
     /// A foreground subagent sent to the background (CC `AgentTool.tsx:
