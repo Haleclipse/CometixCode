@@ -29,9 +29,7 @@ use crate::components::permissions::{
     PermissionRequest, SandboxPermissionRequest, WorkerPendingPermission,
 };
 use crate::components::prompt_input::{PromptInput, PromptSubmission};
-use crate::components::remote_callout::{
-    RemoteCallout, RemoteCalloutDone, RemoteCalloutSnapshot, should_show_remote_callout,
-};
+use crate::components::remote_callout::{RemoteCallout, RemoteCalloutDone};
 use crate::components::sandbox::SandboxSettings;
 use crate::components::settings::{Settings, SettingsTab};
 use crate::components::spinner::{SpinnerMode, SpinnerWithVerb};
@@ -224,16 +222,15 @@ impl ReplProps {
     }
 }
 
-/// Maps to CC `screens/REPL.tsx` startup dialog state seeds:
-/// `showRemoteCallout` and `showDesktopUpsellStartup`.
+/// Maps to CC `screens/REPL.tsx` startup dialog state seed
+/// `showDesktopUpsellStartup`.
 ///
-/// Safety boundary: official REPL computes these by reading app state, global
-/// config, GrowthBook, OAuth tokens, and bridge entitlement. Cometix consumes an
-/// explicit snapshot context; the read-only producer below never writes config,
-/// initializes GrowthBook, opens network/bridge transports, or launches Desktop.
+/// Safety boundary: official REPL computes it by reading global config and
+/// GrowthBook. Cometix consumes an explicit snapshot context; the read-only
+/// producer below never writes config, initializes GrowthBook, or launches
+/// Desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplStartupDialogSnapshot {
-    pub remote_callout: Option<RemoteCalloutSnapshot>,
     pub desktop_upsell: Option<DesktopUpsellStartupSnapshot>,
     pub desktop_handoff_state: DesktopHandoffState,
     pub desktop_handoff_error: Option<String>,
@@ -1158,13 +1155,10 @@ impl ReplStartupDialogSnapshot {
     /// Maps to CC `screens/REPL.tsx` startup dialog seed construction for
     /// `shouldShowDesktopUpsellStartup()` using already-loaded config.
     ///
-    /// Remote Callout remains an explicit seam until bridge/auth runtime state
-    /// is ported: guessing the official `feature('BRIDGE_MODE')`, OAuth-token,
-    /// and bridge-entitlement chain would surface an action Cometix cannot yet
-    /// safely execute.
+    /// The Remote Callout is not a startup seed: CC shows it only once the
+    /// `/remote-control` command sets `showRemoteCallout` (`bridge.tsx:86-92`).
     pub fn from_readonly_global_config(global_config: &GlobalConfig) -> Self {
         Self {
-            remote_callout: None,
             desktop_upsell: Some(DesktopUpsellStartupSnapshot {
                 platform: node_platform_from_rust(),
                 arch: node_arch_from_rust(),
@@ -5249,10 +5243,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let external_editor_runtime = hooks
         .try_use_context::<crate::utils::prompt_editor::ExternalEditorRuntime>()
         .map(|runtime| *runtime);
-    let initial_show_remote_callout = startup_dialog_snapshot
-        .remote_callout
-        .as_ref()
-        .is_some_and(should_show_remote_callout);
     let initial_show_desktop_upsell = startup_dialog_snapshot
         .desktop_upsell
         .as_ref()
@@ -5706,30 +5696,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             );
         }
     });
-    // Seed AppState.showRemoteCallout once from the startup snapshot (CC
-    // main/bridge sets the field; REPL only reads/dismisses via AppState).
-    let _seed_remote_callout = hooks.use_const({
-        let app_store = app_store.clone();
-        move || {
-            if initial_show_remote_callout {
-                // B3 flip-audit: CC's only set-true point guards
-                // `if (prev.showRemoteCallout) return prev` (bridge.tsx:88).
-                // The seed's initial value is always false, so this is a
-                // zero-cost semantic alignment (guard never fires today).
-                app_store.set_state(|prev| {
-                    if prev.show_remote_callout {
-                        return crate::state::store::UpdateDecision::Same(());
-                    }
-                    let mut next = (**prev).clone();
-                    next.show_remote_callout = true;
-                    crate::state::store::UpdateDecision::Replace {
-                        next: Arc::new(next),
-                        result: (),
-                    }
-                });
-            }
-        }
-    });
+    // CC sets `showRemoteCallout` only in the `/remote-control` command
+    // (`bridge.tsx:86-92`); the REPL reads and dismisses it.
     let show_remote_callout =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.show_remote_callout);
     // Maps to CC `REPL.tsx` `showDesktopUpsellStartup` local state.
@@ -17877,14 +17845,10 @@ mod tests {
         element!(ReplStatusNoticeHarness(context: context)).into_any()
     }
 
-    fn startup_dialog_snapshot(remote: bool, desktop: bool) -> ReplStartupDialogSnapshot {
+    /// A startup snapshot that shows the Desktop upsell.
+    fn startup_dialog_snapshot() -> ReplStartupDialogSnapshot {
         ReplStartupDialogSnapshot {
-            remote_callout: remote.then_some(RemoteCalloutSnapshot {
-                remote_dialog_seen: false,
-                bridge_enabled: true,
-                has_claude_ai_access_token: true,
-            }),
-            desktop_upsell: desktop.then_some(DesktopUpsellStartupSnapshot {
+            desktop_upsell: Some(DesktopUpsellStartupSnapshot {
                 platform: "darwin".to_string(),
                 arch: "arm64".to_string(),
                 config: crate::components::desktop_upsell::DesktopUpsellConfig {
@@ -17989,7 +17953,6 @@ mod tests {
         let snapshot = ReplStartupDialogSnapshot::from_readonly_global_config(&config);
         let desktop = snapshot.desktop_upsell.expect("desktop snapshot");
 
-        assert!(snapshot.remote_callout.is_none());
         // The seen-count/dismissed fields are ordinary user config and still
         // come from the snapshot; the upsell gate itself is inert because the
         // cached GrowthBook payload no longer feeds it.
@@ -18823,13 +18786,28 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Remote Control/bridge startup is explicitly out of the current local-only scope"]
-    fn repl_startup_dialogs_follow_official_remote_before_desktop_priority() {
-        // Waits for the remote callout's first full frame, then exits: nothing
-        // dismisses the callout, so the priority check covers every frame.
+    fn repl_remote_callout_takes_focus_before_desktop_upsell() {
+        // Mirror the process runtime published by the production entrypoint.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        // The callout shows once `showRemoteCallout` is set, which CC's
+        // `/remote-control` does (`bridge.tsx:86-92`); here the store starts
+        // with it. Waits for the callout's first full frame, then exits:
+        // nothing dismisses the callout, so the priority check covers every
+        // frame.
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.show_remote_callout = true;
+        let store = crate::state::store::AppStore::new(initial, None);
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ContextProvider(value: Context::owned(startup_dialog_snapshot())) {
+                    IsolatedRepl(app_store: Some(store))
+                }
+            }
+        }
+        .into_any();
         let final_needles = ["Remote Control", "claude.ai/"];
         let rendered = script_frame_texts(&run_repl_script_to_exit(
-            repl_startup_dialog_app(startup_dialog_snapshot(true, true)),
+            app,
             vec![script_step(&final_needles, Vec::new())],
         ));
         let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
@@ -18848,15 +18826,14 @@ mod tests {
     fn repl_startup_dialog_desktop_upsell_renders_without_remote_side_effects() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        // Remote Control/bridge is intentionally absent. Keep local Desktop
-        // startup coverage independent instead of simulating a remote-dismiss
-        // transition that the production snapshot cannot currently create.
+        // No Remote Callout: the store starts with `showRemoteCallout` off,
+        // as it does until `/remote-control` sets it.
         //
         // Waits for the dialog's first full frame, then exits, so the leak
         // check covers every frame.
         let final_needles = ["Try Claude Code Desktop", "visual diffs"];
         let rendered = script_frame_texts(&run_repl_script_to_exit(
-            repl_startup_dialog_app(startup_dialog_snapshot(false, true)),
+            repl_startup_dialog_app(startup_dialog_snapshot()),
             vec![script_step(&final_needles, Vec::new())],
         ));
         let text = &rendered[first_frame_index_with(&rendered, &final_needles)];

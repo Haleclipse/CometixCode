@@ -3420,43 +3420,47 @@ pub fn PromptInput<'a>(
 
     if show_bridge_dialog.get() {
         let mut show_for_done = show_bridge_dialog;
+        let select_for_done = select_footer_item.clone();
         let bridge_store = app_store.clone();
         return element! {
             BridgeDialog(
                 snapshot: bridge_dialog_snapshot,
-                on_done: move |_| show_for_done.set(false),
-                on_disconnect: move |_forget: bool| {
+                // CC `PromptInput.tsx:2862-2866`: `setShowBridgeDialog(false);
+                // selectFooterItem(null)`.
+                on_done: move |_| {
+                    show_for_done.set(false);
+                    select_for_done(None);
+                },
+                // Maps to: CC `BridgeDialog.tsx:85-103`, the `d` key: an
+                // explicitly activated bridge persists the opt-out, then
+                // only `replBridgeEnabled` turns off; the dialog calls
+                // `onDone` next. CC's useReplBridge clears the connection
+                // flags when `replBridgeEnabled` changes
+                // (`useReplBridge.tsx:781-813`); it is not ported, so they
+                // stay until it is.
+                on_disconnect: move |explicit: bool| {
+                    if explicit {
+                        // CC `:91-96`.
+                        let _ = crate::utils::config::save_global_config(|current| {
+                            if current.remote_control_at_startup != Some(false) {
+                                current.remote_control_at_startup = Some(false);
+                            }
+                        });
+                    }
                     if let Some(store) = bridge_store.as_ref() {
-                        // Maps to: CC bridge.tsx:163-172 handleDisconnect —
-                        // writes exactly enabled/explicit/outbound_only =
-                        // false (config/analytics writes stay deferred
-                        // seams). The extra connected/session_active/
-                        // reconnecting + footer_selection clears are the
-                        // Cometix stand-in for the unported useReplBridge
-                        // transport teardown, which in CC clears those flags
-                        // when the poll loop stops.
-                        // B3 flip-audit: CC bridge.tsx:164-171 —
-                        // `if (!prev.replBridgeEnabled) return prev` before
-                        // the disconnecting spread.
+                        // CC `:97-100`.
                         store.set_state(|prev| {
                             if !prev.repl_bridge_enabled {
                                 return crate::state::store::UpdateDecision::Same(());
                             }
                             let mut next = (**prev).clone();
                             next.repl_bridge_enabled = false;
-                            next.repl_bridge_explicit = false;
-                            next.repl_bridge_outbound_only = false;
-                            next.repl_bridge_connected = false;
-                            next.repl_bridge_session_active = false;
-                            next.repl_bridge_reconnecting = false;
-                            next.footer_selection = None;
                             crate::state::store::UpdateDecision::Replace {
                                 next: std::sync::Arc::new(next),
                                 result: (),
                             }
                         });
                     }
-                    show_for_done.set(false);
                 },
             )
         }

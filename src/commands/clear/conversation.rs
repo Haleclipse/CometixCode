@@ -149,17 +149,16 @@ pub fn apply_clear_conversation_app_state(store: &AppStore) {
     kill_partitioned_tasks(killed);
 }
 
+/// CC `conversation.ts:168-190` resets five fields — `tasks`,
+/// `standaloneAgentContext`, `fileHistory`, `attribution`, `mcp` — and spreads
+/// the rest of `prev`: the foregrounded task id, the inbox, the worker
+/// sandbox permissions and the pending worker/sandbox requests keep their
+/// values.
 fn apply_clear_conversation_app_state_mut(state: &mut AppState) -> Vec<(String, Arc<TaskState>)> {
     // P4 identity: fresh map Arc on the /clear partition (CC's tasks spread).
     let killed = partition_tasks_on_clear(Arc::make_mut(&mut state.tasks));
     state.standalone_agent_context = None;
-    state.foregrounded_task_id = None;
     // P4 identity: fresh Arcs mirror CC's fresh-object resets (`{...empty}`).
-    state.inbox = Arc::new(crate::hooks::use_inbox_poller::InboxState::default());
-    state.worker_sandbox_permissions =
-        Arc::new(crate::hooks::use_inbox_poller::WorkerSandboxPermissionsState::default());
-    state.pending_worker_request = None;
-    state.pending_sandbox_request = None;
     state.file_history = Arc::new(crate::utils::file_history::FileHistoryState::default());
     state.attribution =
         Arc::new(crate::utils::commit_attribution::create_empty_attribution_state());
@@ -609,7 +608,16 @@ mod tests {
                 name: "renamed".into(),
                 color: None,
             });
+            state.foregrounded_task_id = Some("t1".to_string());
+            state.pending_sandbox_request = Some(Arc::new(
+                crate::hooks::use_inbox_poller::PendingSandboxRequest {
+                    request_id: "sandbox-1".into(),
+                    host: "example.com".into(),
+                },
+            ));
         });
+        let inbox_before = Arc::clone(&store.get().inbox);
+        let worker_sandbox_before = Arc::clone(&store.get().worker_sandbox_permissions);
 
         register_permission_callback(PermissionResponseCallback {
             request_id: "perm-keep".into(),
@@ -630,7 +638,18 @@ mod tests {
         );
         assert!(outcome.preserved_agent_ids.contains("keep@team"));
         assert!(has_permission_callback("perm-keep"));
-        assert!(store.get().pending_worker_request.is_none());
+        // CC's updater (`conversation.ts:168-190`) resets five fields and
+        // spreads the rest of `prev`: the pending worker and sandbox
+        // requests, the foregrounded task id, the inbox and the worker
+        // sandbox permissions keep their values.
+        assert!(store.get().pending_worker_request.is_some());
+        assert!(store.get().pending_sandbox_request.is_some());
+        assert_eq!(store.get().foregrounded_task_id.as_deref(), Some("t1"));
+        assert!(Arc::ptr_eq(&store.get().inbox, &inbox_before));
+        assert!(Arc::ptr_eq(
+            &store.get().worker_sandbox_permissions,
+            &worker_sandbox_before
+        ));
         assert!(store.get().standalone_agent_context.is_none());
         assert_eq!(store.get().mcp.plugin_reconnect_key, 7);
         assert_eq!(store.get().auth_version, 3);

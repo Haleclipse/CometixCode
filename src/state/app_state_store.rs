@@ -278,12 +278,20 @@ pub struct AppState {
     pub fast_mode: bool,
     /// Maps to: CC `AppState.effortValue`.
     pub effort_value: Option<crate::utils::effort::EffortValue>,
-    /// Maps to: CC `AppState.ultracode` — session-scoped xhigh + workflow flag.
-    /// Written by official `/effort ultracode` when
+    /// Maps to: CC 2.1.198 `AppState.ultracode` — session-scoped xhigh +
+    /// workflow flag. Written by `/effort ultracode` when
     /// [`crate::utils::ultracode::is_ultracode_available`]. Interactive toggles
     /// never persist this; `--settings` / apply_flag_settings can seed it later.
+    ///
+    /// Cross-version deviation: CC 2.1.88 has no such field; it is kept with
+    /// the 2.1.198 effort policy (`utils/ultracode.rs`).
     pub ultracode: bool,
-    /// CC cacheMissAckedAtOutputTokens: confirmation watermark.
+    /// Maps to: CC 2.1.198 `AppState.cacheMissAckedAtOutputTokens`, the
+    /// cache-break confirmation watermark
+    /// (`components/cache_break_confirm_dialog.rs`).
+    ///
+    /// Cross-version deviation: CC 2.1.88 has no such field; it is kept with
+    /// the 2.1.198 effort policy.
     pub cache_miss_acked_at_output_tokens: i64,
     /// Maps to: CC `AppState.expandedView` — persisted as the legacy
     /// `showExpandedTodos`/`showSpinnerTree` globalConfig pair.
@@ -399,11 +407,11 @@ pub struct AppState {
     // entitlement are NOT AppState (CC evaluates them at the read sites:
     // PromptInputFooter.tsx:241/:255); Cometix mirrors that with
     // `FeatureFlag::BridgeMode` + `bridge::bridge_enabled::is_bridge_enabled`.
-    // Truthful seam: no Cometix producer ever sets `repl_bridge_enabled` true
-    // (CC's settings-screen bridge toggle and useReplBridge transport are
-    // unported); only the BridgeDialog disconnect writes `false`, so the
-    // footer pill stays unreachable in production even when both live gates
-    // pass. `repl_bridge_outbound_only` / `repl_bridge_initial_name` are
+    // Truthful seam: the `/config` Remote Control row and the Config tool
+    // write `repl_bridge_enabled`, and the BridgeDialog disconnect writes
+    // `false`, but nothing sets `repl_bridge_connected` (CC's useReplBridge
+    // transport is unported), so the footer pill stays unreachable in
+    // production even when both live gates pass. `repl_bridge_outbound_only` / `repl_bridge_initial_name` are
     // additionally read-never here (CC readers live in the unported bridge
     // runtime); the URL/id/error fields are write-never but read by
     // BridgeDialogSnapshot.

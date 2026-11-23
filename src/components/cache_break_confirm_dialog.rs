@@ -1,4 +1,7 @@
 //! Maps to CC `components/CacheBreakConfirmDialog.tsx` (2.1.198 PIt/Jom).
+//!
+//! Cross-version deviation: CC 2.1.88 has no such dialog; it is kept with the
+//! 2.1.198 effort policy (`utils/ultracode.rs`).
 use crate::components::custom_select::{
     Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
     use_select_input, use_select_state,
