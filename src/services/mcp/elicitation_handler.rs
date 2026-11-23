@@ -6,18 +6,16 @@
 //! hooks. The terminal UI lives in `components/mcp/elicitation_dialog.rs`;
 //! the SDK side (dispatch to a connection's handler, the default handler, the
 //! URL-mode refusal) and the tool call's -32042 retry stay in
-//! `services/mcp/client.rs`, as in CC. The bodies of a queued event's
-//! callbacks (`respond`, and the retry's `onWaitingDismiss`) live here with
-//! the event, which is plain state; the hook results are reduced here too,
-//! though CC reduces them in `utils/hooks.ts`.
+//! `services/mcp/client.rs`, as in CC. A queued event carries its producer's
+//! callbacks (`respond`, and the retry's `onWaitingDismiss`), as CC's does;
+//! the hook results are reduced here, though CC reduces them in
+//! `utils/hooks.ts`.
 
 use super::client::McpClient;
 use crate::services::hooks::{HookBlockingError, HookElicitationResponse, HookResult};
 use rmcp::model::ElicitRequestParams as RmcpElicitRequestParams;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
-use std::sync::LazyLock;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 
 /// Maps to: CC `ElicitationWaitingState`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,14 +113,59 @@ impl ElicitationResult {
     }
 }
 
-/// Maps to: CC `ElicitationRequestEvent` minus the JS callback/signal fields.
-#[derive(Clone, Debug, PartialEq)]
+/// Maps to: CC `ElicitationRequestEvent` (`elicitationHandler.ts:29-47`).
+#[derive(Clone)]
 pub struct ElicitationRequestEvent {
     pub server_name: String,
     pub request_id: String,
     pub params: ElicitationRequestParams,
+    /// CC `signal`: the request's `extra.signal` (`elicitationHandler.ts:
+    /// 136`) or the tool call's (`client.ts:2973`). The dialog cancels when it
+    /// aborts (`ElicitationDialog.tsx:193-209`); nothing removes the request
+    /// from the queue before that.
+    pub signal: crate::tool::AbortController,
+    /// CC `respond`: resolves the request its producer awaits. Each producer
+    /// gives its own, so a request answered or cancelled long ago cannot
+    /// reach a later one that reuses its server name and request id.
+    pub respond: std::sync::Arc<dyn Fn(ElicitationResult) + Send + Sync>,
     pub waiting_state: Option<ElicitationWaitingState>,
+    /// CC `onWaitingDismiss`: only the tool call's -32042 retry gives one
+    /// (`client.ts:2984-2991`).
+    pub on_waiting_dismiss:
+        Option<std::sync::Arc<dyn Fn(ElicitationWaitingDismissAction) + Send + Sync>>,
     pub completed: bool,
+}
+
+impl std::fmt::Debug for ElicitationRequestEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElicitationRequestEvent")
+            .field("server_name", &self.server_name)
+            .field("request_id", &self.request_id)
+            .field("params", &self.params)
+            .field("signal_aborted", &self.signal.is_aborted())
+            .field("waiting_state", &self.waiting_state)
+            .field("on_waiting_dismiss", &self.on_waiting_dismiss.is_some())
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The signal and the callbacks compare by identity, as JS objects do.
+impl PartialEq for ElicitationRequestEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.server_name == other.server_name
+            && self.request_id == other.request_id
+            && self.params == other.params
+            && self.signal.same_identity(&other.signal)
+            && std::sync::Arc::ptr_eq(&self.respond, &other.respond)
+            && self.waiting_state == other.waiting_state
+            && match (&self.on_waiting_dismiss, &other.on_waiting_dismiss) {
+                (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && self.completed == other.completed
+    }
 }
 
 impl ElicitationRequestEvent {
@@ -130,6 +173,8 @@ impl ElicitationRequestEvent {
         server_name: impl Into<String>,
         request_id: impl Into<String>,
         params: ElicitationRequestParams,
+        signal: crate::tool::AbortController,
+        respond: std::sync::Arc<dyn Fn(ElicitationResult) + Send + Sync>,
     ) -> Self {
         let waiting_state = match &params {
             ElicitationRequestParams::Url {
@@ -145,22 +190,11 @@ impl ElicitationRequestEvent {
             server_name: server_name.into(),
             request_id: request_id.into(),
             params,
+            signal,
+            respond,
             waiting_state,
+            on_waiting_dismiss: None,
             completed: false,
-        }
-    }
-}
-
-/// Maps to: CC `onWaitingDismiss` in `callMCPToolWithUrlElicitationRetry(...)`
-/// (`client.ts:2984-2991`). The event is plain state, so the body of this
-/// callback field lives here with it, as `respond`'s carrier does.
-pub fn url_retry_waiting_dismiss_result(
-    action: ElicitationWaitingDismissAction,
-) -> ElicitationResult {
-    match action {
-        ElicitationWaitingDismissAction::Retry => ElicitationResult::new(ElicitationAction::Accept),
-        ElicitationWaitingDismissAction::Dismiss | ElicitationWaitingDismissAction::Cancel => {
-            ElicitationResult::new(ElicitationAction::Cancel)
         }
     }
 }
@@ -254,26 +288,6 @@ pub fn reduce_elicitation_result_hook_results(
 /// CC SDK `ElicitationCompleteNotificationSchema.method`.
 const ELICITATION_COMPLETE_NOTIFICATION_METHOD: &str = "notifications/elicitation/complete";
 
-/// The `respond` of each queued [`ElicitationRequestEvent`], by server name
-/// and request id: the event is plain state, so its callback is kept here.
-pub(super) static PENDING_ELICITATION_RESPONSES: LazyLock<
-    Mutex<HashMap<(String, String), oneshot::Sender<ElicitationResult>>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Maps to: CC `ElicitationRequestEvent.respond(...)`, resolving the pending
-/// `ElicitResult` promise its producer awaits.
-pub async fn respond_to_mcp_elicitation(
-    server_name: &str,
-    request_id: &str,
-    result: ElicitationResult,
-) -> bool {
-    let sender = PENDING_ELICITATION_RESPONSES
-        .lock()
-        .await
-        .remove(&(server_name.to_string(), request_id.to_string()));
-    sender.is_some_and(|sender| sender.send(result).is_ok())
-}
-
 /// CC `ElicitationRequestEvent.params`, which is the SDK request params.
 pub(super) fn rmcp_elicitation_params_to_event_params(
     params: &RmcpElicitRequestParams,
@@ -317,18 +331,18 @@ pub(super) fn rmcp_elicitation_params_to_event_params(
 pub(super) fn register_elicitation_handler(
     client: &McpClient,
     server_name: &str,
-    writer: &crate::state::app_state_store::McpWriter,
+    store: &crate::state::store::AppStore,
 ) {
     use futures::FutureExt as _;
     {
-        let (server_name, writer) = (server_name.to_owned(), writer.clone());
+        let (server_name, store) = (server_name.to_owned(), store.clone());
         client.set_elicitation_handler(move |request, request_id, cancelled| {
             queue_elicitation_request(
                 server_name.clone(),
                 request,
                 request_id,
                 cancelled,
-                writer.clone(),
+                store.clone(),
             )
             .boxed()
         });
@@ -338,7 +352,7 @@ pub(super) fn register_elicitation_handler(
     // notification. A payload without a string `elicitationId` fails the
     // SDK schema and never reaches CC's handler; it is dropped the same
     // way.
-    let (server_name, writer) = (server_name.to_owned(), writer.clone());
+    let (server_name, store) = (server_name.to_owned(), store.clone());
     client.set_notification_handler(ELICITATION_COMPLETE_NOTIFICATION_METHOD, move |params| {
         if let Some(elicitation_id) = params
             .as_ref()
@@ -353,7 +367,34 @@ pub(super) fn register_elicitation_handler(
                 elicitation_complete_notification_message(&server_name, elicitation_id),
                 "elicitation_complete",
             );
-            writer.mark_elicitation_complete(&server_name, elicitation_id);
+            // `:188-199`: mark the queued request complete, `return prev`
+            // when it is not in the queue.
+            let found = store.set_state(|prev| {
+                let (queue, found) = mark_elicitation_complete(
+                    &prev.elicitation.queue,
+                    &server_name,
+                    elicitation_id,
+                );
+                if !found {
+                    return crate::state::store::UpdateDecision::Same(false);
+                }
+                let mut next = (**prev).clone();
+                next.elicitation =
+                    std::sync::Arc::new(crate::state::app_state_store::ElicitationState { queue });
+                crate::state::store::UpdateDecision::Replace {
+                    next: std::sync::Arc::new(next),
+                    result: true,
+                }
+            });
+            // `:200-205`.
+            if !found {
+                crate::utils::log::log_mcp_debug(
+                    &server_name,
+                    &format!(
+                        "Ignoring completion notification for unknown elicitation: {elicitation_id}"
+                    ),
+                );
+            }
         }
         futures::future::ready(()).boxed()
     });
@@ -366,7 +407,7 @@ async fn queue_elicitation_request(
     request: RmcpElicitRequestParams,
     request_id: String,
     mut cancelled: futures::future::BoxFuture<'static, ()>,
-    writer: crate::state::app_state_store::McpWriter,
+    store: crate::state::store::AppStore,
 ) -> ElicitationResult {
     use futures::FutureExt as _;
     crate::utils::log::log_mcp_debug(
@@ -399,26 +440,44 @@ async fn queue_elicitation_request(
     if (&mut cancelled).now_or_never().is_some() {
         return ElicitationResult::new(ElicitationAction::Cancel);
     }
-    let (sender, receiver) = oneshot::channel::<ElicitationResult>();
-    PENDING_ELICITATION_RESPONSES
-        .lock()
-        .await
-        .insert((server_name.clone(), request_id.clone()), sender);
-    writer.push_elicitation_event(ElicitationRequestEvent::new(
+    // The request's `extra.signal`, aborted below when the request is
+    // cancelled, as the SDK aborts it.
+    let signal = crate::tool::AbortController::default();
+    // `:114` `new Promise(resolve => …)`: `respond` (`:138-146`) resolves it;
+    // once settled, later calls do nothing.
+    let (resolve, receiver) = oneshot::channel::<ElicitationResult>();
+    let resolve = std::sync::Mutex::new(Some(resolve));
+    let respond = std::sync::Arc::new(move |result: ElicitationResult| {
+        let resolve = resolve
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(resolve) = resolve {
+            let _ = resolve.send(result);
+        }
+    });
+    // `:127-150`: `setAppState(prev => ({ ...prev, elicitation: { queue:
+    // [...prev.elicitation.queue, event] } }))`.
+    let event = ElicitationRequestEvent::new(
         server_name.clone(),
-        request_id.clone(),
+        request_id,
         params,
-    ));
+        signal.clone(),
+        respond,
+    );
+    store.replace_with(move |app| {
+        let mut queue = app.elicitation.queue.clone();
+        queue.push(event);
+        app.elicitation =
+            std::sync::Arc::new(crate::state::app_state_store::ElicitationState { queue });
+    });
     let raw_result = tokio::select! {
         _ = cancelled => {
-            // `:115-117`, and the dialog that cancels on the abort
-            // (`ElicitationDialog.tsx:193-209`): the request leaves the
-            // queue as it is answered with a cancel.
-            PENDING_ELICITATION_RESPONSES
-                .lock()
-                .await
-                .remove(&(server_name.clone(), request_id.clone()));
-            writer.remove_elicitation_event(&server_name, &request_id);
+            // `:113-117` `onAbort` resolves the request with a cancel and
+            // leaves the queue alone: the dialog sees the aborted signal and
+            // cancels it out of the queue (`ElicitationDialog.tsx:193-209`),
+            // its `respond` reaching a promise already settled.
+            signal.abort();
             ElicitationResult::new(ElicitationAction::Cancel)
         }
         response = receiver => {
@@ -636,6 +695,8 @@ mod tests {
                 message: "form".to_string(),
                 requested_schema: serde_json::json!({"type":"object"}),
             },
+            crate::tool::AbortController::default(),
+            std::sync::Arc::new(|_| {}),
         );
         let url = ElicitationRequestEvent::new(
             "docs",
@@ -645,6 +706,8 @@ mod tests {
                 url: "https://example.com/auth".to_string(),
                 elicitation_id: Some("elicit-1".to_string()),
             },
+            crate::tool::AbortController::default(),
+            std::sync::Arc::new(|_| {}),
         );
         let queue = vec![form, url];
 
@@ -670,6 +733,8 @@ mod tests {
                 url: "https://example.com/auth".to_string(),
                 elicitation_id: Some("elicit-1".to_string()),
             },
+            crate::tool::AbortController::default(),
+            std::sync::Arc::new(|_| {}),
         );
         assert_eq!(get_elicitation_mode(&event.params), ElicitationMode::Url);
         assert_eq!(
@@ -679,17 +744,40 @@ mod tests {
                 show_cancel: false,
             })
         );
+        assert!(event.on_waiting_dismiss.is_none());
     }
 
+    /// CC `elicitationHandler.ts:119-122`: a request already cancelled when
+    /// the handler reaches it is answered with a cancel and never queued.
     #[test]
-    fn url_retry_waiting_dismiss_result_matches_official_retry_flow() {
-        assert_eq!(
-            url_retry_waiting_dismiss_result(ElicitationWaitingDismissAction::Retry),
-            ElicitationResult::new(ElicitationAction::Accept)
+    fn a_request_cancelled_before_it_is_queued_is_answered_cancel_and_never_queued() {
+        use futures::FutureExt as _;
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
         );
-        assert_eq!(
-            url_retry_waiting_dismiss_result(ElicitationWaitingDismissAction::Cancel),
-            ElicitationResult::new(ElicitationAction::Cancel)
+        let request: RmcpElicitRequestParams = serde_json::from_value(serde_json::json!({
+            "mode": "form",
+            "message": "Pick one",
+            "requestedSchema": {"type": "object", "properties": {}}
+        }))
+        .expect("form params");
+        let before = store.get();
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(queue_elicitation_request(
+                "docs".to_string(),
+                request,
+                "1".to_string(),
+                futures::future::ready(()).boxed(),
+                store.clone(),
+            ));
+        assert_eq!(result, ElicitationResult::new(ElicitationAction::Cancel));
+        assert!(
+            std::sync::Arc::ptr_eq(&before, &store.get()),
+            "nothing queued"
         );
     }
 

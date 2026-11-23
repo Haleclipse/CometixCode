@@ -13,7 +13,7 @@
 
 use super::elicitation_handler::{
     ElicitationAction, ElicitationMode, ElicitationRequestEvent, ElicitationResult,
-    ElicitationWaitingState, PENDING_ELICITATION_RESPONSES, elicitation_request_json,
+    ElicitationWaitingDismissAction, ElicitationWaitingState, elicitation_request_json,
     rmcp_elicitation_params_to_event_params, run_elicitation_hooks, run_elicitation_result_hooks,
 };
 use super::types::{
@@ -30,14 +30,6 @@ use crate::state::app_state_store::McpState;
 // array comma-join are implemented.
 use crate::utils::zod::js_string;
 use serde_json::{Map, Value};
-
-/// Test observation of the session-level MCP events
-/// ([`crate::services::mcp::use_manage_mcp_connections::OnConnectionAttemptHandlers`],
-/// which App registers): a tool call's URL elicitation queue push.
-#[cfg(test)]
-pub use crate::services::mcp::use_manage_mcp_connections::{
-    drain_mcp_connection_callback_observations, next_mcp_connection_callback_observations,
-};
 
 /// Maps to: CC `DEFAULT_MCP_TOOL_TIMEOUT_MS`.
 pub const DEFAULT_MCP_TOOL_TIMEOUT_MS: u64 = 100_000_000;
@@ -3020,39 +3012,95 @@ mod runtime {
         fetch_resources_for_client(client).await
     }
 
+    /// Maps to: CC the REPL branch of `callMCPToolWithUrlElicitationRetry`
+    /// (`client.ts:2948-2997`) for a -32042 error: a tool call whose signal
+    /// has already aborted cancels at once (`:2958-2961`), an abort while
+    /// waiting cancels (`:2962`), and the request joins the elicitation queue
+    /// through the caller's `setAppState` (`:2964-2995`) with the tool call's
+    /// signal and `waitingState: { actionLabel: 'Retry now', showCancel:
+    /// true }` (`:2950-2953`). The queue item stays after an abort; the dialog
+    /// cancels it out. `set_app_state` writes through the context's
+    /// `shareSetAppState` gate, so an async subagent's push is a no-op, as
+    /// its `setAppState` is in CC (`forkedAgent.ts:410`).
     async fn wait_for_url_elicitation_retry(
         server_name: &str,
         request: &RmcpElicitRequestParams,
+        signal: &crate::tool::AbortController,
+        set_app_state: &crate::tool::AppStoreRef,
     ) -> ElicitationResult {
-        // Maps to: CC REPL queue branch in
-        // `callMCPToolWithUrlElicitationRetry(...)` for -32042 errors.
         let elicitation_id = match request {
             RmcpElicitRequestParams::UrlElicitationParams { elicitation_id, .. } => {
                 elicitation_id.clone()
             }
             _ => return ElicitationResult::new(ElicitationAction::Cancel),
         };
-        let request_id = format!("error-elicit-{elicitation_id}");
-        let (sender, receiver) = oneshot::channel::<ElicitationResult>();
-        PENDING_ELICITATION_RESPONSES
-            .lock()
-            .await
-            .insert((server_name.to_string(), request_id.clone()), sender);
+        if signal.is_aborted() {
+            return ElicitationResult::new(ElicitationAction::Cancel);
+        }
+        let (aborted, on_abort) = oneshot::channel::<()>();
+        let aborted = std::sync::Mutex::new(Some(aborted));
+        let _abort_listener = signal.add_abort_listener(move |_| {
+            if let Some(aborted) = aborted.lock().unwrap().take() {
+                let _ = aborted.send(());
+            }
+        });
+        // `:2954` `new Promise(resolve => …)`: the event's callbacks resolve
+        // it; once settled, later calls do nothing.
+        let (resolve, receiver) = oneshot::channel::<ElicitationResult>();
+        let resolve = std::sync::Arc::new(std::sync::Mutex::new(Some(resolve)));
+        let settle = move |result: ElicitationResult| {
+            let resolve = resolve
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(resolve) = resolve {
+                let _ = resolve.send(result);
+            }
+        };
+        // `:2974-2983`: phase 1's accept does not resolve; decline and
+        // cancel do.
+        let respond = {
+            let settle = settle.clone();
+            std::sync::Arc::new(move |result: ElicitationResult| {
+                if result.action != ElicitationAction::Accept {
+                    settle(result);
+                }
+            })
+        };
+        // `:2984-2991`: retry accepts, dismiss and cancel cancel.
+        let on_waiting_dismiss = std::sync::Arc::new(move |action| {
+            settle(ElicitationResult::new(
+                if action == ElicitationWaitingDismissAction::Retry {
+                    ElicitationAction::Accept
+                } else {
+                    ElicitationAction::Cancel
+                },
+            ));
+        });
         let mut event = ElicitationRequestEvent::new(
             server_name.to_string(),
-            request_id,
+            format!("error-elicit-{elicitation_id}"),
             rmcp_elicitation_params_to_event_params(request),
+            signal.clone(),
+            respond,
         );
-        // `waitingState: { actionLabel: 'Retry now', showCancel: true }`
-        // (`client.ts:2950-2953`).
         event.waiting_state = Some(ElicitationWaitingState {
             action_label: "Retry now".to_string(),
             show_cancel: true,
         });
-        crate::services::mcp::use_manage_mcp_connections::emit_elicitation_requested(event).await;
-        receiver
-            .await
-            .unwrap_or_else(|_| ElicitationResult::new(ElicitationAction::Cancel))
+        event.on_waiting_dismiss = Some(on_waiting_dismiss);
+        set_app_state.set_app_state(move |app| {
+            let mut queue = app.elicitation.queue.clone();
+            queue.push(event);
+            app.elicitation =
+                std::sync::Arc::new(crate::state::app_state_store::ElicitationState { queue });
+        });
+        tokio::select! {
+            response = receiver => {
+                response.unwrap_or_else(|_| ElicitationResult::new(ElicitationAction::Cancel))
+            }
+            _ = on_abort => ElicitationResult::new(ElicitationAction::Cancel),
+        }
     }
 
     /// The tool result `callMCPToolWithUrlElicitationRetry` returns when a hook
@@ -3076,6 +3124,8 @@ mod runtime {
         server_name: &str,
         tool: &str,
         elicitations: Vec<RmcpElicitRequestParams>,
+        signal: &crate::tool::AbortController,
+        set_app_state: &crate::tool::AppStoreRef,
         handle_elicitation: crate::tool::HandleElicitationCallback,
     ) -> Option<Value> {
         for elicitation in elicitations {
@@ -3101,7 +3151,8 @@ mod runtime {
                 )
                 .await
             } else {
-                wait_for_url_elicitation_retry(server_name, &elicitation).await
+                wait_for_url_elicitation_retry(server_name, &elicitation, signal, set_app_state)
+                    .await
             };
             let elicitation_id = match &elicitation {
                 RmcpElicitRequestParams::UrlElicitationParams { elicitation_id, .. } => {
@@ -3764,13 +3815,17 @@ mod runtime {
     /// Maps to: CC `callMCPToolWithUrlElicitationRetry` (`client.ts:2813`)
     /// around [`call_mcp_tool`] on `client`. For an MCP tool's `call` that is
     /// the connection `ensureConnectedClient` returned (`:1862-1881`);
-    /// `handle_elicitation` is the print/SDK leg it passes from
+    /// `signal` and `set_app_state` are the call's context's
+    /// (`context.abortController.signal`, `context.setAppState`, `:1869-1870`),
+    /// and `handle_elicitation` is the print/SDK leg it passes from
     /// `context.handleElicitation`.
     pub async fn call_mcp_tool_with_elicitation(
         client: &McpClient,
         tool_name: &str,
         args: Map<String, Value>,
         meta: Option<Map<String, Value>>,
+        signal: &crate::tool::AbortController,
+        set_app_state: &crate::tool::AppStoreRef,
         handle_elicitation: crate::tool::HandleElicitationCallback,
     ) -> anyhow::Result<Value> {
         let mut url_elicitation_attempt = 0usize;
@@ -3792,6 +3847,8 @@ mod runtime {
                 client.name(),
                 tool_name,
                 elicitations,
+                signal,
+                set_app_state,
                 handle_elicitation.clone(),
             )
             .await
@@ -5548,6 +5605,8 @@ rl.on('line', line => {
                 "search",
                 Map::new(),
                 None,
+                &crate::tool::AbortController::default(),
+                &crate::tool::AppStoreRef::default(),
                 crate::tool::HandleElicitationCallback::default(),
             ))
             .expect_err("no connection");
@@ -6275,7 +6334,6 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let _ = drain_mcp_connection_callback_observations().await;
                 let elicitation =
                     |id: &str| rmcp::model::ElicitRequestParams::UrlElicitationParams {
                         meta: None,
@@ -6284,6 +6342,11 @@ rl.on('line', line => {
                         elicitation_id: id.to_string(),
                     };
 
+                let store = crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                );
+                let signal = crate::tool::AbortController::default();
                 // Accepting handler: retry proceeds (None) without any queued
                 // dialog event.
                 let accept_handler = crate::tool::HandleElicitationCallback::new(|_, _| {
@@ -6293,14 +6356,15 @@ rl.on('line', line => {
                     "sdk-elicit-server",
                     "login",
                     vec![elicitation("sdk-accept")],
+                    &signal,
+                    &crate::tool::AppStoreRef::new(store.clone()),
                     accept_handler,
                 )
                 .await;
                 assert!(result.is_none(), "accept lets the retry proceed");
-                let events = drain_mcp_connection_callback_observations().await;
                 assert!(
-                    events.is_empty(),
-                    "the SDK handler bypasses the dialog queue: {events:?}"
+                    store.get().elicitation.queue.is_empty(),
+                    "the SDK handler bypasses the dialog queue"
                 );
 
                 // Declining handler: the tool result carries CC's copy.
@@ -6311,6 +6375,8 @@ rl.on('line', line => {
                     "sdk-elicit-server",
                     "login",
                     vec![elicitation("sdk-decline")],
+                    &signal,
+                    &crate::tool::AppStoreRef::new(store.clone()),
                     decline_handler,
                 )
                 .await
@@ -6333,7 +6399,28 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let _ = drain_mcp_connection_callback_observations().await;
+                // The tool call's context: `client.ts:1869-1870`.
+                let store = crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                );
+                let signal = crate::tool::AbortController::default();
+                let call = |server: &'static str,
+                            request: rmcp::model::ElicitRequestParams| {
+                    let (signal, store) =
+                        (signal.clone(), crate::tool::AppStoreRef::new(store.clone()));
+                    tokio::spawn(async move {
+                        runtime::process_url_elicitation_required(
+                            server,
+                            "login",
+                            vec![request],
+                            &signal,
+                            &store,
+                            crate::tool::HandleElicitationCallback::default(),
+                        )
+                        .await
+                    })
+                };
 
                 const SERVER_ACCEPT: &str = "docs-url-elicit-accept";
                 let accept = rmcp::model::ElicitRequestParams::UrlElicitationParams {
@@ -6342,33 +6429,69 @@ rl.on('line', line => {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: "elicit-accept".to_string(),
                 };
-                let accept_handle = tokio::spawn(runtime::process_url_elicitation_required(
-                    SERVER_ACCEPT,
-                    "login",
-                    vec![accept],
-                    crate::tool::HandleElicitationCallback::default(),
-                ));
-                eprintln!("URL elicitation: waiting for the accept request's event");
-                let events = next_mcp_connection_callback_observations().await;
-                let request_id = match events.as_slice() {
-                    [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] => {
-                        assert_eq!(event.server_name, SERVER_ACCEPT);
-                        assert_eq!(event.request_id, "error-elicit-elicit-accept");
-                        assert!(event.waiting_state.is_some());
-                        event.request_id.clone()
-                    }
-                    other => panic!("expected one URL elicitation event, got {other:?}"),
-                };
-                assert!(
-                    crate::services::mcp::elicitation_handler::respond_to_mcp_elicitation(
-                        SERVER_ACCEPT,
-                        &request_id,
-                        ElicitationResult::new(ElicitationAction::Accept),
-                    )
-                    .await
+                let accept_handle = call(SERVER_ACCEPT, accept);
+                until_state(&store, "the accept request's queued event", |state| {
+                    state.elicitation.queue.len() == 1
+                })
+                .await;
+                let event = store.get().elicitation.queue[0].clone();
+                assert_eq!(event.server_name, SERVER_ACCEPT);
+                assert_eq!(event.request_id, "error-elicit-elicit-accept");
+                assert!(event.waiting_state.is_some());
+                assert!(event.signal.same_identity(&signal), "the tool call's signal");
+                // `:2984-2991`: "Retry now" accepts.
+                (event.respond)(ElicitationResult::new(ElicitationAction::Accept));
+                (event
+                    .on_waiting_dismiss
+                    .as_ref()
+                    .expect("the retry's onWaitingDismiss"))(
+                    ElicitationWaitingDismissAction::Retry,
                 );
                 assert!(accept_handle.await.unwrap().is_none());
 
+                // `:2977-2979`: phase 1's accept does not resolve the retry,
+                // so the waiting phase's cancel is what the call returns;
+                // `:2988-2990` dismissing it cancels too.
+                for (server, action) in [
+                    (
+                        "docs-url-elicit-wait-cancel",
+                        ElicitationWaitingDismissAction::Cancel,
+                    ),
+                    (
+                        "docs-url-elicit-wait-dismiss",
+                        ElicitationWaitingDismissAction::Dismiss,
+                    ),
+                ] {
+                    let request = rmcp::model::ElicitRequestParams::UrlElicitationParams {
+                        meta: None,
+                        message: "Authorize".to_string(),
+                        url: "https://example.com/auth".to_string(),
+                        elicitation_id: server.to_string(),
+                    };
+                    store.replace_with(|app| app.elicitation = Default::default());
+                    let handle = call(server, request);
+                    until_state(&store, "the waiting request's queued event", |state| {
+                        state.elicitation.queue.len() == 1
+                    })
+                    .await;
+                    let event = store.get().elicitation.queue[0].clone();
+                    (event.respond)(ElicitationResult::new(ElicitationAction::Accept));
+                    (event
+                        .on_waiting_dismiss
+                        .as_ref()
+                        .expect("the retry's onWaitingDismiss"))(action);
+                    let result = handle.await.unwrap().expect("a cancel resolves the call");
+                    assert!(
+                        result["content"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("was canceled by the user"),
+                        "{action:?}: {result}"
+                    );
+                }
+                store.replace_with(|app| app.elicitation = Default::default());
+
+                // `:2977-2983`: a decline in phase 1 resolves the retry.
                 const SERVER_DECLINE: &str = "docs-url-elicit-decline";
                 let decline = rmcp::model::ElicitRequestParams::UrlElicitationParams {
                     meta: None,
@@ -6376,26 +6499,13 @@ rl.on('line', line => {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: "elicit-decline".to_string(),
                 };
-                let decline_handle = tokio::spawn(runtime::process_url_elicitation_required(
-                    SERVER_DECLINE,
-                    "login",
-                    vec![decline],
-                    crate::tool::HandleElicitationCallback::default(),
-                ));
-                eprintln!("URL elicitation: waiting for the decline request's event");
-                let events = next_mcp_connection_callback_observations().await;
-                let request_id = match events.as_slice() {
-                    [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] => event.request_id.clone(),
-                    other => panic!("expected one URL elicitation event, got {other:?}"),
-                };
-                assert!(
-                    crate::services::mcp::elicitation_handler::respond_to_mcp_elicitation(
-                        SERVER_DECLINE,
-                        &request_id,
-                        ElicitationResult::new(ElicitationAction::Decline),
-                    )
-                    .await
-                );
+                let decline_handle = call(SERVER_DECLINE, decline);
+                until_state(&store, "the decline request's queued event", |state| {
+                    state.elicitation.queue.len() == 1
+                })
+                .await;
+                let event = store.get().elicitation.queue[0].clone();
+                (event.respond)(ElicitationResult::new(ElicitationAction::Decline));
                 let result = decline_handle.await.unwrap().expect("decline result");
                 assert_eq!(
                     result["content"][0]["text"].as_str(),
@@ -6403,8 +6513,78 @@ rl.on('line', line => {
                         "URL elicitation was declined by the user. The tool \"login\" could not complete because it requires the user to open a URL."
                     )
                 );
+            });
+    }
 
-                let _ = drain_mcp_connection_callback_observations().await;
+    /// CC `client.ts:2955-2962`: a tool call whose signal has already aborted
+    /// cancels without queuing; one aborted while queued cancels and leaves
+    /// its queue item, carrying the aborted signal, for the dialog to cancel
+    /// out (`ElicitationDialog.tsx:1323-1337`).
+    #[test]
+    fn url_elicitation_follows_the_tool_calls_signal() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let store = crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                );
+                let request = |id: &str| rmcp::model::ElicitRequestParams::UrlElicitationParams {
+                    meta: None,
+                    message: "Authorize".to_string(),
+                    url: "https://example.com/auth".to_string(),
+                    elicitation_id: id.to_string(),
+                };
+                let canceled = |result: Option<Value>| {
+                    result.expect("a cancel resolves the tool call")["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                };
+
+                let aborted = crate::tool::AbortController::default();
+                aborted.abort();
+                let result = runtime::process_url_elicitation_required(
+                    "docs",
+                    "login",
+                    vec![request("already-aborted")],
+                    &aborted,
+                    &crate::tool::AppStoreRef::new(store.clone()),
+                    crate::tool::HandleElicitationCallback::default(),
+                )
+                .await;
+                assert!(canceled(result).contains("was canceled by the user"));
+                assert!(store.get().elicitation.queue.is_empty(), "nothing queued");
+
+                let signal = crate::tool::AbortController::default();
+                let call = tokio::spawn({
+                    let (signal, store) =
+                        (signal.clone(), crate::tool::AppStoreRef::new(store.clone()));
+                    async move {
+                        runtime::process_url_elicitation_required(
+                            "docs",
+                            "login",
+                            vec![request("aborted-while-queued")],
+                            &signal,
+                            &store,
+                            crate::tool::HandleElicitationCallback::default(),
+                        )
+                        .await
+                    }
+                });
+                until_state(&store, "the queued request", |state| {
+                    state.elicitation.queue.len() == 1
+                })
+                .await;
+                signal.abort();
+                assert!(canceled(call.await.unwrap()).contains("was canceled by the user"));
+                let queue = store.get().elicitation.queue.clone();
+                assert_eq!(queue.len(), 1, "the dialog, not the call, takes it out");
+                assert!(queue[0].signal.is_aborted());
             });
     }
 
@@ -6491,7 +6671,6 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let _ = drain_mcp_connection_callback_observations().await;
                 runtime::clear_mcp_auth_cache();
                 const SERVER: &str = "url-elicit-stdio-fixture";
                 let config = ScopedMcpServerConfig {
@@ -6524,37 +6703,47 @@ rl.on('line', line => {
                     .expect("a connected record")
                     .client
                     .clone();
-                let call = tokio::spawn(async move {
-                    runtime::call_mcp_tool_with_elicitation(
-                        &client,
-                        "login",
-                        Map::new(),
-                        None,
-                        crate::tool::HandleElicitationCallback::default(),
-                    )
-                    .await
+                let store = crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                );
+                let call = tokio::spawn({
+                    let store = crate::tool::AppStoreRef::new(store.clone());
+                    async move {
+                        runtime::call_mcp_tool_with_elicitation(
+                            &client,
+                            "login",
+                            Map::new(),
+                            None,
+                            &crate::tool::AbortController::default(),
+                            &store,
+                            crate::tool::HandleElicitationCallback::default(),
+                        )
+                        .await
+                    }
                 });
-                eprintln!("URL elicitation: waiting for the queued elicitation event");
-                let observations = next_mcp_connection_callback_observations().await;
-                // Exactly one request: a duplicate or stray observation must
-                // fail here rather than be drained away unseen.
-                let [crate::services::mcp::use_manage_mcp_connections::McpConnectionCallbackObservation::ElicitationRequested { event }] =
-                    observations.as_slice()
-                else {
-                    panic!("expected exactly one elicitation request, got {observations:?}");
+                until_state(&store, "the queued elicitation event", |state| {
+                    !state.elicitation.queue.is_empty()
+                })
+                .await;
+                // Exactly one request: a duplicate must fail here.
+                let queue = store.get().elicitation.queue.clone();
+                let [event] = queue.as_slice() else {
+                    panic!("expected exactly one elicitation request, got {queue:?}");
                 };
                 assert_eq!(event.server_name, SERVER);
                 assert_eq!(event.request_id, "error-elicit-fixture-elicit");
                 assert!(event.waiting_state.is_some());
-                let request_id = event.request_id.clone();
 
-                assert!(
-                    crate::services::mcp::elicitation_handler::respond_to_mcp_elicitation(
-                        SERVER,
-                        &request_id,
-                        ElicitationResult::new(ElicitationAction::Accept),
-                    )
-                    .await
+                // The dialog's two phases, as the REPL drives them: accept
+                // (`respond`, which does not resolve the retry), then "Retry
+                // now" (`onWaitingDismiss('retry')`).
+                (event.respond)(ElicitationResult::new(ElicitationAction::Accept));
+                (event
+                    .on_waiting_dismiss
+                    .as_ref()
+                    .expect("the retry's onWaitingDismiss"))(
+                    ElicitationWaitingDismissAction::Retry,
                 );
                 let value = call.await.unwrap().expect("tool call should retry");
                 assert_eq!(
@@ -6566,7 +6755,6 @@ rl.on('line', line => {
                 // "Unauthorized" text is no auth failure.
                 assert!(!runtime::is_mcp_auth_cached(SERVER));
                 runtime::clear_server_cache(SERVER, None).await;
-                let _ = drain_mcp_connection_callback_observations().await;
             });
         let _ = std::fs::remove_file(script_path);
     }
@@ -6630,7 +6818,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("initialize"), 2);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -6674,7 +6861,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("protocolVersion 2025-11-25"), 1);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -6710,7 +6896,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("resources/read"), 2);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -6738,8 +6923,7 @@ rl.on('line', line => {
                 crate::state::app_state_store::AppState::default(),
                 None,
             );
-            let writer = crate::state::app_state_store::McpWriter::new(store.clone());
-            writer.push_elicitation_event(ElicitationRequestEvent::new(
+            let event = ElicitationRequestEvent::new(
                 SERVER,
                 "1",
                 ElicitationRequestParams::Url {
@@ -6747,7 +6931,15 @@ rl.on('line', line => {
                     url: "https://example.com/auth".to_string(),
                     elicitation_id: Some("elicit-1".to_string()),
                 },
-            ));
+                crate::tool::AbortController::default(),
+                std::sync::Arc::new(|_| {}),
+            );
+            store.replace_with(move |app| {
+                app.elicitation =
+                    std::sync::Arc::new(crate::state::app_state_store::ElicitationState {
+                        queue: vec![event],
+                    });
+            });
             crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
                 McpConnectionDiscovery::from(connected.clone()),
                 &crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
@@ -6773,12 +6965,68 @@ rl.on('line', line => {
         });
     }
 
+    /// CC `elicitationHandler.ts:188-205`: a completion notification naming
+    /// an id that is not queued returns `prev`, so the store does not move;
+    /// one naming a queued request marks it.
+    #[test]
+    fn an_unknown_elicitation_completion_leaves_the_store_alone() {
+        use crate::services::mcp::elicitation_handler::{
+            ElicitationRequestEvent, ElicitationRequestParams,
+        };
+        // The completion notification hooks are detached onto it.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let config = ScopedMcpServerConfig::stdio_for_test("docs");
+        let client = McpClient::detached_for_test("docs", &config);
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let event = ElicitationRequestEvent::new(
+            "docs",
+            "1",
+            ElicitationRequestParams::Url {
+                message: "Authorize".to_string(),
+                url: "https://example.com/auth".to_string(),
+                elicitation_id: Some("elicit-1".to_string()),
+            },
+            crate::tool::AbortController::default(),
+            std::sync::Arc::new(|_| {}),
+        );
+        store.replace_with(move |app| {
+            app.elicitation =
+                std::sync::Arc::new(crate::state::app_state_store::ElicitationState {
+                    queue: vec![event],
+                });
+        });
+        crate::services::mcp::elicitation_handler::register_elicitation_handler(
+            &client, "docs", &store,
+        );
+        let complete = client
+            .notification_handler("notifications/elicitation/complete")
+            .expect("the completion handler");
+
+        let before = store.get();
+        futures::executor::block_on(complete(Some(
+            serde_json::json!({"elicitationId": "unknown"}),
+        )));
+        assert!(
+            std::sync::Arc::ptr_eq(&before, &store.get()),
+            "an unknown id leaves the root as it was"
+        );
+
+        futures::executor::block_on(complete(Some(
+            serde_json::json!({"elicitationId": "elicit-1"}),
+        )));
+        assert!(store.get().elicitation.queue[0].completed);
+    }
+
     /// An `elicitation/create` from the server: before `onConnectionAttempt`
     /// the default handler `connectToServer` registered cancels it
     /// (`client.ts:1188-1197`); after, `registerElicitationHandler`'s handler
     /// queues it for the dialog and answers with the dialog's result
-    /// (`elicitationHandler.ts:77-171`), and a request the server cancels
-    /// leaves the queue. A URL-mode request is refused either way: the
+    /// (`elicitationHandler.ts:77-171`), and a request the server cancels is
+    /// answered with a cancel, its signal aborted and the request left in
+    /// the queue for the dialog. A URL-mode request is refused either way: the
     /// client declares form mode only (SDK `client/index.js:191-207`).
     #[test]
     fn server_elicitations_are_cancelled_until_the_session_registers_its_handler() {
@@ -6797,6 +7045,8 @@ function reply(id, text) {
   send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } })
 }
 let pendingCall
+let heldAnswer
+let awaitingHeld
 rl.on('line', line => {
   let message
   try { message = JSON.parse(line) } catch { return }
@@ -6804,6 +7054,14 @@ rl.on('line', line => {
     // The client's answer to an `elicitation/create`.
     if (message.id === 'srv-1') {
       reply(pendingCall, message.error ? `error:${message.error.code}` : message.result.action)
+    } else if (message.id === 'srv-2') {
+      const answer = message.error ? `error:${message.error.code}` : message.result.action
+      if (awaitingHeld !== undefined) {
+        reply(awaitingHeld, answer)
+        awaitingHeld = undefined
+      } else {
+        heldAnswer = answer
+      }
     }
     return
   }
@@ -6844,6 +7102,13 @@ rl.on('line', line => {
     } else if (name === 'cancel') {
       send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'srv-2' } })
       reply(message.id, 'cancelled')
+    } else if (name === 'held-answer') {
+      // The client's answer to `srv-2`, once it has one.
+      if (heldAnswer !== undefined) {
+        reply(message.id, heldAnswer)
+      } else {
+        awaitingHeld = message.id
+      }
     }
   } else {
     send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })
@@ -6914,17 +7179,12 @@ rl.on('line', line => {
                 } if message == "Pick one"
             ));
             assert_eq!(event.waiting_state, None);
-            assert!(
-                crate::services::mcp::elicitation_handler::respond_to_mcp_elicitation(
-                    SERVER,
-                    &event.request_id,
-                    ElicitationResult::new(ElicitationAction::Accept),
-                )
-                .await
-            );
+            (event.respond)(ElicitationResult::new(ElicitationAction::Accept));
             assert_eq!(asking.await.unwrap().as_deref(), Some("accept"));
 
-            // The server cancels a request still in the dialog's queue.
+            // The server cancels a request still in the dialog's queue: the
+            // request is answered, its signal aborts, and it stays queued for
+            // the dialog to cancel out (`elicitationHandler.ts:113-117`).
             let held = |state: &crate::state::app_state_store::AppState| {
                 state
                     .elicitation
@@ -6934,18 +7194,74 @@ rl.on('line', line => {
             };
             assert_eq!(call(&client, "hold").await.as_deref(), Some("held"));
             until_state(&store, "the held elicitation", held).await;
+            let held_signal = store
+                .get()
+                .elicitation
+                .queue
+                .iter()
+                .find(|event| event.request_id == "srv-2")
+                .expect("the held elicitation")
+                .signal
+                .clone();
+            assert!(!held_signal.is_aborted());
+            let (aborted, on_abort) = tokio::sync::oneshot::channel::<()>();
+            let aborted = std::sync::Mutex::new(Some(aborted));
+            let _listener = held_signal.add_abort_listener(move |_| {
+                if let Some(aborted) = aborted.lock().unwrap().take() {
+                    let _ = aborted.send(());
+                }
+            });
             assert_eq!(call(&client, "cancel").await.as_deref(), Some("cancelled"));
-            until_state(&store, "the cancelled elicitation to leave", |state| {
-                !held(state)
-            })
-            .await;
-            assert!(
-                !crate::services::mcp::elicitation_handler::respond_to_mcp_elicitation(
-                    SERVER,
-                    "srv-2",
-                    ElicitationResult::new(ElicitationAction::Accept),
-                )
-                .await
+            eprintln!("elicitation fixture: waiting for the held request's signal to abort");
+            on_abort.await.expect("the held request's signal aborts");
+            assert!(held(&store.get()), "the cancelled request stays queued");
+
+            // The server's next connection numbers its requests afresh and
+            // sends `srv-2` again. Answering the stale request, as its dialog
+            // does once it sees the abort, must not answer the new one: each
+            // event carries its own `respond`, as CC's does.
+            runtime::clear_server_cache(SERVER, None).await;
+            let reconnected = runtime::connect_to_server(SERVER, &config).await;
+            let reconnected_client = reconnected
+                .as_connected()
+                .expect("a connected record")
+                .client
+                .clone();
+            crate::services::mcp::use_manage_mcp_connections::on_connection_attempt(
+                McpConnectionDiscovery::from(reconnected.clone()),
+                &crate::services::mcp::use_manage_mcp_connections::McpPendingUpdates::new(
+                    store.clone(),
+                ),
+            );
+            assert_eq!(
+                call(&reconnected_client, "hold").await.as_deref(),
+                Some("held")
+            );
+            let reused = |state: &crate::state::app_state_store::AppState| {
+                state
+                    .elicitation
+                    .queue
+                    .iter()
+                    .filter(|event| event.request_id == "srv-2")
+                    .count()
+                    == 2
+            };
+            until_state(&store, "the reused request id", reused).await;
+            let queue = store.get().elicitation.queue.clone();
+            let same_id = queue
+                .iter()
+                .filter(|event| event.request_id == "srv-2")
+                .collect::<Vec<_>>();
+            let [stale, fresh] = same_id[..] else {
+                panic!("expected two srv-2 requests, got {queue:?}");
+            };
+            assert!(stale.signal.is_aborted());
+            assert!(!fresh.signal.is_aborted());
+            (stale.respond)(ElicitationResult::new(ElicitationAction::Cancel));
+            (fresh.respond)(ElicitationResult::new(ElicitationAction::Accept));
+            assert_eq!(
+                call(&reconnected_client, "held-answer").await.as_deref(),
+                Some("accept")
             );
 
             runtime::clear_server_cache(SERVER, None).await;
@@ -6980,7 +7296,6 @@ rl.on('line', line => {
                     runtime::cleanup_connection(client);
                     assert!(client.is_closed());
                 }
-                let _ = drain_mcp_connection_callback_observations().await;
             });
     }
 
@@ -7021,7 +7336,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("tools/list"), 2);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7196,7 +7510,6 @@ rl.on('line', line => {
                     client.is_closed()
                 })
                 .await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7254,7 +7567,6 @@ rl.on('line', line => {
             );
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7282,7 +7594,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("initialize"), 2);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7324,7 +7635,6 @@ rl.on('line', line => {
                 format!("MCP server \"{FAILING}\" is not connected")
             );
             runtime::clear_server_cache(FAILING, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7364,7 +7674,6 @@ rl.on('line', line => {
             );
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7418,6 +7727,8 @@ rl.on('line', line => {
                     "lookup",
                     Map::new(),
                     None,
+                    &crate::tool::AbortController::default(),
+                    &crate::tool::AppStoreRef::default(),
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
@@ -7445,6 +7756,8 @@ rl.on('line', line => {
                 "lookup",
                 Map::new(),
                 None,
+                &crate::tool::AbortController::default(),
+                &crate::tool::AppStoreRef::default(),
                 crate::tool::HandleElicitationCallback::default(),
             )
             .await
@@ -7467,7 +7780,6 @@ rl.on('line', line => {
             );
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7520,7 +7832,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("initialize"), 2);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -7564,7 +7875,6 @@ rl.on('line', line => {
             assert_eq!(fixture.count("tools/list"), 3);
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
     }
 
@@ -8001,7 +8311,6 @@ rl.on('line', line => {
             assert_eq!(state.mcp.resources[SERVER][0].uri, "file:///tmp/notes.txt");
 
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
         let _ = std::fs::remove_file(script_path);
     }
@@ -8255,7 +8564,6 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let _ = drain_mcp_connection_callback_observations().await;
                 const SERVER: &str = "read-resource-stdio-fixture";
                 let uri = "file:///tmp/cometix-resource.txt";
                 let config = ScopedMcpServerConfig {
@@ -8298,7 +8606,6 @@ rl.on('line', line => {
                     Some("hello from read_resource")
                 );
                 runtime::clear_server_cache(SERVER, None).await;
-                let _ = drain_mcp_connection_callback_observations().await;
             });
         let _ = std::fs::remove_file(script_path);
     }
@@ -8349,7 +8656,6 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let _ = drain_mcp_connection_callback_observations().await;
                 const SERVER: &str = "read-resource-no-capability-stdio-fixture";
                 let config = ScopedMcpServerConfig {
                     name: None,
@@ -8385,7 +8691,6 @@ rl.on('line', line => {
                     "Server \"read-resource-no-capability-stdio-fixture\" does not support resources"
                 );
                 runtime::clear_server_cache(SERVER, None).await;
-                let _ = drain_mcp_connection_callback_observations().await;
             });
         let _ = std::fs::remove_file(script_path);
     }
@@ -8453,7 +8758,6 @@ rl.on('line', line => {
         .expect("write MCP fixture");
 
         block_on_with_process_runtime(async {
-            let _ = drain_mcp_connection_callback_observations().await;
             const SERVER: &str = "get-prompt-stdio-fixture";
             let config = ScopedMcpServerConfig {
                 name: None,
@@ -8506,7 +8810,6 @@ rl.on('line', line => {
             assert_eq!(blocks[0]["type"].as_str(), Some("text"));
             assert_eq!(blocks[0]["text"].as_str(), Some("summarize:roadmap"));
             runtime::clear_server_cache(SERVER, None).await;
-            let _ = drain_mcp_connection_callback_observations().await;
         });
         let _ = std::fs::remove_file(script_path);
     }
@@ -8522,8 +8825,6 @@ rl.on('line', line => {
             .block_on(async {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 use tokio::net::TcpListener;
-
-                let _ = drain_mcp_connection_callback_observations().await;
                 let listener = TcpListener::bind("127.0.0.1:0")
                     .await
                     .expect("bind streamable HTTP fixture");
@@ -8662,7 +8963,6 @@ rl.on('line', line => {
                 assert_eq!(discovery.server.config().transport, Transport::Http);
                 runtime::clear_server_cache(SERVER, None).await;
                 let _requests = server.await.expect("fixture server task");
-                let _ = drain_mcp_connection_callback_observations().await;
             });
     }
 
@@ -8707,8 +9007,6 @@ rl.on('line', line => {
                     }
                     String::from_utf8_lossy(&buffer).to_string()
                 }
-
-                let _ = drain_mcp_connection_callback_observations().await;
                 let listener = TcpListener::bind("127.0.0.1:0")
                     .await
                     .expect("bind legacy SSE fixture");
@@ -8847,7 +9145,6 @@ rl.on('line', line => {
                 assert_eq!(discovery.server.config().transport, Transport::Sse);
                 runtime::clear_server_cache(SERVER, None).await;
                 let _requests = server.await.expect("fixture server task");
-                let _ = drain_mcp_connection_callback_observations().await;
             });
     }
 
@@ -8865,8 +9162,6 @@ rl.on('line', line => {
                 use tokio_tungstenite::accept_hdr_async;
                 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
                 use tokio_tungstenite::tungstenite::protocol::Message;
-
-                let _ = drain_mcp_connection_callback_observations().await;
                 let listener = TcpListener::bind("127.0.0.1:0")
                     .await
                     .expect("bind WebSocket fixture");
@@ -9010,7 +9305,6 @@ rl.on('line', line => {
                 assert_eq!(discovery.server.config().transport, Transport::Ws);
                 runtime::clear_server_cache(SERVER, None).await;
                 server.await.expect("fixture server task");
-                let _ = drain_mcp_connection_callback_observations().await;
             });
     }
 
@@ -9029,8 +9323,6 @@ rl.on('line', line => {
             .block_on(async {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 use tokio::net::TcpListener;
-
-                let _ = drain_mcp_connection_callback_observations().await;
                 let listener = TcpListener::bind("127.0.0.1:0")
                     .await
                     .expect("bind streamable HTTP auth fixture");
@@ -9101,7 +9393,6 @@ rl.on('line', line => {
                     )
                 );
                 server.await.expect("fixture server task");
-                let _ = drain_mcp_connection_callback_observations().await;
                 assert!(!config_home.join(".credentials.json").exists());
                 assert!(!config_home.join("mcp-needs-auth-cache.json").exists());
             });
@@ -9149,8 +9440,6 @@ rl.on('line', line => {
                     }
                     String::from_utf8_lossy(&buffer).to_string()
                 }
-
-                let _ = drain_mcp_connection_callback_observations().await;
                 let listener = TcpListener::bind("127.0.0.1:0")
                     .await
                     .expect("bind streamable HTTP call fixture");
@@ -9277,6 +9566,8 @@ rl.on('line', line => {
                     "lookup",
                     Map::from_iter([("query".to_string(), Value::String("manual".to_string()))]),
                     Some(mcp_tool_use_id_meta("toolu_http")),
+                    &crate::tool::AbortController::default(),
+                    &crate::tool::AppStoreRef::default(),
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await
@@ -9287,7 +9578,6 @@ rl.on('line', line => {
                 );
                 runtime::clear_server_cache(SERVER, None).await;
                 server.await.expect("fixture server task");
-                let _ = drain_mcp_connection_callback_observations().await;
             });
     }
 

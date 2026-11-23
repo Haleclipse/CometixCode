@@ -551,8 +551,6 @@ rl.on('line', line => {
                 assert_eq!(refreshed[0].uri, "file:///tmp/call-2.txt");
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
             });
         let _ = std::fs::remove_file(script_path);
     }

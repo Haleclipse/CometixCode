@@ -9,7 +9,7 @@
 //! has no module-level implementation either. Everything that had accumulated
 //! here now lives with the CC file that owns it (#33) — MCP connection
 //! records in `services/mcp/types.rs` (CC `services/mcp/types.ts`),
-//! `McpState`/`McpWriter` in `app_state_store` (CC declares the bag inline at
+//! `McpState` in `app_state_store` (CC declares the bag inline at
 //! `AppStateStore.ts:173`), the Status-only diagnostics in `utils/status.rs`
 //! with its `StartupDiagnosticsSnapshot`.
 //!
@@ -29,7 +29,7 @@
 //! `replace_with`, either
 //! directly (CC: bare `setAppState`, e.g. elicitation) or via a writer handle
 //! obtained from a hook (`NotificationsWriter` ≙ CC `useNotifications()`
-//! closures, `McpWriter` ≙ CC `updateServer`). statusline/elicitation/
+//! closures, `McpPendingUpdates` ≙ CC `updateServer`). statusline/elicitation/
 //! notifications/mcp/config/
 //! footer_selection/repl_bridge_* (flat, CC names)/view_selection_mode/
 //! selected_ip_agent_index/coordinator_task_index/

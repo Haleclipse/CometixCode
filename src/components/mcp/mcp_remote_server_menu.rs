@@ -160,6 +160,65 @@ pub fn auth_url_copy_hint(copied: bool) -> &'static str {
     if copied { "(Copied!)" } else { "(c copy)" }
 }
 
+/// The `setAppState` both clear-auth paths make: the server's existing
+/// client takes the new type and keeps its other fields (`clients.map(c =>
+/// ... { ...c, type })`, never an append), and its tools, commands and
+/// resources go (`excludeToolsByServer`, `excludeCommandsByServer`,
+/// `excludeResourcesByServer`).
+fn exclude_server_after_clearing_auth(
+    state: &mut crate::state::app_state_store::McpState,
+    server_name: &str,
+    retype: fn(
+        &crate::services::mcp::types::McpServerConnection,
+    ) -> crate::services::mcp::types::McpServerConnection,
+) {
+    use crate::services::mcp::utils::{
+        exclude_commands_by_server, exclude_resources_by_server, exclude_tools_by_server,
+    };
+    for server in &mut state.clients {
+        if server.name() == server_name {
+            *server = retype(server);
+        }
+    }
+    state.tools = exclude_tools_by_server(&state.tools, server_name);
+    state.commands = exclude_commands_by_server(&state.commands, server_name);
+    state.resources = exclude_resources_by_server(&state.resources, server_name);
+}
+
+/// Maps to: CC `MCPRemoteServerMenu.tsx:443-469` `handleClearAuth`'s
+/// `setAppState`, after the tokens are revoked and the cache cleared: the
+/// client is marked failed ("a misnomer here") and loses its capabilities.
+pub(crate) fn clear_authentication_state(
+    state: &mut crate::state::app_state_store::McpState,
+    server_name: &str,
+) {
+    use crate::services::mcp::types::McpServerConnection;
+    exclude_server_after_clearing_auth(state, server_name, |server| {
+        // `{ ...c, type: 'failed' }` keeps an error only a failed `c` had.
+        let error = match server {
+            McpServerConnection::Failed(failed) => failed.error.clone(),
+            _ => None,
+        };
+        McpServerConnection::failed(server.name(), server.config().clone(), error)
+    });
+}
+
+/// Maps to: CC `MCPRemoteServerMenu.tsx:166-190`
+/// `handleClaudeAIClearAuthComplete`'s `setAppState`, after the cache is
+/// cleared: the claude.ai proxy client becomes needs-auth and loses its
+/// capabilities.
+pub(crate) fn claude_ai_clear_authentication_state(
+    state: &mut crate::state::app_state_store::McpState,
+    server_name: &str,
+) {
+    exclude_server_after_clearing_auth(state, server_name, |server| {
+        crate::services::mcp::types::McpServerConnection::needs_auth(
+            server.name(),
+            server.config().clone(),
+        )
+    });
+}
+
 /// Maps to: CC `components/mcp/MCPRemoteServerMenu.tsx:284-313`
 /// `MCPRemoteServerMenu` local `handleClaudeAIAuth`.
 ///
@@ -247,7 +306,6 @@ pub fn MCPRemoteServerMenu<'a>(
     // `useSetAppState()` for the flows CC writes itself (clear-auth, `:166` and
     // `:443`) and the two manager hooks for the flows the manager owns.
     let runtime_mcp = crate::state::app_state::use_app_state_store(&mut hooks);
-    let runtime_mcp = crate::state::app_state_store::McpWriter::new(runtime_mcp);
     let reconnect_mcp_server =
         crate::services::mcp::mcp_connection_manager::use_mcp_reconnect(&mut hooks);
     let toggle_mcp_server =
@@ -382,11 +440,10 @@ pub fn MCPRemoteServerMenu<'a>(
                         };
                         crate::services::mcp::client::clear_server_cache(&server.name, Some(&server_ref))
                             .await;
-                        runtime_mcp.update(|mcp| {
-                            crate::services::mcp::use_manage_mcp_connections::clear_authentication_state(
-                                mcp,
-                                &server.name,
-                            )
+                        runtime_mcp.replace_with(|app| {
+                            let mut mcp = (*app.mcp).clone();
+                            clear_authentication_state(&mut mcp, &server.name);
+                            app.mcp = std::sync::Arc::new(mcp);
                         });
                         pending_runtime_result.set(Some(format!(
                             "Authentication cleared for {}.",
@@ -497,11 +554,10 @@ pub fn MCPRemoteServerMenu<'a>(
                         };
                         crate::services::mcp::client::clear_server_cache(&server.name, Some(&server_ref))
                             .await;
-                        runtime_mcp.update(|mcp| {
-                            crate::services::mcp::use_manage_mcp_connections::claude_ai_clear_authentication_state(
-                                mcp,
-                                &server.name,
-                            )
+                        runtime_mcp.replace_with(|app| {
+                            let mut mcp = (*app.mcp).clone();
+                            claude_ai_clear_authentication_state(&mut mcp, &server.name);
+                            app.mcp = std::sync::Arc::new(mcp);
                         });
                         is_claude_ai_clearing_auth.set(false);
                         claude_ai_clear_auth_browser_opened.set(false);
@@ -1538,5 +1594,86 @@ mod tests {
             frames.last().unwrap().contains("mcp-parent-after-unmount"),
             "{frames:?}"
         );
+    }
+
+    /// CC `MCPRemoteServerMenu.tsx:166-190` and `:443-469` write
+    /// `AppState.mcp` directly: the existing client changes type (never
+    /// appended), and `exclude*ByServer` drop its tools, commands and resources
+    /// key — unlike the connection flush, which keeps the key.
+    #[test]
+    fn clear_auth_states_match_official_menu_set_app_state() {
+        use crate::services::mcp::client::{mcp_command_for_test, mcp_tool_for_test};
+        use crate::services::mcp::types::{
+            McpServerConnection, McpServerConnectionType, ServerResource,
+        };
+        let tool = |server: &str, name: &str| {
+            mcp_tool_for_test(
+                server,
+                serde_json::json!({"name": name, "inputSchema": {"type": "object"}}),
+            )
+        };
+        let resource = |server: &str, uri: &str| ServerResource {
+            server: server.to_string(),
+            uri: uri.to_string(),
+            name: uri.to_string(),
+            description: None,
+            mime_type: None,
+        };
+        let mut state = McpState {
+            clients: ["docs", "other"]
+                .map(|name| {
+                    McpServerConnection::connected_for_test(
+                        name,
+                        ScopedMcpServerConfig::stdio_for_test(name),
+                    )
+                })
+                .to_vec(),
+            tools: vec![tool("docs", "search"), tool("other", "keep")],
+            commands: vec![
+                mcp_command_for_test("docs", "prompt", None, &[]),
+                mcp_command_for_test("other", "keep", None, &[]),
+            ],
+            resources: [
+                ("docs".to_string(), vec![resource("docs", "docs://one")]),
+                ("other".to_string(), vec![resource("other", "other://keep")]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let tool_names = |state: &McpState| {
+            state
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let command_names = |state: &McpState| {
+            state
+                .commands
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        clear_authentication_state(&mut state, "docs");
+        assert_eq!(
+            state.clients[0].connection_type(),
+            McpServerConnectionType::Failed
+        );
+        assert_eq!(tool_names(&state), ["mcp__other__keep"]);
+        assert_eq!(command_names(&state), ["mcp__other__keep"]);
+        assert!(!state.resources.contains_key("docs"));
+        assert!(state.resources.contains_key("other"));
+
+        claude_ai_clear_authentication_state(&mut state, "other");
+        assert_eq!(
+            state.clients[1].connection_type(),
+            McpServerConnectionType::NeedsAuth
+        );
+        assert!(state.tools.is_empty());
+        assert!(state.resources.is_empty());
+
+        claude_ai_clear_authentication_state(&mut state, "absent");
+        assert_eq!(state.clients.len(), 2, "`clients.map` never appends");
     }
 }

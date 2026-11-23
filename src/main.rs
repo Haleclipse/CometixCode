@@ -747,30 +747,21 @@ pub fn initialize_lsp_if_trusted(workspace_trusted: bool) {
 /// (`useManageMCPConnections.ts:310-763`) are installed on each connection
 /// (`install_connection_handlers`). What stays in this process-wide set is
 /// what CC reaches through the session rather than a connection: the channel
-/// relay callbacks (`channelPermCallbacksRef`, hook-scoped at the source) and
-/// the writer for a tool call's URL elicitation queue push (the caller's
-/// `setAppState`).
+/// relay callbacks (`channelPermCallbacksRef`, hook-scoped at the source).
+/// It holds no store; every write goes through the hook's queue or the
+/// caller's own `setAppState`.
 ///
-/// That difference used to carry a real hazard: a connection resolving before
-/// `AppStateProvider` adopted the store would write through this handler while
-/// the change pipeline was still unbound, i.e. a silent write where CC's
-/// notifies. It no longer can. The connect effect now lives at the REPL mount
-/// (`use_manage_mcp_connections`), so no connection is *initiated* before
-/// adoption, and therefore no `onConnectionAttempt` can fire before it. The
-/// registration being early is now inert — it installs a sink that nothing
-/// reaches until the REPL is up.
-///
-/// What remains is shape, not behaviour: the handler set outlives any single
-/// mount, so a REPL remount would not re-register (and does not need to — the
-/// store handle it holds is the same adopted store). Moving registration into
-/// the hook would match CC's scoping, but requires the global sink to become
-/// per-registration first; that belongs with the MCP producer parity batch,
-/// not here.
+/// The connect effect lives at the REPL mount (`use_manage_mcp_connections`),
+/// so no connection is initiated, and no `onConnectionAttempt` fires, before
+/// the REPL is up; registering early installs callbacks nothing reaches until
+/// then. The set outlives any single mount, so a REPL remount does not
+/// re-register. Moving registration into the hook would match CC's scoping,
+/// but requires the global slot to become per-registration first; that
+/// belongs with the MCP producer parity batch, not here.
 pub fn register_mcp_connection_handlers(store: &AppStore) {
     #[cfg(not(test))]
     {
         register_on_connection_attempt_handlers(OnConnectionAttemptHandlers::new(
-            crate::state::app_state_store::McpWriter::new(store.clone()),
             store.get().channel_permission_callbacks.clone(),
         ));
     }

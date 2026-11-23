@@ -1864,6 +1864,8 @@ async fn dynamic_mcp_tool_result(
                     &tool_name,
                     args.clone(),
                     meta.clone(),
+                    &context.abort_controller,
+                    &context.app_store,
                     context.handle_elicitation.clone(),
                 )
                 .await
@@ -11246,8 +11248,6 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
                 const SERVER: &str = "dynamic-mcp-stdio-fixture";
                 let config = crate::services::mcp::types::ScopedMcpServerConfig {
                     name: None,
@@ -11318,8 +11318,6 @@ rl.on('line', line => {
                 }
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
             });
         let _ = std::fs::remove_file(script_path);
     }
@@ -11367,6 +11365,158 @@ rl.on('line', line => {
         crate::tool::ToolUseContext::default()
             .with_tools(state.tools.clone())
             .with_mcp_state(state)
+    }
+
+    /// CC's MCP tool `call` hands the URL-elicitation retry its own context's
+    /// `abortController.signal` and `setAppState` (`client.ts:1869-1870`): a
+    /// -32042 queues the request in the calling context's store, carrying
+    /// that signal, and aborting the call cancels it while the request stays
+    /// queued for the dialog (`:2955-2997`).
+    #[test]
+    fn dynamic_mcp_tool_queues_its_url_elicitation_through_its_own_context() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let script_path = std::env::temp_dir().join(format!(
+            "cometix-dynamic-mcp-url-elicit-{}.mjs",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &script_path,
+            r#"
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + '\n')
+}
+rl.on('line', line => {
+  let message
+  try { message = JSON.parse(line) } catch { return }
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: {
+        protocolVersion: '2025-11-25',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'dynamic-url-elicit-fixture', version: '1.0.0' }
+      }
+    })
+  } else if (message.method === 'tools/list') {
+    send({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: {
+        tools: [{
+          name: 'login',
+          description: 'Login after opening a URL',
+          inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+        }]
+      }
+    })
+  } else if (message.method === 'tools/call') {
+    send({
+      jsonrpc: '2.0',
+      id: message.id,
+      error: {
+        code: -32042,
+        message: 'URL elicitation required: Unauthorized',
+        data: {
+          elicitations: [{
+            mode: 'url',
+            url: 'https://example.com/auth',
+            elicitationId: 'context-elicit',
+            message: 'Authorize this MCP tool'
+          }]
+        }
+      }
+    })
+  } else {
+    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })
+  }
+})
+"#,
+        )
+        .expect("write MCP fixture");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                const SERVER: &str = "dynamic-url-elicit-stdio-fixture";
+                let mut config =
+                    crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("node");
+                config.args = vec![script_path.to_string_lossy().to_string()];
+                let discovery =
+                    crate::services::mcp::client::reconnect_mcp_server_impl(SERVER, &config).await;
+                assert_eq!(
+                    discovery.server.connection_type(),
+                    crate::services::mcp::types::McpServerConnectionType::Connected
+                );
+                let tool_name =
+                    crate::services::mcp::mcp_string_utils::build_mcp_tool_name(SERVER, "login");
+                let request = mock_permission_request_with_input(
+                    "perm-dynamic-mcp".to_string(),
+                    "toolu_dynamic_mcp".to_string(),
+                    tool_name,
+                    String::new(),
+                    serde_json::json!({}),
+                    PermissionMode::Default,
+                );
+                let store = crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(),
+                    None,
+                );
+                // The store first: `with_app_store` takes the MCP clients
+                // from the store's state.
+                let state = mcp_state_after_attempt(discovery);
+                let context = crate::tool::ToolUseContext::default()
+                    .with_app_store(store.clone())
+                    .with_tools(state.tools.clone())
+                    .with_mcp_state(state);
+
+                let call = LocalToolExecutor.result_after_permission(
+                    &request,
+                    PermissionPromptChoice::AllowOnce,
+                    &context,
+                    None,
+                    None,
+                );
+                let abort_once_queued = async {
+                    let (changed, changes) = async_channel::unbounded::<()>();
+                    let _listener = store.subscribe(std::sync::Arc::new(move || {
+                        let _ = changed.try_send(());
+                    }));
+                    eprintln!("dynamic MCP tool: waiting for the queued elicitation");
+                    while store.get().elicitation.queue.is_empty() {
+                        changes.recv().await.expect("the store subscription ended");
+                    }
+                    let queue = store.get().elicitation.queue.clone();
+                    let [event] = queue.as_slice() else {
+                        panic!("expected one queued elicitation, got {queue:?}");
+                    };
+                    assert_eq!(event.request_id, "error-elicit-context-elicit");
+                    assert!(event.signal.same_identity(&context.abort_controller));
+                    context.abort_controller.abort();
+                };
+                let (message, ()) = futures::join!(call, abort_once_queued);
+                let message = message.expect("the aborted call ends");
+                let block = user_tool_result_block(&message).expect("a tool result");
+                assert!(
+                    block
+                        .content
+                        .contains("URL elicitation was canceled by the user"),
+                    "{}",
+                    block.content
+                );
+                let queue = store.get().elicitation.queue.clone();
+                assert_eq!(queue.len(), 1, "the dialog, not the call, takes it out");
+                assert!(queue[0].signal.is_aborted());
+
+                crate::services::mcp::client::clear_server_cache(SERVER, None).await;
+            });
+        let _ = std::fs::remove_file(script_path);
     }
 
     /// CC's MCP tool `call` gets its client from `ensureConnectedClient`
@@ -11418,8 +11568,6 @@ rl.on('line', line => {
                 }
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
             });
     }
 
@@ -11495,8 +11643,6 @@ rl.on('line', line => {
                 );
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
             });
     }
 
@@ -11551,8 +11697,6 @@ rl.on('line', line => {
                 );
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
             });
     }
 
@@ -11630,8 +11774,6 @@ rl.on('line', line => {
                 assert_eq!(fixture.log(), ["initialize s1", "tools/call s1"]);
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
-                let _ = crate::services::mcp::client::drain_mcp_connection_callback_observations()
-                    .await;
             });
     }
 

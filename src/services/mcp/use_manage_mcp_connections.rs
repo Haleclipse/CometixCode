@@ -152,40 +152,6 @@ pub fn failed_reconnect_server_update(server: &McpServerConnection) -> McpServer
     McpServerConnection::failed(server.name(), server.config().clone(), None)
 }
 
-/// The `setAppState` both of `MCPRemoteServerMenu`'s clear-auth paths make:
-/// the server's existing client takes the new type and keeps its other fields
-/// (`clients.map(c => ... { ...c, type })`, never an append), and its tools,
-/// commands and resources go (`excludeToolsByServer`,
-/// `excludeCommandsByServer`, `excludeResourcesByServer`).
-fn exclude_server_after_clearing_auth(
-    state: &mut McpState,
-    server_name: &str,
-    retype: fn(&McpServerConnection) -> McpServerConnection,
-) {
-    for server in &mut state.clients {
-        if server.name() == server_name {
-            *server = retype(server);
-        }
-    }
-    state.tools = super::utils::exclude_tools_by_server(&state.tools, server_name);
-    state.commands = super::utils::exclude_commands_by_server(&state.commands, server_name);
-    state.resources = super::utils::exclude_resources_by_server(&state.resources, server_name);
-}
-
-/// Maps to: CC `MCPRemoteServerMenu.tsx:443-469` `handleClearAuth`'s
-/// `setAppState`, after the tokens are revoked and the cache cleared: the
-/// client is marked failed ("a misnomer here") and loses its capabilities.
-pub fn clear_authentication_state(state: &mut McpState, server_name: &str) {
-    exclude_server_after_clearing_auth(state, server_name, |server| {
-        // `{ ...c, type: 'failed' }` keeps an error only a failed `c` had.
-        let error = match server {
-            McpServerConnection::Failed(failed) => failed.error.clone(),
-            _ => None,
-        };
-        McpServerConnection::failed(server.name(), server.config().clone(), error)
-    });
-}
-
 /// Maps to CC `MCPRemoteServerMenu.tsx#handleAuthenticate` result copy.
 pub fn remote_authentication_result_message(
     status: McpServerConnectionType,
@@ -234,16 +200,6 @@ pub async fn authenticate_remote_mcp_server_once(
     )
     .await?;
     Ok(())
-}
-
-/// Maps to: CC `MCPRemoteServerMenu.tsx:166-190`
-/// `handleClaudeAIClearAuthComplete`'s `setAppState`, after the cache is
-/// cleared: the claude.ai proxy client becomes needs-auth and loses its
-/// capabilities.
-pub fn claude_ai_clear_authentication_state(state: &mut McpState, server_name: &str) {
-    exclude_server_after_clearing_auth(state, server_name, |server| {
-        McpServerConnection::needs_auth(server.name(), server.config().clone())
-    });
 }
 
 /// Maps to: CC `client.client.onclose` branch ordering: disabled servers stop,
@@ -533,8 +489,7 @@ pub(crate) fn install_channel_handlers(
 // The elicitation, `onclose`, channel and list_changed handlers are assigned
 // on the client itself here too ([`install_connection_handlers`]). App still
 // mounts [`OnConnectionAttemptHandlers`] for what CC reaches through the
-// session rather than a connection: the channel relay callbacks, and the
-// queue push for a tool call's URL elicitation (`emit_elicitation_requested`).
+// session rather than a connection: the channel relay callbacks.
 // IDE `selection_changed` is REPL-owned (CC `useIdeSelection`): the REPL
 // registers its handler on the IDE client itself
 // (`hooks::use_ide_selection::use_ide_selection`).
@@ -580,7 +535,7 @@ fn install_connection_handlers(server: &McpServerConnection, pending: &McpPendin
     super::elicitation_handler::register_elicitation_handler(
         &connected.client,
         &connected.name,
-        &crate::state::app_state_store::McpWriter::new(pending.store().clone()),
+        pending.store(),
     );
     {
         let (name, config, pending) = (
@@ -651,12 +606,7 @@ fn install_connection_handlers(server: &McpServerConnection, pending: &McpPendin
 type ListChangedHandler =
     fn(McpServerConnection, McpPendingUpdates) -> futures::future::BoxFuture<'static, ()>;
 
-use crate::services::mcp::elicitation_handler::ElicitationRequestEvent;
-#[cfg(test)]
-use std::collections::VecDeque;
 use std::sync::{Mutex as StdMutex, OnceLock};
-#[cfg(test)]
-use tokio::sync::Mutex as AsyncMutex;
 
 static CONNECTION_ATTEMPT_HANDLERS: OnceLock<StdMutex<ConnectionAttemptRegistry>> = OnceLock::new();
 
@@ -671,37 +621,26 @@ fn connection_attempt_handlers_slot() -> &'static StdMutex<ConnectionAttemptRegi
     CONNECTION_ATTEMPT_HANDLERS.get_or_init(|| StdMutex::new(ConnectionAttemptRegistry::default()))
 }
 
-/// The session-level handles the MCP layer reaches outside a connection's
-/// own handlers: the channel relay callbacks (CC
-/// `channelPermCallbacksRef`), and the writer for a tool call's URL
-/// elicitation queue push (CC the caller's `setAppState`).
+/// The session-level handle the MCP layer reaches outside a connection's own
+/// handlers: the channel relay callbacks (CC `channelPermCallbacksRef`). A
+/// tool call's URL elicitation queues through the call's own context, as
+/// CC's does (`client.ts:1869-1870`), not through here.
 #[derive(Clone)]
 pub struct OnConnectionAttemptHandlers {
-    mcp: crate::state::app_state_store::McpWriter,
     channel_permission_callbacks: Option<ChannelPermissionCallbacks>,
 }
 
 impl OnConnectionAttemptHandlers {
-    pub fn new(
-        mcp: crate::state::app_state_store::McpWriter,
-        channel_permission_callbacks: Option<ChannelPermissionCallbacks>,
-    ) -> Self {
+    pub fn new(channel_permission_callbacks: Option<ChannelPermissionCallbacks>) -> Self {
         Self {
-            mcp,
             channel_permission_callbacks,
         }
     }
-
-    /// Maps to: CC `callMCPToolWithUrlElicitationRetry`'s REPL branch
-    /// (`client.ts:2948-2997`, the `setAppState` at `:2964-2995`): the queue
-    /// push for a tool call's -32042 URL elicitation, which comes with the
-    /// tool call's context rather than a connection's handler.
-    pub fn on_elicitation_requested(&self, event: ElicitationRequestEvent) {
-        self.mcp.push_elicitation_event(event);
-    }
 }
 
-/// Maps to: CC mounting REPL/App with live `setAppState` / `updateServer` closures.
+/// Maps to: CC `channelPermCallbacksRef` (`useManageMCPConnections.ts:168-176`), the
+/// session-level callbacks `onConnectionAttempt` reaches; published once at
+/// startup (`main::register_mcp_connection_handlers`).
 pub fn register_on_connection_attempt_handlers(hooks: OnConnectionAttemptHandlers) {
     connection_attempt_handlers_slot()
         .lock()
@@ -716,7 +655,7 @@ fn with_connection_handlers<R>(f: impl FnOnce(&OnConnectionAttemptHandlers) -> R
     guard.handlers.as_ref().map(f)
 }
 
-// --- list_changed registration gates, and the URL elicitation queue push ---
+// --- list_changed registration gates ---
 
 /// Maps to: CC `useManageMCPConnections.ts:618`
 /// `if (client.capabilities?.tools?.listChanged)`: it gates the handler's
@@ -758,71 +697,6 @@ pub(crate) fn declares_resources_list_changed(
         .as_ref()
         .and_then(|capability| capability.list_changed)
         .unwrap_or(false)
-}
-
-pub(crate) async fn emit_elicitation_requested(event: ElicitationRequestEvent) {
-    if with_connection_handlers(|hooks| hooks.on_elicitation_requested(event.clone())).is_some() {
-        return;
-    }
-    // No App hooks. In production that is a print run, where CC hands a URL
-    // elicitation to the SDK host's `handleElicitation` (`print.ts:2189`)
-    // instead of a queue, so the event is dropped rather than kept unread.
-    // Test builds queue it for `drain_mcp_connection_callback_observations`.
-    #[cfg(test)]
-    {
-        test_observations()
-            .lock()
-            .await
-            .push_back(McpConnectionCallbackObservation::ElicitationRequested { event });
-        TEST_OBSERVATION_QUEUED.notify_waiters();
-    }
-}
-
-/// Observation queue used only when App has not registered session hooks
-/// (unit tests that exercise the rmcp client without mounting App).
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub enum McpConnectionCallbackObservation {
-    ElicitationRequested { event: ElicitationRequestEvent },
-}
-
-#[cfg(test)]
-static TEST_OBSERVATIONS: OnceLock<AsyncMutex<VecDeque<McpConnectionCallbackObservation>>> =
-    OnceLock::new();
-
-#[cfg(test)]
-fn test_observations() -> &'static AsyncMutex<VecDeque<McpConnectionCallbackObservation>> {
-    TEST_OBSERVATIONS.get_or_init(|| AsyncMutex::new(VecDeque::new()))
-}
-
-/// Wakes the waiters of [`next_mcp_connection_callback_observations`] after
-/// each queued observation.
-#[cfg(test)]
-static TEST_OBSERVATION_QUEUED: LazyLock<tokio::sync::Notify> =
-    LazyLock::new(tokio::sync::Notify::new);
-
-/// Drain unhandled MCP session callback observations (tests without App hooks).
-#[cfg(test)]
-pub async fn drain_mcp_connection_callback_observations() -> Vec<McpConnectionCallbackObservation> {
-    test_observations().lock().await.drain(..).collect()
-}
-
-/// Waits until at least one observation is queued, then drains the queue,
-/// for an observation made by work the test does not await. One that never
-/// comes leaves the test to the harness timeout.
-#[cfg(test)]
-pub async fn next_mcp_connection_callback_observations() -> Vec<McpConnectionCallbackObservation> {
-    loop {
-        let queued = TEST_OBSERVATION_QUEUED.notified();
-        tokio::pin!(queued);
-        // Registered before the drain, so a push after it still wakes this.
-        queued.as_mut().enable();
-        let observations = drain_mcp_connection_callback_observations().await;
-        if !observations.is_empty() {
-            return observations;
-        }
-        queued.await;
-    }
 }
 
 // Native setTimeout(resolve) + Promise transport for the source backoff await.
@@ -2965,45 +2839,6 @@ mod tests {
         assert!(state.tools.is_empty());
         assert_eq!(command_names(&state), vec!["mcp__docs__kept"]);
         assert_eq!(state.resources["docs"][0].uri, "docs://two");
-    }
-
-    /// CC `MCPRemoteServerMenu.tsx:166-190` and `:443-469` write
-    /// `AppState.mcp` directly: the existing client changes type (never
-    /// appended), and `exclude*ByServer` drop its tools, commands and resources
-    /// key — unlike the flush, which keeps the key.
-    #[test]
-    fn clear_auth_states_match_official_menu_set_app_state() {
-        let mut state = docs_state();
-        apply_mcp_server_update(
-            &mut state,
-            server_update(
-                connected_server("other"),
-                Some(vec![flat_tool("other", "keep")]),
-                Some(vec![flat_command("other", "keep")]),
-                Some(vec![flat_resource("other", "other://keep")]),
-            ),
-        );
-
-        clear_authentication_state(&mut state, "docs");
-        assert_eq!(
-            state.clients[0].connection_type(),
-            McpServerConnectionType::Failed
-        );
-        assert_eq!(tool_names(&state), vec!["mcp__other__keep"]);
-        assert_eq!(command_names(&state), vec!["mcp__other__keep"]);
-        assert!(!state.resources.contains_key("docs"));
-        assert!(state.resources.contains_key("other"));
-
-        claude_ai_clear_authentication_state(&mut state, "other");
-        assert_eq!(
-            state.clients[1].connection_type(),
-            McpServerConnectionType::NeedsAuth
-        );
-        assert!(state.tools.is_empty());
-        assert!(state.resources.is_empty());
-
-        claude_ai_clear_authentication_state(&mut state, "absent");
-        assert_eq!(state.clients.len(), 2, "`clients.map` never appends");
     }
 
     #[test]

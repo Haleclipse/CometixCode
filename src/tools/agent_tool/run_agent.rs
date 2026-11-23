@@ -3318,6 +3318,8 @@ mod tests {
                     "lookup",
                     serde_json::Map::new(),
                     None,
+                    &crate::tool::AbortController::default(),
+                    &crate::tool::AppStoreRef::default(),
                     crate::tool::HandleElicitationCallback::default(),
                 )
                 .await

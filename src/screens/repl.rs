@@ -44,7 +44,6 @@ use crate::query::{
 };
 use crate::services::mcp::elicitation_handler::{
     ElicitationAction, ElicitationRequestParams, ElicitationWaitingDismissAction,
-    respond_to_mcp_elicitation, url_retry_waiting_dismiss_result,
 };
 use crate::services::tools::tool_execution::check_permissions_and_call_tool_with_response;
 use crate::services::tools::tool_orchestration::run_tools_for_message;
@@ -9971,11 +9970,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // `useMemo` guards only re-derivation.
     //
     // Both store reads take the `Arc`s off ONE `AppState` snapshot rather than
-    // deep-copying the permission context or calling `McpWriter::current()`,
-    // whose deep clones
+    // deep-copying the permission context or the MCP state, whose deep clones
     // would land on every frame ahead of the memo that exists to avoid exactly
-    // that. `McpWriter::current` is `(*store.get().mcp).clone()`
-    // (`app_state_store.rs:334-336`), so this is the same value.
+    // that.
     //
     // Pre-existing seam, not introduced here: CC subscribes to both inputs
     // whole (`REPL.tsx:972` `useAppState(s => s.toolPermissionContext)`,
@@ -10296,71 +10293,43 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     // Maps to: CC `focusedInputDialog === 'elicitation'` (REPL.tsx:6460-6498).
     if let Some(elicitation_event) = focused_elicitation {
-        let response_server_name = elicitation_event.server_name.clone();
-        let response_request_id = elicitation_event.request_id.clone();
-        let waiting_server_name = elicitation_event.server_name.clone();
-        let waiting_request_id = elicitation_event.request_id.clone();
-        let is_error_retry_elicitation = elicitation_event
-            .waiting_state
-            .as_ref()
-            .is_some_and(|state| state.show_cancel);
+        // CC `REPL.tsx:6467-6485`: `currentRequest` is the render's
+        // `elicitation.queue[0]`.
+        let respond = elicitation_event.respond.clone();
+        let is_url = matches!(
+            elicitation_event.params,
+            ElicitationRequestParams::Url { .. }
+        );
+        let on_waiting_dismiss = elicitation_event.on_waiting_dismiss.clone();
         let elicitation_store_for_response = app_store.clone();
         let elicitation_store_for_dismiss = app_store.clone();
         let on_elicitation_response =
             move |response: crate::services::mcp::elicitation_handler::ElicitationResult| {
-                let keep_url_accept = response.action == ElicitationAction::Accept
-                    && matches!(
-                        elicitation_store_for_response
-                            .get()
-                            .elicitation
-                            .queue
-                            .first()
-                            .map(|event| &event.params),
-                        Some(ElicitationRequestParams::Url { .. })
-                    );
-
-                if !(keep_url_accept && is_error_retry_elicitation) {
-                    let server_name = response_server_name.clone();
-                    let request_id = response_request_id.clone();
-                    let response_to_send = response.clone();
-                    let send_response = async move {
-                        respond_to_mcp_elicitation(&server_name, &request_id, response_to_send)
-                            .await;
-                    };
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(send_response);
-                    } else {
-                        futures::executor::block_on(send_response);
-                    }
-                }
-
-                if !keep_url_accept {
+                let is_url_accept = is_url && response.action == ElicitationAction::Accept;
+                respond(response);
+                // For URL accept, keep in queue for phase 2.
+                if !is_url_accept {
+                    // CC `REPL.tsx:6477-6484` `queue: prev.elicitation.queue.slice(1)`.
                     elicitation_store_for_response.replace_with(|app| {
-                        let mut state = (*app.elicitation).clone();
-                        state.pop_front();
-                        app.elicitation = std::sync::Arc::new(state);
+                        let queue = app.elicitation.queue.iter().skip(1).cloned().collect();
+                        app.elicitation =
+                            std::sync::Arc::new(crate::state::app_state_store::ElicitationState {
+                                queue,
+                            });
                     });
                 }
             };
         let on_elicitation_waiting_dismiss = move |action: ElicitationWaitingDismissAction| {
-            if is_error_retry_elicitation {
-                let server_name = waiting_server_name.clone();
-                let request_id = waiting_request_id.clone();
-                let response_to_send = url_retry_waiting_dismiss_result(action);
-                let send_response = async move {
-                    respond_to_mcp_elicitation(&server_name, &request_id, response_to_send).await;
-                };
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(send_response);
-                } else {
-                    futures::executor::block_on(send_response);
-                }
-            }
+            // CC `REPL.tsx:6486-6496`: remove from the queue, then
+            // `currentRequest?.onWaitingDismiss?.(action)`.
             elicitation_store_for_dismiss.replace_with(|app| {
-                let mut state = (*app.elicitation).clone();
-                state.pop_front();
-                app.elicitation = std::sync::Arc::new(state);
+                let queue = app.elicitation.queue.iter().skip(1).cloned().collect();
+                app.elicitation =
+                    std::sync::Arc::new(crate::state::app_state_store::ElicitationState { queue });
             });
+            if let Some(on_waiting_dismiss) = &on_waiting_dismiss {
+                on_waiting_dismiss(action);
+            }
         };
         // Maps to: CC REPL.tsx:6461-6465 `key={serverName + ':' + requestId}`.
         let elicitation_key = format!(
@@ -17066,6 +17035,8 @@ mod tests {
                             url: "https://example.com/auth".to_string(),
                             elicitation_id: Some("elicit-1".to_string()),
                         },
+                        crate::tool::AbortController::default(),
+                        std::sync::Arc::new(|_| {}),
                     ),
                 ],
                 });
@@ -17097,6 +17068,262 @@ mod tests {
             "canvas=\n{text}"
         );
         assert!(text.contains("Authorize docs"), "canvas=\n{text}");
+    }
+
+    /// A form request with no fields, its `respond` pushing into `responses`.
+    fn recorded_form_elicitation(
+        request_id: &str,
+        message: &str,
+        responses: &Arc<std::sync::Mutex<Vec<ElicitationAction>>>,
+    ) -> crate::services::mcp::elicitation_handler::ElicitationRequestEvent {
+        let responses = Arc::clone(responses);
+        crate::services::mcp::elicitation_handler::ElicitationRequestEvent::new(
+            "docs",
+            request_id,
+            ElicitationRequestParams::Form {
+                message: message.to_string(),
+                requested_schema: serde_json::json!({"type": "object", "properties": {}}),
+            },
+            crate::tool::AbortController::default(),
+            Arc::new(move |result| responses.lock().unwrap().push(result.action)),
+        )
+    }
+
+    fn store_with_elicitations(
+        queue: Vec<crate::services::mcp::elicitation_handler::ElicitationRequestEvent>,
+    ) -> crate::state::store::AppStore {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.elicitation = Arc::new(crate::state::app_state_store::ElicitationState { queue });
+        crate::state::store::AppStore::new(initial, None)
+    }
+
+    /// CC `REPL.tsx:6467-6485`: the dialog's answer goes to the head
+    /// request's own `respond`, and the request leaves the queue.
+    #[test]
+    fn repl_answers_an_elicitation_through_its_own_respond_and_dequeues_it() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let first = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = store_with_elicitations(vec![
+            recorded_form_elicitation("request-1", "First form", &first),
+            recorded_form_elicitation("request-2", "Second form", &second),
+        ]);
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                IsolatedRepl(app_store: Some(store.clone()))
+            }
+        }
+        .into_any();
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&["First form"], vec![key(KeyCode::Enter)]),
+                script_step(&["Second form"], Vec::new()),
+            ],
+        );
+        assert_eq!(
+            first.lock().unwrap().as_slice(),
+            [ElicitationAction::Accept]
+        );
+        assert!(second.lock().unwrap().is_empty());
+        let queue = store.get().elicitation.queue.clone();
+        assert_eq!(
+            queue
+                .iter()
+                .map(|event| event.request_id.as_str())
+                .collect::<Vec<_>>(),
+            ["request-2"]
+        );
+    }
+
+    /// CC `REPL.tsx:6477-6484` dequeues with `queue.slice(1)`: of two queued
+    /// requests with the same server and request id, answering the first
+    /// leaves the second.
+    #[test]
+    fn repl_dequeues_only_the_head_of_two_requests_with_the_same_key() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let first = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = store_with_elicitations(vec![
+            recorded_form_elicitation("srv-2", "First form", &first),
+            recorded_form_elicitation("srv-2", "Second form", &second),
+        ]);
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                IsolatedRepl(app_store: Some(store.clone()))
+            }
+        }
+        .into_any();
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&["First form"], vec![key(KeyCode::Enter)]),
+                script_step(&["Second form"], Vec::new()),
+            ],
+        );
+        assert_eq!(
+            first.lock().unwrap().as_slice(),
+            [ElicitationAction::Accept]
+        );
+        assert!(second.lock().unwrap().is_empty());
+        let queue = store.get().elicitation.queue.clone();
+        assert_eq!(queue.len(), 1);
+        assert!(matches!(
+            &queue[0].params,
+            ElicitationRequestParams::Form { message, .. } if message == "Second form"
+        ));
+    }
+
+    /// CC `REPL.tsx:6467-6496` for a URL request: the accept goes to its
+    /// `respond` and keeps it queued for the waiting phase; dismissing that
+    /// phase removes it from the queue, then calls its `onWaitingDismiss`.
+    #[test]
+    fn repl_keeps_an_accepted_url_elicitation_until_its_waiting_phase_is_dismissed() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let responses = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dismissals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = store_with_elicitations(Vec::new());
+        let mut url = {
+            let responses = Arc::clone(&responses);
+            crate::services::mcp::elicitation_handler::ElicitationRequestEvent::new(
+                "docs",
+                "error-elicit-elicit-1",
+                ElicitationRequestParams::Url {
+                    message: "Authorize docs".to_string(),
+                    url: "https://example.com/auth".to_string(),
+                    elicitation_id: Some("elicit-1".to_string()),
+                },
+                crate::tool::AbortController::default(),
+                Arc::new(move |result| responses.lock().unwrap().push(result.action)),
+            )
+        };
+        url.waiting_state = Some(
+            crate::services::mcp::elicitation_handler::ElicitationWaitingState {
+                action_label: "Retry now".to_string(),
+                show_cancel: true,
+            },
+        );
+        url.on_waiting_dismiss = Some({
+            let (dismissals, store) = (Arc::clone(&dismissals), store.clone());
+            // What the queue holds when the callback runs.
+            Arc::new(move |action| {
+                let queued = store
+                    .get()
+                    .elicitation
+                    .queue
+                    .iter()
+                    .map(|event| event.request_id.clone())
+                    .collect::<Vec<_>>();
+                dismissals.lock().unwrap().push((action, queued));
+            })
+        });
+        let queue = vec![
+            url,
+            recorded_form_elicitation("request-2", "Second form", &next),
+        ];
+        store.replace_with(move |app| {
+            app.elicitation = Arc::new(crate::state::app_state_store::ElicitationState { queue });
+        });
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                IsolatedRepl(app_store: Some(store.clone()))
+            }
+        }
+        .into_any();
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&["wants to open a URL"], vec![key(KeyCode::Enter)]),
+                // Open → Retry now.
+                script_step(&["waiting for completion"], vec![key(KeyCode::Right)]),
+                script_step(&["waiting for completion"], vec![key(KeyCode::Enter)]),
+                script_step(&["Second form"], Vec::new()),
+            ],
+        );
+        assert_eq!(
+            responses.lock().unwrap().as_slice(),
+            [ElicitationAction::Accept]
+        );
+        assert_eq!(
+            dismissals.lock().unwrap().as_slice(),
+            [(
+                ElicitationWaitingDismissAction::Retry,
+                vec!["request-2".to_string()]
+            )]
+        );
+        assert!(next.lock().unwrap().is_empty());
+    }
+
+    /// CC `ElicitationDialog.tsx:1323-1337` with the abort arriving from
+    /// another thread, as a cancelled request's does (the rmcp request task,
+    /// or whichever thread aborts the tool call): the waiting phase is
+    /// dismissed with a cancel, so the request leaves the queue and its
+    /// `onWaitingDismiss` gets the cancel (`REPL.tsx:6486-6496`).
+    #[test]
+    fn repl_dismisses_a_waiting_url_elicitation_aborted_from_another_thread() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let dismissals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = store_with_elicitations(Vec::new());
+        let signal = crate::tool::AbortController::default();
+        let mut url = {
+            // The accept starts the abort on its own thread, at no point the
+            // test controls.
+            let signal = signal.clone();
+            crate::services::mcp::elicitation_handler::ElicitationRequestEvent::new(
+                "docs",
+                "error-elicit-elicit-1",
+                ElicitationRequestParams::Url {
+                    message: "Authorize docs".to_string(),
+                    url: "https://example.com/auth".to_string(),
+                    elicitation_id: Some("elicit-1".to_string()),
+                },
+                signal.clone(),
+                Arc::new(move |result| {
+                    if result.action == ElicitationAction::Accept {
+                        let signal = signal.clone();
+                        std::thread::spawn(move || signal.abort());
+                    }
+                }),
+            )
+        };
+        url.waiting_state = Some(
+            crate::services::mcp::elicitation_handler::ElicitationWaitingState {
+                action_label: "Retry now".to_string(),
+                show_cancel: true,
+            },
+        );
+        url.on_waiting_dismiss = Some({
+            let dismissals = Arc::clone(&dismissals);
+            Arc::new(move |action| dismissals.lock().unwrap().push(action))
+        });
+        let queue = vec![
+            url,
+            recorded_form_elicitation("request-2", "Second form", &next),
+        ];
+        store.replace_with(move |app| {
+            app.elicitation = Arc::new(crate::state::app_state_store::ElicitationState { queue });
+        });
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                IsolatedRepl(app_store: Some(store.clone()))
+            }
+        }
+        .into_any();
+        run_repl_script_to_exit(
+            app,
+            vec![
+                script_step(&["wants to open a URL"], vec![key(KeyCode::Enter)]),
+                script_step(&["Second form"], Vec::new()),
+            ],
+        );
+        assert!(signal.is_aborted());
+        assert_eq!(
+            dismissals.lock().unwrap().as_slice(),
+            [ElicitationWaitingDismissAction::Cancel]
+        );
+        assert!(next.lock().unwrap().is_empty());
     }
 
     // A dialog arriving and leaving must be a child added to and removed from
@@ -17137,6 +17364,8 @@ mod tests {
                                     url: "https://example.com/auth".to_string(),
                                     elicitation_id: Some("elicit-1".to_string()),
                                 },
+                                crate::tool::AbortController::default(),
+                                std::sync::Arc::new(|_| {}),
                             ),
                         ],
                     });

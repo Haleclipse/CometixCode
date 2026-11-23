@@ -155,6 +155,61 @@ pub struct ElicitationDialogProps {
     pub on_waiting_dismiss: Handler<ElicitationWaitingDismissAction>,
 }
 
+/// The abort effect both dialogs run (CC `ElicitationDialog.tsx:193-209`,
+/// `:1323-1337`): `true` on the one render that first sees the request's
+/// signal aborted, at mount when it already was or once the abort wakes the
+/// dialog. A different signal re-arms it, as the effect's `[signal]`
+/// dependency reruns it: the REPL keys the dialog by `server:request id`, and
+/// a later request with the same key keeps this instance. Re-arming drops the
+/// previous signal's listener, as the effect's cleanup removes it, so an
+/// earlier request's signal cannot answer the current one.
+///
+/// The listener runs on whichever thread aborts, so it only wakes the
+/// dialog; the state changes inside `use_future`, on the render loop
+/// (Contract C forbids a cross-thread `State::set`). The verdict reads the
+/// signal itself after the listener is in place, so an abort between the two
+/// is not missed.
+fn use_signal_abort(hooks: &mut Hooks, signal: &crate::tool::AbortController) -> bool {
+    let wake_channel = hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<()>()));
+    let wakes = wake_channel.1.clone();
+    let mut woken = hooks.use_state(|| 0u64);
+    hooks.use_future(async move {
+        while wakes.recv().await.is_ok() {
+            woken.set(woken.get().wrapping_add(1));
+        }
+    });
+    // The signal the listener is on, its listener, and whether its abort has
+    // been handled.
+    let mut armed = hooks.use_ref(|| {
+        None::<(
+            crate::tool::AbortController,
+            crate::tool::AbortListener,
+            bool,
+        )>
+    });
+    let rearm = !armed
+        .read()
+        .as_ref()
+        .is_some_and(|(armed_signal, _, _)| armed_signal.same_identity(signal));
+    if rearm {
+        let wake = wake_channel.0.clone();
+        let listener = signal.add_abort_listener(move |_| {
+            let _ = wake.try_send(());
+        });
+        armed.set(Some((signal.clone(), listener, false)));
+    }
+    if !signal.is_aborted() {
+        return false;
+    }
+    match armed.write().as_mut() {
+        Some((_, _, handled)) if !*handled => {
+            *handled = true;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Maps to: CC `ElicitationDialog(...)` dispatcher.
 #[component]
 pub fn ElicitationDialog(
@@ -245,6 +300,11 @@ fn ElicitationFormDialog(
             }
         }
     });
+
+    // CC `:193-209`: the request's signal aborting answers it with a cancel.
+    if use_signal_abort(&mut hooks, &event.signal) {
+        pending_response.set(Some(ElicitationResult::new(ElicitationAction::Cancel)));
+    }
 
     let response = { pending_response.read().clone() };
     if let Some(response) = response {
@@ -423,6 +483,15 @@ fn ElicitationURLDialog(
             ElicitationWaitingDismissAction::Dismiss
         }));
     }
+    // CC `:1323-1337`: the signal aborting dismisses the waiting phase with a
+    // cancel, or answers the prompt with one.
+    if use_signal_abort(&mut hooks, &event.signal) {
+        if phase.get() == UrlDialogPhase::Waiting {
+            pending_waiting_dismiss.set(Some(ElicitationWaitingDismissAction::Cancel));
+        } else {
+            pending_response.set(Some(ElicitationResult::new(ElicitationAction::Cancel)));
+        }
+    }
     let response = { pending_response.read().clone() };
     if let Some(response) = response {
         pending_response.set(None);
@@ -515,6 +584,10 @@ mod tests {
     }
 
     fn form_event() -> ElicitationRequestEvent {
+        form_event_with_signal(crate::tool::AbortController::default())
+    }
+
+    fn form_event_with_signal(signal: crate::tool::AbortController) -> ElicitationRequestEvent {
         ElicitationRequestEvent::new(
             "docs",
             "1",
@@ -534,10 +607,16 @@ mod tests {
                     }
                 }),
             },
+            signal,
+            Arc::new(|_| {}),
         )
     }
 
     fn url_event() -> ElicitationRequestEvent {
+        url_event_with_signal(crate::tool::AbortController::default())
+    }
+
+    fn url_event_with_signal(signal: crate::tool::AbortController) -> ElicitationRequestEvent {
         ElicitationRequestEvent::new(
             "docs",
             "2",
@@ -546,6 +625,8 @@ mod tests {
                 url: "https://example.com/auth?x=1".to_string(),
                 elicitation_id: Some("elicit-1".to_string()),
             },
+            signal,
+            Arc::new(|_| {}),
         )
     }
 
@@ -661,6 +742,349 @@ mod tests {
                 content: Some(serde_json::json!({"email":"user@example.com"})),
             }]
         );
+    }
+
+    /// The key [`AbortOnKey`] aborts its signal on; neither dialog binds it.
+    const ABORT_KEY: KeyCode = KeyCode::F(23);
+
+    #[derive(Default, Props)]
+    struct AbortOnKeyProps {
+        signal: Option<crate::tool::AbortController>,
+    }
+
+    /// Aborts `signal` on [`ABORT_KEY`], as the request's signal aborts when
+    /// the server cancels it while the dialog is open.
+    #[component]
+    fn AbortOnKey(props: &AbortOnKeyProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let signal = props.signal.clone();
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event
+                && key.code == ABORT_KEY
+                && key.kind == KeyEventKind::Press
+                && let Some(signal) = &signal
+            {
+                signal.abort();
+            }
+        });
+        element!(View)
+    }
+
+    /// Plays `batches` against the dialog for `event`, an [`AbortOnKey`] on
+    /// the event's signal beside it, and returns its responses and waiting
+    /// dismissals in order.
+    fn play_with_abort_key(
+        event: ElicitationRequestEvent,
+        batches: Vec<KeyBatch>,
+    ) -> (Vec<ElicitationResult>, Vec<ElicitationWaitingDismissAction>) {
+        let responses = Arc::new(Mutex::new(Vec::<ElicitationResult>::new()));
+        let dismissals = Arc::new(Mutex::new(Vec::<ElicitationWaitingDismissAction>::new()));
+        let responses_for_handler = Arc::clone(&responses);
+        let dismissals_for_handler = Arc::clone(&dismissals);
+        let signal = event.signal.clone();
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(flex_direction: FlexDirection::Column) {
+                    ElicitationDialog(
+                        event: Some(event),
+                        on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
+                        on_waiting_dismiss: move |action| dismissals_for_handler.lock().expect("dismissals mutex").push(action),
+                    )
+                    AbortOnKey(signal: Some(signal))
+                }
+            }
+        }
+        .into_any();
+        play_keys(app, (120, 24), batches);
+        let responses = responses.lock().expect("responses mutex").clone();
+        let dismissals = dismissals.lock().expect("dismissals mutex").clone();
+        (responses, dismissals)
+    }
+
+    /// CC `:193-209`: a form request whose signal aborted before the dialog
+    /// mounted is cancelled at mount, once.
+    #[test]
+    fn elicitation_form_cancels_at_mount_when_its_signal_has_aborted() {
+        let signal = crate::tool::AbortController::default();
+        signal.abort();
+        let (responses, dismissals) =
+            play_with_abort_key(form_event_with_signal(signal), Vec::new());
+        assert_eq!(
+            responses,
+            [ElicitationResult::new(ElicitationAction::Cancel)]
+        );
+        assert_eq!(dismissals, []);
+    }
+
+    /// CC `:193-209`: the signal aborting while the form is open cancels it.
+    #[test]
+    fn elicitation_form_cancels_when_its_signal_aborts() {
+        let (responses, dismissals) = play_with_abort_key(
+            form_event_with_signal(crate::tool::AbortController::default()),
+            KeyBatch::all_at_once(vec![key(ABORT_KEY)]),
+        );
+        assert_eq!(
+            responses,
+            [ElicitationResult::new(ElicitationAction::Cancel)]
+        );
+        assert_eq!(dismissals, []);
+    }
+
+    /// CC `:1323-1337`: in the prompt phase the abort answers with a cancel,
+    /// at mount or later.
+    #[test]
+    fn elicitation_url_prompt_cancels_when_its_signal_aborts() {
+        let aborted = crate::tool::AbortController::default();
+        aborted.abort();
+        let (responses, dismissals) =
+            play_with_abort_key(url_event_with_signal(aborted), Vec::new());
+        assert_eq!(
+            responses,
+            [ElicitationResult::new(ElicitationAction::Cancel)]
+        );
+        assert_eq!(dismissals, []);
+
+        let (responses, dismissals) = play_with_abort_key(
+            url_event_with_signal(crate::tool::AbortController::default()),
+            KeyBatch::all_at_once(vec![key(ABORT_KEY)]),
+        );
+        assert_eq!(
+            responses,
+            [ElicitationResult::new(ElicitationAction::Cancel)]
+        );
+        assert_eq!(dismissals, []);
+    }
+
+    /// CC `:1323-1337`: once the user accepted and the dialog waits, the
+    /// abort dismisses the waiting phase with a cancel instead of answering
+    /// again.
+    #[test]
+    fn elicitation_url_waiting_dismisses_with_cancel_when_its_signal_aborts() {
+        let (responses, dismissals) = play_with_abort_key(
+            url_event_with_signal(crate::tool::AbortController::default()),
+            KeyBatch::each(vec![key(KeyCode::Enter), key(ABORT_KEY)]),
+        );
+        assert_eq!(
+            responses,
+            [ElicitationResult::new(ElicitationAction::Accept)]
+        );
+        assert_eq!(dismissals, [ElicitationWaitingDismissAction::Cancel]);
+    }
+
+    /// The key [`AbortFromThreadAfterRender`] starts its abort on.
+    const THREAD_ABORT_KEY: KeyCode = KeyCode::F(20);
+
+    /// Once a key press of [`THREAD_ABORT_KEY`] has it render, aborts
+    /// `signal` from a new thread. Placed after the dialog, it renders after
+    /// the dialog in that pass and changes no state of its own, so nothing
+    /// but the abort itself can bring the dialog to render again.
+    #[component]
+    fn AbortFromThreadAfterRender(
+        props: &AbortOnKeyProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let mut requested = hooks.use_state(|| false);
+        let mut started = hooks.use_ref(|| false);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event
+                && key.code == THREAD_ABORT_KEY
+                && key.kind == KeyEventKind::Press
+            {
+                requested.set(true);
+            }
+        });
+        if requested.get()
+            && !started.get()
+            && let Some(signal) = props.signal.clone()
+        {
+            started.set(true);
+            std::thread::spawn(move || signal.abort());
+        }
+        element!(View)
+    }
+
+    #[derive(Default, Props)]
+    struct AnswersHostProps {
+        event: Option<ElicitationRequestEvent>,
+        answers: Option<Arc<Mutex<Vec<ElicitationAction>>>>,
+    }
+
+    /// The dialog, its answers shown as text so a frame shows each one, and
+    /// an [`AbortFromThreadAfterRender`] on the request's signal.
+    #[component]
+    fn AnswersHost(props: &AnswersHostProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let shown = hooks.use_state(Vec::<ElicitationAction>::new);
+        let answers = props.answers.clone().expect("answers");
+        let signal = props.event.as_ref().map(|event| event.signal.clone());
+        let text = format!("answers={:?}", *shown.read());
+        element! {
+            View(flex_direction: FlexDirection::Column) {
+                ElicitationDialog(
+                    event: props.event.clone(),
+                    on_response: move |response: ElicitationResult| {
+                        answers.lock().unwrap().push(response.action);
+                        let mut shown = shown;
+                        let mut next = shown.read().clone();
+                        next.push(response.action);
+                        shown.set(next);
+                    },
+                )
+                Text(content: text)
+                AbortFromThreadAfterRender(signal: signal)
+            }
+        }
+    }
+
+    /// CC `:193-209` with the abort arriving from another thread while the
+    /// dialog is idle, as a cancelled request's does: the abort alone wakes
+    /// the dialog, and it cancels once.
+    #[test]
+    fn elicitation_form_cancels_when_its_signal_aborts_on_another_thread() {
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                AnswersHost(
+                    event: Some(form_event_with_signal(crate::tool::AbortController::default())),
+                    answers: Some(Arc::clone(&answers)),
+                )
+            }
+        }
+        .into_any();
+        play_keys(
+            app,
+            (120, 24),
+            vec![
+                KeyBatch::new(vec![key(THREAD_ABORT_KEY)]),
+                KeyBatch::after("answers=[Cancel]", Vec::new()),
+            ],
+        );
+        assert_eq!(
+            answers.lock().unwrap().as_slice(),
+            [ElicitationAction::Cancel]
+        );
+    }
+
+    /// Moves [`SameKeyHost`] to its next request.
+    const NEXT_REQUEST_KEY: KeyCode = KeyCode::F(22);
+    /// Aborts [`SameKeyHost`]'s first request's signal.
+    const ABORT_FIRST_KEY: KeyCode = KeyCode::F(21);
+
+    #[derive(Default, Props)]
+    struct SameKeyHostProps {
+        events: Vec<ElicitationRequestEvent>,
+        responses: Option<Arc<Mutex<Vec<ElicitationAction>>>>,
+        first_signal: Option<crate::tool::AbortController>,
+    }
+
+    /// Shows `events[i]` under one key, moving to the next on
+    /// [`NEXT_REQUEST_KEY`], as the REPL shows the next queued request whose
+    /// server and request id match the last one's (`REPL.tsx:6461-6466`).
+    #[component]
+    fn SameKeyHost(props: &SameKeyHostProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut index = hooks.use_state(|| 0usize);
+        let first_signal = props.first_signal.clone();
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event
+                && key.kind == KeyEventKind::Press
+            {
+                if key.code == NEXT_REQUEST_KEY {
+                    index.set(index.get() + 1);
+                } else if key.code == ABORT_FIRST_KEY
+                    && let Some(signal) = &first_signal
+                {
+                    signal.abort();
+                }
+            }
+        });
+        let event = props.events[index.get().min(props.events.len() - 1)].clone();
+        let responses = props.responses.clone().expect("responses");
+        element! {
+            View {
+                ElicitationDialog(
+                    key: "docs:1".to_string(),
+                    event: Some(event),
+                    on_response: move |response: ElicitationResult| responses.lock().unwrap().push(response.action),
+                )
+            }
+        }
+    }
+
+    /// Plays `batches` against two form requests shown under one key, an
+    /// [`AbortOnKey`] on the second's signal, and returns the answers.
+    fn play_same_key(
+        first: crate::tool::AbortController,
+        second: crate::tool::AbortController,
+        batches: Vec<KeyBatch>,
+    ) -> Vec<ElicitationAction> {
+        let responses = Arc::new(Mutex::new(Vec::<ElicitationAction>::new()));
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                View(flex_direction: FlexDirection::Column) {
+                    SameKeyHost(
+                        events: vec![form_event_with_signal(first.clone()), form_event_with_signal(second.clone())],
+                        responses: Some(Arc::clone(&responses)),
+                        first_signal: Some(first),
+                    )
+                    AbortOnKey(signal: Some(second))
+                }
+            }
+        }
+        .into_any();
+        play_keys(app, (120, 24), batches);
+        let answers = responses.lock().unwrap().clone();
+        answers
+    }
+
+    /// CC `:193-209` reruns the effect on the next request's `signal`: a
+    /// request shown in the instance a cancelled one with the same key left
+    /// behind still cancels when its own signal aborts.
+    #[test]
+    fn a_request_reusing_a_cancelled_requests_key_cancels_on_its_own_signal() {
+        let first = crate::tool::AbortController::default();
+        first.abort();
+        let answers = play_same_key(
+            first,
+            crate::tool::AbortController::default(),
+            KeyBatch::each(vec![key(NEXT_REQUEST_KEY), key(ABORT_KEY)]),
+        );
+        assert_eq!(
+            answers,
+            [ElicitationAction::Cancel, ElicitationAction::Cancel]
+        );
+    }
+
+    /// The same after an answered request.
+    #[test]
+    fn a_request_reusing_an_answered_requests_key_cancels_on_its_own_signal() {
+        let answers = play_same_key(
+            crate::tool::AbortController::default(),
+            crate::tool::AbortController::default(),
+            KeyBatch::each(vec![
+                key(KeyCode::Enter),
+                key(NEXT_REQUEST_KEY),
+                key(ABORT_KEY),
+            ]),
+        );
+        assert_eq!(
+            answers,
+            [ElicitationAction::Accept, ElicitationAction::Cancel]
+        );
+    }
+
+    /// CC's effect cleanup removed the first signal's listener when the
+    /// signal changed: the answered first request's signal aborting later
+    /// does not cancel the request now shown.
+    #[test]
+    fn an_earlier_requests_signal_does_not_cancel_the_request_reusing_its_key() {
+        let answers = play_same_key(
+            crate::tool::AbortController::default(),
+            crate::tool::AbortController::default(),
+            KeyBatch::each(vec![
+                key(KeyCode::Enter),
+                key(NEXT_REQUEST_KEY),
+                key(ABORT_FIRST_KEY),
+            ]),
+        );
+        assert_eq!(answers, [ElicitationAction::Accept]);
     }
 
     #[test]

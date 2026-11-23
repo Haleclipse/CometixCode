@@ -84,45 +84,6 @@ pub struct ElicitationState {
     pub queue: Vec<crate::services::mcp::elicitation_handler::ElicitationRequestEvent>,
 }
 
-impl ElicitationState {
-    /// Maps to: CC appending an `ElicitationRequestEvent` in
-    /// `registerElicitationHandler(...)`.
-    pub fn push_event(
-        &mut self,
-        event: crate::services::mcp::elicitation_handler::ElicitationRequestEvent,
-    ) {
-        self.queue.push(event);
-    }
-
-    /// Maps to: CC `ElicitationCompleteNotificationSchema` queue update.
-    pub fn mark_complete(&mut self, server_name: &str, elicitation_id: &str) -> bool {
-        let (queue, found) = crate::services::mcp::elicitation_handler::mark_elicitation_complete(
-            &self.queue,
-            server_name,
-            elicitation_id,
-        );
-        self.queue = queue;
-        found
-    }
-
-    /// The request `request_id` of `server_name` leaves the queue: CC's
-    /// dialog cancels a request whose `signal` aborts
-    /// (`ElicitationDialog.tsx:193-209`), which then leaves the queue.
-    pub fn remove(&mut self, server_name: &str, request_id: &str) -> bool {
-        let before = self.queue.len();
-        self.queue
-            .retain(|event| !(event.server_name == server_name && event.request_id == request_id));
-        self.queue.len() != before
-    }
-
-    /// Maps to: CC `prev.elicitation.queue.slice(1)` after response/dismiss.
-    pub fn pop_front(
-        &mut self,
-    ) -> Option<crate::services::mcp::elicitation_handler::ElicitationRequestEvent> {
-        (!self.queue.is_empty()).then(|| self.queue.remove(0))
-    }
-}
-
 /// Maps to: CC `AppState.promptSuggestion`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptSuggestionState {
@@ -269,88 +230,6 @@ pub struct PluginInstallationEntryStatus {
     pub name: String,
     pub status: String,
     pub error: Option<String>,
-}
-
-/// AppStore-backed MCP reader/writer. Maps to: CC `AppState.mcp` consumption +
-/// `useSetAppState()` writes. The data lives in `AppState.mcp`; obtain this in
-/// components via `app_state::use_mcp` (or construct from an `AppStore` in
-/// background tasks). NOT an independently provided context source.
-#[derive(Clone)]
-pub struct McpWriter {
-    store: crate::state::store::AppStore,
-}
-
-impl McpWriter {
-    pub fn new(store: crate::state::store::AppStore) -> Self {
-        Self { store }
-    }
-
-    /// Maps to: CC `setAppState(prev => ({ ...prev, mcp: ... }))` writers
-    /// that rewrite `AppState.mcp` directly rather than through
-    /// `updateServer` (`MCPRemoteServerMenu.tsx`'s clear-auth paths).
-    pub fn update(&self, mutator: impl FnOnce(&mut McpState)) {
-        self.store.replace_with(|app| {
-            let mut state = (*app.mcp).clone();
-            mutator(&mut state);
-            app.mcp = Arc::new(state);
-        });
-    }
-
-    /// Maps to: CC `registerElicitationHandler` → `setAppState` queue push.
-    pub fn push_elicitation_event(
-        &self,
-        event: crate::services::mcp::elicitation_handler::ElicitationRequestEvent,
-    ) {
-        self.store.replace_with(|app| {
-            let mut state = (*app.elicitation).clone();
-            state.push_event(event);
-            app.elicitation = Arc::new(state);
-        });
-    }
-
-    /// A cancelled request leaves the dialog queue ([`ElicitationState::remove`]).
-    pub fn remove_elicitation_event(&self, server_name: &str, request_id: &str) {
-        self.store.set_state(|prev| {
-            let mut state = (*prev.elicitation).clone();
-            if !state.remove(server_name, request_id) {
-                return crate::state::store::UpdateDecision::Same(());
-            }
-            let mut next = (**prev).clone();
-            next.elicitation = Arc::new(state);
-            crate::state::store::UpdateDecision::Replace {
-                next: Arc::new(next),
-                result: (),
-            }
-        });
-    }
-
-    /// Maps to: CC elicitation-complete notification → `setAppState` queue update.
-    ///
-    /// B3 flip-audit: CC elicitationHandler.ts:194 — `if (idx === -1) return
-    /// prev`, with the `found` flag driving the not-found debug log
-    /// (:200-205).
-    pub fn mark_elicitation_complete(&self, name: &str, elicitation_id: &str) {
-        let found = self.store.set_state(|prev| {
-            let mut state = (*prev.elicitation).clone();
-            if !state.mark_complete(name, elicitation_id) {
-                return crate::state::store::UpdateDecision::Same(false);
-            }
-            let mut next = (**prev).clone();
-            next.elicitation = Arc::new(state);
-            crate::state::store::UpdateDecision::Replace {
-                next: Arc::new(next),
-                result: true,
-            }
-        });
-        if !found {
-            crate::utils::log::log_mcp_debug(
-                name,
-                &format!(
-                    "Ignoring completion notification for unknown elicitation: {elicitation_id}"
-                ),
-            );
-        }
-    }
 }
 
 /// Maps to: CC `AppStateStore.ts` `AppState` (incremental subset).
@@ -734,50 +613,7 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, McpState, McpWriter};
-    use crate::services::mcp::types::ServerResource;
-
-    #[test]
-    fn mcp_writer_update_preserves_ready_flat_aggregates_without_reprojection() {
-        let store = crate::state::store::AppStore::new(AppState::default(), None);
-        let writer = McpWriter::new(store.clone());
-        let state = McpState {
-            tools: vec![crate::types::tools::Tool {
-                name: "mcp__docs__search".to_string(),
-                description: "Search docs".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
-                is_mcp: true,
-                ..Default::default()
-            }],
-            commands: vec![crate::services::mcp::client::mcp_command_for_test(
-                "docs",
-                "summarize",
-                Some("Summarize docs"),
-                &[],
-            )],
-            resources: std::collections::BTreeMap::from([(
-                "docs".to_string(),
-                vec![ServerResource {
-                    server: "docs".to_string(),
-                    uri: "docs://guide".to_string(),
-                    name: "guide".to_string(),
-                    description: None,
-                    mime_type: None,
-                }],
-            )]),
-            ..McpState::default()
-        };
-
-        writer.update(|mcp| {
-            mcp.tools = state.tools;
-            mcp.commands = state.commands;
-            mcp.resources = state.resources;
-        });
-        let current = store.get().mcp.clone();
-        assert_eq!(current.tools[0].name, "mcp__docs__search");
-        assert_eq!(current.commands[0].name, "mcp__docs__summarize");
-        assert_eq!(current.resources["docs"][0].uri, "docs://guide");
-    }
+    use super::AppState;
 
     #[test]
     fn display_pref_defaults_mirror_factory_true() {
