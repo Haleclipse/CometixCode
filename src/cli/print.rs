@@ -1529,6 +1529,33 @@ fn task_notification_event(notification: &str) -> Option<serde_json::Value> {
 /// once the ask returns.
 type TurnResult = std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>;
 
+/// Maps to: CC `print.ts:379-391` `SHUTDOWN_TEAM_PROMPT`.
+const SHUTDOWN_TEAM_PROMPT: &str = "<system-reminder>
+You are running in non-interactive mode and cannot return a response to the user until your team is shut down.
+
+You MUST shut down your team before preparing your final response:
+1. Use requestShutdown to ask each team member to shut down gracefully
+2. Wait for shutdown approvals
+3. Use the cleanup operation to clean up the team
+4. Only then provide your final response to the user
+
+The user cannot receive your response until the team is completely shut down.
+</system-reminder>
+
+Shut down your team and prepare your final response for the user.";
+
+/// How the team lead's inbox poll (`print.ts:2496-2635`) left off.
+enum TeamLeadPoll {
+    /// No teammate is active, or this session does not lead a team.
+    NoActiveTeammates,
+    /// A command was queued: CC's `void run(); return`, or a user line its
+    /// stdin loop took meanwhile.
+    Queued,
+    /// The input closed while the poll waited: CC's stdin loop, with no
+    /// `run()` running, ends the session (`:4124-4139`).
+    InputClosed,
+}
+
 /// CC `heldBackResult` (`print.ts:1019`): the result held while a background
 /// agent runs. Shared, because a prompt suggestion's generation reads it when
 /// it ends (`:2318-2326`). Lock it before [`SharedSuggestionState`] when
@@ -1744,6 +1771,8 @@ struct HeadlessStreaming {
     /// CC `options.promptSuggestions` (`print.ts:1005`), which only the
     /// initialize request sets (`:4376-4377`).
     prompt_suggestions: bool,
+    /// CC `shutdownPromptInjected` (`print.ts:1018`).
+    shutdown_prompt_injected: bool,
     suggestion: SharedSuggestionState,
     input: HeadlessInput,
     /// CC's `subscribeToCommandQueue` for `'now'` commands (`:1858-1863`).
@@ -1794,6 +1823,7 @@ impl HeadlessStreaming {
             turn_result,
             held_back_result: HeldBackResult::default(),
             prompt_suggestions: false,
+            shutdown_prompt_injected: false,
             suggestion,
             queue_changes: crate::utils::message_queue_manager::subscribe_to_command_queue(),
         }
@@ -2056,10 +2086,253 @@ impl HeadlessStreaming {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             self.idle_timeout.start();
             // `:2487-2495`: a command queued after the last dequeue runs now.
-            if crate::utils::message_queue_manager::peek(is_main_thread).is_none() {
-                return Ok(());
+            // What has arrived since was taken by CC's stdin loop as it came.
+            self.handle_ready_inputs().await;
+            if crate::utils::message_queue_manager::peek(is_main_thread).is_some() {
+                continue;
+            }
+            match self.poll_team_lead_inbox().await {
+                TeamLeadPoll::Queued => continue,
+                TeamLeadPoll::InputClosed => return Ok(()),
+                TeamLeadPoll::NoActiveTeammates => {}
+            }
+            // `:2637-2668`: the input closed while this ran; a team still
+            // around is told to shut down before the session ends.
+            if self.input.closed && self.team_needs_shutdown().await {
+                crate::utils::message_queue_manager::enqueue(
+                    crate::utils::message_queue_manager::QueuedCommand {
+                        uuid: Some(uuid::Uuid::new_v4().to_string()),
+                        ..crate::utils::message_queue_manager::QueuedCommand::new(
+                            SHUTDOWN_TEAM_PROMPT,
+                            "prompt",
+                        )
+                    },
+                );
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Maps to: CC `print.ts:2496-2635`: a session leading a team keeps
+    /// reading its inbox while teammates are active — any in-process
+    /// teammate running, or any teammate in the team context. Unread messages
+    /// are marked read, a shutdown approval removes its teammate (team file,
+    /// tasks, team context), and the messages are queued as one prompt.
+    /// With none and the input closed, the shutdown prompt is queued once.
+    /// Otherwise it waits 500 ms, CC's stdin loop taking what arrives
+    /// meanwhile; the input closing, or an `end_session`, ends the session
+    /// there (no `run()` is running).
+    ///
+    /// Deviation: a user line queued meanwhile is CC's second `run()`, beside
+    /// which the first poll goes on; here the poll ends and the run loop
+    /// takes the line, so there is one poller. CC's old poller can queue a
+    /// teammate message (or the shutdown prompt) that the second run's ask
+    /// picks up mid-turn as a queued command (`query.ts:1566-1578`), where
+    /// Rust asks it as a turn of its own; and when its teammates leave it can
+    /// reach the input-closed tail and end the output while the second run
+    /// still works — a race of CC's own, not reproduced.
+    async fn poll_team_lead_inbox(&mut self) -> TeamLeadPoll {
+        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+        let Some(store) = self.engine.app_store().cloned() else {
+            return TeamLeadPoll::NoActiveTeammates;
+        };
+        let leads = store
+            .get()
+            .team_context
+            .as_ref()
+            .is_some_and(|team_context| {
+                crate::utils::teammate::is_team_lead(Some(&team_context.lead_agent_id))
+            });
+        if !leads {
+            return TeamLeadPoll::NoActiveTeammates;
+        }
+        let agent_name = "team-lead";
+        loop {
+            let refreshed = store.get();
+            let active = crate::utils::teammate::has_active_in_process_teammates(&refreshed)
+                || refreshed
+                    .team_context
+                    .as_ref()
+                    .is_some_and(|team_context| !team_context.teammates.is_empty());
+            if !active {
+                crate::utils::debug::log_for_debugging(
+                    "[print.ts] No more active teammates, stopping poll",
+                );
+                return TeamLeadPoll::NoActiveTeammates;
+            }
+            let team_name = refreshed
+                .team_context
+                .as_ref()
+                .map(|team_context| team_context.team_name.clone());
+            let unread = crate::utils::teammate_mailbox::read_unread_messages(
+                agent_name,
+                team_name.as_deref(),
+            );
+            if !unread.is_empty() {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "[print.ts] Team-lead found {} unread messages",
+                    unread.len()
+                ));
+                crate::utils::teammate_mailbox::mark_messages_as_read(
+                    agent_name,
+                    team_name.as_deref(),
+                );
+                // `:2545-2600`, as useInboxPoller does it; an empty team
+                // name is false there (`&& teamName`).
+                if let Some(team_name) = team_name.as_deref().filter(|name| !name.is_empty()) {
+                    for message in &unread {
+                        let Some(approval) =
+                            crate::utils::teammate_mailbox::is_shutdown_approved(&message.text)
+                        else {
+                            continue;
+                        };
+                        let Some(name) = approval.get("from").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "[print.ts] Processing shutdown_approved from {name}"
+                        ));
+                        let teammate_id =
+                            refreshed.team_context.as_ref().and_then(|team_context| {
+                                team_context
+                                    .teammates
+                                    .iter()
+                                    .find(|(_, teammate)| teammate.name == name)
+                                    .map(|(id, _)| id.clone())
+                            });
+                        let Some(teammate_id) = teammate_id else {
+                            continue;
+                        };
+                        crate::utils::swarm::team_helpers::remove_teammate_from_team_file(
+                            team_name,
+                            Some(&teammate_id),
+                            Some(name),
+                        );
+                        crate::utils::debug::log_for_debugging(&format!(
+                            "[print.ts] Removed {name} from team file"
+                        ));
+                        crate::utils::tasks::unassign_teammate_tasks(
+                            team_name,
+                            &teammate_id,
+                            name,
+                            crate::utils::tasks::TeammateExitReason::Shutdown,
+                        );
+                        store.set_state(|prev| {
+                            let Some(team_context) =
+                                prev.team_context.as_ref().filter(|team_context| {
+                                    team_context.teammates.contains_key(&teammate_id)
+                                })
+                            else {
+                                return crate::state::store::UpdateDecision::Same(());
+                            };
+                            let mut team_context = (**team_context).clone();
+                            team_context.teammates.remove(&teammate_id);
+                            let mut next = (**prev).clone();
+                            next.team_context = Some(std::sync::Arc::new(team_context));
+                            crate::state::store::UpdateDecision::Replace {
+                                next: std::sync::Arc::new(next),
+                                result: (),
+                            }
+                        });
+                    }
+                }
+                // `:2603-2609`.
+                let formatted = unread
+                    .iter()
+                    .map(|message| {
+                        // `m.color ? … : ''`: an empty color adds nothing.
+                        let color = message
+                            .color
+                            .as_deref()
+                            .filter(|color| !color.is_empty())
+                            .map(|color| format!(" color=\"{color}\""))
+                            .unwrap_or_default();
+                        format!(
+                            "<{tag} teammate_id=\"{}\"{color}>\n{}\n</{tag}>",
+                            message.from,
+                            message.text,
+                            tag = crate::constants::xml::TEAMMATE_MESSAGE_TAG,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                crate::utils::message_queue_manager::enqueue(
+                    crate::utils::message_queue_manager::QueuedCommand {
+                        uuid: Some(uuid::Uuid::new_v4().to_string()),
+                        ..crate::utils::message_queue_manager::QueuedCommand::new(
+                            formatted, "prompt",
+                        )
+                    },
+                );
+                return TeamLeadPoll::Queued;
+            }
+            // `:2617-2630`.
+            if self.input.closed && !self.shutdown_prompt_injected {
+                self.shutdown_prompt_injected = true;
+                crate::utils::debug::log_for_debugging(
+                    "[print.ts] Input closed with active teammates, injecting shutdown prompt",
+                );
+                crate::utils::message_queue_manager::enqueue(
+                    crate::utils::message_queue_manager::QueuedCommand {
+                        uuid: Some(uuid::Uuid::new_v4().to_string()),
+                        ..crate::utils::message_queue_manager::QueuedCommand::new(
+                            SHUTDOWN_TEAM_PROMPT,
+                            "prompt",
+                        )
+                    },
+                );
+                return TeamLeadPoll::Queued;
+            }
+            // `:2632-2633`: the wait does not depend on what arrives; CC's
+            // stdin loop takes it meanwhile.
+            let wait = tokio::time::sleep(POLL_INTERVAL);
+            tokio::pin!(wait);
+            loop {
+                if self.input.closed {
+                    (&mut wait).await;
+                    break;
+                }
+                tokio::select! {
+                    () = &mut wait => break,
+                    input = self.input.next() => match input {
+                        Some(input) => {
+                            if self.handle_input(input).await {
+                                return TeamLeadPoll::Queued;
+                            }
+                            // An `end_session` ends the stdin loop, which,
+                            // with no `run()` running, ends the session
+                            // (`:2850-2862`, `:4124-4139`).
+                            if self.input.closed {
+                                return TeamLeadPoll::InputClosed;
+                            }
+                        }
+                        None => return TeamLeadPoll::InputClosed,
+                    },
+                }
             }
         }
+    }
+
+    /// Maps to: CC `print.ts:2639-2657` `hasActiveSwarm`: working in-process
+    /// teammates are waited for until idle, then the team still needs
+    /// shutting down if its context has members or an in-process teammate
+    /// still runs.
+    async fn team_needs_shutdown(&self) -> bool {
+        let Some(store) = self.engine.app_store().cloned() else {
+            return false;
+        };
+        let state = store.get();
+        if crate::utils::teammate::has_working_in_process_teammates(&state) {
+            crate::utils::teammate::wait_for_teammates_to_become_idle(&store, &state).await;
+        }
+        let refreshed = store.get();
+        refreshed
+            .team_context
+            .as_ref()
+            .is_some_and(|team_context| !team_context.teammates.is_empty())
+            || crate::utils::teammate::has_active_in_process_teammates(&refreshed)
     }
 
     /// CC's `await sleep(100)` while background tasks run (`:2399-2401`),
@@ -5672,6 +5945,30 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The last text block of the request's last user message, a prompt
+    /// that is itself tagged (`<teammate-message>`, `<system-reminder>`)
+    /// included — [`last_user_text`] skips those.
+    fn last_user_block(request: &serde_json::Value) -> String {
+        request["messages"]
+            .as_array()
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "user")
+            })
+            .map(|message| match &message["content"] {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .rev()
+                    .find_map(|block| block["text"].as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            })
+            .unwrap_or_default()
+    }
+
     /// The `request-id` header [`spawn_scripted_messages_api`] answers a
     /// streamed reply with.
     const SCRIPTED_REQUEST_ID: &str = "req_scripted_stream";
@@ -7694,6 +7991,487 @@ mod tests {
                 .iter()
                 .any(|entry| std::path::Path::new(&entry.path) == target.as_path()),
             "{cached:#?}"
+        );
+    }
+
+    /// A team context led by this session (no agent id of its own,
+    /// `teammate.ts:192-195`) with `alice` as its one teammate.
+    fn led_team_context() -> crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+        let mut teammates = std::collections::BTreeMap::new();
+        teammates.insert(
+            "alice@alpha".to_string(),
+            crate::hooks::use_inbox_poller::InboxPollerTeammateInfo {
+                name: "alice".to_string(),
+                ..Default::default()
+            },
+        );
+        crate::hooks::use_inbox_poller::InboxPollerTeamContext {
+            team_name: "alpha".to_string(),
+            team_file_path: String::new(),
+            lead_agent_id: "team-lead@alpha".to_string(),
+            self_agent_id: None,
+            self_agent_name: None,
+            is_leader: None,
+            self_agent_color: None,
+            teammates,
+        }
+    }
+
+    /// How many times the session has gone idle — the end of each `run()`.
+    /// On the session's current-thread runtime, a test task that sees the
+    /// count reach n runs only once the session yields after that idle, which
+    /// for a team lead with active teammates is inside the inbox poll's wait.
+    fn count_idle() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let idle = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::utils::session_state::set_session_state_changed_listener(Some(std::sync::Arc::new(
+            {
+                let idle = idle.clone();
+                move |state, _| {
+                    if state == crate::utils::session_state::SessionState::Idle {
+                        idle.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            },
+        )));
+        idle
+    }
+
+    async fn idle_reaches(idle: &std::sync::atomic::AtomicUsize, count: usize) {
+        while idle.load(std::sync::atomic::Ordering::SeqCst) < count {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// `alice`'s approval of a shutdown, in the team lead's inbox.
+    fn alice_approves_shutdown() {
+        crate::utils::teammate_mailbox::write_to_mailbox(
+            "team-lead",
+            crate::utils::teammate_mailbox::TeammateMessageInput {
+                from: "alice".to_string(),
+                text: crate::utils::teammate_mailbox::create_shutdown_approved_message(
+                    "shutdown-1",
+                    "alice",
+                    None,
+                    None,
+                )
+                .to_string(),
+                timestamp: "2026-11-24T00:00:00.000Z".to_string(),
+                color: Some("red".to_string()),
+                summary: None,
+            },
+            Some("alpha"),
+        )
+        .unwrap();
+    }
+
+    /// CC `print.ts:2496-2614`: after its turn, a session leading a team with
+    /// an active teammate reads its inbox; the unread message is marked read,
+    /// a shutdown approval removes its teammate from the team file, frees its
+    /// tasks and removes it from the team context, and the messages are asked
+    /// as one prompt in `<teammate-message>` form. With no teammate left, the
+    /// poll stops and the session ends.
+    #[test]
+    fn the_team_lead_asks_its_inbox_after_each_turn_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        use crate::utils::swarm::team_helpers;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _team_lock = team_helpers::TEST_TEAM_HELPERS_LOCK.lock().unwrap();
+        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("team-lead-inbox");
+        // Team file and mailbox on disk; the mailbox write path also checks
+        // the session write gate.
+        let _team_io = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::teammate_mailbox::clear_mailbox("team-lead", Some("alpha"));
+        // The team file lists alice, who owns an unfinished task.
+        let mut record = team_helpers::create_team_record(
+            "alpha".to_string(),
+            None,
+            Some("team-lead".to_string()),
+            None,
+            "/tmp".to_string(),
+        );
+        record.members.push(team_helpers::TeamMemberRecord {
+            agent_id: "alice@alpha".to_string(),
+            name: "alice".to_string(),
+            agent_type: None,
+            model: None,
+            prompt: None,
+            color: None,
+            plan_mode_required: None,
+            joined_at_ms: 1,
+            tmux_pane_id: "in-process".to_string(),
+            cwd: "/tmp".to_string(),
+            worktree_path: None,
+            session_id: None,
+            subscriptions: Vec::new(),
+            backend_type: Some("in-process".to_string()),
+            is_active: None,
+            mode: None,
+        });
+        team_helpers::write_team_record_result(record).unwrap();
+        let _ = crate::utils::tasks::reset_task_list("alpha");
+        crate::utils::tasks::create_task(
+            "alpha",
+            crate::utils::tasks::NewTaskData {
+                subject: "Review".to_string(),
+                description: String::new(),
+                active_form: None,
+                status: "in_progress".to_string(),
+                owner: Some("alice".to_string()),
+                blocks: Vec::new(),
+                blocked_by: Vec::new(),
+                metadata: None,
+            },
+        )
+        .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        store.replace_with(|state| {
+            state.team_context = Some(std::sync::Arc::new(led_team_context()));
+        });
+        // A message with no color, then the approval.
+        crate::utils::teammate_mailbox::write_to_mailbox(
+            "team-lead",
+            crate::utils::teammate_mailbox::TeammateMessageInput {
+                from: "bob".to_string(),
+                text: "findings attached".to_string(),
+                timestamp: "2026-11-24T00:00:00.000Z".to_string(),
+                color: None,
+                summary: None,
+            },
+            Some("alpha"),
+        )
+        .unwrap();
+        alice_approves_shutdown();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[0]), "go");
+        let inbox = crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"));
+        assert!(inbox.iter().all(|message| message.read));
+        // `:2603-2609`: one block each, joined by a blank line; no color, no
+        // attribute.
+        assert_eq!(
+            last_user_block(&requests[1]),
+            format!(
+                "<teammate-message teammate_id=\"bob\">\nfindings attached\n</teammate-message>\n\n\
+                 <teammate-message teammate_id=\"alice\" color=\"red\">\n{}\n</teammate-message>",
+                inbox[1].text
+            )
+        );
+        assert!(
+            store
+                .get()
+                .team_context
+                .as_ref()
+                .is_some_and(|team_context| team_context.teammates.is_empty())
+        );
+        // `:2562-2577`: out of the team file, its task back to pending with
+        // no owner.
+        assert!(
+            team_helpers::read_team_file("alpha")
+                .unwrap()
+                .members
+                .iter()
+                .all(|member| member.name != "alice")
+        );
+        let task = crate::utils::tasks::get_task("alpha", "1").unwrap();
+        assert_eq!((task.status.as_str(), task.owner), ("pending", None));
+        assert_eq!(results(&written(&output)).len(), 2);
+    }
+
+    /// CC `print.ts:2617-2630`: with the input closed, an active teammate
+    /// and nothing unread, the team lead is told to shut its team down —
+    /// once: after the shutdown prompt's turn the poll finds nothing again
+    /// and waits rather than telling it a second time. The teammate's
+    /// approval, arriving during that wait, ends the poll.
+    #[test]
+    fn a_closed_input_tells_the_team_lead_to_shut_down_once_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("team-lead-shutdown");
+        crate::utils::teammate_mailbox::clear_mailbox("team-lead", Some("alpha"));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        store.replace_with(|state| {
+            state.team_context = Some(std::sync::Arc::new(led_team_context()));
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let idle = count_idle();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                // The shutdown prompt's turn is over and the poll waits.
+                idle_reaches(&idle, 2).await;
+                alice_approves_shutdown();
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:#?}");
+        assert_eq!(asked[0], "go");
+        assert_eq!(asked[1], SHUTDOWN_TEAM_PROMPT);
+        assert!(asked[2].starts_with("<teammate-message teammate_id=\"alice\""));
+    }
+
+    /// CC `print.ts:2632-2633`, `:4123`, `:4124-4139`: while the team lead
+    /// polls, the stdin loop keeps taking input — a user line starts the
+    /// next turn — and the input closing then ends the session at once, with
+    /// no shutdown prompt (`run()` is not running).
+    #[test]
+    fn the_team_lead_poll_takes_input_and_ends_when_it_closes_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("team-lead-poll-input");
+        crate::utils::teammate_mailbox::clear_mailbox("team-lead", Some("alpha"));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        store.replace_with(|state| {
+            state.team_context = Some(std::sync::Arc::new(led_team_context()));
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                idle_reaches(&idle, 1).await;
+                input
+                    .send(sdk_user_line(serde_json::json!({"type": "user",
+                        "message": {"role": "user", "content": "second"}})))
+                    .await
+                    .unwrap();
+                idle_reaches(&idle, 2).await;
+                input.close();
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["go".to_string(), "second".to_string()]
+        );
+        assert!(!session.shutdown_prompt_injected);
+    }
+
+    /// CC `print.ts:2850-2862` with `:4124-4139`: an `end_session` while the
+    /// team lead polls ends the stdin loop and, with no `run()` running, the
+    /// session — no shutdown prompt, no further turn.
+    #[test]
+    fn end_session_during_the_team_lead_poll_ends_the_session_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("team-lead-poll-end-session");
+        crate::utils::teammate_mailbox::clear_mailbox("team-lead", Some("alpha"));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        store.replace_with(|state| {
+            state.team_context = Some(std::sync::Arc::new(led_team_context()));
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                idle_reaches(&idle, 1).await;
+                input
+                    .send(sdk_user_line(serde_json::json!({"type": "control_request",
+                        "request_id": "end", "request": {"subtype": "end_session"}})))
+                    .await
+                    .unwrap();
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        assert_eq!(*asked.lock().unwrap(), ["go".to_string()]);
+        assert!(!session.shutdown_prompt_injected);
+    }
+
+    /// CC `print.ts:2639-2657`: the run tail waits for a working in-process
+    /// teammate before it decides, and decides on the state after the wait —
+    /// here the teammate ended during it, so nothing is left to shut down.
+    #[test]
+    fn the_run_tail_waits_for_working_teammates_before_it_decides_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("run-tail-waits");
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        // Working: running and not idle.
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::InProcessTeammate(
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "teammate-1",
+                    "bob",
+                    "beta",
+                ),
+            ),
+            &store,
+        );
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                // The wait has registered its callback; the teammate ends.
+                while !store.get().tasks.get("teammate-1").is_some_and(|task| {
+                    crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
+                        .is_some_and(|task| !task.on_idle_callbacks.is_empty())
+                }) {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    crate::tasks::in_process_teammate_task::kill_in_process_teammate(
+                        "teammate-1",
+                        &store,
+                    )
+                );
+            })
+        });
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(*asked.lock().unwrap(), ["go".to_string()]);
+    }
+
+    /// CC `print.ts:2637-2668`: when the input closed during a run, a
+    /// session with an in-process teammate still running — leading no team —
+    /// is told to shut it down before the session ends; once none runs, it
+    /// ends.
+    #[test]
+    fn a_running_teammate_is_told_to_shut_down_when_the_input_closed_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("teammate-shutdown-on-close");
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        let mut teammate =
+            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                "teammate-1",
+                "bob",
+                "beta",
+            );
+        // Idle: nothing to wait for.
+        teammate.is_idle = true;
+        crate::utils::task::framework::register_task(
+            crate::tasks::types::TaskState::InProcessTeammate(teammate),
+            &store,
+        );
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, killer) = (asked.clone(), store.clone());
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            let text = last_user_block(request);
+            if text == SHUTDOWN_TEAM_PROMPT {
+                crate::tasks::in_process_teammate_task::kill_in_process_teammate(
+                    "teammate-1",
+                    &killer,
+                );
+            }
+            seen.lock().unwrap().push(text);
+            ApiReply::Text("Done.".to_string())
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["go".to_string(), SHUTDOWN_TEAM_PROMPT.to_string()]
         );
     }
 

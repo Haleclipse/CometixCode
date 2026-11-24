@@ -151,6 +151,92 @@ pub fn is_team_lead(lead_agent_id: Option<&str>) -> bool {
     }
 }
 
+/// The in-process teammate tasks of `state` that are running, and among
+/// them those still working (not idle).
+fn running_in_process_teammates(
+    state: &crate::state::app_state_store::AppState,
+) -> impl Iterator<
+    Item = (
+        &String,
+        &crate::tasks::in_process_teammate_task::InProcessTeammateTaskState,
+    ),
+> {
+    state.tasks.iter().filter_map(|(task_id, task)| {
+        crate::tasks::in_process_teammate_task::is_in_process_teammate_task(task)
+            .filter(|task| task.status == "running")
+            .map(|task| (task_id, task))
+    })
+}
+
+/// Maps to: CC `utils/teammate.ts:205-213` `hasActiveInProcessTeammates`.
+pub fn has_active_in_process_teammates(state: &crate::state::app_state_store::AppState) -> bool {
+    running_in_process_teammates(state).next().is_some()
+}
+
+/// Maps to: CC `utils/teammate.ts:220-232` `hasWorkingInProcessTeammates`.
+pub fn has_working_in_process_teammates(state: &crate::state::app_state_store::AppState) -> bool {
+    running_in_process_teammates(state).any(|(_, task)| !task.is_idle)
+}
+
+/// Maps to: CC `utils/teammate.ts:238-291` `waitForTeammatesToBecomeIdle`:
+/// the teammates working in `state` each get an idle callback through the
+/// store — one already idle by then counts at once — and this returns when
+/// all of them have gone idle (or ended: each terminal transition calls the
+/// callbacks too). As in CC, a working teammate no longer in the store when
+/// the callbacks are registered — or killed between the snapshot and the
+/// registration, so that its callback lands on a task nothing calls back
+/// from — is never counted down, and the wait does not end.
+pub async fn wait_for_teammates_to_become_idle(
+    store: &crate::state::store::AppStore,
+    state: &crate::state::app_state_store::AppState,
+) {
+    use crate::tasks::types::TaskState;
+    let working = running_in_process_teammates(state)
+        .filter(|(_, task)| !task.is_idle)
+        .map(|(task_id, _)| task_id.clone())
+        .collect::<Vec<_>>();
+    if working.is_empty() {
+        return;
+    }
+    let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(working.len()));
+    let (idle, all_idle) = async_channel::bounded::<()>(1);
+    let on_idle = crate::tasks::in_process_teammate_task::IdleCallback(std::sync::Arc::new({
+        let idle = idle.clone();
+        move || {
+            if remaining.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let _ = idle.try_send(());
+            }
+        }
+    }));
+    store.set_state(|prev| {
+        let mut next = (**prev).clone();
+        let tasks = std::sync::Arc::make_mut(&mut next.tasks);
+        for task_id in &working {
+            let Some(TaskState::InProcessTeammate(task)) = tasks.get(task_id).map(|task| &**task)
+            else {
+                continue;
+            };
+            if task.is_idle {
+                (on_idle.0)();
+            } else {
+                let mut task = task.clone();
+                task.on_idle_callbacks.push(on_idle.clone());
+                tasks.insert(
+                    task_id.clone(),
+                    std::sync::Arc::new(TaskState::InProcessTeammate(task)),
+                );
+            }
+        }
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: (),
+        }
+    });
+    // `idle` stays held, so a wait nothing counts down never ends, as CC's.
+    let _ = all_idle.recv().await;
+    drop(idle);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

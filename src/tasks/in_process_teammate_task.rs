@@ -32,6 +32,32 @@ pub struct TeammateIdentity {
 /// Maps to CC `tasks/InProcessTeammateTask/types.ts#TEAMMATE_MESSAGES_UI_CAP`.
 pub const TEAMMATE_MESSAGES_UI_CAP: usize = 50;
 
+/// One of CC's `onIdleCallbacks` (`types.ts:71`, `() => void`), compared by
+/// handle identity.
+#[derive(Clone)]
+pub struct IdleCallback(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for IdleCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdleCallback")
+    }
+}
+
+impl PartialEq for IdleCallback {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// CC's `task.onIdleCallbacks?.forEach(cb => cb())` at each place a teammate
+/// goes idle or ends (`inProcessRunner.ts:1322`, `:1433`, `:1484`,
+/// `spawnInProcess.ts:265`), which then sets `onIdleCallbacks: []`.
+fn call_idle_callbacks(task: &mut InProcessTeammateTaskState) {
+    for callback in std::mem::take(&mut task.on_idle_callbacks) {
+        (callback.0)();
+    }
+}
+
 /// Maps to CC `tasks/InProcessTeammateTask/types.ts#InProcessTeammateTaskState`.
 ///
 /// `PartialEq` is hand-written so the abort controllers compare by handle
@@ -79,6 +105,9 @@ pub struct InProcessTeammateTaskState {
     pub past_tense_verb: Option<String>,
     pub is_idle: bool,
     pub shutdown_requested: bool,
+    /// CC `onIdleCallbacks` (`types.ts:71`): what waits for this teammate to
+    /// go idle (`waitForTeammatesToBecomeIdle`, `utils/teammate.ts:238-291`).
+    pub on_idle_callbacks: Vec<IdleCallback>,
     pub last_reported_tool_count: usize,
     pub last_reported_token_count: u64,
 }
@@ -124,6 +153,7 @@ impl PartialEq for InProcessTeammateTaskState {
             past_tense_verb,
             is_idle,
             shutdown_requested,
+            on_idle_callbacks,
             last_reported_tool_count,
             last_reported_token_count,
         } = self;
@@ -160,6 +190,7 @@ impl PartialEq for InProcessTeammateTaskState {
             && *past_tense_verb == other.past_tense_verb
             && *is_idle == other.is_idle
             && *shutdown_requested == other.shutdown_requested
+            && *on_idle_callbacks == other.on_idle_callbacks
             && *last_reported_tool_count == other.last_reported_tool_count
             && *last_reported_token_count == other.last_reported_token_count
     }
@@ -246,6 +277,7 @@ fn with_messages(
         past_tense_verb,
         is_idle,
         shutdown_requested,
+        on_idle_callbacks,
         last_reported_tool_count,
         last_reported_token_count,
     } = task;
@@ -280,6 +312,7 @@ fn with_messages(
         past_tense_verb: past_tense_verb.clone(),
         is_idle: *is_idle,
         shutdown_requested: *shutdown_requested,
+        on_idle_callbacks: on_idle_callbacks.clone(),
         last_reported_tool_count: *last_reported_tool_count,
         last_reported_token_count: *last_reported_token_count,
     }
@@ -361,6 +394,7 @@ pub fn register_in_process_teammate_task(
         past_tense_verb: params.past_tense_verb,
         is_idle: false,
         shutdown_requested: false,
+        on_idle_callbacks: Vec::new(),
         last_reported_tool_count: 0,
         last_reported_token_count: 0,
     };
@@ -541,12 +575,15 @@ pub fn mark_teammate_idle(task_id: &str, store: &AppStore) -> bool {
             return None;
         }
         marked = true;
-        Some(InProcessTeammateTaskState {
+        let mut next = InProcessTeammateTaskState {
             status: "running".to_string(),
             is_idle: true,
             current_work_abort_controller: None,
             ..task.clone()
-        })
+        };
+        // CC `inProcessRunner.ts:1321-1323`.
+        call_idle_callbacks(&mut next);
+        Some(next)
     });
     marked
 }
@@ -555,10 +592,13 @@ pub fn mark_teammate_idle(task_id: &str, store: &AppStore) -> bool {
 /// `inProcessRunner.ts:1440-1445`, `:1494-1499`, `spawnInProcess.ts:288-295`):
 /// messages down to the last one, the pending queue, the in-flight tool ids,
 /// both abort controllers and the cleanup registration, which is returned for
-/// the caller to unregister once the update is installed.
+/// the caller to unregister once the update is installed. The idle callbacks
+/// are called first and cleared, so whatever waits for the teammate to go
+/// idle stops waiting (`:1433`, `:1484`, `spawnInProcess.ts:265`).
 fn clear_for_terminal_state(
     task: &mut InProcessTeammateTaskState,
 ) -> Option<Arc<crate::utils::cleanup_registry::CleanupRegistration>> {
+    call_idle_callbacks(task);
     task.messages = task.messages.last().cloned().into_iter().collect();
     task.pending_user_messages.clear();
     task.in_progress_tool_use_ids.clear();
@@ -1008,6 +1048,7 @@ pub fn in_process_teammate_task_state_for_test(
         past_tense_verb: None,
         is_idle: false,
         shutdown_requested: false,
+        on_idle_callbacks: Vec::new(),
         last_reported_tool_count: 0,
         last_reported_token_count: 0,
     }
@@ -1533,5 +1574,127 @@ mod tests {
             !store.get().tasks.contains_key(&task_id),
             "no write puts an evicted teammate back"
         );
+    }
+
+    fn idle_callbacks(task_id: &str, store: &AppStore) -> usize {
+        store
+            .get()
+            .tasks
+            .get(task_id)
+            .and_then(|task| is_in_process_teammate_task(task))
+            .map_or(0, |task| task.on_idle_callbacks.len())
+    }
+
+    /// CC `utils/teammate.ts:205-232`: a running teammate is active; one
+    /// running and not idle is working; an ended one is neither.
+    #[test]
+    fn active_and_working_teammates_like_official() {
+        use crate::utils::teammate::{
+            has_active_in_process_teammates, has_working_in_process_teammates,
+        };
+        let store = test_store();
+        assert!(!has_active_in_process_teammates(&store.get()));
+        let task_id = register("alice", None, &store);
+        assert!(has_active_in_process_teammates(&store.get()));
+        assert!(has_working_in_process_teammates(&store.get()));
+        assert!(mark_teammate_idle(&task_id, &store));
+        assert!(has_active_in_process_teammates(&store.get()));
+        assert!(!has_working_in_process_teammates(&store.get()));
+        register("bob", Some("completed"), &store);
+        assert!(!has_working_in_process_teammates(&store.get()));
+    }
+
+    /// CC `utils/teammate.ts:238-291` with `inProcessRunner.ts:1321-1323`,
+    /// `:1433`, `spawnInProcess.ts:265`: the wait returns at once with no
+    /// teammate working; otherwise each working teammate carries a callback,
+    /// one going idle counts it, one ending (here killed) counts it too, and
+    /// the wait returns when all have; the callbacks are cleared as they run.
+    #[test]
+    fn waiting_ends_when_every_working_teammate_goes_idle_or_ends_like_official() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = test_store();
+            crate::utils::teammate::wait_for_teammates_to_become_idle(&store, &store.get()).await;
+
+            let alice = register("alice", None, &store);
+            let bob = register("bob", None, &store);
+            let waiting = tokio::spawn({
+                let store = store.clone();
+                async move {
+                    let state = store.get();
+                    crate::utils::teammate::wait_for_teammates_to_become_idle(&store, &state).await;
+                }
+            });
+            while idle_callbacks(&alice, &store) == 0 || idle_callbacks(&bob, &store) == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(mark_teammate_idle(&alice, &store));
+            assert_eq!(idle_callbacks(&alice, &store), 0);
+            // `remaining === 0` only resolves it (`teammate.ts:263-269`):
+            // with bob still working, the wait goes on.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!waiting.is_finished());
+            assert!(kill_in_process_teammate(&bob, &store));
+            waiting.await.unwrap();
+        });
+    }
+
+    /// CC `utils/teammate.ts:272-280`: a teammate working in the snapshot
+    /// but idle by the time the callbacks are registered counts at once.
+    #[test]
+    fn a_teammate_idle_by_registration_counts_at_once_like_official() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = test_store();
+            let alice = register("alice", None, &store);
+            let snapshot = store.get();
+            assert!(mark_teammate_idle(&alice, &store));
+            crate::utils::teammate::wait_for_teammates_to_become_idle(&store, &snapshot).await;
+            assert_eq!(idle_callbacks(&alice, &store), 0);
+        });
+    }
+
+    /// CC `inProcessRunner.ts:1433`, `:1484`: completing or failing a
+    /// teammate runs its idle callbacks.
+    #[test]
+    fn completing_or_failing_a_teammate_runs_its_idle_callbacks_like_official() {
+        for complete in [true, false] {
+            let store = test_store();
+            let task_id = register("alice", None, &store);
+            let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            update_task_state(&task_id, &store, |task| {
+                let mut next = task.clone();
+                next.on_idle_callbacks.push(IdleCallback(Arc::new({
+                    let called = called.clone();
+                    move || {
+                        called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })));
+                Some(next)
+            });
+            if complete {
+                assert!(complete_in_process_teammate_task(
+                    &task_id,
+                    "alice@team",
+                    &store
+                ));
+            } else {
+                assert!(fail_in_process_teammate_task(
+                    &task_id,
+                    "alice@team",
+                    "boom",
+                    &store
+                ));
+            }
+            assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 }
