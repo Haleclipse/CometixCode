@@ -964,6 +964,7 @@ pub fn enqueue_agent_notification_xml(notification: String) {
             uuid: None,
             skip_slash_commands: false,
             workload: None,
+            orphaned_permission: None,
         },
     );
 }

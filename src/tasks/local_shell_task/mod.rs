@@ -172,6 +172,7 @@ fn start_stall_watchdog(
                     uuid: None,
                     skip_slash_commands: false,
                     workload: None,
+                    orphaned_permission: None,
                 },
             );
         }
@@ -247,6 +248,7 @@ fn enqueue_shell_notification(
             uuid: None,
             skip_slash_commands: false,
             workload: None,
+            orphaned_permission: None,
         },
     );
 }

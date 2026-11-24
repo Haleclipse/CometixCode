@@ -256,6 +256,12 @@ pub(crate) struct QueryEngine {
     can_use_tool: crate::tool::CanUseToolCallback,
     handle_elicitation: crate::tool::HandleElicitationCallback,
     session_start_completed: bool,
+    /// CC `QueryEngineConfig.orphanedPermission` (`QueryEngine.ts:157`),
+    /// handled at most once per engine (`hasHandledOrphanedPermission`,
+    /// `:190`, `:397-408`). Print builds an engine per ask (`:1249`), so it
+    /// is the ask's; the port's engine lives across asks, so [`ask`] sets it
+    /// and the submit takes it.
+    orphaned_permission: Option<crate::utils::message_queue_manager::OrphanedPermission>,
     /// The context the last ask built, for tests to read what it held.
     #[cfg(test)]
     ask_context: Option<crate::tool::ToolUseContext>,
@@ -299,6 +305,7 @@ impl QueryEngine {
             can_use_tool: config.can_use_tool,
             handle_elicitation: config.handle_elicitation,
             session_start_completed: false,
+            orphaned_permission: None,
             #[cfg(test)]
             ask_context: None,
             control: QueryEngineControl { state },
@@ -358,6 +365,7 @@ impl QueryEngine {
             output_sink: self.output_sink.as_ref(),
             can_use_tool: self.can_use_tool.clone(),
             handle_elicitation: self.handle_elicitation.clone(),
+            orphaned_permission: self.orphaned_permission.take(),
         })
         .await;
         self.session_start_completed = true;
@@ -768,7 +776,10 @@ pub(crate) async fn ask(
     engine: &mut QueryEngine,
     prompt: crate::utils::process_user_input::PromptValue,
     replay_input: Option<QueryEngineReplayInput>,
+    orphaned_permission: Option<crate::utils::message_queue_manager::OrphanedPermission>,
 ) -> Result<(), String> {
+    // `:1216`, `:1275`: the ask hands it to the engine it builds.
+    engine.orphaned_permission = orphaned_permission;
     engine.submit_message(prompt, replay_input).await
 }
 
@@ -1006,6 +1017,7 @@ struct QueryRunInput<'a> {
     output_sink: Option<&'a QueryEngineOutputSink>,
     can_use_tool: crate::tool::CanUseToolCallback,
     handle_elicitation: crate::tool::HandleElicitationCallback,
+    orphaned_permission: Option<crate::utils::message_queue_manager::OrphanedPermission>,
 }
 
 /// A SessionStart `initialUserMessage` in front of the ask's prompt. CC
@@ -1048,6 +1060,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         output_sink,
         can_use_tool,
         handle_elicitation,
+        orphaned_permission,
     } = input;
     #[cfg(test)]
     {
@@ -1241,12 +1254,16 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             .await;
             messages.extend(hook_messages.into_iter().map(Message::Attachment));
         }
-        // `takeInitialUserMessage()` once after `loadInitialMessages`
-        // (`print.ts:697-705`), whichever hooks set it.
-        if let Some(initial_user_message) = crate::utils::session_start::take_initial_user_message()
-        {
-            prompt = prepend_initial_user_message(initial_user_message, prompt);
-        }
+    }
+    // `takeInitialUserMessage()` once after `loadInitialMessages`
+    // (`print.ts:697-705`), whichever hooks set it — it is taken once, so
+    // only the first ask finds it. CC queues it as a prompt of its own, which
+    // an orphaned permission's `[]` (an ask of its own, `:1946-1961`) never
+    // joins; the port keeps it for the next ask rather than merge it there.
+    if orphaned_permission.is_none()
+        && let Some(initial_user_message) = crate::utils::session_start::take_initial_user_message()
+    {
+        prompt = prepend_initial_user_message(initial_user_message, prompt);
     }
     // Maps to CC `QueryEngine.ts:288-300` `await fetchSystemPromptParts({
     // tools, mainLoopModel: initialMainLoopModel, additionalWorkingDirectories:
@@ -1316,6 +1333,33 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     #[cfg(test)]
     {
         *ask_context = Some(context.clone());
+    }
+    // CC `QueryEngine.ts:397-408`: an orphaned permission runs its tool use
+    // after the system prompt and before the input is processed, with the
+    // context the input is processed with; what it adds joins the history
+    // the input then sees, and what it yields goes out first.
+    if let Some(orphaned_permission) = orphaned_permission {
+        // It runs under the ask's controller (`:388`), which `interrupt()`
+        // aborts (`:1158-1160`), one that came before it included; the query
+        // later takes the same controller.
+        if let Some(active_abort) = active_abort {
+            let controller = context.abort_controller.clone();
+            let pending = {
+                let mut state = active_abort
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.abort_controller = Some(controller.clone());
+                state.pending_abort.take()
+            };
+            apply_pending_abort(&controller, pending);
+        }
+        crate::utils::query_helpers::handle_orphaned_permission(
+            orphaned_permission,
+            &context,
+            messages,
+            |value| emit_output(output_sink, value),
+        )
+        .await?;
     }
     // CC `processUserInput({ context: { ...processUserInputContext,
     // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).

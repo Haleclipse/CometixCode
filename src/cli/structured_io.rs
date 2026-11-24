@@ -166,7 +166,20 @@ pub(super) struct SdkControlBridge {
     /// (`:263-267`): `pendingRequests` filtered to that subtype. Counted by
     /// [`request_sdk_tool_permission`] from registration until it settles.
     permission_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The tool use each pending `can_use_tool` request asks about, by
+    /// request id: what CC reads off the pending request
+    /// (`request.request.tool_use_id`) when it settles.
+    permission_tool_use_ids:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Maps to: CC `resolvedToolUseIds` (`:155`): the tool uses whose
+    /// permission request the host answered or this process aborted, oldest
+    /// first, at most [`MAX_RESOLVED_TOOL_USE_IDS`] — a late or duplicate
+    /// answer for one of them is not an orphan.
+    resolved_tool_use_ids: std::sync::Arc<std::sync::Mutex<indexmap::IndexSet<String>>>,
 }
+
+/// Maps to: CC `structuredIO.ts:133` `MAX_RESOLVED_TOOL_USE_IDS`.
+const MAX_RESOLVED_TOOL_USE_IDS: usize = 1000;
 
 impl Default for SdkControlBridge {
     fn default() -> Self {
@@ -175,6 +188,8 @@ impl Default for SdkControlBridge {
             input_closed: std::sync::Arc::default(),
             emit: std::sync::Arc::new(json_line),
             permission_requests: std::sync::Arc::default(),
+            permission_tool_use_ids: std::sync::Arc::default(),
+            resolved_tool_use_ids: std::sync::Arc::default(),
         }
     }
 }
@@ -274,6 +289,13 @@ impl SdkControlBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.input_closed
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            // The tool uses of the requests dropped here are not resolved
+            // (CC's close rejects them without `trackResolvedToolUseId`); no
+            // answer can come any more.
+            self.permission_tool_use_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
             std::mem::take(&mut *pending)
         };
         // Every `Sender` goes out of scope here, outside the lock: the channels
@@ -285,6 +307,55 @@ impl SdkControlBridge {
     pub(super) fn pending_permission_requests(&self) -> usize {
         self.permission_requests
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Maps to: CC `trackResolvedToolUseId` (`:176-186`), for the request
+    /// `request_id`: a `can_use_tool` request's tool use is recorded as
+    /// resolved, the oldest dropped past [`MAX_RESOLVED_TOOL_USE_IDS`].
+    /// Called where CC calls it, as the request leaves the pending set: on
+    /// the host's answer (`:400`) and on an abort (`:501`).
+    pub(super) fn track_resolved_tool_use_id(&self, request_id: &str) {
+        let tool_use_id = self
+            .permission_tool_use_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(request_id);
+        let Some(tool_use_id) = tool_use_id else {
+            return;
+        };
+        let mut resolved = self
+            .resolved_tool_use_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        resolved.insert(tool_use_id);
+        if resolved.len() > MAX_RESOLVED_TOOL_USE_IDS {
+            resolved.shift_remove_index(0);
+        }
+    }
+
+    /// A `can_use_tool` request for `tool_use_id` waiting on `sender`, as
+    /// [`request_sdk_tool_permission`] registers one.
+    #[cfg(test)]
+    pub(super) fn register_permission_request_for_test(
+        &self,
+        request_id: &str,
+        tool_use_id: &str,
+        sender: async_channel::Sender<ControlResponseInput>,
+    ) {
+        assert!(self.register_pending(request_id, sender));
+        self.permission_tool_use_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(request_id.to_string(), tool_use_id.to_string());
+    }
+
+    /// Whether the tool use's permission request was answered or aborted
+    /// (CC `resolvedToolUseIds.has`, `:388`).
+    pub(super) fn is_resolved_tool_use_id(&self, tool_use_id: &str) -> bool {
+        self.resolved_tool_use_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(tool_use_id)
     }
 }
 
@@ -820,6 +891,12 @@ async fn sdk_tool_permission_response(
     }
     // Pending from here until this request settles, however it does.
     let mut counted = Some(PendingPermissionRequest::new(bridge));
+    // What `trackResolvedToolUseId` reads off the request when it settles.
+    bridge
+        .permission_tool_use_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(request_id.clone(), request.tool_use_id.clone());
     (bridge.emit)(serde_json::json!({
         "type": "control_request",
         "request_id": request_id,
@@ -869,11 +946,17 @@ async fn sdk_tool_permission_response(
             "type": "control_cancel_request",
             "request_id": request_id,
         }));
-        bridge
+        // CC `:497-501`: the tool use is resolved before the request is
+        // rejected, so a late answer from the host is not an orphan. Both
+        // happen under the pending lock: the reader removes the entry under
+        // it, so an answer it reads meanwhile finds the tool use resolved.
+        let mut pending = bridge
             .pending
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(request_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.remove(request_id).is_some() {
+            bridge.track_resolved_tool_use_id(request_id);
+        }
     };
     // An asker that stops waiting drops this future: CC's abort listener
     // (`:490-504`) is how that ends there, so the request is cancelled the
@@ -1307,6 +1390,45 @@ fn normalized_sdk_permission_response(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    /// CC `trackResolvedToolUseId` (`structuredIO.ts:176-186`): only a
+    /// `can_use_tool` request's tool use is recorded, once it settles, and
+    /// past 1000 the oldest goes first.
+    #[test]
+    fn resolved_tool_uses_are_tracked_and_capped_like_official() {
+        let bridge = SdkControlBridge::default();
+        // A request that is not a `can_use_tool` one records nothing.
+        bridge.track_resolved_tool_use_id("hook-callback-1");
+        assert!(bridge.resolved_tool_use_ids.lock().unwrap().is_empty());
+
+        let register = |request_id: &str, tool_use_id: &str| {
+            bridge
+                .permission_tool_use_ids
+                .lock()
+                .unwrap()
+                .insert(request_id.to_string(), tool_use_id.to_string());
+        };
+        register("req-0", "toolu_0");
+        assert!(!bridge.is_resolved_tool_use_id("toolu_0"));
+        bridge.track_resolved_tool_use_id("req-0");
+        assert!(bridge.is_resolved_tool_use_id("toolu_0"));
+        assert!(bridge.permission_tool_use_ids.lock().unwrap().is_empty());
+
+        for index in 1..=MAX_RESOLVED_TOOL_USE_IDS {
+            register(&format!("req-{index}"), &format!("toolu_{index}"));
+            bridge.track_resolved_tool_use_id(&format!("req-{index}"));
+        }
+        assert_eq!(
+            bridge.resolved_tool_use_ids.lock().unwrap().len(),
+            MAX_RESOLVED_TOOL_USE_IDS
+        );
+        assert!(
+            !bridge.is_resolved_tool_use_id("toolu_0"),
+            "the oldest went"
+        );
+        assert!(bridge.is_resolved_tool_use_id("toolu_1"));
+        assert!(bridge.is_resolved_tool_use_id(&format!("toolu_{MAX_RESOLVED_TOOL_USE_IDS}")));
+    }
 
     /// CC `cli/structuredIO.ts:348-360` enumerates the variables object and
     /// performs its assignments in that official own-key order.
@@ -1956,6 +2078,8 @@ mod tests {
                     .push(value);
             }),
             permission_requests: std::sync::Arc::default(),
+            permission_tool_use_ids: std::sync::Arc::default(),
+            resolved_tool_use_ids: std::sync::Arc::default(),
         };
         (bridge, captured, observed)
     }
@@ -2082,6 +2206,9 @@ mod tests {
             // the caller's `finally` reads it.
             assert!(still_pending.is_none());
             assert_eq!(bridge.pending_permission_requests(), 0);
+            // CC `:497-501`: its tool use is resolved, so a late answer from
+            // the host is not an orphan.
+            assert!(bridge.is_resolved_tool_use_id(&sdk_test_request().tool_use_id));
             assert_eq!(
                 response.choice,
                 crate::types::permissions::PermissionPromptChoice::Deny

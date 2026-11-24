@@ -35,6 +35,20 @@ impl QueuePriority {
     }
 }
 
+/// Maps to: CC `types/textInputTypes.ts:384-387` `OrphanedPermission`: an
+/// SDK host's answer to a permission request this process no longer waits
+/// for, and the transcript's assistant message holding the tool use it
+/// answers. `permission_result` is the response's payload as sent, CC's
+/// `message.response.response as PermissionResult` (`print.ts:5257`);
+/// `assistant_message` is the transcript entry as loaded
+/// (`findUnresolvedToolUse`), which CC spreads into the SDK message it
+/// yields (`queryHelpers.ts:314-318`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanedPermission {
+    pub permission_result: serde_json::Value,
+    pub assistant_message: serde_json::Value,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedCommand {
     pub value: String,
@@ -62,6 +76,9 @@ pub struct QueuedCommand {
     /// turn that runs this command carries (`utils/workloadContext.ts`), for
     /// `cc_workload=` in the billing header. Set on scheduled-task fires.
     pub workload: Option<String>,
+    /// Maps to: CC `types/textInputTypes.ts:305` `orphanedPermission`, on an
+    /// `orphaned-permission` command (`print.ts:5288-5295`).
+    pub orphaned_permission: Option<OrphanedPermission>,
 }
 
 impl QueuedCommand {
@@ -78,6 +95,7 @@ impl QueuedCommand {
             uuid: None,
             skip_slash_commands: false,
             workload: None,
+            orphaned_permission: None,
         }
     }
 
@@ -588,6 +606,7 @@ mod tests {
             uuid: None,
             skip_slash_commands: false,
             workload: None,
+            orphaned_permission: None,
         });
         let result = pop_all_editable("", 0).expect("editable queue");
         assert_eq!(result.images.len(), 1);

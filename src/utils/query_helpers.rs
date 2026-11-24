@@ -742,10 +742,369 @@ pub(crate) fn user_content_value(content: &crate::types::message::UserContent) -
     }
 }
 
+/// `{...message, session_id: getSessionId(), parent_tool_use_id: null}`, the
+/// SDK message `handleOrphanedPermission` yields for each message it adds
+/// (`queryHelpers.ts:314-318`, `:334-338`).
+fn orphaned_permission_sdk_message(mut message: Value) -> Value {
+    if let Some(object) = message.as_object_mut() {
+        object.insert(
+            "session_id".to_string(),
+            Value::String(crate::bootstrap::state::get_session_id()),
+        );
+        object.insert("parent_tool_use_id".to_string(), Value::Null);
+    }
+    message
+}
+
+/// What the orphaned permission's `canUseTool` answers
+/// (`queryHelpers.ts:279-285`): `{...permissionResult, decisionReason:
+/// {type: 'mode', mode: 'default'}}`. The answer is the host's payload as
+/// sent; an allow or an ask keeps its fields, anything else is a refusal
+/// with the payload's message, as `runToolUse` takes any `behavior` but
+/// `allow` (`toolExecution.ts:995`).
+fn orphaned_permission_decision(
+    permission_result: &Value,
+) -> crate::types::permissions::PermissionDecision {
+    use crate::types::permissions::{PermissionDecision, PermissionDecisionReason, PermissionMode};
+    let reason = PermissionDecisionReason::Mode {
+        mode: PermissionMode::Default,
+    };
+    let string = |key: &str| {
+        permission_result
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let content_blocks = permission_result
+        .get("contentBlocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    match permission_result.get("behavior").and_then(Value::as_str) {
+        Some("allow") => PermissionDecision::Allow {
+            updated_input: permission_result.get("updatedInput").cloned(),
+            user_modified: permission_result
+                .get("userModified")
+                .and_then(Value::as_bool),
+            decision_reason: Some(reason),
+            tool_use_id: string("toolUseID"),
+            accept_feedback: string("acceptFeedback"),
+            content_blocks,
+        },
+        Some("ask") => PermissionDecision::Ask {
+            message: string("message").unwrap_or_default(),
+            updated_input: permission_result.get("updatedInput").cloned(),
+            decision_reason: Some(reason),
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks,
+        },
+        _ => PermissionDecision::Deny {
+            message: string("message").unwrap_or_default(),
+            decision_reason: reason,
+            tool_use_id: string("toolUseID"),
+        },
+    }
+}
+
+/// CC `runTools([finalToolUseBlock], [assistantMessage], canUseTool,
+/// processUserInputContext)` (`queryHelpers.ts:321-326`) for one tool use, in
+/// the port's steps: the permission gate (`tool_orchestration::run_tools`),
+/// the PreToolUse hooks, the context's `canUseTool` — here the fixed answer —
+/// and the call. What it returns is the messages `runTools` yields, in order:
+/// the hooks' attachments, the tool result, the PostToolUse attachments, the
+/// tool's new messages and a `continue: false` attachment. Progress is not
+/// among them (registered). A gate that panics fails the ask, as a throw out
+/// of `runTools` rejects CC's.
+async fn run_orphaned_tool_use(
+    tool_use: crate::types::message::ToolUseBlock,
+    assistant: crate::types::message::AssistantMessage,
+    context: crate::tool::ToolUseContext,
+) -> Result<Vec<crate::types::message::Message>, String> {
+    use crate::services::tools::tool_execution;
+    use crate::types::message::Message;
+    let gate_context = context.clone();
+    let gate_assistant = assistant.clone();
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let updates = tokio::task::spawn_blocking(move || {
+        async_context.sync_scope(|| {
+            crate::services::tools::tool_orchestration::run_tools(
+                &[tool_use],
+                &[gate_assistant],
+                &gate_context,
+                &mut Vec::new(),
+            )
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut messages = Vec::new();
+    for update in updates {
+        messages.extend(update.tool_result.map(Message::User));
+        messages.extend(update.model_message);
+        let Some(request) = update.permission_request else {
+            continue;
+        };
+        let prepared = tool_execution::enter_missing_cwd_override(
+            &context,
+            &request.tool_name,
+            Box::pin(tool_execution::prepare_permission_request_before_prompt(
+                &request, &context,
+            )),
+        )
+        .await;
+        messages.extend(prepared.hook_model_messages);
+        let hook_choice = tool_execution::merge_forced_permission_choices(
+            prepared.forced_choice,
+            update.forced_choice,
+        );
+        let tool_use_id = prepared.request.tool_use_id.clone();
+        let tool_name = prepared.request.tool_name.clone();
+        let required = tool_execution::enter_missing_cwd_override(
+            &context,
+            &tool_name,
+            Box::pin(tool_execution::apply_required_can_use_tool_after_hooks(
+                prepared.request,
+                &context,
+                Some(&assistant),
+                hook_choice,
+                prepared.hook_supplied_updated_input,
+            )),
+        )
+        .await;
+        let required = match required {
+            Ok(required) => required,
+            Err(error) => {
+                let failed = tool_execution::permission_check_error_result(
+                    &tool_use_id,
+                    &tool_name,
+                    Some(&assistant),
+                    &error,
+                );
+                messages.extend(failed.tool_result.map(Message::User));
+                continue;
+            }
+        };
+        let result = tool_execution::enter_missing_cwd_override(
+            &context,
+            &required.request.tool_name,
+            Box::pin(
+                tool_execution::streamed_check_permissions_and_call_tool_after_pre_tool_hooks_with_response(
+                    &required.request,
+                    &required.response,
+                    prepared.prevent_continuation,
+                    prepared.stop_reason.as_deref(),
+                    &context,
+                    Some(&assistant),
+                ),
+            ),
+        )
+        .await;
+        messages.extend(result.pre_tool_model_messages);
+        messages.extend(result.tool_result.map(Message::User));
+        messages.extend(result.post_tool_model_messages);
+        messages.extend(result.new_messages);
+        messages.extend(result.continuation_messages);
+    }
+    Ok(messages)
+}
+
+/// Maps to: CC `utils/queryHelpers.ts:224-342` `handleOrphanedPermission`:
+/// the tool use an SDK host answered after this process stopped waiting —
+/// one the transcript still holds unresolved — is run with that answer.
+/// Nothing happens when the answer names no tool use, the assistant message
+/// holds none with its id, or no such tool is loaded. An allow's
+/// `updatedInput` is the input (the original one, with a warning, when the
+/// answer has none); the assistant message joins the history first unless
+/// it already holds that tool use (a resumed session may have it), and goes
+/// to the transcript; each message the tool yields joins the history and the
+/// transcript in turn. Every message added is yielded through `yield_message`
+/// as `{...message, session_id, parent_tool_use_id: null}`. A transcript
+/// write that fails ends it with the error — the port's convention for a
+/// record CC awaits (CC's write queue does not reject).
+pub(crate) async fn handle_orphaned_permission(
+    orphaned_permission: crate::utils::message_queue_manager::OrphanedPermission,
+    context: &crate::tool::ToolUseContext,
+    mutable_messages: &mut Vec<crate::types::message::Message>,
+    mut yield_message: impl FnMut(Value),
+) -> Result<(), String> {
+    use crate::types::message::{AssistantContent, Message};
+    let persist_session = !crate::bootstrap::state::is_session_persistence_disabled();
+    let record = |messages: &[Message]| {
+        crate::utils::session_storage::record_typed_messages_with_team(messages, None, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    let crate::utils::message_queue_manager::OrphanedPermission {
+        permission_result,
+        assistant_message,
+    } = orphaned_permission;
+    let Some(tool_use_id) = permission_result
+        .get("toolUseID")
+        .and_then(Value::as_str)
+        .filter(|tool_use_id| !tool_use_id.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(());
+    };
+    // `:237-252`.
+    let Some(tool_use_block) = assistant_message
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| {
+            blocks.iter().find(|block| {
+                block.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && block.get("id").and_then(Value::as_str) == Some(tool_use_id.as_str())
+            })
+        })
+    else {
+        return Ok(());
+    };
+    let tool_name = tool_use_block
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // `:254-257`.
+    if crate::types::tools::find_tool_by_name(&context.tools, &tool_name).is_none() {
+        return Ok(());
+    }
+    // `:259-270`: `updatedInput !== undefined` — a `null` is an input too.
+    let mut final_input = tool_use_block.get("input").cloned().unwrap_or(Value::Null);
+    if permission_result.get("behavior").and_then(Value::as_str) == Some("allow") {
+        match permission_result.get("updatedInput") {
+            Some(updated_input) => final_input = updated_input.clone(),
+            None => crate::utils::debug::log_for_debugging(&format!(
+                "[WARN] Orphaned permission for {tool_name}: updatedInput is undefined, falling back to original tool input"
+            )),
+        }
+    }
+    // The port runs the tool on its typed message; CC on the object itself.
+    let typed = match crate::utils::conversation::into_typed_messages(vec![
+        assistant_message.clone(),
+    ])
+    .pop()
+    {
+        Some(Message::Assistant(assistant)) => assistant
+            .content
+            .iter()
+            .find_map(|block| match block {
+                AssistantContent::ToolUse(block) if block.id.0 == tool_use_id => {
+                    Some(block.clone())
+                }
+                _ => None,
+            })
+            .map(|block| (assistant, block)),
+        _ => None,
+    };
+    let Some((assistant, mut final_tool_use_block)) = typed else {
+        crate::utils::debug::log_for_debugging(&format!(
+            "[WARN] Orphaned permission for {tool_name}: the transcript's assistant message does not read as one holding tool use {tool_use_id}"
+        ));
+        return Ok(());
+    };
+    final_tool_use_block.input = final_input;
+    let decision = orphaned_permission_decision(&permission_result);
+
+    // `:286-312`: by the tool use's id, not the message's.
+    let already_present = mutable_messages.iter().any(|message| {
+        matches!(message, Message::Assistant(existing) if existing.content.iter().any(
+            |block| matches!(block, AssistantContent::ToolUse(block) if block.id.0 == tool_use_id)
+        ))
+    });
+    if !already_present {
+        mutable_messages.push(Message::Assistant(assistant.clone()));
+        if persist_session {
+            record(mutable_messages)?;
+        }
+    }
+    yield_message(orphaned_permission_sdk_message(assistant_message));
+
+    // `:321-341`.
+    let mut tool_context = context.clone();
+    tool_context.messages = mutable_messages.clone();
+    tool_context.can_use_tool =
+        crate::tool::CanUseToolCallback::new(move |_, _, _, _, _, _| decision.clone());
+    for message in run_orphaned_tool_use(final_tool_use_block, assistant, tool_context).await? {
+        let entry = crate::utils::session_storage::message_entry_json(&message);
+        mutable_messages.push(message);
+        if persist_session {
+            record(mutable_messages)?;
+        }
+        if let Some(entry) = entry {
+            yield_message(orphaned_permission_sdk_message(entry));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// CC `queryHelpers.ts:286-312`: a history that already holds the tool
+    /// use (a resumed session) does not get the assistant message again —
+    /// the tool still runs, its result joins the history, and both are
+    /// yielded.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_orphaned_permission_does_not_add_an_assistant_the_history_holds_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = std::env::temp_dir().join(format!("orphan-read-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "held content\n").unwrap();
+        let raw = json!({"type": "assistant", "uuid": "a-held",
+            "timestamp": "2026-10-29T01:00:01Z",
+            "message": {"id": "msg_held", "role": "assistant", "model": "claude",
+                "content": [{"type": "tool_use", "id": "toolu_held", "name": "Read",
+                    "input": {"file_path": file.display().to_string()}}]}});
+        let held = crate::utils::conversation::into_typed_messages(vec![raw.clone()])
+            .pop()
+            .unwrap();
+        let mut history = vec![held];
+        let context = crate::tool::ToolUseContext {
+            tools: crate::tools::get_all_base_tools(),
+            ..Default::default()
+        };
+        let mut yielded = Vec::new();
+        handle_orphaned_permission(
+            crate::utils::message_queue_manager::OrphanedPermission {
+                permission_result: json!({"behavior": "allow", "toolUseID": "toolu_held"}),
+                assistant_message: raw,
+            },
+            &context,
+            &mut history,
+            |value| yielded.push(value),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&file);
+
+        assert_eq!(
+            history
+                .iter()
+                .filter(|message| matches!(message, crate::types::message::Message::Assistant(_)))
+                .count(),
+            1,
+            "{history:#?}"
+        );
+        assert!(
+            matches!(
+                history.last(),
+                Some(crate::types::message::Message::User(user))
+                    if format!("{:?}", user.content).contains("held content")
+            ),
+            "{history:#?}"
+        );
+        assert_eq!(yielded[0]["uuid"], "a-held");
+        assert_eq!(yielded[0]["parent_tool_use_id"], Value::Null);
+        assert!(yielded.len() >= 2, "{yielded:#?}");
+    }
 
     fn assistant(
         uuid: &str,

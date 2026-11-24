@@ -223,6 +223,10 @@ enum StructuredInput {
     /// reaches the stdin loop, which closes its lifecycle (`print.ts:2819-2828`)
     /// and has nothing to take in (`:4041-4046`).
     UnmappedSystem(Option<String>),
+    /// A control_response no request waits for, for a tool use not already
+    /// resolved: CC hands it to `unexpectedResponseCallback`
+    /// (`structuredIO.ts:395-397`), print's orphaned-permission handler.
+    OrphanedPermission(ControlResponseInput),
 }
 
 pub fn run(config: &CliConfig) -> i32 {
@@ -1627,6 +1631,14 @@ fn write_sdk_events(output: &SharedHeadlessOutput) {
     }
 }
 
+/// An orphaned answer waiting for `findUnresolvedToolUse`
+/// ([`HeadlessInput::take_orphaned_permission`]).
+struct OrphanLookup {
+    tool_use_id: String,
+    permission_result: serde_json::Value,
+    transcript_entry: tokio::task::JoinHandle<Option<serde_json::Value>>,
+}
+
 /// What CC's stdin loop keeps beside the engine (`print.ts:2813-2815`,
 /// `:393-413`, `inputClosed`): the inputs, and what taking a user line needs.
 struct HeadlessInput {
@@ -1642,6 +1654,16 @@ struct HeadlessInput {
     closed_signal: async_channel::Sender<()>,
     initialized: bool,
     received_user_uuids: ReceivedMessageUuids,
+    /// CC `handledOrphanedToolUseIds` (`print.ts:2766`): the tool uses an
+    /// orphaned permission was queued for, so a repeated delivery runs none
+    /// twice.
+    handled_orphaned_tool_use_ids: std::collections::HashSet<String>,
+    /// An orphaned answer whose transcript lookup is under way. CC awaits it
+    /// in the stdin loop before the next line (`structuredIO.ts:395-397`);
+    /// here it is kept, so a wait dropped before it ends (an ask's
+    /// `take_without_engine` losing its `select!`) leaves it for the next
+    /// read to finish, in order.
+    orphan_lookup: Option<OrphanLookup>,
     engine_control: crate::query_engine::QueryEngineControl,
     output: SharedHeadlessOutput,
     replay_user_messages: bool,
@@ -1701,6 +1723,11 @@ impl HeadlessInput {
     /// Each call takes at most one input; with one waiting, or the input
     /// closed, it never completes.
     async fn take_without_engine(&mut self) {
+        // A lookup an earlier call left running ends first.
+        if self.orphan_lookup.is_some() {
+            self.finish_orphaned_permission().await;
+            return;
+        }
         if self.held.is_some() || self.closed {
             return std::future::pending().await;
         }
@@ -1709,8 +1736,108 @@ impl HeadlessInput {
             Ok(Ok(StructuredInput::User(user))) => {
                 self.take_user(user);
             }
+            // CC handles it as the line is read (`structuredIO.ts:395-397`).
+            Ok(Ok(StructuredInput::OrphanedPermission(response))) => {
+                self.take_orphaned_permission(response).await;
+            }
             Ok(input) => self.held = Some(input),
         }
+    }
+
+    /// Maps to: CC `print.ts:5241-5302` `handleOrphanedPermissionResponse`:
+    /// a successful answer naming a tool use (`toolUseID`, a non-empty
+    /// string) that no orphaned permission was queued for yet, and that the
+    /// transcript holds unresolved (`findUnresolvedToolUse`), is queued as an
+    /// `orphaned-permission` command whose value is `[]` and which carries
+    /// the answer and the assistant message. `true` when it was queued — CC's
+    /// `onEnqueued`, `void run()` (`:2772-2776`). The lookup is kept until it
+    /// ends ([`Self::finish_orphaned_permission`]).
+    async fn take_orphaned_permission(&mut self, response: ControlResponseInput) -> bool {
+        self.start_orphaned_permission(response);
+        self.finish_orphaned_permission().await
+    }
+
+    /// The checks before the transcript lookup, and the lookup started.
+    fn start_orphaned_permission(&mut self, response: ControlResponseInput) {
+        if response.subtype != "success" {
+            return;
+        }
+        let Some(permission_result) = response.response else {
+            return;
+        };
+        let Some(tool_use_id) = permission_result
+            .get("toolUseID")
+            .and_then(serde_json::Value::as_str)
+            .filter(|tool_use_id| !tool_use_id.is_empty())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        crate::utils::debug::log_for_debugging(&format!(
+            "handleOrphanedPermissionResponse: received orphaned control_response for toolUseID={tool_use_id} request_id={}",
+            response.request_id
+        ));
+        // A repeated delivery would run the tool twice (`:5267-5278`).
+        if self.handled_orphaned_tool_use_ids.contains(&tool_use_id) {
+            crate::utils::debug::log_for_debugging(&format!(
+                "handleOrphanedPermissionResponse: skipping duplicate orphaned permission for toolUseID={tool_use_id} (already handled)"
+            ));
+            return;
+        }
+        let lookup = tool_use_id.clone();
+        self.orphan_lookup = Some(OrphanLookup {
+            tool_use_id,
+            permission_result,
+            transcript_entry: tokio::task::spawn_blocking(move || {
+                crate::utils::session_storage::find_unresolved_tool_use(&lookup)
+            }),
+        });
+    }
+
+    /// The lookup [`Self::start_orphaned_permission`] started, ended: the
+    /// answer is queued when the transcript holds its tool use unresolved.
+    /// `true` when it was. The handle is awaited in place, so a wait that is
+    /// dropped leaves the lookup for the next call.
+    async fn finish_orphaned_permission(&mut self) -> bool {
+        let Some(lookup) = self.orphan_lookup.as_mut() else {
+            return false;
+        };
+        let assistant_message = (&mut lookup.transcript_entry).await.ok().flatten();
+        let OrphanLookup {
+            tool_use_id,
+            permission_result,
+            ..
+        } = self.orphan_lookup.take().expect("the lookup awaited above");
+        let Some(assistant_message) = assistant_message else {
+            crate::utils::debug::log_for_debugging(&format!(
+                "handleOrphanedPermissionResponse: no unresolved tool_use found for toolUseID={tool_use_id} (already resolved in transcript)"
+            ));
+            return false;
+        };
+        crate::utils::debug::log_for_debugging(&format!(
+            "handleOrphanedPermissionResponse: enqueuing orphaned permission for toolUseID={tool_use_id} messageID={}",
+            assistant_message
+                .pointer("/message/id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("undefined")
+        ));
+        self.handled_orphaned_tool_use_ids.insert(tool_use_id);
+        crate::utils::message_queue_manager::enqueue(
+            crate::utils::message_queue_manager::QueuedCommand {
+                value_blocks: Some(Vec::new()),
+                orphaned_permission: Some(
+                    crate::utils::message_queue_manager::OrphanedPermission {
+                        permission_result,
+                        assistant_message,
+                    },
+                ),
+                ..crate::utils::message_queue_manager::QueuedCommand::new(
+                    String::new(),
+                    "orphaned-permission",
+                )
+            },
+        );
+        true
     }
 
     /// Maps to: CC `print.ts:4059-4122`, a user line: it initializes, a
@@ -1852,6 +1979,8 @@ impl HeadlessStreaming {
                 closed_signal,
                 initialized: false,
                 received_user_uuids: ReceivedMessageUuids::default(),
+                handled_orphaned_tool_use_ids: std::collections::HashSet::new(),
+                orphan_lookup: None,
                 engine_control: engine_control.clone(),
                 output: output.clone(),
                 replay_user_messages,
@@ -1979,6 +2108,9 @@ impl HeadlessStreaming {
     async fn handle_input(&mut self, input: Result<StructuredInput, String>) -> bool {
         match input {
             Ok(StructuredInput::User(user)) => self.input.take_user(user),
+            Ok(StructuredInput::OrphanedPermission(response)) => {
+                self.input.take_orphaned_permission(response).await
+            }
             // An assistant or system line closed its lifecycle on arrival
             // ([`take_on_arrival`]).
             Ok(StructuredInput::History(message, raw)) => {
@@ -2099,6 +2231,9 @@ impl HeadlessStreaming {
     /// each input as it arrives, so by the time `run()` dequeues the next
     /// command they are all in effect.
     async fn handle_ready_inputs(&mut self) {
+        // A lookup an ask's stdin loop left running ends before the inputs
+        // read after it.
+        self.input.finish_orphaned_permission().await;
         while let Some(input) = self.input.try_next() {
             self.handle_input(input).await;
         }
@@ -2567,7 +2702,10 @@ impl HeadlessStreaming {
             let workload = command.workload.clone().or_else(|| self.workload.clone());
             let prompt =
                 crate::utils::process_user_input::PromptValue::from_json(command.prompt_value());
-            self.ask(prompt, replay_input, workload).await?;
+            // `:2200`: `orphanedPermission: cmd.orphanedPermission`.
+            let orphaned_permission = command.orphaned_permission.clone();
+            self.ask(prompt, replay_input, workload, orphaned_permission)
+                .await?;
             // `:2216-2236`: the events queued so far go out before the
             // result, which waits while a background agent runs.
             let result = self
@@ -2709,6 +2847,7 @@ impl HeadlessStreaming {
         prompt: crate::utils::process_user_input::PromptValue,
         replay_input: QueryEngineReplayInput,
         workload: Option<String>,
+        orphaned_permission: Option<crate::utils::message_queue_manager::OrphanedPermission>,
     ) -> Result<(), String> {
         /// CC's queue subscription (`print.ts:1858-1863`). It runs inside
         /// the `enqueue` that changed the queue, so a `'now'` line aborts the
@@ -2733,7 +2872,7 @@ impl HeadlessStreaming {
             ..
         } = self;
         let ask = crate::utils::workload_context::run_with_workload(workload, || {
-            crate::query_engine::ask(engine, prompt, Some(replay_input))
+            crate::query_engine::ask(engine, prompt, Some(replay_input), orphaned_permission)
         });
         tokio::pin!(ask);
         loop {
@@ -2881,6 +3020,9 @@ fn process_line(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&request_id);
             if let Some(sender) = sender {
+                // The request is settled, as an answer settles it (`:400`):
+                // a later answer for its tool use is not an orphan.
+                bridge.track_resolved_tool_use_id(&request_id);
                 let _ = sender.send_blocking(ControlResponseInput {
                     request_id,
                     subtype: "error".to_string(),
@@ -2902,7 +3044,31 @@ fn process_line(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&response.request_id);
-            if let Some(sender) = sender {
+            let Some(sender) = sender else {
+                // CC `:376-398`: an answer no request waits for. One for a
+                // tool use already resolved — a duplicate or late delivery —
+                // is dropped; any other goes to the orphan handler, print's
+                // `handleOrphanedPermissionResponse` (`print.ts:2764-2778`),
+                // which the stdin loop runs.
+                let tool_use_id = (response.subtype == "success")
+                    .then(|| response.response.as_ref())
+                    .flatten()
+                    .and_then(|payload| payload.get("toolUseID"))
+                    .and_then(serde_json::Value::as_str);
+                if let Some(tool_use_id) =
+                    tool_use_id.filter(|tool_use_id| bridge.is_resolved_tool_use_id(tool_use_id))
+                {
+                    crate::utils::debug::log_for_debugging(&format!(
+                        "Ignoring duplicate control_response for already-resolved toolUseID={tool_use_id} request_id={}",
+                        response.request_id
+                    ));
+                    return None;
+                }
+                return Some(Ok(StructuredInput::OrphanedPermission(response)));
+            };
+            {
+                // CC `:400`: the request's tool use is resolved.
+                bridge.track_resolved_tool_use_id(&response.request_id);
                 let _ = sender.send_blocking(response.clone());
                 if replay_control_responses {
                     let mut payload = serde_json::Map::from_iter([
@@ -6713,6 +6879,501 @@ mod tests {
             ),
             "{history:#?}"
         );
+    }
+
+    /// A control_response line answering `request_id` for `toolUseID`.
+    fn permission_answer_line(
+        request_id: &str,
+        subtype: &str,
+        response: serde_json::Value,
+    ) -> String {
+        serde_json::json!({"type": "control_response",
+            "response": {"subtype": subtype, "request_id": request_id, "response": response}})
+        .to_string()
+    }
+
+    /// CC `structuredIO.ts:374-400`: an answer to a pending request settles
+    /// it and records its tool use as resolved; a later answer for that tool
+    /// use is dropped; any other answer no request waits for goes to the
+    /// orphan handler, failures included (the handler decides).
+    #[test]
+    fn an_answer_no_request_waits_for_goes_to_the_orphan_handler_like_official() {
+        let bridge = SdkControlBridge::default();
+        let (sender, receiver) = async_channel::bounded(1);
+        bridge.register_permission_request_for_test("req-1", "toolu_1", sender);
+        let allow =
+            serde_json::json!({"behavior": "allow", "updatedInput": {}, "toolUseID": "toolu_1"});
+        let taken = process_line(
+            Ok(permission_answer_line("req-1", "success", allow.clone())),
+            1,
+            &bridge,
+            false,
+        );
+        assert!(taken.is_none());
+        assert_eq!(receiver.try_recv().unwrap().request_id, "req-1");
+        assert!(bridge.is_resolved_tool_use_id("toolu_1"));
+
+        // A duplicate delivery under another request id.
+        let duplicate = process_line(
+            Ok(permission_answer_line("req-again", "success", allow)),
+            2,
+            &bridge,
+            false,
+        );
+        assert!(duplicate.is_none());
+
+        for (subtype, response) in [
+            (
+                "success",
+                serde_json::json!({"behavior": "allow", "updatedInput": {}, "toolUseID": "toolu_2"}),
+            ),
+            ("error", serde_json::Value::Null),
+        ] {
+            let orphan = process_line(
+                Ok(permission_answer_line("req-unknown", subtype, response)),
+                3,
+                &bridge,
+                false,
+            );
+            assert!(
+                matches!(
+                    orphan,
+                    Some(Ok(StructuredInput::OrphanedPermission(ref answer)))
+                        if answer.request_id == "req-unknown" && answer.subtype == subtype
+                ),
+                "{subtype}"
+            );
+        }
+    }
+
+    /// The transcript line of an assistant message holding one tool use.
+    fn tool_use_line(
+        id: &str,
+        uuid: &str,
+        tool_use_id: &str,
+        input: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({"type": "assistant", "uuid": format!("{id}-{uuid}"),
+            "parentUuid": format!("{id}-user"), "sessionId": id,
+            "timestamp": "2026-10-29T01:00:01Z",
+            "message": {"id": format!("msg_{uuid}"), "role": "assistant", "model": "claude",
+                "content": [{"type": "tool_use", "id": tool_use_id, "name": "Read", "input": input}]}})
+    }
+
+    /// CC `print.ts:5241-5302`: a successful answer naming a tool use the
+    /// transcript holds unresolved is queued once as an `orphaned-permission`
+    /// command whose value is `[]`, carrying the answer and the transcript
+    /// entry; a failure, an answer without a tool use id, one for a tool use
+    /// whose result is recorded, one for a tool use the transcript lacks, and
+    /// a repeat are not.
+    #[test]
+    fn an_orphaned_answer_for_an_unresolved_tool_use_is_queued_once_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("orphan-queue");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(id.clone(), None);
+        crate::utils::session_storage::reset_session_file_pointer();
+        let pending = tool_use_line(
+            &id,
+            "pending",
+            "toolu_pending",
+            serde_json::json!({"file_path": "/a"}),
+        );
+        fixture.write_session(
+            &id,
+            &[
+                pending.clone(),
+                tool_use_line(
+                    &id,
+                    "done",
+                    "toolu_done",
+                    serde_json::json!({"file_path": "/b"}),
+                ),
+                serde_json::json!({"type": "user", "uuid": format!("{id}-result"),
+                    "parentUuid": format!("{id}-done"), "sessionId": id,
+                    "timestamp": "2026-10-29T01:00:02Z",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_done", "content": "b"}]}}),
+            ],
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut session, _input, _output) = headless_session(CliConfig::default());
+        let answer = |subtype: &str, tool_use_id: Option<&str>| ControlResponseInput {
+            request_id: "req-gone".to_string(),
+            subtype: subtype.to_string(),
+            response: Some(match tool_use_id {
+                Some(tool_use_id) => serde_json::json!({"behavior": "allow",
+                    "updatedInput": {"file_path": "/a"}, "toolUseID": tool_use_id}),
+                None => serde_json::json!({"behavior": "allow", "updatedInput": {}}),
+            }),
+            error: None,
+        };
+        runtime.block_on(async {
+            for (subtype, tool_use_id) in [
+                ("error", Some("toolu_pending")),
+                ("success", None),
+                ("success", Some("")),
+                ("success", Some("toolu_done")),
+                ("success", Some("toolu_missing")),
+            ] {
+                assert!(
+                    !session
+                        .input
+                        .take_orphaned_permission(answer(subtype, tool_use_id))
+                        .await,
+                    "{subtype} {tool_use_id:?}"
+                );
+            }
+            assert!(queue::get_command_queue().is_empty());
+
+            assert!(
+                session
+                    .input
+                    .take_orphaned_permission(answer("success", Some("toolu_pending")))
+                    .await
+            );
+            let queued = queue::get_command_queue();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].mode, "orphaned-permission");
+            assert_eq!(queued[0].value_blocks, Some(Vec::new()));
+            let orphaned = queued[0].orphaned_permission.as_ref().unwrap();
+            assert_eq!(orphaned.permission_result["toolUseID"], "toolu_pending");
+            assert_eq!(orphaned.assistant_message["uuid"], pending["uuid"]);
+            assert_eq!(orphaned.assistant_message["message"], pending["message"]);
+
+            // A repeated delivery is not queued again.
+            assert!(
+                !session
+                    .input
+                    .take_orphaned_permission(answer("success", Some("toolu_pending")))
+                    .await
+            );
+            assert_eq!(queue::get_command_queue().len(), 1);
+        });
+        queue::reset_command_queue();
+    }
+
+    /// A session whose transcript holds `pending`, unresolved, in which the
+    /// host's `answer` for `toolu_orphan` arrives with no request waiting:
+    /// the requests the API received and what was written.
+    fn ask_orphaned_permission(
+        runtime: &tokio::runtime::Runtime,
+        fixture: &PrintResumeFixture,
+        pending: &serde_json::Value,
+        answer: serde_json::Value,
+    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        use crate::utils::message_queue_manager as queue;
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(id.clone(), None);
+        crate::utils::session_storage::reset_session_file_pointer();
+        let mut pending = pending.clone();
+        pending["uuid"] = serde_json::json!(format!("{id}-pending"));
+        pending["parentUuid"] = serde_json::json!(format!("{id}-user"));
+        pending["sessionId"] = serde_json::json!(id);
+        fixture.write_session(&id, &[pending]);
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let taken = process_line(
+            Ok(permission_answer_line("req-gone", "success", answer)),
+            1,
+            &SdkControlBridge::default(),
+            false,
+        )
+        .expect("the answer reaches the stdin loop");
+        assert!(take_on_arrival(
+            &taken,
+            &session.engine_control,
+            &session.suggestion
+        ));
+        input.try_send(taken).unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        queue::reset_command_queue();
+        outcome.unwrap();
+        let requests = requests.lock().unwrap().clone();
+        (requests, written(&output))
+    }
+
+    /// The tool result for `toolu_orphan` in the first request.
+    fn orphan_tool_result(requests: &[serde_json::Value]) -> serde_json::Value {
+        requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "toolu_orphan")
+            .unwrap_or_else(|| panic!("{requests:#?}"))
+    }
+
+    /// CC `queryHelpers.ts:279-285`: the tool runs on the host's answer
+    /// alone — a deny refuses a Read the rules would allow, with the
+    /// answer's message.
+    #[test]
+    fn an_orphaned_deny_refuses_a_tool_the_rules_allow_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (fixture, runtime) = session_fixture("orphan-deny");
+        let target = fixture.original.join("allowed.txt");
+        std::fs::write(&target, "readable content\n").unwrap();
+        let pending = tool_use_line(
+            "",
+            "pending",
+            "toolu_orphan",
+            serde_json::json!({"file_path": target.display().to_string()}),
+        );
+        let (requests, _) = ask_orphaned_permission(
+            &runtime,
+            &fixture,
+            &pending,
+            serde_json::json!({"behavior": "deny", "message": "the host says no",
+                "toolUseID": "toolu_orphan"}),
+        );
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let result = orphan_tool_result(&requests);
+        assert_eq!(result["is_error"], true, "{result:#}");
+        assert!(
+            result.to_string().contains("the host says no"),
+            "{result:#}"
+        );
+        assert!(!requests[0].to_string().contains("readable content"));
+    }
+
+    /// And an allow runs a tool the rules would refuse here: a Write, which
+    /// default mode asks for and print with no permission tool refuses.
+    #[test]
+    fn an_orphaned_allow_runs_a_tool_the_rules_refuse_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let (fixture, runtime) = session_fixture("orphan-allow");
+        let target = fixture.original.join("written.txt");
+        let input = serde_json::json!({"file_path": target.display().to_string(),
+            "content": "written by the orphan\n"});
+        let mut pending = tool_use_line("", "pending", "toolu_orphan", input.clone());
+        pending["message"]["content"][0]["name"] = serde_json::json!("Write");
+        let (requests, _) = ask_orphaned_permission(
+            &runtime,
+            &fixture,
+            &pending,
+            serde_json::json!({"behavior": "allow", "updatedInput": input,
+                "toolUseID": "toolu_orphan"}),
+        );
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let result = orphan_tool_result(&requests);
+        assert_ne!(result["is_error"], true, "{result:#}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "written by the orphan\n"
+        );
+    }
+
+    /// CC `print.ts:2764-2778` → `QueryEngine.ts:397-408` →
+    /// `queryHelpers.ts:224-342`: an answer the host sends after this process
+    /// stopped waiting runs the tool use the transcript holds unresolved — a
+    /// Read, with the answer's input — before the empty prompt it was queued
+    /// with is asked: the SDK hears the assistant message
+    /// (`{...message, session_id, parent_tool_use_id: null}`) and the tool's
+    /// result, and the request carries the tool use and its result.
+    #[test]
+    fn an_orphaned_permission_runs_its_tool_use_before_the_ask_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let (fixture, runtime) = session_fixture("orphan-runs");
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::bootstrap::state::switch_session(id.clone(), None);
+        crate::utils::session_storage::reset_session_file_pointer();
+        let target = fixture.original.join("orphan.txt");
+        std::fs::write(&target, "orphan content\n").unwrap();
+        let other = fixture.original.join("other.txt");
+        std::fs::write(&other, "other content\n").unwrap();
+        // The model asked to read `other.txt`; the host answers with
+        // `orphan.txt` as the input.
+        let pending = tool_use_line(
+            &id,
+            "pending",
+            "toolu_orphan",
+            serde_json::json!({"file_path": other.display().to_string()}),
+        );
+        fixture.write_session(&id, &[pending.clone()]);
+        // The PreToolUse hook sees the tool use as run, the answer's input in
+        // it (`finalToolUseBlock`, `queryHelpers.ts:271-274`).
+        let hook_input = fixture.root.join("pre-tool-use.json");
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(serde_json::json!({
+                    "PreToolUse": [{
+                        "matcher": "Read",
+                        "hooks": [{"type": "command",
+                            "command": format!("cat > '{}'", hook_input.display())}],
+                    }],
+                })),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let bridge = SdkControlBridge::default();
+        let taken = process_line(
+            Ok(permission_answer_line(
+                "req-gone",
+                "success",
+                serde_json::json!({"behavior": "allow",
+                    "updatedInput": {"file_path": target.display().to_string()},
+                    "toolUseID": "toolu_orphan"}),
+            )),
+            1,
+            &bridge,
+            false,
+        )
+        .expect("the answer reaches the stdin loop");
+        assert!(take_on_arrival(
+            &taken,
+            &session.engine_control,
+            &session.suggestion
+        ));
+        input.try_send(taken).unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        queue::reset_command_queue();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        // The tool use once, then its result, read with the answer's input.
+        let blocks = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        let tool_use = blocks
+            .iter()
+            .position(|block| block["type"] == "tool_use" && block["id"] == "toolu_orphan");
+        let tool_result = blocks.iter().position(|block| {
+            block["type"] == "tool_result" && block["tool_use_id"] == "toolu_orphan"
+        });
+        assert!(
+            matches!((tool_use, tool_result), (Some(used), Some(result)) if used < result),
+            "{blocks:#?}"
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "tool_use" && block["id"] == "toolu_orphan")
+                .count(),
+            1
+        );
+        let messages = requests[0]["messages"].to_string();
+        assert!(messages.contains("orphan content"), "{messages}");
+        assert!(!messages.contains("other content"), "{messages}");
+        let hook_input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hook_input).unwrap()).unwrap();
+        assert_eq!(
+            hook_input["tool_input"]["file_path"],
+            serde_json::json!(target.display().to_string())
+        );
+
+        let written = written(&output);
+        let assistant = written
+            .iter()
+            .position(|value| value["type"] == "assistant" && value["uuid"] == pending["uuid"])
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert_eq!(
+            written[assistant]["session_id"],
+            serde_json::json!(crate::bootstrap::state::get_session_id())
+        );
+        assert_eq!(
+            written[assistant]["parent_tool_use_id"],
+            serde_json::Value::Null
+        );
+        assert_eq!(written[assistant]["message"], pending["message"]);
+        let result = written
+            .iter()
+            .position(|value| value["type"] == "user" && value.to_string().contains("toolu_orphan"))
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(assistant < result, "{written:#?}");
+        assert_eq!(
+            written[result]["parent_tool_use_id"],
+            serde_json::Value::Null
+        );
+        // Before the input is processed and the query starts: ahead of the
+        // session's `system/init` (`QueryEngine.ts:397-408`, `:540-560`).
+        let init = written
+            .iter()
+            .position(|value| value["type"] == "system" && value["subtype"] == "init")
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert!(result < init, "{written:#?}");
+
+        // The transcript holds the assistant message once, the tool's
+        // result chained to it.
+        runtime
+            .block_on(crate::utils::session_storage::flush_session_storage())
+            .unwrap();
+        let rows = crate::utils::json::parse_jsonl(
+            &std::fs::read(crate::utils::session_storage::get_session_file_path(
+                &fixture.original.display().to_string(),
+                &id,
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["uuid"] == pending["uuid"])
+                .count(),
+            1,
+            "{rows:#?}"
+        );
+        let recorded_result = rows
+            .iter()
+            .find(|row| {
+                row["type"] == "user"
+                    && row["message"]["content"][0]["tool_use_id"] == "toolu_orphan"
+            })
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(recorded_result["parentUuid"], pending["uuid"]);
     }
 
     /// CC runs SessionStart in `loadInitialMessages`, never in the
@@ -12207,11 +12868,16 @@ mod tests {
             process_line(Ok(line.to_string()), 1, &bridge, false)
         };
 
-        assert_eq!(response("orphan", Some("u-orphan")), None);
+        // An answer no request waits for goes on to the orphan handler
+        // (`:395-397`), which takes none of these: they name no tool use.
+        let orphaned = |taken: Option<Result<StructuredInput, String>>| {
+            matches!(taken, Some(Ok(StructuredInput::OrphanedPermission(_))))
+        };
+        assert!(orphaned(response("orphan", Some("u-orphan"))));
         assert_eq!(receiver.try_recv().ok(), None);
         assert_eq!(response("req-1", Some("u-1")), None);
         assert_eq!(receiver.try_recv().unwrap().request_id, "req-1");
-        assert_eq!(response("req-1", Some("")), None);
+        assert!(orphaned(response("req-1", Some(""))));
         set_command_lifecycle_listener(None);
 
         assert_eq!(

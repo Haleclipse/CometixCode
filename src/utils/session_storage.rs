@@ -3023,6 +3023,51 @@ fn pick_depth_one_uuid_candidate(buf: &[u8], line_start: usize, candidates: &[us
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
 
+/// Maps to: CC `utils/sessionStorage.ts:4478-4517` `findUnresolvedToolUse`:
+/// the assistant message of this session's transcript holding the tool use
+/// `tool_use_id`, unless a user message holds its result. Messages are read
+/// in the transcript's order (`messages.values()`); a later assistant message
+/// holding the same tool use replaces an earlier one, and a result anywhere
+/// ends the search. A transcript that cannot be read finds nothing. The
+/// entry is returned as loaded, as CC's is.
+pub(crate) fn find_unresolved_tool_use(tool_use_id: &str) -> Option<serde_json::Value> {
+    let session = load_session_structured_from_path(&get_transcript_path(None));
+    let blocks_of = |message: &serde_json::Value| {
+        message
+            .pointer("/message/content")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut tool_use_message = None;
+    for uuid in &session.message_order {
+        let Some(message) = session.messages.get(uuid) else {
+            continue;
+        };
+        match message.get("type").and_then(serde_json::Value::as_str) {
+            Some("assistant") => {
+                if blocks_of(message).iter().any(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
+                        && block.get("id").and_then(serde_json::Value::as_str) == Some(tool_use_id)
+                }) {
+                    tool_use_message = Some(message.clone());
+                }
+            }
+            Some("user") => {
+                if blocks_of(message).iter().any(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
+                        && block.get("tool_use_id").and_then(serde_json::Value::as_str)
+                            == Some(tool_use_id)
+                }) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    tool_use_message
+}
+
 pub fn load_session_structured(project_path: &str, session_id: &str) -> LoadedSession {
     let path = get_session_file_path(project_path, session_id);
     load_session_structured_from_path(&path)
@@ -4889,6 +4934,16 @@ pub(crate) fn system_entry_json(
         }
     }
     entry
+}
+
+/// A message as the object CC holds it — the entry its transcript line is
+/// made of before the chain fields are added — or `None` for one CC never
+/// persists (progress). What CC spreads into an SDK message it yields
+/// unnormalized (`queryHelpers.ts:334-338`).
+pub(crate) fn message_entry_json(
+    message: &crate::types::message::Message,
+) -> Option<serde_json::Value> {
+    typed_message_entry(message).map(|(entry, _)| entry)
 }
 
 /// Union→wire entry for one message, or `None` for messages CC never

@@ -60,6 +60,7 @@ pub fn enqueue_cron_fire_prompt(prompt: &str) {
         uuid: None,
         skip_slash_commands: false,
         workload: Some(crate::utils::workload_context::WORKLOAD_CRON.to_string()),
+        orphaned_permission: None,
     });
 }
 

@@ -3980,6 +3980,7 @@ mod tests {
                 uuid: Some("queued-1".to_string()),
                 skip_slash_commands: true,
                 workload: None,
+                orphaned_permission: None,
             },
             // A non-inline mode in the snapshot is skipped by the
             // INLINE_NOTIFICATION_MODES filter (CC :1057-1059).
@@ -3995,6 +3996,7 @@ mod tests {
                 uuid: None,
                 skip_slash_commands: false,
                 workload: None,
+                orphaned_permission: None,
             },
         ];
 
@@ -4391,6 +4393,7 @@ mod tests {
                 uuid: None,
                 skip_slash_commands: true,
                 workload: None,
+                orphaned_permission: None,
             },
         );
         let attachments = get_attachments(GetAttachmentMessagesParams {
