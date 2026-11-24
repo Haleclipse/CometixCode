@@ -257,10 +257,11 @@ pub(crate) fn looks_like_command(command_name: &str) -> bool {
 fn unanswered_slash_input_result(
     answer: String,
     warning: Option<String>,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
-    let mut messages = vec![RenderableMessage::user(
+    let mut messages = vec![RenderableMessage::user_blocks(
         Uuid::new_v4().to_string(),
-        answer.clone(),
+        crate::utils::messages::prepare_user_content(answer.clone(), preceding_input_blocks),
     )];
     if let Some(warning) = warning {
         messages.push(RenderableMessage::system_notice(
@@ -299,14 +300,23 @@ fn warning_result(text: impl Into<String>) -> ProcessUserInputBaseResult {
     }
 }
 
+/// The command-input row, `prepareUserContent({inputString:
+/// formatCommandInput(command, args), precedingInputBlocks})`.
 fn command_message(
     id: String,
     command: impl Into<String>,
     args: impl Into<String>,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> RenderableMessage {
     // The row carries the wire text; UserTextMessage's
     // `<command-message>` tag dispatch renders the command breadcrumb.
-    RenderableMessage::user(id, format_command_input_tags(&command.into(), &args.into()))
+    RenderableMessage::user_blocks(
+        id,
+        crate::utils::messages::prepare_user_content(
+            format_command_input_tags(&command.into(), &args.into()),
+            preceding_input_blocks,
+        ),
+    )
 }
 
 /// Maps to: CC `utils/messages.ts:577-583` `formatCommandInputTags` — the
@@ -331,6 +341,7 @@ pub fn mcp_prompt_slash_command_result(
     command: &Command,
     submitted_args: &str,
     content_blocks: &[Value],
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     let prompt = content_blocks
         .iter()
@@ -338,18 +349,28 @@ pub fn mcp_prompt_slash_command_result(
             crate::utils::conversation::parse_user_content_block(block, &Value::Null)
         })
         .collect();
-    prompt_slash_command_messages(command, submitted_args, prompt, None, Vec::new(), uuid)
+    prompt_slash_command_messages(
+        command,
+        submitted_args,
+        prompt,
+        None,
+        Vec::new(),
+        preceding_input_blocks,
+        uuid,
+    )
 }
 
 /// CC `processSlashCommand.tsx:705-708` then `:1170` for an MCP prompt
 /// command: its use is recorded, its prompt fetched from the server, and the
 /// answer is the prompt turn or, on a failed fetch, the prompt-command catch
 /// (`:989-1003`). The port's slash dispatch is synchronous, so callers fetch
-/// it here, before the hook tail.
+/// it here, before the hook tail. `preceding_input_blocks` are a block
+/// input's blocks before its command text (`precedingInputBlocks`).
 pub(crate) async fn process_mcp_prompt_slash_command(
     uuid: Option<String>,
     command: &Command,
     submitted_args: &str,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     if command.user_invocable {
         crate::utils::suggestions::skill_usage_tracking::record_skill_usage(&command.name);
@@ -360,6 +381,7 @@ pub(crate) async fn process_mcp_prompt_slash_command(
             command,
             submitted_args,
             &anyhow::anyhow!("MCP prompt {} has no server", command.name),
+            preceding_input_blocks,
         );
     };
     let arg_names = command
@@ -375,8 +397,20 @@ pub(crate) async fn process_mcp_prompt_slash_command(
     )
     .await
     {
-        Ok(blocks) => mcp_prompt_slash_command_result(uuid, command, submitted_args, &blocks),
-        Err(error) => mcp_prompt_slash_command_error_result(uuid, command, submitted_args, &error),
+        Ok(blocks) => mcp_prompt_slash_command_result(
+            uuid,
+            command,
+            submitted_args,
+            &blocks,
+            preceding_input_blocks,
+        ),
+        Err(error) => mcp_prompt_slash_command_error_result(
+            uuid,
+            command,
+            submitted_args,
+            &error,
+            preceding_input_blocks,
+        ),
     }
 }
 
@@ -391,6 +425,7 @@ pub fn mcp_prompt_slash_command_error_result(
     command: &Command,
     submitted_args: &str,
     error: &anyhow::Error,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     // The catch's command row is a fresh `createUserMessage`, not the
     // submitted message.
@@ -402,6 +437,7 @@ pub fn mcp_prompt_slash_command_error_result(
                 command_id,
                 commands::get_command_name(command),
                 submitted_args.to_string(),
+                preceding_input_blocks,
             ),
             local_command_output_message(
                 output_id,
@@ -478,7 +514,15 @@ pub(crate) fn process_prompt_slash_command(
             "Unexpected {kind} command. Expected 'prompt' command. Use /{command_name} directly in the main conversation."
         );
     }
-    get_messages_for_prompt_slash_command(command, args, context, image_content_blocks, None)
+    // `:1105-1111`: no preceding blocks.
+    get_messages_for_prompt_slash_command(
+        command,
+        args,
+        context,
+        Vec::new(),
+        image_content_blocks,
+        None,
+    )
 }
 
 /// Maps to: CC `processSlashCommand.tsx:1114-1263#getMessagesForPromptSlashCommand`.
@@ -486,6 +530,7 @@ fn get_messages_for_prompt_slash_command(
     command: &Command,
     args: &str,
     context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: Vec<UserContent>,
     image_content_blocks: Vec<UserContent>,
     uuid: Option<String>,
 ) -> anyhow::Result<ProcessUserInputBaseResult> {
@@ -510,6 +555,7 @@ fn get_messages_for_prompt_slash_command(
         prompt,
         context.agent_id.as_deref(),
         image_content_blocks,
+        preceding_input_blocks,
         uuid,
     ))
 }
@@ -525,6 +571,7 @@ pub(crate) fn prompt_slash_command_messages(
     prompt: Vec<UserContent>,
     agent_id: Option<&str>,
     image_content_blocks: Vec<UserContent>,
+    preceding_input_blocks: Vec<UserContent>,
     uuid: Option<String>,
 ) -> ProcessUserInputBaseResult {
     // CC registers permitted frontmatter hooks before recording invocation.
@@ -557,11 +604,12 @@ pub(crate) fn prompt_slash_command_messages(
     let allowed_tools = crate::utils::permissions::permission_setup::parse_tool_list_from_cli(
         &command.allowed_tools,
     );
-    // CC puts images before prompt content under one isMeta envelope. Meta*
+    // CC `:1212-1215`: the pasted images, then a block input's blocks before
+    // its command text, then the prompt, under one isMeta envelope. Meta*
     // variants are the established Rust carrier at both UI and wire boundaries.
-    // precedingInputBlocks has no independent carrier in current submit params.
     let content = image_content_blocks
         .into_iter()
+        .chain(preceding_input_blocks)
         .chain(prompt)
         .map(|block| match block {
             UserContent::Text(text) => UserContent::MetaText(text),
@@ -700,11 +748,17 @@ fn local_command_result(
     output: impl Into<String>,
     is_error: bool,
     local_action: Option<SlashCommandAction>,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: vec![
             // A fresh `createUserMessage`, not the submitted message.
-            command_message(Uuid::new_v4().to_string(), command, args),
+            command_message(
+                Uuid::new_v4().to_string(),
+                command,
+                args,
+                preceding_input_blocks,
+            ),
             local_command_output_message(Uuid::new_v4().to_string(), output, is_error),
         ],
         should_query: false,
@@ -748,7 +802,9 @@ pub(crate) fn model_visible_local_command_result(
 
 /// Maps to: CC `processSlashCommand.tsx:860-866` before awaiting local call.
 /// A3/A6: retain this envelope across the await instead of changing the
-/// input UUID/timestamp when the potentially slow command finishes.
+/// input UUID/timestamp when the potentially slow command finishes. The
+/// row is the text alone; a block input's preceding blocks are gap batch
+/// G1d-2b.
 pub(crate) fn local_text_command_input(
     invocation: &SlashCommandInvocation,
 ) -> crate::types::message::UserMessage {
@@ -873,12 +929,12 @@ pub(crate) fn local_text_command_result(
 /// calls this after its component callback, before the ordinary hook tail.
 ///
 /// The default branch's command row is `prepareUserContent({inputString,
-/// precedingInputBlocks})` (`:792-797`). As on `local_command_input_row`,
-/// `precedingInputBlocks` only comes from array input
-/// (`processUserInput.ts:301-345`), which the port has no caller for; the
-/// pasted images (`imageContentBlocks`) are for prompt commands only
-/// (`:969`). The row is the text alone; array input would prepend its blocks
-/// here.
+/// precedingInputBlocks})` (`:792-797`). `precedingInputBlocks` only comes
+/// from array input (`processUserInput.ts:301-345`), which only print
+/// submits, and print's command list has no local-JSX command
+/// (`main.rs#headless_commands`, CC `main.tsx:3694-3698`); the pasted images
+/// (`imageContentBlocks`) are for prompt commands only (`:969`). So the row
+/// is the text alone.
 pub(crate) fn local_command_ui_done_result(
     command: &str,
     args: &str,
@@ -1157,7 +1213,9 @@ pub(crate) fn call_resume(
 /// precedingInputBlocks})`. `precedingInputBlocks` only comes from array
 /// input (`processUserInput.ts:301-345`); the REPL submits a string, so it is
 /// empty, and the pasted images (`imageContentBlocks`) never reach this row.
-/// The port has no carrier for it, so the row is the text alone. Its id is
+/// Print submits arrays, and its local commands (`/compact`, `/context`,
+/// `/cost`, `/advisor`, …) reach this row, but `Command.call` does not carry
+/// the blocks yet, so the row is the text alone (gap batch G1d-2b). Its id is
 /// fresh, as CC's `createUserMessage` mints it: the submitted id belongs to a
 /// prompt's own message, not to a local command's row (so an SDK message id
 /// never lands on it). The parameter stays for the callers' shape.
@@ -1609,18 +1667,31 @@ pub fn process_slash_command(
         registry,
         &crate::tool::ToolUseContext::default(),
         Vec::new(),
+        Vec::new(),
     )
 }
 
+/// Maps to: CC `processSlashCommand.tsx:389-…` `processSlashCommand`.
+/// `preceding_input_blocks` are a block input's blocks before its command
+/// text (`precedingInputBlocks`, `processUserInput.ts:337-344`), which the
+/// command-input rows carry (`prepareUserContent`) — a `local` command's not
+/// yet (gap batch G1d-2b); a string input has none.
 pub fn process_slash_command_with_context(
     input: &str,
     uuid: Option<String>,
     registry: &[Command],
     context: &crate::tool::ToolUseContext,
     image_content_blocks: Vec<UserContent>,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
-    let mut result =
-        process_slash_command_inner(input, uuid, registry, context, image_content_blocks);
+    let mut result = process_slash_command_inner(
+        input,
+        uuid,
+        registry,
+        context,
+        image_content_blocks,
+        preceding_input_blocks,
+    );
     prepend_local_command_caveat(&mut result);
     result
 }
@@ -1672,6 +1743,7 @@ fn process_slash_command_inner(
     registry: &[Command],
     context: &crate::tool::ToolUseContext,
     image_content_blocks: Vec<UserContent>,
+    preceding_input_blocks: Vec<UserContent>,
 ) -> ProcessUserInputBaseResult {
     // CC `processSlashCommand.tsx:401-418`: input that does not parse as a
     // command is answered in place, without a query.
@@ -1679,6 +1751,7 @@ fn process_slash_command_inner(
         return unanswered_slash_input_result(
             "Commands are in the form `/command [args]`".to_string(),
             None,
+            preceding_input_blocks,
         );
     };
 
@@ -1702,10 +1775,17 @@ fn process_slash_command_inner(
                 // gh-32591: the args survive as a UI-only warning.
                 (!parsed.args.is_empty())
                     .then(|| format!("Args from unknown skill: {}", parsed.args)),
+                preceding_input_blocks,
             );
         }
         return ProcessUserInputBaseResult {
-            messages: vec![RenderableMessage::user(next_id(uuid), input.to_string())],
+            messages: vec![RenderableMessage::user_blocks(
+                next_id(uuid),
+                crate::utils::messages::prepare_user_content(
+                    input.to_string(),
+                    preceding_input_blocks,
+                ),
+            )],
             should_query: true,
             allowed_tools: None,
             local_action: None,
@@ -1716,12 +1796,18 @@ fn process_slash_command_inner(
         };
     };
 
-    // CC `:710-728`: a skill only the model may invoke is refused, without
+    // CC `:712-727`: a skill only the model may invoke is refused, without
     // a query.
     if !command.user_invocable {
         return ProcessUserInputBaseResult {
             messages: vec![
-                RenderableMessage::user(Uuid::new_v4().to_string(), format!("/{}", parsed.name)),
+                RenderableMessage::user_blocks(
+                    Uuid::new_v4().to_string(),
+                    crate::utils::messages::prepare_user_content(
+                        format!("/{}", parsed.name),
+                        preceding_input_blocks,
+                    ),
+                ),
                 RenderableMessage::user(
                     Uuid::new_v4().to_string(),
                     format!(
@@ -1747,6 +1833,7 @@ fn process_slash_command_inner(
             command,
             args,
             context,
+            preceding_input_blocks.clone(),
             image_content_blocks,
             uuid.clone(),
         )
@@ -1763,11 +1850,14 @@ fn process_slash_command_inner(
                 crate::utils::errors::js_error_string(&error),
                 true,
                 None,
+                preceding_input_blocks,
             )
         });
     }
     // CC :969 hands `imageContentBlocks` to prompt commands only; local and
-    // local-JSX command rows are text (see `local_command_input_row`).
+    // local-JSX command rows are text (see `local_command_input_row`). A
+    // local command's row does not carry `precedingInputBlocks` yet (`:860-
+    // 867`, gap batch G1d-2b).
     if let Some(call) = command.call {
         return call(command, args, uuid, context);
     }
@@ -1856,6 +1946,7 @@ mod tests {
                 get_commands(),
                 &context,
                 Vec::new(),
+                Vec::new(),
             );
             assert!(!result.should_query);
             assert!(result.messages.is_empty());
@@ -1892,6 +1983,7 @@ mod tests {
                 None,
                 get_commands(),
                 &context,
+                Vec::new(),
                 Vec::new(),
             );
             assert!(!result.should_query);
@@ -1989,6 +2081,7 @@ mod tests {
             "",
             &crate::tool::ToolUseContext::default(),
             Vec::new(),
+            Vec::new(),
             None,
         )
         .unwrap();
@@ -2029,6 +2122,7 @@ mod tests {
                 Some("statusline-invocation".into()),
                 &[command.clone()],
                 &crate::tool::ToolUseContext::default(),
+                Vec::new(),
                 Vec::new(),
             );
             assert!(result.should_query);
@@ -2081,6 +2175,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: "ignored".into(),
             }],
+            Vec::new(),
         );
         assert!(!result.should_query);
         // CC :989-1003: the command row and `<local-command-stderr>String(e)`
@@ -2179,6 +2274,7 @@ mod tests {
                 serde_json::json!({"type":"text","text":"Read README.md"}),
                 serde_json::json!({"type":"text","text":"Summarize key points"}),
             ],
+            Vec::new(),
         );
 
         // CC `processSlashCommand.tsx:1228-1253`: the loading metadata under
@@ -2228,6 +2324,7 @@ mod tests {
             &anyhow::Error::new(crate::utils::errors::TelemetrySafeError::new(
                 "MCP server \"docs\" is not connected",
             )),
+            Vec::new(),
         );
 
         assert!(!result.should_query);
@@ -2254,6 +2351,58 @@ mod tests {
                 "<local-command-stderr>TelemetrySafeError: MCP server \"docs\" is not connected</local-command-stderr>".to_string(),
             ]
         );
+    }
+
+    /// An MCP prompt is a prompt command (`:1212-1215`, `:974-1003`): a
+    /// block input's blocks before its command text lead the prompt's meta
+    /// message, and the catch's command row.
+    #[test]
+    fn mcp_prompt_results_carry_preceding_input_blocks_like_official() {
+        let command = crate::services::mcp::client::mcp_command_for_test(
+            "docs",
+            "summarize",
+            Some("Summarize docs"),
+            &["path"],
+        );
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let preceding = vec![UserContent::RawBlock {
+            block: document.clone(),
+            is_meta: false,
+        }];
+        let result = mcp_prompt_slash_command_result(
+            Some("cmd-1".to_string()),
+            &command,
+            "README.md",
+            &[serde_json::json!({"type": "text", "text": "Read README.md"})],
+            preceding.clone(),
+        );
+        assert!(matches!(
+            &result.messages[1].kind,
+            RenderableMessageKind::User { message } if matches!(
+                message.content.as_slice(),
+                [
+                    UserContent::RawBlock { block, is_meta: true },
+                    UserContent::MetaText(text),
+                ] if *block == document && text == "Read README.md"
+            )
+        ));
+
+        let failed = mcp_prompt_slash_command_error_result(
+            Some("cmd-1".to_string()),
+            &command,
+            "README.md",
+            &anyhow::anyhow!("down"),
+            preceding,
+        );
+        assert!(matches!(
+            &rows_after_caveat(&failed)[0].kind,
+            RenderableMessageKind::User { message } if matches!(
+                message.content.as_slice(),
+                [UserContent::RawBlock { block, is_meta: false }, UserContent::Text(text)]
+                    if *block == document && text.starts_with("<command-name>/docs:summarize")
+            )
+        ));
     }
 
     #[test]
@@ -2349,6 +2498,7 @@ mod tests {
                     Some("cmd-1".to_string()),
                     get_commands(),
                     &context,
+                    Vec::new(),
                     Vec::new(),
                 );
                 match result.local_action {
@@ -2480,6 +2630,96 @@ mod tests {
         );
     }
 
+    /// CC `prepareUserContent` (`messages.ts:525-543`) at each command-input
+    /// row of the dispatch (`processSlashCommand.tsx:401-418`, `:443-490`,
+    /// `:712-727`, `:974-1003`) and the prompt command's main message
+    /// (`:1212-1215`, images, then the preceding blocks, then the prompt): a
+    /// block input's blocks before its command text come first.
+    #[test]
+    fn preceding_input_blocks_lead_the_command_rows_like_official() {
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let preceding = || {
+            vec![UserContent::RawBlock {
+                block: document.clone(),
+                is_meta: false,
+            }]
+        };
+        let content = |row: &RenderableMessage| match &row.kind {
+            RenderableMessageKind::User { message } => message.content.clone(),
+            other => panic!("expected a user row, got {other:?}"),
+        };
+        let led = |text: &str| {
+            let mut blocks = preceding();
+            blocks.push(UserContent::Text(text.to_string()));
+            blocks
+        };
+        let context = crate::tool::ToolUseContext::default();
+        let dispatch = |input: &str, registry: &[Command], images: Vec<UserContent>| {
+            process_slash_command_with_context(
+                input,
+                Some("u1".to_string()),
+                registry,
+                &context,
+                images,
+                preceding(),
+            )
+        };
+
+        let unparsed = dispatch("/", get_commands(), Vec::new());
+        assert_eq!(
+            content(&rows_after_caveat(&unparsed)[0]),
+            led("Commands are in the form `/command [args]`")
+        );
+        let unknown = dispatch("/does-not-exist", get_commands(), Vec::new());
+        assert_eq!(
+            content(&rows_after_caveat(&unknown)[0]),
+            led("Unknown skill: does-not-exist")
+        );
+        let path_like = dispatch("/a.b explain", get_commands(), Vec::new());
+        assert!(path_like.should_query);
+        assert_eq!(path_like.messages[0].uuid, "u1");
+        assert_eq!(content(&path_like.messages[0]), led("/a.b explain"));
+
+        let mut hidden = get_commands()[0].clone();
+        hidden.name = std::borrow::Cow::Borrowed("hidden");
+        hidden.aliases.clear();
+        hidden.user_invocable = false;
+        let refused = dispatch("/hidden", &[hidden], Vec::new());
+        assert_eq!(content(&rows_after_caveat(&refused)[0]), led("/hidden"));
+
+        let image = UserContent::Image {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        let init = commands::find_command("init", get_commands())
+            .unwrap()
+            .clone();
+        let prompt = dispatch("/init", &[init.clone()], vec![image]);
+        assert!(prompt.should_query);
+        let main = content(&prompt.messages[1]);
+        assert!(
+            matches!(
+                main.as_slice(),
+                [
+                    UserContent::MetaImage { data, .. },
+                    UserContent::RawBlock { block, is_meta: true },
+                    UserContent::MetaText(_),
+                    ..
+                ] if data == "AAAA" && *block == document
+            ),
+            "{main:?}"
+        );
+
+        let mut failing = init;
+        failing.get_prompt_for_command = Some(|_, _, _| anyhow::bail!("fixture prompt failure"));
+        let failed = dispatch("/init", &[failing], Vec::new());
+        assert_eq!(
+            content(&rows_after_caveat(&failed)[0]),
+            led(&format_command_input_tags("init", ""))
+        );
+    }
+
     fn disabled() -> bool {
         false
     }
@@ -2557,6 +2797,7 @@ mod tests {
             get_commands(),
             &crate::tool::ToolUseContext::default(),
             vec![image.clone()],
+            Vec::new(),
         );
         assert!(matches!(
             &rows_after_caveat(&cost)[0].kind,
@@ -2569,6 +2810,7 @@ mod tests {
             get_commands(),
             &crate::tool::ToolUseContext::default(),
             vec![image],
+            Vec::new(),
         );
         assert!(matches!(
             &clear.local_action,
@@ -2830,6 +3072,7 @@ mod tests {
             get_commands(),
             &context,
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(!result.should_query);
@@ -2854,6 +3097,7 @@ mod tests {
             Some("plan-command".to_string()),
             get_commands(),
             &context,
+            Vec::new(),
             Vec::new(),
         );
 
@@ -2881,6 +3125,7 @@ mod tests {
             None,
             get_commands(),
             &plan_context,
+            Vec::new(),
             Vec::new(),
         );
         assert!(!inspect.should_query);
@@ -3111,6 +3356,7 @@ mod tests {
             get_commands(),
             &context,
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(result.messages.is_empty());
@@ -3178,6 +3424,7 @@ mod tests {
                 Some("rename-source-id".into()),
                 get_commands(),
                 &context,
+                Vec::new(),
                 Vec::new(),
             );
             assert!(!result.should_query);
@@ -3248,6 +3495,7 @@ mod tests {
             get_commands(),
             &crate::tool::ToolUseContext::default(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(result.messages.is_empty());
@@ -3274,6 +3522,7 @@ mod tests {
             Some("rename-command".to_string()),
             get_commands(),
             &context,
+            Vec::new(),
             Vec::new(),
         );
 
@@ -3452,6 +3701,7 @@ mod local_jsx_completion_tests {
             &[crate::commands::reload_plugins::command()],
             &crate::tool::ToolUseContext::default(),
             vec![UserContent::Text("before".into())],
+            Vec::new(),
         );
         assert!(
             dispatch.messages.is_empty(),

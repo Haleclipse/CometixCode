@@ -19,25 +19,8 @@ pub fn process_text_prompt(
     use crate::utils::string_utils::JsTrim;
     let id = uuid.unwrap_or_else(|| Uuid::new_v4().to_string());
     // A block input's blocks as sent (`:89-94` `createUserMessage({content:
-    // input})`): each in its carrier, a tool result parsed as one; a block
-    // the reader cannot type (no `type`, a text block without a string
-    // `text`, a tool result without an id) whole, so it reaches the API as
-    // CC's does.
-    let input_content = |blocks: Vec<serde_json::Value>| {
-        blocks
-            .into_iter()
-            .map(|block| {
-                crate::utils::conversation::parse_user_content_block(
-                    &block,
-                    &serde_json::Value::Null,
-                )
-                .unwrap_or(UserContent::RawBlock {
-                    block,
-                    is_meta: false,
-                })
-            })
-            .collect::<Vec<_>>()
-    };
+    // input})`).
+    let input_content = crate::utils::conversation::user_content_from_input_blocks;
     // CC `processTextPrompt.ts:66-88`: with pasted images this is still ONE
     // user message — the text block first (omitted entirely when the text is
     // blank; a block input whole), then the image blocks, with

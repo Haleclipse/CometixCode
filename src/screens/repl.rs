@@ -7676,11 +7676,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .await
                     {
                         Ok(blocks) => {
+                            // A typed command has no preceding blocks.
                             let processed = crate::utils::process_user_input::process_slash_command::mcp_prompt_slash_command_result(
                                 Some(turn_id.clone()),
                                 &mcp_command,
                                 &args,
                                 &blocks,
+                                Vec::new(),
                             );
                             prompt_submit_for_submit.submit_processed_prompt_deferred_query(
                                 first_command.value.clone(),
@@ -7698,6 +7700,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 &mcp_command,
                                 &args,
                                 &error,
+                                Vec::new(),
                             );
                             // `handlePromptSubmit.ts:546-552` `clearLocalJSX`.
                             active_local_command_ui.set(None);

@@ -93,6 +93,17 @@ impl PromptValue {
         }
     }
 
+    /// Maps to: CC `processUserInput.ts:337-344` `precedingInputBlocks`: a
+    /// block input's blocks before its last one when that is a text block,
+    /// all of them otherwise; none for a string.
+    pub fn preceding_input_blocks(&self) -> &[serde_json::Value] {
+        match self {
+            Self::Text(_) => &[],
+            Self::Blocks(blocks) if self.input_string().is_some() => &blocks[..blocks.len() - 1],
+            Self::Blocks(blocks) => blocks,
+        }
+    }
+
     /// Maps to: CC `getContentText` (`messages.ts:2903-2913`): the string,
     /// or the text blocks joined by newlines and JS-trimmed, `None` when
     /// that is empty.
@@ -150,11 +161,10 @@ pub struct ProcessUserInputParams {
     pub input: PromptValue,
     /// CC `imageMetadataTexts` (`processUserInput.ts:303-327`): what
     /// [`normalize_input_blocks`] returned for a block input, which
-    /// `addImageMetadataMessage` (`:591-605`) turns into a meta message after
-    /// the input's messages. CC does so after every base path; the port, after
-    /// a plain prompt's (`:577-588`) only — a slash command's (`:492`,
-    /// `:519-528`, `:550`) goes with its preceding blocks (gap batch G1d-2).
-    /// Empty for a string input.
+    /// [`add_image_metadata_message`] turns into a meta message after the
+    /// input's messages — a slash command's (`:550`) or a plain prompt's
+    /// (`:577-588`); the bash and ultraplan paths (`:492`, `:519-528`) take
+    /// no block input in the port. Empty for a string input.
     pub image_metadata_texts: Vec<String>,
     pub uuid: Option<String>,
     pub mode: ProcessInputMode,
@@ -428,12 +438,10 @@ pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInp
     // `:337-344`: a block input's command text is its last block's, when
     // that block is text.
     let input_string = params.input.input_string().map(str::to_owned);
-    match params.mode {
+    let mut result = match params.mode {
         // CC `processUserInput.ts:536` tests the input as given; the REPL
         // trims it before it is queued (`handlePromptSubmit.ts:337`). A block
-        // input's preceding blocks (`precedingInputBlocks`) do not reach the
-        // command yet, nor does its images' metadata message follow the
-        // command's (`:492`, `:519-528`, `:550`) — gap batch G1d-2.
+        // input's blocks before its command text go with it (`:533-548`).
         ProcessInputMode::Prompt
             if !params.skip_slash_commands
                 && input_string
@@ -446,35 +454,44 @@ pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInp
                 params.commands.as_slice(),
                 &params.tool_use_context,
                 params.image_content_blocks,
+                crate::utils::conversation::user_content_from_input_blocks(
+                    params.input.preceding_input_blocks().iter().cloned(),
+                ),
             )
         }
-        ProcessInputMode::Prompt => {
-            let mut result = process_text_prompt::process_text_prompt(
-                params.input,
-                params.uuid,
-                // CC `processUserInput` reads
-                // `appState.toolPermissionContext.mode`
-                // (`processUserInput.ts:151,165`) and threads it into
-                // `processTextPrompt`.
-                Some(params.tool_use_context.get_app_state().tool_permission_context.mode),
-                params.image_content_blocks,
-                params.image_paste_ids,
-                params.is_meta,
-            );
-            // `:577-588` `addImageMetadataMessage`: the resized images'
-            // metadata, one meta message after the prompt's.
-            if !params.image_metadata_texts.is_empty() {
-                result.messages.push(RenderableMessage::user_blocks(
-                    uuid::Uuid::new_v4().to_string(),
-                    params
-                        .image_metadata_texts
-                        .into_iter()
-                        .map(crate::types::message::UserContent::MetaText)
-                        .collect(),
-                ));
-            }
-            result
-        }
+        ProcessInputMode::Prompt => process_text_prompt::process_text_prompt(
+            params.input,
+            params.uuid,
+            // CC `processUserInput` reads
+            // `appState.toolPermissionContext.mode`
+            // (`processUserInput.ts:151,165`) and threads it into
+            // `processTextPrompt`.
+            Some(params.tool_use_context.get_app_state().tool_permission_context.mode),
+            params.image_content_blocks,
+            params.image_paste_ids,
+            params.is_meta,
+        ),
+    };
+    // `:550`, `:577-588`: after the command's or the prompt's messages.
+    add_image_metadata_message(&mut result, params.image_metadata_texts);
+    result
+}
+
+/// Maps to: CC `processUserInput.ts:591-605` `addImageMetadataMessage`: the
+/// resized images' metadata texts, when there are any, as one meta user
+/// message after the input's.
+pub(crate) fn add_image_metadata_message(
+    result: &mut ProcessUserInputBaseResult,
+    image_metadata_texts: Vec<String>,
+) {
+    if !image_metadata_texts.is_empty() {
+        result.messages.push(RenderableMessage::user_blocks(
+            uuid::Uuid::new_v4().to_string(),
+            image_metadata_texts
+                .into_iter()
+                .map(crate::types::message::UserContent::MetaText)
+                .collect(),
+        ));
     }
 }
 
@@ -742,14 +759,37 @@ mod tests {
             "a value round-trips through JSON"
         );
 
-        let value = PromptValue::Blocks(vec![text("first"), image]);
+        assert_eq!(
+            value.preceding_input_blocks(),
+            [text(" one"), image.clone()]
+        );
+
+        let value = PromptValue::Blocks(vec![text("first"), image.clone()]);
         assert_eq!(value.input_string(), None, "the last block is not text");
         assert_eq!(value.content_text().as_deref(), Some("first"));
+        assert_eq!(value.preceding_input_blocks(), [text("first"), image]);
+        assert!(
+            PromptValue::Text("/x".to_string())
+                .preceding_input_blocks()
+                .is_empty()
+        );
 
         let value = PromptValue::Blocks(vec![text("  ")]);
         assert_eq!(value.input_string(), Some("  "));
         assert_eq!(value.content_text(), None);
         assert_eq!(PromptValue::Blocks(Vec::new()).content_text(), None);
+        assert!(
+            PromptValue::Blocks(Vec::new())
+                .preceding_input_blocks()
+                .is_empty()
+        );
+        // A last text block without a string `text` is still the text block
+        // `inputString` reads (as `undefined`), so it is not preceding.
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let value =
+            PromptValue::Blocks(vec![document.clone(), serde_json::json!({"type": "text"})]);
+        assert_eq!(value.preceding_input_blocks(), [document]);
     }
 
     /// CC `processUserInput.ts:316-336`: each image block resized, a metadata
@@ -809,6 +849,57 @@ mod tests {
         ));
         // None, no message.
         assert_eq!(process_user_input_base(params("look")).messages.len(), 1);
+    }
+
+    /// CC `processUserInput.ts:533-550`: a block input whose last block is
+    /// a command's text is that command, its other blocks lead the command's
+    /// row (`precedingInputBlocks`), and the images' metadata message follows
+    /// the command's messages.
+    #[test]
+    fn a_block_inputs_command_takes_its_preceding_blocks_like_official() {
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let mut input = params("unused");
+        input.input = PromptValue::Blocks(vec![
+            document.clone(),
+            serde_json::json!({"type": "text", "text": "/does-not-exist"}),
+        ]);
+        input.image_metadata_texts = vec!["[Image: a]".to_string()];
+        let result = process_user_input_base(input);
+
+        assert!(!result.should_query);
+        assert_eq!(
+            result.result_text.as_deref(),
+            Some("Unknown skill: does-not-exist")
+        );
+        let rows = result
+            .messages
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RenderableMessageKind::User { message } => Some(message.content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        // The caveat, the command's row, the metadata.
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(
+            rows[1],
+            vec![
+                crate::types::message::UserContent::RawBlock {
+                    block: document,
+                    is_meta: false,
+                },
+                crate::types::message::UserContent::Text(
+                    "Unknown skill: does-not-exist".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            rows[2],
+            vec![crate::types::message::UserContent::MetaText(
+                "[Image: a]".to_string()
+            )]
+        );
     }
 
     #[test]

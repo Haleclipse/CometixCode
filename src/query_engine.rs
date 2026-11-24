@@ -1343,7 +1343,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // it: the prompt value `processTextPrompt` is handed (`:89-94`), a
     // string or blocks, which the port's content cannot give back in its
     // shape (a string and one text block read alike). A slash input's rows
-    // are made from strings (`processSlashCommand.tsx:481-487`), read back.
+    // are the command's own — a string, or `prepareUserContent`'s blocks
+    // with the preceding ones (`processSlashCommand.tsx:401-490`) — and are
+    // read back: the port's content keeps a block array an array.
     let submitted_content = (output_sink.is_some()
         && config.replay_user_messages
         && !prompt
@@ -1374,7 +1376,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // CC `processUserInput.ts:151` reads `appState` ahead of the awaited
         // dispatch (`:153`) and hands that read's mode to the hooks (`:184`).
         let permission_mode = context.get_app_state().tool_permission_context.mode;
-        let processed =
+        // A block input's blocks before its command text go with it, and its
+        // images' metadata message follows the command's
+        // (`processUserInput.ts:533-550`), ahead of the hooks.
+        let mut processed =
             crate::utils::process_user_input::process_slash_command::process_mcp_prompt_slash_command(
                 Some(
                     submitted_uuid
@@ -1383,11 +1388,15 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 ),
                 &mcp_command,
                 &args,
+                crate::utils::conversation::user_content_from_input_blocks(
+                    prompt.preceding_input_blocks().iter().cloned(),
+                ),
             )
             .await;
-        // A block input's preceding blocks (`precedingInputBlocks`) do not
-        // reach the command yet, nor does its images' metadata message
-        // follow it (`processUserInput.ts:550`) — gap batch G1d-2.
+        crate::utils::process_user_input::add_image_metadata_message(
+            &mut processed,
+            image_metadata_texts,
+        );
         submitter
             .complete_local_command_deferred_query(
                 prompt,
@@ -1510,8 +1519,17 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // attachments, system rows — joins the history, querying or not. A
     // compaction's are appended too: only the query loop splices
     // (`:918-933`), and the request reads past the boundary.
-    let messages_from_user_input =
-        local_command_messages.unwrap_or_else(|| messages_from_user_input(&submitted.messages));
+    // A deferred command's messages come first: what the dispatch returned
+    // with the action — a block input's images' metadata message — follows
+    // them, as `addImageMetadataMessage` appends to the command's result
+    // (`processUserInput.ts:550`).
+    let messages_from_user_input = match local_command_messages {
+        Some(mut command_messages) => {
+            command_messages.extend(messages_from_user_input(&submitted.messages));
+            command_messages
+        }
+        None => messages_from_user_input(&submitted.messages),
+    };
     messages.extend(messages_from_user_input.iter().cloned());
     // CC's local `messages` is a copy taken here; the system messages the
     // query loop appends to `mutableMessages` only (`:897-916`) never reach

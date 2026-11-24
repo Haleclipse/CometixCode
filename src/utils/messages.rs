@@ -808,9 +808,10 @@ pub fn create_user_message(content: String) -> UserMessage {
     create_user_message_with_meta(content, false)
 }
 
-/// Maps to: CC `utils/messages.ts:527-543#prepareUserContent`.
-/// Typed block-array projection of the source string-or-block-array union.
-/// Callers still use create_user_message for its envelope/default semantics.
+/// Maps to: CC `utils/messages.ts:525-543#prepareUserContent`: the input
+/// string after the blocks that came before it in a block input. The port's
+/// content reads a string and one text block alike, so the string case is
+/// the one-block content.
 pub fn prepare_user_content(
     input_string: String,
     mut preceding_input_blocks: Vec<UserContent>,

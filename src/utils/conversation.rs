@@ -877,6 +877,27 @@ pub(crate) fn parse_user_content_block(
     }
 }
 
+/// Blocks a user submitted, as the content of the user message CC makes of
+/// them (`createUserMessage({content})` keeps them as sent): each in its
+/// carrier, a tool result parsed as one, and a block the reader cannot type
+/// (no `type`, a text block without a string `text`, a tool result without
+/// an id) whole, so it reaches the API as CC's does.
+pub(crate) fn user_content_from_input_blocks(
+    blocks: impl IntoIterator<Item = serde_json::Value>,
+) -> Vec<UserContent> {
+    blocks
+        .into_iter()
+        .map(|block| {
+            parse_user_content_block(&block, &serde_json::Value::Null).unwrap_or(
+                UserContent::RawBlock {
+                    block,
+                    is_meta: false,
+                },
+            )
+        })
+        .collect()
+}
+
 fn parse_assistant_stop_reason(value: &serde_json::Value) -> Option<StopReason> {
     let raw = value
         .get("message")

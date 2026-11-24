@@ -6530,6 +6530,163 @@ mod tests {
         ));
     }
 
+    /// CC `processUserInput.ts:316-344`, `:533-550`, `processSlashCommand.tsx:
+    /// 1212-1215`: a block input ending in an MCP prompt's command runs that
+    /// prompt with the blocks before the command — resized — leading its
+    /// meta message, and the images' metadata message after the command's
+    /// messages.
+    #[test]
+    fn an_mcp_prompt_takes_the_blocks_before_it_like_official() {
+        use crate::services::mcp::client::session_http_fixture::{
+            SESSION_NOT_FOUND, SessionHttpFixture,
+        };
+        use crate::types::message::{Attachment, UserContent};
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("mcp-prompt-blocks");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_messages_api(&runtime);
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        const SERVER: &str = "headless-prompt-blocks";
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let sent_image = crate::utils::image_resizer::png_base64(2500, 500);
+        let prompt = crate::utils::process_user_input::PromptValue::Blocks(vec![
+            document.clone(),
+            serde_json::json!({"type": "image", "source": {"type": "base64",
+                "media_type": "image/png", "data": sent_image}}),
+            serde_json::json!({"type": "text", "text": format!("/mcp__{SERVER}__daily")}),
+        ]);
+        let (outcome, history) = runtime.block_on(async {
+            let mcp_server = SessionHttpFixture::spawn(|_, _| false, SESSION_NOT_FOUND).await;
+            let discovery = crate::services::mcp::client::reconnect_mcp_server_impl(
+                SERVER,
+                &mcp_server.config(),
+            )
+            .await;
+            let mut mcp = crate::state::app_state_store::McpState::default();
+            apply_headless_mcp_connection_attempt(&mut mcp, discovery);
+            let mut engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
+                cli_config: CliConfig::default(),
+                schema: None,
+                resume_seed: None,
+                mcp_state: Some(mcp),
+                output_sink: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+                commands: crate::query_engine::headless_commands_for_tests(),
+            });
+            let outcome = engine
+                .submit_message(
+                    prompt,
+                    Some(crate::query_engine::QueryEngineReplayInput {
+                        uuid: Some(sdk_id.clone()),
+                        is_meta: false,
+                    }),
+                )
+                .await;
+            crate::services::mcp::client::clear_server_cache(SERVER, None).await;
+            (outcome, engine.get_messages().to_vec())
+        });
+        server.abort();
+        if let Err(error) = outcome {
+            panic!("the turn failed: {error}");
+        }
+
+        let start = history
+            .iter()
+            .position(|message| matches!(message, Message::User(user) if user.uuid == sdk_id))
+            .unwrap_or_else(|| panic!("{history:#?}"));
+        let Message::User(main) = &history[start + 1] else {
+            panic!("{history:#?}");
+        };
+        let [
+            UserContent::RawBlock {
+                block,
+                is_meta: true,
+            },
+            UserContent::MetaImage { data, .. },
+            UserContent::MetaText(text),
+        ] = main.content.as_slice()
+        else {
+            panic!("{:#?}", main.content);
+        };
+        assert_eq!(*block, document);
+        assert_ne!(*data, sent_image, "the image was resized");
+        assert_eq!(text, "prompt:s1");
+        assert!(matches!(
+            &history[start + 2],
+            Message::Attachment(attachment)
+                if matches!(attachment.attachment, Attachment::CommandPermissions { .. })
+        ));
+        assert!(
+            matches!(
+                &history[start + 3],
+                Message::User(user) if user.content == vec![UserContent::MetaText(
+                    "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]".to_string()
+                )]
+            ),
+            "{history:#?}"
+        );
+    }
+
+    /// CC `processUserInput.ts:550`: the images' metadata message follows
+    /// whatever the command answered with — a `local` command's, awaited
+    /// inside `processSlashCommand` (`processSlashCommand.tsx:869-947`), the
+    /// port's deferred `/compact` included. Here the compaction fails (there
+    /// is nothing to compact), its error rows come first, then the sizes.
+    #[test]
+    fn a_deferred_commands_messages_precede_the_image_metadata_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("compact-image-metadata");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_api, server) = spawn_messages_api(&runtime);
+        let mut engine = headless_engine(None);
+        let outcome = runtime.block_on(engine.submit_message(
+            crate::utils::process_user_input::PromptValue::Blocks(vec![
+                serde_json::json!({"type": "image", "source": {"type": "base64",
+                    "media_type": "image/png",
+                    "data": crate::utils::image_resizer::png_base64(2500, 500)}}),
+                serde_json::json!({"type": "text", "text": "/compact"}),
+            ]),
+            None,
+        ));
+        server.abort();
+        outcome.expect("the ask");
+
+        let history = engine.get_messages();
+        let stderr = history
+            .iter()
+            .position(|message| format!("{message:?}").contains("<local-command-stderr>"))
+            .unwrap_or_else(|| panic!("the compaction's error rows: {history:#?}"));
+        let last = history.len() - 1;
+        assert!(stderr < last, "{history:#?}");
+        assert!(
+            matches!(
+                &history[last],
+                Message::User(user) if user.content == vec![
+                    crate::types::message::UserContent::MetaText(
+                        "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]".to_string()
+                    )
+                ]
+            ),
+            "{history:#?}"
+        );
+    }
+
     /// CC runs SessionStart in `loadInitialMessages`, never in the
     /// QueryEngine: 'resume' inside `loadConversationForResume`
     /// (`conversationRecovery.ts:565`) with the resumed session's ID, a fork's
@@ -9746,6 +9903,35 @@ mod tests {
                 "{content}"
             );
         }
+    }
+
+    /// CC `processSlashCommand.tsx:472-490`: a slash input that names no
+    /// command but a path-like `/a.b` is a prompt, its message
+    /// `prepareUserContent({inputString, precedingInputBlocks})` under the
+    /// submitted id — what the acknowledgment echoes (`QueryEngine.ts:735-
+    /// 750`): the blocks before the text, then the text.
+    #[test]
+    fn a_path_like_slash_prompts_ack_carries_its_preceding_blocks_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("replay-ack-path-like");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        let content = serde_json::json!([
+            {"type": "document", "source": {"type": "url", "url": "https://e.invalid/a.pdf"}},
+            {"type": "text", "text": "/a.b explain"},
+        ]);
+        let emitted = run_replayed_ask(replay_config(), &sdk_id, content.clone(), |_| {
+            ApiReply::Text("Done.".to_string())
+        });
+        let ack = emitted
+            .iter()
+            .find(|value| value["isReplay"] == true)
+            .unwrap_or_else(|| panic!("an ack: {emitted:#?}"));
+        assert_eq!(ack["uuid"], serde_json::json!(sdk_id));
+        assert_eq!(ack["message"]["content"], content);
     }
 
     /// An API error first: the synthetic error assistant is the first
