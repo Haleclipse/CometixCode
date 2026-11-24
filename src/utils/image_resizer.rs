@@ -648,27 +648,155 @@ pub fn maybe_resize_and_downsample_image_base64(
     maybe_resize_and_downsample_image_buffer(&bytes, bytes.len(), &extension)
 }
 
+/// Maps to: CC `imageResizer.ts:445-481` `maybeResizeAndDownsampleImageBlock`:
+/// a base64 image is decoded (`Buffer.from(data, 'base64')`), resized when it
+/// must be, and rebuilt as `{type: 'image', source: {type: 'base64',
+/// media_type, data}}` with its dimensions — its other fields are not kept,
+/// as CC's rebuild keeps none; an image with any other source passes through
+/// untouched, without dimensions.
+pub fn maybe_resize_and_downsample_image_block(
+    block: serde_json::Value,
+) -> Result<(serde_json::Value, Option<ImageDimensions>), ImageResizeError> {
+    // `imageBlock.source.type` throws on a missing or null source.
+    let source = match block.get("source") {
+        None => {
+            return Err(ImageResizeError::new(
+                "Cannot read properties of undefined (reading 'type')",
+            ));
+        }
+        Some(serde_json::Value::Null) => {
+            return Err(ImageResizeError::new(
+                "Cannot read properties of null (reading 'type')",
+            ));
+        }
+        Some(source) => source,
+    };
+    if source.get("type").and_then(serde_json::Value::as_str) != Some("base64") {
+        return Ok((block, None));
+    }
+    // A `data` or `media_type` that is not a string is read as absent. CC's
+    // `Buffer.from` throws a TypeError on missing data where this throws the
+    // empty-file error, and its `mediaType?.split` throws on a non-string
+    // media type where this takes png.
+    let bytes = decode_base64_like_node(
+        block
+            .pointer("/source/data")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    )?;
+    // `mediaType?.split('/')[1] || 'png'`.
+    let ext = block
+        .pointer("/source/media_type")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|media_type| media_type.split('/').nth(1))
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or("png");
+    let resized = maybe_resize_and_downsample_image_buffer(&bytes, bytes.len(), ext)?;
+    Ok((
+        serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": resized.media_type,
+                "data": resize_result_base64(&resized),
+            },
+        }),
+        resized.dimensions,
+    ))
+}
+
 pub fn resize_result_base64(result: &ResizeResult) -> String {
     base64::engine::general_purpose::STANDARD.encode(&result.buffer)
+}
+
+/// A one-colour PNG of these dimensions, base64-encoded.
+#[cfg(test)]
+pub(crate) fn png_base64(width: u32, height: u32) -> String {
+    use image::ImageEncoder;
+    let rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([16, 32, 48, 255]));
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            rgba.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::ImageEncoder;
 
-    fn png_base64(width: u32, height: u32) -> String {
-        let rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([16, 32, 48, 255]));
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(
-                rgba.as_raw(),
-                width,
-                height,
-                image::ExtendedColorType::Rgba8,
-            )
+    /// CC `imageResizer.ts:445-481`: a base64 image block is rebuilt from
+    /// its resized buffer, keeping only `type` and the base64 source, with
+    /// its dimensions; any other source passes through as it is.
+    #[test]
+    fn an_image_block_is_resized_and_rebuilt_like_official() {
+        let (block, dimensions) = maybe_resize_and_downsample_image_block(serde_json::json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": png_base64(2500, 500)},
+            "cache_control": {"type": "ephemeral"},
+        }))
+        .unwrap();
+        assert_eq!(
+            block.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["type", "source"]
+        );
+        assert_eq!(block["type"], "image");
+        assert_eq!(block["source"]["type"], "base64");
+        assert_eq!(block["source"]["media_type"], "image/png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(block["source"]["data"].as_str().unwrap())
             .unwrap();
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        assert_eq!(
+            image::load_from_memory(&bytes).unwrap().dimensions(),
+            (2000, 400)
+        );
+        assert_eq!(
+            dimensions,
+            Some(ImageDimensions {
+                original_width: Some(2500),
+                original_height: Some(500),
+                display_width: Some(2000),
+                display_height: Some(400),
+            })
+        );
+
+        // An image within the limits keeps its bytes.
+        let small = png_base64(2, 2);
+        let (block, _) = maybe_resize_and_downsample_image_block(serde_json::json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": small},
+        }))
+        .unwrap();
+        assert_eq!(block["source"]["data"], small);
+
+        let url = serde_json::json!({
+            "type": "image",
+            "source": {"type": "url", "url": "https://e.invalid/a.png"},
+        });
+        assert_eq!(
+            maybe_resize_and_downsample_image_block(url.clone()).unwrap(),
+            (url, None)
+        );
+
+        // A missing source throws reading its type.
+        assert!(
+            maybe_resize_and_downsample_image_block(serde_json::json!({"type": "image"})).is_err()
+        );
+        // No data throws: CC's `Buffer.from(undefined, 'base64')` a
+        // TypeError, the port's empty buffer its empty-file error (the text
+        // differs).
+        assert!(
+            maybe_resize_and_downsample_image_block(serde_json::json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png"},
+            }))
+            .is_err()
+        );
     }
 
     #[test]

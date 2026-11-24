@@ -92,6 +92,20 @@ struct UserInput {
     priority: crate::utils::message_queue_manager::QueuePriority,
 }
 
+impl UserInput {
+    /// A prompt with nothing in it: no text, and no block but text ones.
+    /// The port does not run one, where CC queues it; the reader does not
+    /// count it.
+    fn is_empty_prompt(&self) -> bool {
+        self.text.is_empty()
+            && self.blocks.as_ref().is_none_or(|blocks| {
+                blocks.iter().all(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                })
+            })
+    }
+}
+
 /// CC `print.ts:393-413`: the user message ids this session has received,
 /// the oldest forgotten past 10,000.
 #[derive(Default)]
@@ -449,14 +463,8 @@ pub fn run(config: &CliConfig) -> i32 {
 /// the interrupted message with the sentinel after it and queues the
 /// message's content as a prompt again, so the model sees it once. Nothing
 /// runs it here: the first user line or an initialize does (`:2911-2916`).
-///
-/// Deviation: CC queues the content as it is (`:1189`) and the ask keeps
-/// its blocks (`processTextPrompt.ts:88-92`); the port's engine asks with
-/// text only, so an image or document in the interrupted prompt is not seen
-/// again — the blocks ride along as the command's value, which the replay
-/// echoes. An SDK user line with such blocks is refused outright
-/// (`parse_stream_user_content`); content blocks reaching the engine is a
-/// gap of its own.
+/// The content is queued as it is (`:1189`), blocks included, and the ask
+/// keeps them (`processTextPrompt.ts:89-94`).
 fn resume_interrupted_turn(
     engine: &mut QueryEngine,
     state: Option<crate::utils::conversation::TurnInterruptionState>,
@@ -1394,8 +1402,9 @@ fn register_elicitation_handlers(
 /// Maps to: CC `print.ts:428-434` `joinPromptValues`, over the commands that
 /// carry the values: one value stays as it is, strings join with newlines,
 /// and otherwise every value becomes blocks (`toBlocks`, `:419-421`: a string
-/// is one text block) and the blocks concatenate. The text the port's prompt
-/// paths read is the values' text joined with newlines either way.
+/// is one text block) and the blocks concatenate. The text beside them is the
+/// values' text joined with newlines either way; the ask takes the whole
+/// value.
 fn join_prompt_values(
     commands: &[crate::utils::message_queue_manager::QueuedCommand],
 ) -> (String, Option<Vec<serde_json::Value>>) {
@@ -1708,15 +1717,17 @@ impl HeadlessInput {
     /// duplicate is acknowledged instead of run, and the rest is queued as a
     /// prompt. `true` when a command was queued — CC's `void run()`.
     fn take_user(&mut self, user: UserInput) -> bool {
-        // No message and no text is the empty line, CC's `undefined`
-        // (`structuredIO.ts:336-339`).
-        if user.message.is_null() && user.text.is_empty() {
+        // No message and an empty prompt is the empty line, CC's `undefined`
+        // (`structuredIO.ts:336-339`). The same test as the reader's count, so
+        // a line it counted is always taken: a line with top-level `content`
+        // has no `message` either.
+        if user.message.is_null() && user.is_empty_prompt() {
             return false;
         }
         // `:4060`: any user message implicitly initializes.
         self.initialized = true;
         // The reader counted a non-empty prompt.
-        if !user.text.is_empty() {
+        if !user.is_empty_prompt() {
             self.engine_control.take_queued_user();
         }
         if let Some(duplicate) =
@@ -1748,7 +1759,7 @@ impl HeadlessInput {
             return false;
         }
         // The port does not run an empty prompt; CC enqueues it.
-        if user.text.is_empty() {
+        if user.is_empty_prompt() {
             return false;
         }
         // `:4102-4109`. `resolveAndPrepend` adds the web composer's
@@ -2545,16 +2556,18 @@ impl HeadlessStreaming {
                 }
                 suggestion.pending_suggestion = None;
             }
-            // `:2152-2154`: `promptUuid: cmd.uuid`, `isMeta: cmd.isMeta`.
+            // `:2152-2154`: `prompt: cmd.value` (a string or blocks),
+            // `promptUuid: cmd.uuid`, `isMeta: cmd.isMeta`.
             let replay_input = QueryEngineReplayInput {
                 uuid: command.uuid.clone(),
-                message: serde_json::json!({"role": "user", "content": command.prompt_value()}),
                 is_meta: command.is_meta,
             };
             // `:2141-2146`: a cron fire carries its own tag; `--workload` is
             // the rest's.
             let workload = command.workload.clone().or_else(|| self.workload.clone());
-            self.ask(command.value, replay_input, workload).await?;
+            let prompt =
+                crate::utils::process_user_input::PromptValue::from_json(command.prompt_value());
+            self.ask(prompt, replay_input, workload).await?;
             // `:2216-2236`: the events queued so far go out before the
             // result, which waits while a background agent runs.
             let result = self
@@ -2693,7 +2706,7 @@ impl HeadlessStreaming {
     /// (`:1858-1863`). Only the ask is in the scope: the stdin loop is not.
     async fn ask(
         &mut self,
-        prompt: String,
+        prompt: crate::utils::process_user_input::PromptValue,
         replay_input: QueryEngineReplayInput,
         workload: Option<String>,
     ) -> Result<(), String> {
@@ -2949,7 +2962,7 @@ fn take_on_arrival(
     }
     match input {
         Ok(StructuredInput::User(user)) => {
-            if !user.text.is_empty() {
+            if !user.is_empty_prompt() {
                 engine_control.queue_user();
             }
             true
@@ -4427,7 +4440,7 @@ fn parse_stream_json_line(
     // was swallowed at the SDK trust boundary instead of rejected (#157).
     //
     // The empty-text user turn IS CC's `undefined` for both consumers: the
-    // stdin reader only queues a user for `!user.text.is_empty()`, and
+    // stdin reader only queues a user for `!user.is_empty_prompt()`, and
     // `run_stream_json`'s loop `continue`s on it. Nothing is manufactured
     // downstream; `StructuredInput` simply has no `Skip` variant for it to be.
     if line.is_empty() {
@@ -4601,23 +4614,17 @@ fn parse_stream_user_content(
         .pointer("/message/content")
         .or_else(|| value.get("content"))
         .ok_or_else(|| format!("stream-json line {line_number} has no message content"))?;
+    // Blocks of any type are queued as sent (`print.ts:4102-4109`); the text
+    // is their text blocks'. A line holding a `tool_result` block does not
+    // get here: the port reads it as history (`stream_user_has_tool_result`).
     match content {
         serde_json::Value::String(value) => Ok(value.clone()),
-        serde_json::Value::Array(blocks) => {
-            if blocks
-                .iter()
-                .any(|block| block.get("type").and_then(serde_json::Value::as_str) != Some("text"))
-            {
-                return Err(format!(
-                    "stream-json line {line_number} contains unsupported non-text user content"
-                ));
-            }
-            let text = blocks
-                .iter()
-                .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
-                .collect::<Vec<_>>();
-            Ok(text.join("\n"))
-        }
+        serde_json::Value::Array(blocks) => Ok(blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")),
         _ => Err(format!(
             "stream-json line {line_number} has invalid content"
         )),
@@ -6132,6 +6139,41 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// Whether `blocks` holds `run`, consecutive and in order.
+    fn holds_run(blocks: &[serde_json::Value], run: &[serde_json::Value]) -> bool {
+        blocks.windows(run.len()).any(|window| window == run)
+    }
+
+    /// The request's last user message as blocks (a string is one text
+    /// block), without the cache markers the request adds.
+    fn last_user_blocks(request: &serde_json::Value) -> Vec<serde_json::Value> {
+        let content = request["messages"]
+            .as_array()
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "user")
+            })
+            .map(|message| message["content"].clone())
+            .unwrap_or_default();
+        match content {
+            serde_json::Value::String(text) => {
+                vec![serde_json::json!({"type": "text", "text": text})]
+            }
+            serde_json::Value::Array(blocks) => blocks
+                .into_iter()
+                .map(|mut block| {
+                    if let Some(block) = block.as_object_mut() {
+                        block.remove("cache_control");
+                    }
+                    block
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The last text block of the request's last user message, a prompt
     /// that is itself tagged (`<teammate-message>`, `<system-reminder>`)
     /// included — [`last_user_text`] skips those.
@@ -6379,7 +6421,6 @@ mod tests {
             "hello".to_string(),
             Some(crate::query_engine::QueryEngineReplayInput {
                 uuid: Some(sdk_id.clone()),
-                message: serde_json::json!({"role": "user", "content": "hello"}),
                 is_meta: false,
             }),
         ));
@@ -6451,10 +6492,6 @@ mod tests {
                     format!("/mcp__{SERVER}__daily"),
                     Some(crate::query_engine::QueryEngineReplayInput {
                         uuid: Some(sdk_id.clone()),
-                        message: serde_json::json!({
-                            "role": "user",
-                            "content": format!("/mcp__{SERVER}__daily"),
-                        }),
                         is_meta: false,
                     }),
                 )
@@ -9573,11 +9610,10 @@ mod tests {
         emitted.lock().unwrap().clone()
     }
 
-    /// One replayed ask of `prompt` under `sdk_id`, the SDK message's
-    /// content `content`, against `reply`; what it yielded.
+    /// One replayed ask of the SDK message content `content` under `sdk_id`
+    /// against `reply`; what it yielded.
     fn run_replayed_ask(
         config: CliConfig,
-        prompt: &str,
         sdk_id: &str,
         content: serde_json::Value,
         reply: impl Fn(&serde_json::Value) -> ApiReply + Send + Sync + 'static,
@@ -9589,10 +9625,9 @@ mod tests {
         let (_api, server) = spawn_scripted_messages_api(&runtime, reply);
         let (mut engine, emitted) = collecting_engine(config);
         let outcome = runtime.block_on(engine.submit_message(
-            prompt.to_string(),
+            crate::utils::process_user_input::PromptValue::from_json(content),
             Some(crate::query_engine::QueryEngineReplayInput {
                 uuid: Some(sdk_id.to_string()),
-                message: serde_json::json!({ "role": "user", "content": content }),
                 is_meta: false,
             }),
         ));
@@ -9625,27 +9660,21 @@ mod tests {
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         let sdk_id = uuid::Uuid::new_v4().to_string();
         let content = serde_json::json!([{"type": "text", "text": "please SCEN_TEXT"}]);
-        let emitted = run_replayed_ask(
-            replay_config(),
-            "please SCEN_TEXT",
-            &sdk_id,
-            content.clone(),
-            |request| {
-                if request.to_string().contains("tool_result") {
-                    ApiReply::Text("Done.".to_string())
-                } else {
-                    ApiReply::Blocks(vec![
-                        serde_json::json!({"type": "text", "text": "Reading."}),
-                        serde_json::json!({
-                            "type": "tool_use",
-                            "id": "toolu_read_1",
-                            "name": "Read",
-                            "input": {"file_path": "README.md"}
-                        }),
-                    ])
-                }
-            },
-        );
+        let emitted = run_replayed_ask(replay_config(), &sdk_id, content.clone(), |request| {
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![
+                    serde_json::json!({"type": "text", "text": "Reading."}),
+                    serde_json::json!({
+                        "type": "tool_use",
+                        "id": "toolu_read_1",
+                        "name": "Read",
+                        "input": {"file_path": "README.md"}
+                    }),
+                ])
+            }
+        });
 
         assert!(
             emitted
@@ -9684,7 +9713,9 @@ mod tests {
     /// CC's oracle for a prompt command (Node and Bun): the submitted uuid
     /// went to the command's loading metadata
     /// (`processSlashCommand.tsx:1235-1238`), so that is what the
-    /// acknowledgment echoes — not the `/init` the SDK sent.
+    /// acknowledgment echoes — not the `/init` the SDK sent. A block input
+    /// whose last block is the command's text is the same command
+    /// (`inputString`, `processUserInput.ts:337-344`).
     #[test]
     fn a_prompt_commands_ack_echoes_its_loading_metadata_like_official() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -9693,23 +9724,28 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _fixture = PrintResumeFixture::new("replay-ack-command");
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
-        let sdk_id = uuid::Uuid::new_v4().to_string();
-        let emitted = run_replayed_ask(
-            replay_config(),
-            "/init",
-            &sdk_id,
+        for content in [
             serde_json::json!("/init"),
-            |_| ApiReply::Text("Done.".to_string()),
-        );
-        let ack = emitted
-            .iter()
-            .find(|value| value["isReplay"] == true)
-            .unwrap_or_else(|| panic!("an ack: {emitted:#?}"));
-        assert_eq!(ack["uuid"], serde_json::json!(sdk_id));
-        assert_eq!(
-            ack["message"]["content"],
-            "<command-message>init</command-message>\n<command-name>/init</command-name>"
-        );
+            serde_json::json!([
+                {"type": "document", "source": {"type": "url", "url": "https://e.invalid/a.pdf"}},
+                {"type": "text", "text": "/init"},
+            ]),
+        ] {
+            let sdk_id = uuid::Uuid::new_v4().to_string();
+            let emitted = run_replayed_ask(replay_config(), &sdk_id, content.clone(), |_| {
+                ApiReply::Text("Done.".to_string())
+            });
+            let ack = emitted
+                .iter()
+                .find(|value| value["isReplay"] == true)
+                .unwrap_or_else(|| panic!("an ack for {content}: {emitted:#?}"));
+            assert_eq!(ack["uuid"], serde_json::json!(sdk_id));
+            assert_eq!(
+                ack["message"]["content"],
+                "<command-message>init</command-message>\n<command-name>/init</command-name>",
+                "{content}"
+            );
+        }
     }
 
     /// An API error first: the synthetic error assistant is the first
@@ -9724,13 +9760,10 @@ mod tests {
         let _fixture = PrintResumeFixture::new("replay-ack-error");
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         let sdk_id = uuid::Uuid::new_v4().to_string();
-        let emitted = run_replayed_ask(
-            replay_config(),
-            "hello",
-            &sdk_id,
-            serde_json::json!("hello"),
-            |_| ApiReply::Status(400),
-        );
+        let emitted =
+            run_replayed_ask(replay_config(), &sdk_id, serde_json::json!("hello"), |_| {
+                ApiReply::Status(400)
+            });
         let ack_at = emitted
             .iter()
             .position(|value| value["isReplay"] == true)
@@ -9740,7 +9773,6 @@ mod tests {
 
         let quiet = run_replayed_ask(
             CliConfig::default(),
-            "hello",
             &sdk_id,
             serde_json::json!("hello"),
             |_| ApiReply::Text("Done.".to_string()),
@@ -9918,7 +9950,6 @@ mod tests {
         enqueue();
         let emitted = run_replayed_ask(
             replay_config(),
-            "please SCEN_TEXT",
             &sdk_id,
             serde_json::json!("please SCEN_TEXT"),
             reply,
@@ -9949,7 +9980,6 @@ mod tests {
         enqueue();
         let quiet = run_replayed_ask(
             CliConfig::default(),
-            "please SCEN_TEXT",
             &sdk_id,
             serde_json::json!("please SCEN_TEXT"),
             reply,
@@ -10273,7 +10303,17 @@ mod tests {
 
         let requests = requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "{requests:#?}");
-        assert_eq!(last_user_text(&requests[0]), "first\nsecond");
+        // One value was blocks, so the prompt is two text blocks.
+        assert!(
+            holds_run(
+                &last_user_blocks(&requests[0]),
+                &[
+                    serde_json::json!({"type": "text", "text": "first"}),
+                    serde_json::json!({"type": "text", "text": "second"}),
+                ]
+            ),
+            "{requests:#?}"
+        );
         let written = written(&output);
         let acks = written
             .iter()
@@ -10308,6 +10348,317 @@ mod tests {
             ])
         );
         assert_eq!(results(&written).len(), 1, "{written:#?}");
+    }
+
+    /// CC `print.ts:4102-4109` → `:2148-2154` → `QueryEngine.ts:416-428` →
+    /// `processTextPrompt.ts:89-94`: an SDK user line's blocks — an image, a
+    /// URL document, the text — are the prompt as sent: the request's user
+    /// message carries them, and the acknowledgment echoes them.
+    #[test]
+    fn an_sdk_prompt_of_blocks_is_asked_as_sent_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("sdk-block-prompt");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(replay_config());
+        let sdk_id = "33333333-3333-4333-8333-333333333333";
+        let content = serde_json::json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                "data": crate::utils::image_resizer::png_base64(2, 2)}},
+            {"type": "document", "source": {"type": "url", "url": "https://e.invalid/a.pdf"}},
+            {"type": "text", "text": "describe them"},
+        ]);
+        input
+            .try_send(sdk_user_line(
+                serde_json::json!({"type": "user", "uuid": sdk_id,
+                "message": {"role": "user", "content": content}}),
+            ))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert!(
+            holds_run(&last_user_blocks(&requests[0]), content.as_array().unwrap()),
+            "{requests:#?}"
+        );
+        let written = written(&output);
+        let ack = written
+            .iter()
+            .find(|value| value["isReplay"] == true && value["uuid"] == sdk_id)
+            .unwrap_or_else(|| panic!("{written:#?}"));
+        assert_eq!(
+            ack["message"],
+            serde_json::json!({"role": "user", "content": content})
+        );
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+    }
+
+    /// A user line the reader counts is one print's loop takes: a line with
+    /// a top-level `content` of an image alone has no `message` and no text,
+    /// and is asked, leaving no count behind — a count left over would make
+    /// an `interrupt` between turns abort the next ask
+    /// (`QueryEngineControl::interrupt`).
+    #[test]
+    fn a_counted_block_line_without_a_message_is_taken() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("counted-block-line");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let image = serde_json::json!({"type": "image", "source": {"type": "base64",
+            "media_type": "image/png", "data": crate::utils::image_resizer::png_base64(2, 2)}});
+        let line = serde_json::json!({"type": "user", "content": [image]});
+        let taken = process_line(Ok(line.to_string()), 1, &SdkControlBridge::default(), false)
+            .expect("the line reaches the stdin loop");
+        assert!(take_on_arrival(
+            &taken,
+            &session.engine_control,
+            &session.suggestion
+        ));
+        assert_eq!(session.engine_control.queued_users_for_test(), 1);
+        input.try_send(taken).unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(session.engine_control.queued_users_for_test(), 0);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert!(
+            holds_run(&last_user_blocks(&requests[0]), &[image]),
+            "{requests:#?}"
+        );
+    }
+
+    /// CC `processUserInput.ts:316-336`: a resize that fails throws out of
+    /// the ask, before any request.
+    #[test]
+    fn a_failed_resize_fails_the_ask_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("failed-resize");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut engine, _emitted) = collecting_engine(CliConfig::default());
+        let outcome = runtime.block_on(engine.submit_message(
+            crate::utils::process_user_input::PromptValue::Blocks(vec![
+                serde_json::json!({"type": "image"}),
+                serde_json::json!({"type": "text", "text": "what is this"}),
+            ]),
+            None,
+        ));
+        server.abort();
+        assert_eq!(
+            outcome,
+            Err("Cannot read properties of undefined (reading 'type')".to_string())
+        );
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    /// CC `processUserInput.ts:316-336`, `:577-605`: an image past the
+    /// limits is resized before the prompt is made of it, a meta message
+    /// after the prompt gives its sizes, and the acknowledgment is of the
+    /// prompt as made — the resized image (`QueryEngine.ts:739-748` echoes
+    /// `msgToAck.message`) — and of it only.
+    #[test]
+    fn an_sdk_image_past_the_limits_is_resized_with_its_metadata_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("sdk-image-resize");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut engine, emitted) = collecting_engine(replay_config());
+        let sdk_id = uuid::Uuid::new_v4().to_string();
+        let sent_image = crate::utils::image_resizer::png_base64(2500, 500);
+        let content = serde_json::json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": sent_image}},
+            {"type": "text", "text": "what is this"},
+        ]);
+        let outcome = runtime.block_on(engine.submit_message(
+            crate::utils::process_user_input::PromptValue::from_json(content),
+            Some(crate::query_engine::QueryEngineReplayInput {
+                uuid: Some(sdk_id.clone()),
+                is_meta: false,
+            }),
+        ));
+        server.abort();
+        outcome.expect("the turn");
+
+        let metadata = "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]";
+        let decoded_size = |block: &serde_json::Value| {
+            use base64::Engine as _;
+            use image::GenericImageView as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(block["source"]["data"].as_str().unwrap())
+                .unwrap();
+            image::load_from_memory(&bytes).unwrap().dimensions()
+        };
+        // The request: the resized image, the text, then the sizes.
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let blocks = last_user_blocks(&requests[0]);
+        let image = blocks
+            .iter()
+            .position(|block| block["type"] == "image")
+            .unwrap_or_else(|| panic!("{blocks:#?}"));
+        assert_eq!(decoded_size(&blocks[image]), (2000, 400));
+        // The meta message is merged into the prompt's, a newline at the
+        // text seam (`joinTextAtSeam`, `messages.ts:2505-2515`).
+        assert_eq!(blocks[image + 1]["text"], "what is this\n");
+        assert!(
+            blocks[image + 2]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(metadata)),
+            "{blocks:#?}"
+        );
+        // The history: the prompt under the SDK's id, then the meta message.
+        let history = engine.get_messages();
+        let prompt = history
+            .iter()
+            .position(|message| message.uuid() == sdk_id)
+            .unwrap_or_else(|| panic!("{history:#?}"));
+        assert!(
+            matches!(
+                &history[prompt + 1],
+                Message::User(user) if matches!(
+                    user.content.as_slice(),
+                    [crate::types::message::UserContent::MetaText(text)] if text == metadata
+                )
+            ),
+            "{history:#?}"
+        );
+        // One acknowledgment, of the prompt with the resized image.
+        let emitted = emitted.lock().unwrap().clone();
+        let acks = emitted
+            .iter()
+            .filter(|value| value["isReplay"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(acks.len(), 1, "{emitted:#?}");
+        assert_eq!(acks[0]["uuid"], sdk_id.as_str());
+        let acked = acks[0]["message"]["content"].as_array().unwrap();
+        assert_eq!(acked.len(), 2);
+        assert_ne!(acked[0]["source"]["data"], sent_image.as_str());
+        assert_eq!(decoded_size(&acked[0]), (2000, 400));
+        assert_eq!(
+            acked[1],
+            serde_json::json!({"type": "text", "text": "what is this"})
+        );
+    }
+
+    /// CC `print.ts:1169-1192`: an interrupted prompt with an image is
+    /// queued as it was recorded, blocks included, and asked again with
+    /// them, merged with the new prompt (`joinPromptValues`: one value is
+    /// blocks, so the new prompt becomes a text block after them).
+    #[test]
+    fn a_resumed_interrupted_prompt_keeps_its_blocks_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _resume = EnvVarGuard::set("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1");
+        let fixture = PrintResumeFixture::new("resume-interrupted-blocks");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = fixture.write_session(&id, &[]);
+        let image = serde_json::json!({"type": "image", "source": {"type": "base64",
+            "media_type": "image/png", "data": crate::utils::image_resizer::png_base64(2, 2)}});
+        let prompt = serde_json::json!([{"type": "text", "text": "resume me"}, image]);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "uuid": format!("{id}-user"),
+                    "parentUuid": null, "sessionId": id, "cwd": fixture.original,
+                    "timestamp": "2026-10-29T01:00:00Z",
+                    "message": {"role": "user", "content": prompt}})
+            ),
+        )
+        .unwrap();
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&server_runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let code = run(&CliConfig {
+            print: true,
+            prompt: Some("and then this".to_string()),
+            resume: Some(id),
+            ..CliConfig::default()
+        });
+        server.abort();
+        queue::reset_command_queue();
+        assert_eq!(code, 0);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert!(
+            holds_run(
+                &last_user_blocks(&requests[0]),
+                &[
+                    serde_json::json!({"type": "text", "text": "resume me"}),
+                    image,
+                    serde_json::json!({"type": "text", "text": "and then this"}),
+                ]
+            ),
+            "{requests:#?}"
+        );
     }
 
     /// CC `print.ts:2010-2094`: a task notification queued by a background
@@ -10814,9 +11165,7 @@ mod tests {
         let (mut session, input, output) = headless_session(CliConfig::default());
         let bad = input.clone();
         let (_api, server) = spawn_scripted_messages_api(&runtime, move |_| {
-            let _ = bad.try_send(Err(
-                "stream-json line 2 contains unsupported non-text user content".to_string(),
-            ));
+            let _ = bad.try_send(Err("stream-json line 2 has invalid content".to_string()));
             bad.close();
             // Answered once print's loop has taken the line.
             ApiReply::AfterInputTaken(bad.clone(), Box::new(ApiReply::Text("Done.".to_string())))
@@ -14034,23 +14383,42 @@ mod tests {
             StreamInputError::Reported(_)
         ));
         assert!(matches!(
-            parse_stream_json_line(
-                r#"{"type":"user","message":{"content":[{"type":"image","source":{}}]}}"#,
-                1,
-            )
-            .unwrap_err(),
+            parse_stream_json_line(r#"{"type":"user","message":{"content":5}}"#, 1).unwrap_err(),
             StreamInputError::Reported(_)
         ));
     }
 
+    /// CC queues a user line's content as sent (`print.ts:4102-4109`):
+    /// blocks of any type, the text being the text blocks'.
     #[test]
-    fn stream_json_rejects_mixed_user_media_until_typed_input_is_wired() {
-        let error = parse_stream_json_line(
-            r#"{"type":"user","message":{"content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}"#,
+    fn stream_json_takes_user_media_blocks_as_sent() {
+        let line = r#"{"type":"user","message":{"content":[{"type":"text","text":"hello"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},{"type":"document","source":{"type":"url","url":"https://e.invalid/a.pdf"}}]}}"#;
+        let Ok(StructuredInput::User(user)) = parse_stream_json_line(line, 1) else {
+            panic!("expected a user line");
+        };
+        let sent: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(user.text, "hello");
+        assert_eq!(
+            user.blocks.as_deref(),
+            sent["message"]["content"].as_array().map(Vec::as_slice)
+        );
+        assert!(!user.is_empty_prompt());
+
+        // An image alone is a prompt; text blocks with no text are not.
+        let Ok(StructuredInput::User(image_only)) = parse_stream_json_line(
+            r#"{"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}"#,
             1,
-        )
-        .unwrap_err();
-        assert!(String::from(error).contains("unsupported non-text"));
+        ) else {
+            panic!("expected a user line");
+        };
+        assert!(image_only.text.is_empty() && !image_only.is_empty_prompt());
+        let Ok(StructuredInput::User(blank)) = parse_stream_json_line(
+            r#"{"type":"user","message":{"content":[{"type":"text","text":""}]}}"#,
+            1,
+        ) else {
+            panic!("expected a user line");
+        };
+        assert!(blank.is_empty_prompt());
     }
 
     #[test]

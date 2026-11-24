@@ -9,40 +9,67 @@ use crate::types::message::{RenderableMessage, UserContent};
 use uuid::Uuid;
 
 pub fn process_text_prompt(
-    input: String,
+    input: super::PromptValue,
     uuid: Option<String>,
     permission_mode: Option<crate::types::permissions::PermissionMode>,
     image_content_blocks: Vec<UserContent>,
     image_paste_ids: Vec<u32>,
     is_meta: bool,
 ) -> ProcessUserInputBaseResult {
+    use crate::utils::string_utils::JsTrim;
     let id = uuid.unwrap_or_else(|| Uuid::new_v4().to_string());
+    // A block input's blocks as sent (`:89-94` `createUserMessage({content:
+    // input})`): each in its carrier, a tool result parsed as one; a block
+    // the reader cannot type (no `type`, a text block without a string
+    // `text`, a tool result without an id) whole, so it reaches the API as
+    // CC's does.
+    let input_content = |blocks: Vec<serde_json::Value>| {
+        blocks
+            .into_iter()
+            .map(|block| {
+                crate::utils::conversation::parse_user_content_block(
+                    &block,
+                    &serde_json::Value::Null,
+                )
+                .unwrap_or(UserContent::RawBlock {
+                    block,
+                    is_meta: false,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
     // CC `processTextPrompt.ts:66-88`: with pasted images this is still ONE
-    // user message — text block first (omitted entirely when the text is
-    // blank), then the image blocks, with `imagePasteIds` on the same
-    // envelope. `normalizeMessages` splits it per block at render, so the
-    // pasted-image rows come from that split rather than a second message.
+    // user message — the text block first (omitted entirely when the text is
+    // blank; a block input whole), then the image blocks, with
+    // `imagePasteIds` on the same envelope. `normalizeMessages` splits it per
+    // block at render, so the pasted-image rows come from that split rather
+    // than a second message.
     let mut message = if image_content_blocks.is_empty() {
-        RenderableMessage::user(id, input)
+        match input {
+            super::PromptValue::Text(input) => RenderableMessage::user(id, input),
+            super::PromptValue::Blocks(blocks) => {
+                RenderableMessage::user_blocks(id, input_content(blocks))
+            }
+        }
     } else {
         let mut content = Vec::with_capacity(image_content_blocks.len() + 1);
-        if !input.trim().is_empty() {
-            content.push(UserContent::Text(input));
+        match input {
+            super::PromptValue::Text(input) => {
+                if !input.js_trim().is_empty() {
+                    content.push(UserContent::Text(input));
+                }
+            }
+            super::PromptValue::Blocks(blocks) => content.extend(input_content(blocks)),
         }
         content.extend(image_content_blocks);
         RenderableMessage::user_blocks(id, content)
     };
+    // `isMeta: isMeta || undefined` is the envelope's: every block carries it.
     if is_meta {
         if let crate::types::message::RenderableMessageKind::User { message } = &mut message.kind {
-            for block in &mut message.content {
-                *block = match std::mem::replace(block, UserContent::Text(String::new())) {
-                    UserContent::Text(text) => UserContent::MetaText(text),
-                    UserContent::Image { media_type, data } => {
-                        UserContent::MetaImage { media_type, data }
-                    }
-                    other => other,
-                };
-            }
+            use crate::utils::messages::UserMessageCarrier;
+            let content = message.take_content();
+            message.put_content(content, true);
         }
     }
     // CC `processTextPrompt(...)` threads `permissionMode` into
@@ -77,6 +104,102 @@ pub fn process_text_prompt(
 mod tests {
     use super::*;
     use crate::types::message::{RenderableMessageKind, UserContent};
+    use crate::utils::process_user_input::PromptValue;
+
+    /// CC `processTextPrompt.ts:89-94`: a block input becomes the user
+    /// message's content as sent — text, an image, a URL document, a tool
+    /// result parsed as one — and a meta prompt's blocks all carry the meta
+    /// flag (`isMeta` is the envelope's).
+    #[test]
+    fn a_block_input_is_the_messages_content_like_official() {
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let blocks = vec![
+            serde_json::json!({"type": "text", "text": "look"}),
+            serde_json::json!({"type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}),
+            document.clone(),
+            serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": "done"}),
+        ];
+        let result = process_text_prompt(
+            PromptValue::Blocks(blocks.clone()),
+            Some("u1".to_string()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let RenderableMessageKind::User { message } = &result.messages[0].kind else {
+            panic!("expected a user message");
+        };
+        assert!(matches!(
+            message.content.as_slice(),
+            [
+                UserContent::Text(text),
+                UserContent::Image { .. },
+                UserContent::RawBlock { block, is_meta: false },
+                UserContent::ToolResult(result),
+            ] if text == "look" && block == &document && result.tool_use_id.0 == "toolu_1"
+        ));
+
+        let result = process_text_prompt(
+            PromptValue::Blocks(blocks[..3].to_vec()),
+            Some("u2".to_string()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            true,
+        );
+        let RenderableMessageKind::User { message } = &result.messages[0].kind else {
+            panic!("expected a user message");
+        };
+        assert!(matches!(
+            message.content.as_slice(),
+            [
+                UserContent::MetaText(_),
+                UserContent::MetaImage { .. },
+                UserContent::RawBlock { is_meta: true, .. },
+            ]
+        ));
+
+        // A block the reader cannot type is kept whole, as CC sends it.
+        let malformed = vec![
+            serde_json::json!({"type": "text"}),
+            serde_json::json!({"no_type": true}),
+        ];
+        let result = process_text_prompt(
+            PromptValue::Blocks(malformed.clone()),
+            Some("u4".to_string()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let RenderableMessageKind::User { message } = &result.messages[0].kind else {
+            panic!("expected a user message");
+        };
+        assert!(matches!(
+            message.content.as_slice(),
+            [
+                UserContent::RawBlock { block: first, is_meta: false },
+                UserContent::RawBlock { block: second, is_meta: false },
+            ] if *first == malformed[0] && *second == malformed[1]
+        ));
+
+        // An empty block input is a message with no content (`[]`).
+        let result = process_text_prompt(
+            PromptValue::Blocks(Vec::new()),
+            Some("u3".to_string()),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        let RenderableMessageKind::User { message } = &result.messages[0].kind else {
+            panic!("expected a user message");
+        };
+        assert!(message.content.is_empty());
+    }
 
     /// Maps to: CC `processTextPrompt.ts:66-88` — pasted images become blocks
     /// of the ONE submitted user message, with `imagePasteIds` on the same
@@ -90,7 +213,7 @@ mod tests {
             data: data.to_string(),
         };
         let result = process_text_prompt(
-            "describe".to_string(),
+            PromptValue::Text("describe".to_string()),
             Some("prompt-uuid".to_string()),
             None,
             vec![image("AAAA"), image("BBBB")],
@@ -123,7 +246,7 @@ mod tests {
     #[test]
     fn blank_prompt_with_images_yields_image_blocks_only() {
         let result = process_text_prompt(
-            "   ".to_string(),
+            PromptValue::Text("   ".to_string()),
             Some("prompt-uuid".to_string()),
             None,
             vec![UserContent::Image {
@@ -147,7 +270,7 @@ mod tests {
     #[test]
     fn process_text_prompt_creates_user_message_and_should_query() {
         let result = process_text_prompt(
-            "hello".to_string(),
+            PromptValue::Text("hello".to_string()),
             Some("u1".to_string()),
             None,
             Vec::new(),
@@ -173,7 +296,7 @@ mod tests {
         // CC `createUserMessage({..., permissionMode})`
         // (`processTextPrompt.ts:89-93`).
         let result = process_text_prompt(
-            "hello".to_string(),
+            PromptValue::Text("hello".to_string()),
             Some("u1".to_string()),
             Some(crate::types::permissions::PermissionMode::Plan),
             Vec::new(),

@@ -8,6 +8,7 @@ use crate::cli::CliConfig;
 use crate::query::QueryEvent;
 use crate::types::message::{AssistantContent, Message};
 use crate::utils::process_env::JsTruthy;
+use crate::utils::process_user_input::PromptValue;
 use crate::utils::process_user_input::process_slash_command::{self, SlashCommandAction};
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use std::sync::Arc;
@@ -44,15 +45,10 @@ impl QueryEngineResumeSeed {
     }
 }
 
-/// SDK replay metadata carried beside a submitted user message, with CC
-/// `submitMessage`'s `options` (`QueryEngine.ts:209-212`).
+/// CC `submitMessage`'s `options` (`QueryEngine.ts:209-212`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueryEngineReplayInput {
     pub(crate) uuid: Option<String>,
-    /// The SDK message's `message` as sent: a plain prompt's submitted
-    /// message takes its content (`processTextPrompt.ts:90-95`), which the
-    /// acknowledgment then echoes (`QueryEngine.ts:735-750`).
-    pub(crate) message: serde_json::Value,
     /// CC `options.isMeta` (`QueryEngine.ts:426`): a system-generated prompt
     /// (print's scheduled tasks, `print.ts:2154`) is a meta user message —
     /// hidden in the transcript, not acknowledged, not checkpointed.
@@ -120,6 +116,15 @@ impl QueryEngineControl {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.queued_users = state.queued_users.saturating_sub(1);
+    }
+
+    /// The user lines counted and not taken yet.
+    #[cfg(test)]
+    pub(crate) fn queued_users_for_test(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queued_users
     }
 
     fn begin_user(&self) {
@@ -319,11 +324,14 @@ impl QueryEngine {
     }
 
     /// Maps to CC `QueryEngine.ts:209-1156` `QueryEngine.submitMessage()`.
+    /// `prompt` is a string or blocks (`string | ContentBlockParam[]`); a
+    /// `String` is the string.
     pub(crate) async fn submit_message(
         &mut self,
-        prompt: String,
+        prompt: impl Into<crate::utils::process_user_input::PromptValue>,
         replay_input: Option<QueryEngineReplayInput>,
     ) -> Result<(), String> {
+        let prompt = prompt.into();
         self.control.begin_user();
         self.refresh_commands_on_skill_change().await;
         let tool_schema = self.tool_schema().cloned();
@@ -758,7 +766,7 @@ impl QueryEngine {
 /// `Err` is CC's ask throwing (print's `run()` catch, `print.ts:2424-2452`).
 pub(crate) async fn ask(
     engine: &mut QueryEngine,
-    prompt: String,
+    prompt: crate::utils::process_user_input::PromptValue,
     replay_input: Option<QueryEngineReplayInput>,
 ) -> Result<(), String> {
     engine.submit_message(prompt, replay_input).await
@@ -973,7 +981,7 @@ async fn ensure_engine_app_store(
 
 struct QueryRunInput<'a> {
     config: &'a CliConfig,
-    prompt: String,
+    prompt: crate::utils::process_user_input::PromptValue,
     /// Schema for StructuredOutput tool creation (argv wins, print.ts:1493).
     tool_schema: Option<serde_json::Value>,
     /// Whether `tool_schema` came from the SDK `initialize` control request
@@ -998,6 +1006,24 @@ struct QueryRunInput<'a> {
     output_sink: Option<&'a QueryEngineOutputSink>,
     can_use_tool: crate::tool::CanUseToolCallback,
     handle_elicitation: crate::tool::HandleElicitationCallback,
+}
+
+/// A SessionStart `initialUserMessage` in front of the ask's prompt. CC
+/// queues it ahead of the input (`print.ts:697-705` `prependUserMessage`),
+/// and the queue joins it with the prompt after it (`joinPromptValues`,
+/// `:428-434`): strings newline-joined, and with a block input the message
+/// becomes a text block before the blocks.
+fn prepend_initial_user_message(initial_user_message: String, prompt: PromptValue) -> PromptValue {
+    match prompt {
+        PromptValue::Text(text) => PromptValue::Text(format!("{initial_user_message}\n{text}")),
+        PromptValue::Blocks(mut blocks) => {
+            blocks.insert(
+                0,
+                serde_json::json!({"type": "text", "text": initial_user_message}),
+            );
+            PromptValue::Blocks(blocks)
+        }
+    }
 }
 
 /// Internal Rust lowering of CC `QueryEngine.ts:209-1156` `submitMessage()`
@@ -1027,9 +1053,6 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     {
         *ask_context = None;
     }
-    // The prompt as the SDK sent it, before a SessionStart
-    // `initialUserMessage` is put in front of it.
-    let sent_prompt = prompt.clone();
     // CC `print.ts:2155` passes `cwd: cwd()` (the process cwd) into each
     // `ask()`, and `QueryEngine.ts:239` `setCwd(cwd)` starts every submit from
     // it: a Bash `cd` lasts for one ask's tool loop, not across asks. A name
@@ -1222,7 +1245,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // (`print.ts:697-705`), whichever hooks set it.
         if let Some(initial_user_message) = crate::utils::session_start::take_initial_user_message()
         {
-            prompt = format!("{initial_user_message}\n{prompt}");
+            prompt = prepend_initial_user_message(initial_user_message, prompt);
         }
     }
     // Maps to CC `QueryEngine.ts:288-300` `await fetchSystemPromptParts({
@@ -1297,14 +1320,45 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // CC `processUserInput({ context: { ...processUserInputContext,
     // messages: this.mutableMessages } })` (`QueryEngine.ts:416-428`).
     context.messages = messages.clone();
+    // CC `processUserInputBase` resizes a block input's images before
+    // anything reads it, a slash command's included
+    // (`processUserInput.ts:316-336`); a failed resize throws out of the ask.
+    // It runs inside the ask, so in its async context (PORTING A5).
+    let (prompt, image_metadata_texts) = match prompt {
+        PromptValue::Blocks(blocks) => {
+            let resize_async_context =
+                crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            let (blocks, texts) = tokio::task::spawn_blocking(move || {
+                resize_async_context
+                    .sync_scope(|| crate::utils::process_user_input::normalize_input_blocks(blocks))
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            (PromptValue::Blocks(blocks), texts)
+        }
+        text => (text, Vec::new()),
+    };
+    // The replay acknowledges the submitted message's content as CC creates
+    // it: the prompt value `processTextPrompt` is handed (`:89-94`), a
+    // string or blocks, which the port's content cannot give back in its
+    // shape (a string and one text block read alike). A slash input's rows
+    // are made from strings (`processSlashCommand.tsx:481-487`), read back.
+    let submitted_content = (output_sink.is_some()
+        && config.replay_user_messages
+        && !prompt
+            .input_string()
+            .is_some_and(|input| input.starts_with('/')))
+    .then(|| prompt.to_json());
     // An MCP prompt command: CC awaits its `getPromptForCommand` inside
     // `processUserInput` (`processSlashCommand.tsx:1170`); the port fetches
     // it first, as the REPL does, and the result takes the same hook tail
-    // (`processUserInput.ts:174-262`).
+    // (`processUserInput.ts:174-262`). A block input's command is its last
+    // text block (`inputString`, `:338-344`).
     let mcp_prompt = prompt
-        .starts_with('/')
-        .then(|| crate::utils::slash_command_parsing::parse_slash_command(&prompt))
-        .flatten()
+        .input_string()
+        .filter(|input| input.starts_with('/'))
+        .and_then(crate::utils::slash_command_parsing::parse_slash_command)
         .and_then(|parsed| {
             crate::services::mcp::client::find_mcp_prompt_command(&parsed.name, &context.commands)
                 .filter(|command| crate::commands::is_command_enabled(command))
@@ -1331,6 +1385,9 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                 &args,
             )
             .await;
+        // A block input's preceding blocks (`precedingInputBlocks`) do not
+        // reach the command yet, nor does its images' metadata message
+        // follow it (`processUserInput.ts:550`) — gap batch G1d-2.
         submitter
             .complete_local_command_deferred_query(
                 prompt,
@@ -1341,7 +1398,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             )
             .await
     } else {
-        // Headless input carries no pasted images.
+        // Headless input carries no pasted images; a block input's images
+        // are its own blocks.
         // Maps to QueryEngine.ts:416 await processUserInput. The existing Rust
         // async submitter still includes synchronous local command callbacks;
         // run that whole subtree off the print executor, not just a warmed
@@ -1357,6 +1415,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                     submitter
                         .submit_prompt_deferred_query_with_context(
                             prompt,
+                            image_metadata_texts,
                             context,
                             Vec::new(),
                             Vec::new(),
@@ -1624,29 +1683,17 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // here. The acknowledgment goes out once the first recordable message
     // the query yields is recorded (`:739-750`).
     let replay_acks = if output_sink.is_some() && config.replay_user_messages {
-        // The SDK content is the submitted message's own only when that
-        // message is the prompt as sent (`processTextPrompt.ts:90-95`
-        // `createUserMessage({ content: input })`): a slash input's rows are
-        // made from strings (`processSlashCommand.tsx:481-487`, `:1235-1238`
-        // the loading metadata takes the submitted uuid), and a prompt with
-        // an `initialUserMessage` in front of it is a new string too.
-        let sent_content = replay_input
-            .as_ref()
-            .and_then(|input| input.message.get("content"))
-            .filter(|content| !content.is_null() && !sent_prompt.starts_with('/'));
-        let is_sent_prompt = |user: &crate::types::message::UserMessage| {
-            user.uuid == base.turn_id
-                && matches!(
-                    user.content.as_slice(),
-                    [crate::types::message::UserContent::Text(text)] if *text == sent_prompt
-                )
-        };
+        // The submitted message is the one under the turn's id
+        // (`processTextPrompt.ts:89-94` `createUserMessage({ content: input,
+        // uuid })`); the image metadata message after it has its own.
         messages_from_user_input
             .iter()
             .filter_map(|message| match message {
                 Message::User(user) if replayable_user_message(message) => Some(replay_ack_value(
                     user,
-                    sent_content.filter(|_| is_sent_prompt(user)),
+                    submitted_content
+                        .as_ref()
+                        .filter(|_| user.uuid == base.turn_id),
                 )),
                 _ => None,
             })
@@ -2286,14 +2333,14 @@ fn queued_command_replay_value(
 /// CC `QueryEngine.ts:739-748`: `{type: 'user', message: msgToAck.message,
 /// session_id, parent_tool_use_id: null, uuid, timestamp, isReplay: true}`.
 /// `message` is the message as `createUserMessage` made it, `{role, content}`
-/// (`messages.ts:504-507`): for the prompt as sent, the SDK content itself
-/// (`sent_content`); otherwise read back from the port's blocks — a lone
-/// text block was a string content.
+/// (`messages.ts:504-507`): for the submitted prompt, the value it was
+/// created from (`submitted_content`); otherwise read back from the port's
+/// blocks — a lone text block was a string content.
 fn replay_ack_value(
     user: &crate::types::message::UserMessage,
-    sent_content: Option<&serde_json::Value>,
+    submitted_content: Option<&serde_json::Value>,
 ) -> serde_json::Value {
-    let content = sent_content
+    let content = submitted_content
         .cloned()
         .unwrap_or_else(|| match user.content.as_slice() {
             [crate::types::message::UserContent::Text(text)] => {
@@ -3393,6 +3440,27 @@ mod tests {
         );
     }
 
+    /// CC `print.ts:428-434` `joinPromptValues([initialUserMessage, prompt])`.
+    #[test]
+    fn the_initial_user_message_joins_the_prompt_like_official() {
+        assert_eq!(
+            prepend_initial_user_message("hook".to_string(), PromptValue::Text("ask".to_string())),
+            PromptValue::Text("hook\nask".to_string())
+        );
+        let image = serde_json::json!({"type": "image",
+            "source": {"type": "url", "url": "https://e.invalid/a.png"}});
+        assert_eq!(
+            prepend_initial_user_message(
+                "hook".to_string(),
+                PromptValue::Blocks(vec![image.clone()])
+            ),
+            PromptValue::Blocks(vec![
+                serde_json::json!({"type": "text", "text": "hook"}),
+                image,
+            ])
+        );
+    }
+
     /// Maps to: CC `QueryEngine.ts:466-474` — the replay-ack set filters the
     /// submitted user rows: meta rows, tool results, synthetic sentinel text,
     /// compact-summary/transcript-only envelopes, and non-user-authored tag
@@ -3945,7 +4013,7 @@ mod tests {
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
-        let result = engine.submit_message("/help".into(), None).await;
+        let result = engine.submit_message("/help".to_string(), None).await;
 
         assert_eq!(
             (result, crate::bootstrap::state::get_cwd_state()),
@@ -3994,7 +4062,7 @@ mod tests {
         // answers it as an unknown skill (caveat and answer), on top of the
         // resumed history.
         for ask in 1..=2 {
-            let result = engine.submit_message("/help".into(), None).await;
+            let result = engine.submit_message("/help".to_string(), None).await;
             assert_eq!(result, Ok(()));
             let history = engine.get_messages();
             assert_eq!(&history[..resumed.len()], resumed.as_slice());
@@ -4028,7 +4096,7 @@ mod tests {
         engine.app_store = Some(store);
         engine.session_start_completed = true;
 
-        let result = engine.submit_message("/help".into(), None).await;
+        let result = engine.submit_message("/help".to_string(), None).await;
 
         assert_eq!(result, Ok(()));
         let context = engine.ask_context.as_ref().expect("the ask built its context");
@@ -4069,12 +4137,18 @@ mod tests {
         });
         engine.session_start_completed = true;
 
-        assert_eq!(engine.submit_message("/help".into(), None).await, Ok(()));
+        assert_eq!(
+            engine.submit_message("/help".to_string(), None).await,
+            Ok(())
+        );
         let first = engine.ask_context.clone().expect("the first ask's context");
         first
             .loaded_nested_memory_paths
             .add("/project/CLAUDE.md".to_string());
-        assert_eq!(engine.submit_message("/help".into(), None).await, Ok(()));
+        assert_eq!(
+            engine.submit_message("/help".to_string(), None).await,
+            Ok(())
+        );
         let second = engine.ask_context.clone().expect("the second ask's context");
 
         assert!(second.read_file_state.same_identity(&engine.read_file_state));
@@ -4172,7 +4246,7 @@ mod tests {
         engine.seed_read_state(read_state_entry("/seeded/newer-in-cache", 100));
         engine.seed_read_state(read_state_entry("/seeded/missing", 100));
 
-        let result = engine.submit_message("hello".into(), None).await;
+        let result = engine.submit_message("hello".to_string(), None).await;
 
         assert!(result.is_err(), "the permission setup fails the submit");
         let cache = &engine.read_file_state;
@@ -4208,7 +4282,12 @@ mod tests {
             commands: headless_commands_for_tests(),
         });
         first.seed_read_state(read_state_entry("/seeded/missing", 100));
-        assert!(first.submit_message("hello".into(), None).await.is_err());
+        assert!(
+            first
+                .submit_message("hello".to_string(), None)
+                .await
+                .is_err()
+        );
         assert_eq!(
             first.get_read_file_state(),
             vec![read_state_entry("/seeded/missing", 100)]
@@ -4430,7 +4509,7 @@ mod tests {
         engine.app_store = Some(store.clone());
         engine.session_start_completed = true;
         for _ in 0..2 {
-            let result = engine.submit_message("/help".into(), None).await;
+            let result = engine.submit_message("/help".to_string(), None).await;
             assert_eq!(result, Ok(()));
             assert_eq!(
                 engine
@@ -4619,7 +4698,7 @@ mod sdk_mapper_tests {
             });
             // A first query that stalls its event loop hangs this child, and
             // the parent test with it, until the harness timeout.
-            let result = runtime.block_on(engine.submit_message("/cost".into(), None));
+            let result = runtime.block_on(engine.submit_message("/cost".to_string(), None));
             // A non-querying local command ends in a success result
             // (`QueryEngine.ts:556-639`); this fixture never reaches a model
             // call, and does not alter that.

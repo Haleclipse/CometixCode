@@ -416,7 +416,8 @@ mod tests {
         context.agent_id = Some(agent.to_string());
         let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6nhsAAAAASUVORK5CYII=";
         let result = process_user_input_base(ProcessUserInputParams {
-            input: "/init".to_string(),
+            input: crate::utils::process_user_input::PromptValue::Text("/init".to_string()),
+            image_metadata_texts: Vec::new(),
             uuid: Some("init-image-submit".to_string()),
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,

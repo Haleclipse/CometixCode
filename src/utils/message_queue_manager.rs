@@ -40,9 +40,10 @@ pub struct QueuedCommand {
     pub value: String,
     /// CC `value` when it is a `ContentBlockParam[]` rather than a string
     /// (`types/textInputTypes.ts:300`): the blocks as sent. `value` then holds
-    /// their text, which is what the port's prompt paths read; the blocks are
-    /// what an SDK acknowledgment echoes (`print.ts:1972-1979`,
-    /// `QueryEngine.ts:735-750`). Only SDK user messages carry blocks.
+    /// their text; a turn's `queued_command` attachment and print's ask
+    /// (`print.ts:2148-2154`) take the whole value ([`Self::prompt_value`]).
+    /// Only SDK user messages and the prompts print queues from them carry
+    /// blocks.
     pub value_blocks: Option<Vec<serde_json::Value>>,
     /// Expanded input sent to the model; the raw value remains available for
     /// hook and keyword checks, matching CC `preExpansionValue`.

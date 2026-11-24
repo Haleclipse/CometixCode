@@ -20,9 +20,142 @@ pub enum ProcessInputMode {
     Prompt,
 }
 
+/// Maps to: CC `string | Array<ContentBlockParam>`, the input
+/// `processUserInput` and `QueryEngine.submitMessage` take
+/// (`processUserInput.ts:300-344`, `QueryEngine.ts:209-212`) and print's
+/// queue holds as `PromptValue` (`print.ts:417`). Blocks are kept as sent.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PromptValue {
+    Text(String),
+    Blocks(Vec<serde_json::Value>),
+}
+
+impl From<String> for PromptValue {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl PromptValue {
+    /// A queued command's value as CC holds it: a string, or blocks.
+    pub fn from_json(value: serde_json::Value) -> Self {
+        match value {
+            serde_json::Value::Array(blocks) => Self::Blocks(blocks),
+            serde_json::Value::String(text) => Self::Text(text),
+            other => Self::Text(other.to_string()),
+        }
+    }
+
+    /// JS `${value}`, as CC interpolates the input into the hook blocking
+    /// message (`processUserInput.ts:202`): the string, or the array's
+    /// elements joined with `,` (`Array.prototype.toString`) — a block, an
+    /// object, is `[object Object]`, a string element itself, `null` empty.
+    pub fn to_js_string(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Blocks(blocks) => blocks
+                .iter()
+                .map(|block| match block {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Null => String::new(),
+                    serde_json::Value::Object(_) => "[object Object]".to_string(),
+                    other => Self::from_json(other.clone()).to_js_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    /// The value as CC holds it in JSON: a string, or an array of blocks.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Text(text) => serde_json::Value::String(text.clone()),
+            Self::Blocks(blocks) => serde_json::Value::Array(blocks.clone()),
+        }
+    }
+
+    /// Maps to: CC `processUserInput.ts:300-344` `inputString`: the string,
+    /// or the last block's text when that block is a text block.
+    pub fn input_string(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Blocks(blocks) => blocks
+                .last()
+                .filter(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                })
+                .map(|block| {
+                    block
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                }),
+        }
+    }
+
+    /// Maps to: CC `getContentText` (`messages.ts:2903-2913`): the string,
+    /// or the text blocks joined by newlines and JS-trimmed, `None` when
+    /// that is empty.
+    pub fn content_text(&self) -> Option<String> {
+        use crate::utils::string_utils::JsTrim;
+        match self {
+            Self::Text(text) => Some(text.clone()),
+            Self::Blocks(blocks) => {
+                let joined = blocks
+                    .iter()
+                    .filter(|block| {
+                        block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                    })
+                    .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(joined.js_trim().to_string()).filter(|text| !text.is_empty())
+            }
+        }
+    }
+}
+
+/// Maps to: CC `processUserInput.ts:316-336`: each image block of a block
+/// input resized as the API needs it (`maybeResizeAndDownsampleImageBlock`),
+/// with a metadata text for each resized image that has one
+/// (`createImageMetadataText`); other blocks as they are. CC does this at
+/// the top of `processUserInputBase`, where a failed resize throws out of
+/// the submit; the port's base cannot fail, so its one block-input caller
+/// (the QueryEngine) normalizes first and hands both results in — nothing
+/// observable comes between the two in CC.
+pub fn normalize_input_blocks(
+    blocks: Vec<serde_json::Value>,
+) -> Result<(Vec<serde_json::Value>, Vec<String>), crate::utils::image_resizer::ImageResizeError> {
+    let mut image_metadata_texts = Vec::new();
+    let mut processed = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if block.get("type").and_then(serde_json::Value::as_str) == Some("image") {
+            let (resized, dimensions) =
+                crate::utils::image_resizer::maybe_resize_and_downsample_image_block(block)?;
+            if let Some(text) = dimensions.and_then(|dimensions| {
+                crate::utils::image_resizer::create_image_metadata_text(&dimensions, None)
+            }) {
+                image_metadata_texts.push(text);
+            }
+            processed.push(resized);
+        } else {
+            processed.push(block);
+        }
+    }
+    Ok((processed, image_metadata_texts))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessUserInputParams {
-    pub input: String,
+    pub input: PromptValue,
+    /// CC `imageMetadataTexts` (`processUserInput.ts:303-327`): what
+    /// [`normalize_input_blocks`] returned for a block input, which
+    /// `addImageMetadataMessage` (`:591-605`) turns into a meta message after
+    /// the input's messages. CC does so after every base path; the port, after
+    /// a plain prompt's (`:577-588`) only — a slash command's (`:492`,
+    /// `:519-528`, `:550`) goes with its preceding blocks (gap batch G1d-2).
+    /// Empty for a string input.
+    pub image_metadata_texts: Vec<String>,
     pub uuid: Option<String>,
     pub mode: ProcessInputMode,
     /// Maps to CC `processUserInput`'s `preExpansionInput`. The queue keeps
@@ -215,10 +348,11 @@ pub fn apply_user_prompt_submit_hook_results(
 /// The hook loop runs only when `should_query` survived the dispatch: CC
 /// returns local-command results untouched at `:171-173`.
 pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserInputBaseResult {
-    // CC reads `getContentText(input) || ''` (`:180`) and quotes this same
-    // original prompt back in the blocking message (`:198`), so it is the
-    // submitted text, not anything the dispatch produced.
-    let original_prompt = params.input.clone();
+    // The hooks get `getContentText(input) || ''` (`:180`) and the blocking
+    // message quotes `${input}` (`:202`): the submitted input, not anything
+    // the dispatch produced.
+    let hook_input = params.input.content_text().unwrap_or_default();
+    let quoted_input = params.input.to_js_string();
     // CC passes `appState.toolPermissionContext.mode` (`:184`), off the
     // `appState` it read on entry (`:151`).
     let permission_mode = crate::utils::permissions::permission_mode::permission_mode_internal_name(
@@ -233,16 +367,28 @@ pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserIn
         .unwrap_or_else(crate::bootstrap::state::get_session_id);
 
     let result = process_user_input_base(params);
-    continue_processed_user_input(result, &original_prompt, permission_mode, &session_id).await
+    continue_processed_user_input(
+        result,
+        &hook_input,
+        &quoted_input,
+        permission_mode,
+        &session_id,
+    )
+    .await
 }
 
 /// Maps to: CC `processUserInput.ts:174-262`, after awaited local-JSX onDone.
 /// The native UI action returns before its dialog completes, so that caller
 /// resumes this SAME hook tail with the input/mode/session captured at dispatch.
 /// PORTING.md async callback mapping; no second hook implementation.
+/// `hook_input` is what the hooks get (`getContentText(input) || ''`,
+/// `:180`), `quoted_input` what a blocking message quotes (`${input}`,
+/// `:202`, [`PromptValue::to_js_string`]); for a string input both are the
+/// string.
 pub(crate) async fn continue_processed_user_input(
     mut result: ProcessUserInputBaseResult,
-    original_prompt: &str,
+    hook_input: &str,
+    quoted_input: &str,
     permission_mode: &str,
     session_id: &str,
 ) -> ProcessUserInputBaseResult {
@@ -266,12 +412,12 @@ pub(crate) async fn continue_processed_user_input(
     }
     let hook_results = crate::services::hooks::prompt::execute_user_prompt_submit_hooks(
         &hooks_config,
-        original_prompt,
+        hook_input,
         permission_mode,
         Vec::new(),
     )
     .await;
-    apply_user_prompt_submit_hook_results(&mut result, original_prompt, &hook_results);
+    apply_user_prompt_submit_hook_results(&mut result, quoted_input, &hook_results);
     result
 }
 
@@ -279,31 +425,56 @@ pub(crate) async fn continue_processed_user_input(
 /// dispatch half, with no hook awareness. Callers that submit on a user's
 /// behalf want [`process_user_input`] instead.
 pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInputBaseResult {
+    // `:337-344`: a block input's command text is its last block's, when
+    // that block is text.
+    let input_string = params.input.input_string().map(str::to_owned);
     match params.mode {
         // CC `processUserInput.ts:536` tests the input as given; the REPL
-        // trims it before it is queued (`handlePromptSubmit.ts:337`).
+        // trims it before it is queued (`handlePromptSubmit.ts:337`). A block
+        // input's preceding blocks (`precedingInputBlocks`) do not reach the
+        // command yet, nor does its images' metadata message follow the
+        // command's (`:492`, `:519-528`, `:550`) — gap batch G1d-2.
         ProcessInputMode::Prompt
-            if !params.skip_slash_commands && params.input.starts_with('/') =>
+            if !params.skip_slash_commands
+                && input_string
+                    .as_deref()
+                    .is_some_and(|input| input.starts_with('/')) =>
         {
             process_slash_command::process_slash_command_with_context(
-                &params.input,
+                input_string.as_deref().unwrap_or_default(),
                 params.uuid,
                 params.commands.as_slice(),
                 &params.tool_use_context,
                 params.image_content_blocks,
             )
         }
-        ProcessInputMode::Prompt => process_text_prompt::process_text_prompt(
-            params.input,
-            params.uuid,
-            // CC `processUserInput` reads `appState.toolPermissionContext.mode`
-            // (`processUserInput.ts:151,165`) and threads it into
-            // `processTextPrompt`.
-            Some(params.tool_use_context.get_app_state().tool_permission_context.mode),
-            params.image_content_blocks,
-            params.image_paste_ids,
-            params.is_meta,
-        ),
+        ProcessInputMode::Prompt => {
+            let mut result = process_text_prompt::process_text_prompt(
+                params.input,
+                params.uuid,
+                // CC `processUserInput` reads
+                // `appState.toolPermissionContext.mode`
+                // (`processUserInput.ts:151,165`) and threads it into
+                // `processTextPrompt`.
+                Some(params.tool_use_context.get_app_state().tool_permission_context.mode),
+                params.image_content_blocks,
+                params.image_paste_ids,
+                params.is_meta,
+            );
+            // `:577-588` `addImageMetadataMessage`: the resized images'
+            // metadata, one meta message after the prompt's.
+            if !params.image_metadata_texts.is_empty() {
+                result.messages.push(RenderableMessage::user_blocks(
+                    uuid::Uuid::new_v4().to_string(),
+                    params
+                        .image_metadata_texts
+                        .into_iter()
+                        .map(crate::types::message::UserContent::MetaText)
+                        .collect(),
+                ));
+            }
+            result
+        }
     }
 }
 
@@ -510,7 +681,8 @@ mod tests {
         // A registered command whose name is no path under `/` (which would
         // make it a prompt, `processSlashCommand.tsx:430-436`).
         let result = process_user_input_base(ProcessUserInputParams {
-            input: "/cost".to_string(),
+            input: PromptValue::Text("/cost".to_string()),
+            image_metadata_texts: Vec::new(),
             uuid: Some("command-snapshot".to_string()),
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,
@@ -533,7 +705,8 @@ mod tests {
 
     fn params(input: &str) -> ProcessUserInputParams {
         ProcessUserInputParams {
-            input: input.to_string(),
+            input: PromptValue::Text(input.to_string()),
+            image_metadata_texts: Vec::new(),
             uuid: Some("outer-layer".to_string()),
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,
@@ -544,6 +717,98 @@ mod tests {
             image_content_blocks: Vec::new(),
             image_paste_ids: Vec::new(),
         }
+    }
+
+    /// CC `processUserInput.ts:337-344` `inputString` (the last block's text
+    /// when it is a text block) and `getContentText` (`messages.ts:2903-2913`,
+    /// the text blocks joined and trimmed, `null` when empty).
+    #[test]
+    fn a_prompt_values_input_string_and_content_text_like_official() {
+        let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+        let image = serde_json::json!({"type": "image",
+            "source": {"type": "url", "url": "https://e.invalid/a.png"}});
+
+        let value = PromptValue::Text(" hi ".to_string());
+        assert_eq!(value.input_string(), Some(" hi "));
+        assert_eq!(value.content_text().as_deref(), Some(" hi "));
+        assert_eq!(value.to_json(), serde_json::json!(" hi "));
+
+        let value = PromptValue::Blocks(vec![text(" one"), image.clone(), text("/two ")]);
+        assert_eq!(value.input_string(), Some("/two "));
+        assert_eq!(value.content_text().as_deref(), Some("one\n/two"));
+        assert_eq!(
+            PromptValue::from_json(value.to_json()),
+            value,
+            "a value round-trips through JSON"
+        );
+
+        let value = PromptValue::Blocks(vec![text("first"), image]);
+        assert_eq!(value.input_string(), None, "the last block is not text");
+        assert_eq!(value.content_text().as_deref(), Some("first"));
+
+        let value = PromptValue::Blocks(vec![text("  ")]);
+        assert_eq!(value.input_string(), Some("  "));
+        assert_eq!(value.content_text(), None);
+        assert_eq!(PromptValue::Blocks(Vec::new()).content_text(), None);
+    }
+
+    /// CC `processUserInput.ts:316-336`: each image block resized, a metadata
+    /// text for each one whose size changed, every other block as it is.
+    #[test]
+    fn a_block_inputs_images_are_resized_with_their_metadata_like_official() {
+        let image = |width, height| {
+            serde_json::json!({"type": "image", "source": {"type": "base64",
+                "media_type": "image/png",
+                "data": crate::utils::image_resizer::png_base64(width, height)}})
+        };
+        let document = serde_json::json!({"type": "document",
+            "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let small = image(2, 2);
+        let (blocks, texts) = normalize_input_blocks(vec![
+            image(2500, 500),
+            document.clone(),
+            small.clone(),
+            serde_json::json!({"type": "text", "text": "what are these"}),
+        ])
+        .unwrap();
+        assert_eq!(
+            texts,
+            [
+                "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]"
+            ]
+        );
+        assert_eq!(blocks.len(), 4);
+        assert_ne!(blocks[0], image(2500, 500));
+        assert_eq!(blocks[1], document);
+        assert_eq!(blocks[2], small);
+        assert_eq!(blocks[3]["text"], "what are these");
+
+        // A failed resize throws.
+        assert!(normalize_input_blocks(vec![serde_json::json!({"type": "image"})]).is_err());
+    }
+
+    /// CC `processUserInput.ts:577-588`, `:591-605`: a plain prompt's
+    /// metadata texts are one meta user message after the prompt's.
+    #[test]
+    fn a_prompts_image_metadata_is_a_meta_message_after_it_like_official() {
+        let mut input = params("look");
+        input.image_metadata_texts = vec!["[Image: a]".to_string(), "[Image: b]".to_string()];
+        let result = process_user_input_base(input);
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.messages[0].uuid, "outer-layer");
+        assert_ne!(result.messages[1].uuid, "outer-layer");
+        assert!(matches!(
+            &result.messages[1].kind,
+            RenderableMessageKind::User { message } if matches!(
+                message.content.as_slice(),
+                [
+                    crate::types::message::UserContent::MetaText(a),
+                    crate::types::message::UserContent::MetaText(b),
+                ] if a == "[Image: a]" && b == "[Image: b]"
+            )
+        ));
+        // None, no message.
+        assert_eq!(process_user_input_base(params("look")).messages.len(), 1);
     }
 
     #[test]
@@ -653,6 +918,82 @@ mod tests {
             attached,
             "a session-scoped UserPromptSubmit hook must reach the loop; got {:?}",
             result.messages
+        );
+    }
+
+    /// CC `processUserInput.ts:180`, `:202`: for a block input the hooks get
+    /// `getContentText(input)` — the text blocks joined and trimmed — and a
+    /// blocking message quotes `${input}`, the array as JS prints it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_block_inputs_hook_input_and_blocking_quote_like_official() {
+        // The hook config load starts the plugin cache on the process runtime.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let captured =
+            std::env::temp_dir().join(format!("prompt-hook-input-{}.json", uuid::Uuid::new_v4()));
+        let session = "process-user-input-blocks";
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+        crate::utils::hooks::session_hooks::add_session_hook(
+            session,
+            crate::services::hooks::HookEvent::UserPromptSubmit,
+            "",
+            crate::services::hooks::HookCommand {
+                command: format!("cat > '{}'; echo nope >&2; exit 2", captured.display()),
+                shell: None,
+                timeout: Some(5.0),
+                condition: None,
+                status: None,
+                once: None,
+                is_async: None,
+                async_rewake: None,
+            },
+        );
+
+        let mut input = params("unused");
+        input.input = PromptValue::Blocks(vec![
+            serde_json::json!({"type": "document",
+                "source": {"type": "url", "url": "https://e.invalid/a.pdf"}}),
+            serde_json::json!({"type": "text", "text": " describe it "}),
+        ]);
+        input.tool_use_context.agent_id = Some(session.to_string());
+        let result = process_user_input(input).await;
+        crate::utils::hooks::session_hooks::clear_all_session_hooks();
+
+        let hook_input: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&captured).unwrap()).unwrap();
+        let _ = std::fs::remove_file(&captured);
+        assert_eq!(hook_input["prompt"], "describe it");
+        assert!(!result.should_query);
+        assert!(
+            matches!(
+                &result.messages[..],
+                [message] if matches!(
+                    &message.kind,
+                    RenderableMessageKind::System(SystemMessage::Informational { content, .. })
+                        if content.ends_with("\n\nOriginal prompt: [object Object],[object Object]")
+                )
+            ),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    /// JS `${value}`: a string as it is, an array's elements joined with
+    /// `,` — an object `[object Object]`, a string itself, `null` empty.
+    #[test]
+    fn a_prompt_value_prints_as_js_does() {
+        assert_eq!(PromptValue::Text("hi".to_string()).to_js_string(), "hi");
+        assert_eq!(PromptValue::Blocks(Vec::new()).to_js_string(), "");
+        assert_eq!(
+            PromptValue::Blocks(vec![
+                serde_json::json!({"type": "text", "text": "a"}),
+                serde_json::json!("b"),
+                serde_json::Value::Null,
+                serde_json::json!(["c", "d"]),
+            ])
+            .to_js_string(),
+            "[object Object],b,,c,d"
         );
     }
 }

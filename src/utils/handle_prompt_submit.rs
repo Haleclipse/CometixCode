@@ -194,7 +194,8 @@ impl HandlePromptSubmit {
         let token_budget = parse_token_budget(&input);
         let tool_use_context = crate::tool::ToolUseContext::default();
         let processed = process_user_input(ProcessUserInputParams {
-            input: input.clone(),
+            input: super::process_user_input::PromptValue::Text(input.clone()),
+            image_metadata_texts: Vec::new(),
             uuid: Some(turn_id.clone()),
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,
@@ -302,23 +303,27 @@ impl HandlePromptSubmit {
     /// A mode the user picked while the dialog was up is not what they get.
     pub(crate) async fn complete_local_command_deferred_query(
         &self,
-        input: String,
+        input: impl Into<super::process_user_input::PromptValue>,
         processed: ProcessUserInputBaseResult,
         context: crate::tool::ToolUseContext,
         permission_mode: crate::types::permissions::PermissionMode,
         hook_session_id: &str,
     ) -> HandlePromptSubmitResult {
+        let input = input.into();
         let mode = crate::utils::permissions::permission_mode::permission_mode_internal_name(
             permission_mode,
         );
+        // CC `processUserInput.ts:180`, `:202`.
+        let hook_input = input.content_text().unwrap_or_default();
         let processed = super::process_user_input::continue_processed_user_input(
             processed,
-            &input,
+            &hook_input,
+            &input.to_js_string(),
             mode,
             hook_session_id,
         )
         .await;
-        Self::into_deferred_query(input, Uuid::new_v4().to_string(), processed, context)
+        Self::into_deferred_query(hook_input, Uuid::new_v4().to_string(), processed, context)
     }
 
     /// Submit a prompt but defer query execution to the caller-owned actor.
@@ -333,7 +338,8 @@ impl HandlePromptSubmit {
         tool_permission_context: ToolPermissionContext,
     ) -> HandlePromptSubmitResult {
         self.submit_prompt_deferred_query_with_context(
-            input,
+            super::process_user_input::PromptValue::Text(input),
+            Vec::new(),
             crate::tool::ToolUseContext::with_permission_context(tool_permission_context),
             Vec::new(),
             Vec::new(),
@@ -359,10 +365,15 @@ impl HandlePromptSubmit {
     /// `QueryEngine.ts:425` passes the SDK message's); an empty one is none,
     /// as `createUserMessage`'s `uuid || randomUUID()` reads it
     /// (`messages.ts:513`). `is_meta` is the QueryEngine's `options.isMeta`
-    /// (`QueryEngine.ts:426`).
+    /// (`QueryEngine.ts:426`). `input` is the QueryEngine's prompt, a string
+    /// or blocks; a block input comes normalized
+    /// ([`super::process_user_input::normalize_input_blocks`]) with its
+    /// `image_metadata_texts`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn submit_prompt_deferred_query_with_context(
         &self,
-        input: String,
+        input: super::process_user_input::PromptValue,
+        image_metadata_texts: Vec<String>,
         tool_use_context: crate::tool::ToolUseContext,
         image_content_blocks: Vec<crate::types::message::UserContent>,
         image_paste_ids: Vec<u32>,
@@ -372,8 +383,10 @@ impl HandlePromptSubmit {
         let turn_id = uuid
             .filter(|uuid| !uuid.is_empty())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let input_text = input.content_text().unwrap_or_default();
         let params = ProcessUserInputParams {
-            input: input.clone(),
+            input,
+            image_metadata_texts,
             uuid: Some(turn_id.clone()),
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,
@@ -388,7 +401,7 @@ impl HandlePromptSubmit {
         // — the outer layer, so a `UserPromptSubmit` hook can erase the
         // submission or stop the turn before any of it reaches `query`.
         let processed = process_user_input(params).await;
-        Self::into_deferred_query(input, turn_id, processed, tool_use_context)
+        Self::into_deferred_query(input_text, turn_id, processed, tool_use_context)
     }
 
     /// Same, minus the `UserPromptSubmit` hooks.
@@ -411,7 +424,8 @@ impl HandlePromptSubmit {
         let turn_id = Uuid::new_v4().to_string();
         let processed =
             super::process_user_input::process_user_input_base(ProcessUserInputParams {
-                input: input.clone(),
+                input: super::process_user_input::PromptValue::Text(input.clone()),
+                image_metadata_texts: Vec::new(),
                 uuid: Some(turn_id.clone()),
                 mode: ProcessInputMode::Prompt,
                 pre_expansion_input: None,
@@ -483,7 +497,8 @@ impl HandlePromptSubmit {
             };
             let input = command.value.clone();
             let result = process_user_input(ProcessUserInputParams {
-                input: input.clone(),
+                input: super::process_user_input::PromptValue::Text(input.clone()),
+                image_metadata_texts: Vec::new(),
                 uuid: Some(turn_id.clone()),
                 mode: ProcessInputMode::Prompt,
                 pre_expansion_input: command.pre_expansion_value.clone(),
@@ -706,7 +721,7 @@ mod tests {
         let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
         let blocked = handler
             .complete_local_command_deferred_query(
-                "/allowed-tools".into(),
+                "/allowed-tools".to_string(),
                 processed.clone(),
                 context.clone(),
                 dispatched_mode,
@@ -727,7 +742,7 @@ mod tests {
         crate::utils::hooks::session_hooks::clear_all_session_hooks();
         let resumed = handler
             .complete_local_command_deferred_query(
-                "/allowed-tools".into(),
+                "/allowed-tools".to_string(),
                 processed,
                 context,
                 dispatched_mode,
@@ -1083,7 +1098,8 @@ mod tests {
         ]);
         let result = handler
             .submit_prompt_deferred_query_with_context(
-                "/copy".to_string(),
+                crate::utils::process_user_input::PromptValue::Text("/copy".to_string()),
+                Vec::new(),
                 context,
                 Vec::new(),
                 Vec::new(),
@@ -1114,7 +1130,10 @@ mod tests {
         let context = crate::tool::ToolUseContext::default().with_app_store(store);
         let result = handler
             .submit_prompt_deferred_query_with_context(
-                "/plan implement carefully".to_string(),
+                crate::utils::process_user_input::PromptValue::Text(
+                    "/plan implement carefully".to_string(),
+                ),
+                Vec::new(),
                 context,
                 Vec::new(),
                 Vec::new(),
@@ -1148,7 +1167,8 @@ mod tests {
         let handler = HandlePromptSubmit::new(std::sync::Arc::new(Vec::new()));
         let submit = |uuid: Option<&str>| {
             handler.submit_prompt_deferred_query_with_context(
-                "hello".to_string(),
+                crate::utils::process_user_input::PromptValue::Text("hello".to_string()),
+                Vec::new(),
                 crate::tool::ToolUseContext::default(),
                 Vec::new(),
                 Vec::new(),

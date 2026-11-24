@@ -106,9 +106,10 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// 2 of [`block_on_from_sync`] and its borrowed-future twin for async
 /// `canUseTool` callbacks (`hooks/use_can_use_tool.rs`), the
 /// `spawn_blocking` handoffs on an agent's path (`run_agent.rs`, the
-/// `spawn_query` handoff in `query_engine.rs`, the four inside print's ask in
+/// `spawn_query` handoff in `query_engine.rs`, the five inside print's ask in
 /// `query_engine.rs#run_query` — the processUserInput subtree, the
-/// `ToolUseContext`, the system prompt, the skills — the teammate system
+/// `ToolUseContext`, the system prompt, the skills, a block input's image
+/// resizing — the teammate system
 /// prompt in `in_process_runner.rs`), the work a REPL turn
 /// (`screens/repl.rs#execute_user_input`, run in the turn's workload) hands
 /// off — its local commands' threads and async handlers, the session-title
