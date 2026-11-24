@@ -1,8 +1,8 @@
 //! Maps to: CC `utils/sessionTitle.ts:26-51` (`extractConversationText`).
 //!
-//! Rust carries upstream `isMeta` text as `UserContent::MetaText`; this owner
-//! excludes it from title generation exactly like CC. `origin` remains outside
-//! typed model history. The remaining user/assistant text projection and
+//! Rust carries upstream `isMeta` as the `Meta*` content of a user message;
+//! like CC, a meta message and one whose `origin` is not a human's are left
+//! out of title generation. The remaining user/assistant text projection and
 //! recent-tail preference match CC.
 
 use crate::types::message::{AssistantContent, Message, UserContent};
@@ -33,6 +33,18 @@ pub fn extract_conversation_text(messages: &[Message]) -> String {
     for message in messages {
         match message {
             Message::User(user) => {
+                // `:37-38`: a meta message is skipped whole, and so is one
+                // with an `origin` whose `kind` is not `human` (a task
+                // notification the REPL ran when idle, say).
+                if crate::utils::messages::UserMessageCarrier::is_meta(user)
+                    || user.origin.as_ref().is_some_and(|origin| {
+                        !origin.is_null()
+                            && origin.get("kind").and_then(serde_json::Value::as_str)
+                                != Some("human")
+                    })
+                {
+                    continue;
+                }
                 parts.extend(user.content.iter().filter_map(|content| match content {
                     UserContent::Text(text) => Some(text.as_str()),
                     UserContent::MetaText(_)
@@ -201,6 +213,45 @@ mod tests {
         assert!(text.ends_with("\nrecent"));
         assert!(!text.contains("ignored"));
         assert!(!text.contains("hidden init expansion"));
+    }
+
+    /// CC `utils/sessionTitle.ts:37-38`: a meta message, and one whose
+    /// `origin.kind` is not `human` — the task notification the REPL runs
+    /// when idle — are left out; a human origin is kept.
+    #[test]
+    fn extract_conversation_text_skips_meta_and_non_human_messages_like_official() {
+        let user = |content: UserContent, origin: Option<serde_json::Value>| {
+            Message::User(UserMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: Utc::now(),
+                content: vec![content],
+                is_compact_summary: false,
+                plan_content: None,
+                image_paste_ids: None,
+                is_visible_in_transcript_only: false,
+                mcp_meta: None,
+                source_tool_assistant_uuid: None,
+                permission_mode: None,
+                origin,
+                summarize_metadata: None,
+            })
+        };
+        let messages = vec![
+            user(UserContent::Text("fix the login".to_string()), None),
+            user(
+                UserContent::Text("<task-notification>done</task-notification>".to_string()),
+                Some(serde_json::json!({"kind": "task-notification"})),
+            ),
+            user(UserContent::MetaText("scheduled tick".to_string()), None),
+            user(
+                UserContent::Text("typed by hand".to_string()),
+                Some(serde_json::json!({"kind": "human"})),
+            ),
+        ];
+        assert_eq!(
+            extract_conversation_text(&messages),
+            "fix the login\ntyped by hand"
+        );
     }
 
     #[test]

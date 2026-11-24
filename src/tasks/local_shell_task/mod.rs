@@ -157,6 +157,8 @@ fn start_stall_watchdog(
                 crate::utils::xml::escape_xml(&summary),
                 tail.trim_end(),
             );
+            // CC `LocalShellTask.tsx:125-130`: `{ value, mode, priority,
+            // agentId }` — neither meta nor skipping slash commands.
             crate::utils::message_queue_manager::enqueue_pending_notification(
                 crate::utils::message_queue_manager::QueuedCommand {
                     value: message,
@@ -166,9 +168,9 @@ fn start_stall_watchdog(
                     mode: "task-notification".to_string(),
                     priority: crate::utils::message_queue_manager::QueuePriority::Next,
                     agent_id: agent_id.clone(),
-                    is_meta: true,
+                    is_meta: false,
                     uuid: None,
-                    skip_slash_commands: true,
+                    skip_slash_commands: false,
                     workload: None,
                 },
             );
@@ -240,9 +242,10 @@ fn enqueue_shell_notification(
             // build, so 'later' is the reachable value.
             priority: crate::utils::message_queue_manager::QueuePriority::Later,
             agent_id: agent_id.map(str::to_string),
-            is_meta: true,
+            // `:219-224`: neither meta nor skipping slash commands.
+            is_meta: false,
             uuid: None,
-            skip_slash_commands: true,
+            skip_slash_commands: false,
             workload: None,
         },
     );
@@ -707,6 +710,7 @@ mod tests {
         let _listener = store.subscribe(std::sync::Arc::new(move || {
             let _ = changed.send(());
         }));
+        let queue_changes = crate::utils::message_queue_manager::subscribe_to_command_queue();
         holder.write_all(b"\n").unwrap();
         eprintln!("ctrl-b: waiting for the backgrounded task to complete and notify");
         while task_state(&id, &store).is_some_and(|task| task.status == "running" || !task.notified)
@@ -723,9 +727,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(crate::utils::task::disk_output::get_task_output_path(&id));
-        crate::utils::message_queue_manager::dequeue_all_matching(|queued| {
+        // CC `LocalShellTask.tsx:219-224`: the notification is queued after
+        // `notified` is set, `later`, neither meta nor skipping slash
+        // commands.
+        while !crate::utils::message_queue_manager::get_command_queue()
+            .iter()
+            .any(|queued| queued.value.contains(&id))
+        {
+            queue_changes
+                .recv_blocking()
+                .expect("the queue subscription ended");
+        }
+        let notifications = crate::utils::message_queue_manager::dequeue_all_matching(|queued| {
             queued.value.contains(&id)
         });
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].mode, "task-notification");
+        assert_eq!(
+            notifications[0].priority,
+            crate::utils::message_queue_manager::QueuePriority::Later
+        );
+        assert!(!notifications[0].is_meta && !notifications[0].skip_slash_commands);
     }
 
     #[test]

@@ -2545,9 +2545,11 @@ impl HeadlessStreaming {
                 }
                 suggestion.pending_suggestion = None;
             }
+            // `:2152-2154`: `promptUuid: cmd.uuid`, `isMeta: cmd.isMeta`.
             let replay_input = QueryEngineReplayInput {
                 uuid: command.uuid.clone(),
                 message: serde_json::json!({"role": "user", "content": command.prompt_value()}),
+                is_meta: command.is_meta,
             };
             // `:2141-2146`: a cron fire carries its own tag; `--workload` is
             // the rest's.
@@ -2735,13 +2737,9 @@ impl HeadlessStreaming {
 /// Maps to: CC `print.ts:2712-2726`, what a scheduled task's fire queues: the
 /// prompt under a new uuid, `later`, `isMeta` (system-generated: without it
 /// the prompt would show in the transcript when it fires mid-turn), and the
-/// `cron` workload for the billing header.
-///
-/// Gap: the engine's ask does not take `isMeta` yet (`print.ts:2154`), so
-/// the asked prompt is an ordinary user message — echoed with
-/// `--replay-user-messages` and recorded as visible — where CC's is meta.
-/// It comes with the task notifications' `isMeta`, which the port sets and
-/// CC does not (gap batch G1c-3d-2b).
+/// `cron` workload for the billing header. The ask takes `isMeta`
+/// (`print.ts:2154`), so the prompt is a meta user message: not
+/// acknowledged, hidden in the transcript.
 fn scheduled_task_command(prompt: &str) -> crate::utils::message_queue_manager::QueuedCommand {
     use crate::utils::message_queue_manager::{QueuePriority, QueuedCommand};
     QueuedCommand {
@@ -6382,6 +6380,7 @@ mod tests {
             Some(crate::query_engine::QueryEngineReplayInput {
                 uuid: Some(sdk_id.clone()),
                 message: serde_json::json!({"role": "user", "content": "hello"}),
+                is_meta: false,
             }),
         ));
         server.abort();
@@ -6456,6 +6455,7 @@ mod tests {
                             "role": "user",
                             "content": format!("/mcp__{SERVER}__daily"),
                         }),
+                        is_meta: false,
                     }),
                 )
                 .await;
@@ -9593,6 +9593,7 @@ mod tests {
             Some(crate::query_engine::QueryEngineReplayInput {
                 uuid: Some(sdk_id.to_string()),
                 message: serde_json::json!({ "role": "user", "content": content }),
+                is_meta: false,
             }),
         ));
         server.abort();
@@ -10342,13 +10343,10 @@ mod tests {
             )
         });
         // As `enqueueAgentNotification` queues it (`LocalAgentTask.tsx:345`).
-        queue::enqueue_pending_notification(queue::QueuedCommand {
-            priority: queue::QueuePriority::Later,
-            ..queue::QueuedCommand::new(
-                "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n</task-notification>",
-                "task-notification",
-            )
-        });
+        crate::tasks::local_agent_task::enqueue_agent_notification_xml(
+            "<task-notification>\n<task-id>bg-1</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n</task-notification>"
+                .to_string(),
+        );
         let (mut session, input, output) = headless_session(CliConfig::default());
         input
             .try_send(sdk_user_line(serde_json::json!({"type": "user",
@@ -10375,6 +10373,100 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(turns, ["Hi.", "\"bg-1\"", "Noted."], "{written:#?}");
         assert_eq!(queue::get_command_queue_length(), 0);
+        // CC queues it without `isMeta` (`LocalAgentTask.tsx:345`), so it is
+        // asked as a visible user message (`print.ts:2154`).
+        let notification = session
+            .engine
+            .get_messages()
+            .iter()
+            .find_map(|message| match message {
+                Message::User(user)
+                    if user.content.iter().any(|block| {
+                        matches!(
+                            block,
+                            crate::types::message::UserContent::Text(text)
+                                | crate::types::message::UserContent::MetaText(text)
+                                if text.contains("bg-1")
+                        )
+                    }) =>
+                {
+                    Some(user.clone())
+                }
+                _ => None,
+            })
+            .expect("the notification's user message");
+        assert!(
+            notification
+                .content
+                .iter()
+                .all(|block| matches!(block, crate::types::message::UserContent::Text(_))),
+            "{notification:#?}"
+        );
+    }
+
+    /// CC `print.ts:2152-2154` → `QueryEngine.ts:426`: a command queued with
+    /// `isMeta` — a scheduled task's fire — is asked as a meta user message,
+    /// which the ask does not acknowledge (`:466-474`), while the user's
+    /// prompt is acknowledged.
+    #[test]
+    fn a_meta_command_is_asked_as_a_meta_user_message_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("meta-command");
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig {
+            replay_user_messages: true,
+            ..CliConfig::default()
+        });
+        queue::enqueue(scheduled_task_command("check the build"));
+        let meta_uuid = queue::peek(|_| true)
+            .and_then(|command| command.uuid)
+            .unwrap();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "uuid": "user-1", "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["go".to_string(), "check the build".to_string()]
+        );
+        let meta = session
+            .engine
+            .get_messages()
+            .iter()
+            .find_map(|message| match message {
+                Message::User(user) if user.uuid == meta_uuid => Some(user.clone()),
+                _ => None,
+            })
+            .expect("the meta prompt's user message");
+        assert!(
+            meta.content
+                .iter()
+                .all(|block| matches!(block, crate::types::message::UserContent::MetaText(_))),
+            "{meta:#?}"
+        );
+        let acknowledged = written(&output)
+            .into_iter()
+            .filter(|value| value["type"] == "user" && value["isReplay"] == true)
+            .map(|value| value["uuid"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(acknowledged, [serde_json::json!("user-1")]);
     }
 
     /// CC `query.ts:1566-1578` through print's loop: a user message that

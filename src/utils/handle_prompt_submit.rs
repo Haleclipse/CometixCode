@@ -323,11 +323,14 @@ impl HandlePromptSubmit {
             Vec::new(),
             Vec::new(),
             None,
+            false,
         )
         .await
     }
 
-    /// Full-context counterpart used by REPL's direct input path.
+    /// Full-context counterpart, through which print's QueryEngine submits
+    /// (`QueryEngine.ts:416-428`); the REPL's input goes through the queued
+    /// path ([`Self::submit_queued_commands_deferred_query_with_context`]).
     ///
     /// Maps to CC `handlePromptSubmit.ts::getToolUseContext(messages, [],
     /// abortController, mainLoopModel)`: local slash command callbacks must see
@@ -340,7 +343,8 @@ impl HandlePromptSubmit {
     /// `uuid` is the caller's own id for the submitted message (CC
     /// `QueryEngine.ts:425` passes the SDK message's); an empty one is none,
     /// as `createUserMessage`'s `uuid || randomUUID()` reads it
-    /// (`messages.ts:513`).
+    /// (`messages.ts:513`). `is_meta` is the QueryEngine's `options.isMeta`
+    /// (`QueryEngine.ts:426`).
     pub async fn submit_prompt_deferred_query_with_context(
         &self,
         input: String,
@@ -348,6 +352,7 @@ impl HandlePromptSubmit {
         image_content_blocks: Vec<crate::types::message::UserContent>,
         image_paste_ids: Vec<u32>,
         uuid: Option<String>,
+        is_meta: bool,
     ) -> HandlePromptSubmitResult {
         let turn_id = uuid
             .filter(|uuid| !uuid.is_empty())
@@ -358,7 +363,7 @@ impl HandlePromptSubmit {
             mode: ProcessInputMode::Prompt,
             pre_expansion_input: None,
             skip_slash_commands: false,
-            is_meta: false,
+            is_meta,
             commands: self.commands.clone(),
             tool_use_context: tool_use_context.clone(),
             image_content_blocks,
@@ -776,6 +781,51 @@ mod tests {
         )));
     }
 
+    /// CC `handlePromptSubmit.ts:476-512`: a task notification dequeued
+    /// while idle — as `enqueueAgentNotification` queues it, without
+    /// `isMeta` (`LocalAgentTask.tsx:345`) — becomes a visible user message
+    /// stamped `origin: {kind: 'task-notification'}`, which the transcript
+    /// renders as `UserAgentNotificationMessage`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_idle_task_notification_is_a_visible_message_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        crate::tasks::local_agent_task::enqueue_agent_notification_xml(
+            "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent done</summary>\n</task-notification>"
+                .to_string(),
+        );
+        let notification = queue::dequeue(|_| true).expect("the queued notification");
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+        let submitted = handler
+            .submit_queued_commands_deferred_query_with_context(
+                vec![notification],
+                crate::tool::ToolUseContext::default(),
+            )
+            .await;
+        let user = submitted
+            .messages
+            .iter()
+            .find_map(|message| match &message.kind {
+                RenderableMessageKind::User { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("the notification's user message");
+        assert!(
+            matches!(
+                user.content.as_slice(),
+                [crate::types::message::UserContent::Text(text)] if text.contains("<task-id>a1</task-id>")
+            ),
+            "{user:#?}"
+        );
+        assert_eq!(
+            user.origin,
+            Some(serde_json::json!({"kind": "task-notification"}))
+        );
+    }
+
     /// CC `executeUserInput` (`handlePromptSubmit.ts:514-521`): a batch's
     /// `shouldQuery` is its first command's. A hook that stops the first
     /// prompt stops the turn even though it lets the second through.
@@ -997,6 +1047,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 None,
+                false,
             )
             .await;
 
@@ -1027,6 +1078,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 None,
+                false,
             )
             .await;
 
@@ -1060,6 +1112,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 uuid.map(str::to_string),
+                false,
             )
         };
 

@@ -946,7 +946,10 @@ pub fn agent_notification_xml(
 }
 
 /// Maps to CC `LocalAgentTask.tsx#enqueueAgentNotification` calling
-/// `messageQueueManager.ts#enqueuePendingNotification`.
+/// `messageQueueManager.ts#enqueuePendingNotification` with `{ value, mode }`
+/// alone (`:345`): `later` by default, neither meta nor skipping slash
+/// commands — the REPL shows it when idle (`handlePromptSubmit.ts:497-512`),
+/// and a turn's attachment hides it by its mode (`messages.ts:3739-3755`).
 pub fn enqueue_agent_notification_xml(notification: String) {
     crate::utils::message_queue_manager::enqueue_pending_notification(
         crate::utils::message_queue_manager::QueuedCommand {
@@ -957,9 +960,9 @@ pub fn enqueue_agent_notification_xml(notification: String) {
             mode: "task-notification".to_string(),
             priority: crate::utils::message_queue_manager::QueuePriority::Later,
             agent_id: None,
-            is_meta: true,
+            is_meta: false,
             uuid: None,
-            skip_slash_commands: true,
+            skip_slash_commands: false,
             workload: None,
         },
     );
@@ -971,6 +974,25 @@ mod tests {
     use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
     use crate::types::message::{AssistantMessage, StopReason, TokenUsage, ToolUseBlock};
     use crate::utils::test_env::TEST_ENV_LOCK;
+
+    /// CC `LocalAgentTask.tsx:345`: `enqueuePendingNotification({ value,
+    /// mode })` — `later` by default, neither meta nor skipping slash
+    /// commands, addressed to no agent.
+    #[test]
+    fn an_agent_notification_is_queued_as_official() {
+        use crate::utils::message_queue_manager as queue;
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        enqueue_agent_notification_xml("<task-notification>x</task-notification>".to_string());
+        let queued = queue::get_command_queue();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].value, "<task-notification>x</task-notification>");
+        assert_eq!(queued[0].mode, "task-notification");
+        assert_eq!(queued[0].priority, queue::QueuePriority::Later);
+        assert!(!queued[0].is_meta && !queued[0].skip_slash_commands);
+        assert!(queued[0].agent_id.is_none() && queued[0].uuid.is_none());
+        queue::reset_command_queue();
+    }
 
     fn store_with_active_speculation()
     -> (crate::state::store::AppStore, crate::tool::AbortController) {

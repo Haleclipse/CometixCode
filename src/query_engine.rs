@@ -44,7 +44,8 @@ impl QueryEngineResumeSeed {
     }
 }
 
-/// SDK replay metadata carried beside a submitted user message.
+/// SDK replay metadata carried beside a submitted user message, with CC
+/// `submitMessage`'s `options` (`QueryEngine.ts:209-212`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueryEngineReplayInput {
     pub(crate) uuid: Option<String>,
@@ -52,6 +53,10 @@ pub(crate) struct QueryEngineReplayInput {
     /// message takes its content (`processTextPrompt.ts:90-95`), which the
     /// acknowledgment then echoes (`QueryEngine.ts:735-750`).
     pub(crate) message: serde_json::Value,
+    /// CC `options.isMeta` (`QueryEngine.ts:426`): a system-generated prompt
+    /// (print's scheduled tasks, `print.ts:2154`) is a meta user message —
+    /// hidden in the transcript, not acknowledged, not checkpointed.
+    pub(crate) is_meta: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1344,6 +1349,8 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // UserPromptSubmit hook's request is tagged with the ask's workload
         // in CC (PORTING A5).
         let input_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+        // CC `QueryEngine.ts:426` `isMeta: options?.isMeta`.
+        let is_meta = replay_input.as_ref().is_some_and(|input| input.is_meta);
         match tokio::task::spawn_blocking(move || {
             input_async_context.sync_scope(|| {
                 crate::utils::process_runtime::block_on_from_sync(async move {
@@ -1354,6 +1361,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                             Vec::new(),
                             Vec::new(),
                             submitted_uuid,
+                            is_meta,
                         )
                         .await
                 })
