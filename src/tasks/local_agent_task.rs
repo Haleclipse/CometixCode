@@ -960,6 +960,7 @@ pub fn enqueue_agent_notification_xml(notification: String) {
             is_meta: true,
             uuid: None,
             skip_slash_commands: true,
+            workload: None,
         },
     );
 }

@@ -169,6 +169,7 @@ fn start_stall_watchdog(
                     is_meta: true,
                     uuid: None,
                     skip_slash_commands: true,
+                    workload: None,
                 },
             );
         }
@@ -242,6 +243,7 @@ fn enqueue_shell_notification(
             is_meta: true,
             uuid: None,
             skip_slash_commands: true,
+            workload: None,
         },
     );
 }

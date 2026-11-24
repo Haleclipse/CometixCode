@@ -76,10 +76,12 @@ fn is_attribution_header_enabled() -> bool {
 /// Maps to: CC `getAttributionHeader(fingerprint)`.
 ///
 /// Format:
-/// `x-anthropic-billing-header: cc_version={VERSION}.{fp}; cc_entrypoint={ep};`
+/// `x-anthropic-billing-header: cc_version={VERSION}.{fp}; cc_entrypoint={ep};[ cc_workload={w};]`
 ///
-/// Note: CC may also inject `cch=00000` (NATIVE_CLIENT_ATTESTATION, Bun-only)
-/// and `cc_workload=...` (turn-scoped QoS). Those are not yet ported.
+/// `cc_workload` is the turn's workload tag (`utils/workload_context.rs`,
+/// CC `constants/system.ts:83-91`), absent outside a tagged turn. CC may
+/// also inject `cch=00000` (NATIVE_CLIENT_ATTESTATION, Bun-only), not
+/// ported.
 pub fn get_attribution_header(fingerprint: &str) -> String {
     if !is_attribution_header_enabled() {
         return String::new();
@@ -90,7 +92,16 @@ pub fn get_attribution_header(fingerprint: &str) -> String {
     let entrypoint = crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT")
         .unwrap_or_else(|| "unknown".to_string());
     // cch=00000 placeholder is Bun-native attestation — omitted in Cometix.
-    format!("x-anthropic-billing-header: cc_version={version}; cc_entrypoint={entrypoint};")
+    // `workload ? … : ''`: an empty tag adds nothing.
+    let workload_pair = crate::utils::workload_context::get_workload()
+        .filter(|workload| !workload.is_empty())
+        .map(|workload| format!(" cc_workload={workload};"))
+        .unwrap_or_default();
+    let header = format!(
+        "x-anthropic-billing-header: cc_version={version}; cc_entrypoint={entrypoint};{workload_pair}"
+    );
+    crate::utils::debug::log_for_debugging(&format!("attribution header {header}"));
+    header
 }
 
 #[cfg(test)]
@@ -139,6 +150,29 @@ mod tests {
         assert!(header.contains("cc_version="), "header={header:?}");
         assert!(header.contains(".abc"));
         assert!(header.contains("cc_entrypoint="));
+    }
+
+    /// CC `constants/system.ts:83-93`: inside a tagged turn the header ends
+    /// with `cc_workload=<tag>;`; an empty tag, or none, adds nothing.
+    #[test]
+    fn attribution_header_carries_the_turns_workload_like_official() {
+        use crate::utils::workload_context::WORKLOAD_STORAGE;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _enabled = EnvVarGuard::set("CLAUDE_CODE_ATTRIBUTION_HEADER", "1");
+        let _entrypoint = EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
+        let base = format!(
+            "x-anthropic-billing-header: cc_version={}.abc; cc_entrypoint=sdk-cli;",
+            crate::constants::product::VERSION
+        );
+        assert_eq!(
+            WORKLOAD_STORAGE.sync_scope(Some("cron".to_string()), || get_attribution_header("abc")),
+            format!("{base} cc_workload=cron;")
+        );
+        assert_eq!(
+            WORKLOAD_STORAGE.sync_scope(Some(String::new()), || get_attribution_header("abc")),
+            base
+        );
+        assert_eq!(get_attribution_header("abc"), base);
     }
 
     #[test]

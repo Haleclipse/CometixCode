@@ -57,6 +57,10 @@ pub struct QueuedCommand {
     pub is_meta: bool,
     pub uuid: Option<String>,
     pub skip_slash_commands: bool,
+    /// Maps to: CC `types/textInputTypes.ts:342-349` `workload`: the tag the
+    /// turn that runs this command carries (`utils/workloadContext.ts`), for
+    /// `cc_workload=` in the billing header. Set on scheduled-task fires.
+    pub workload: Option<String>,
 }
 
 impl QueuedCommand {
@@ -72,6 +76,7 @@ impl QueuedCommand {
             is_meta: false,
             uuid: None,
             skip_slash_commands: false,
+            workload: None,
         }
     }
 
@@ -581,6 +586,7 @@ mod tests {
             is_meta: false,
             uuid: None,
             skip_slash_commands: false,
+            workload: None,
         });
         let result = pop_all_editable("", 0).expect("editable queue");
         assert_eq!(result.images.len(), 1);

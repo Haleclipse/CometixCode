@@ -42,9 +42,10 @@ pub fn scheduled_task_fire_content() -> String {
 }
 
 /// Enqueue a fired cron prompt for the lead REPL.
-/// Maps to: CC `useScheduledTasks.ts` `enqueueForLead` (:71-82). CC also
-/// stamps `workload` for the billing-header attribution block — the Rust
-/// `QueuedCommand` has no workload field yet (billing-attribution seam).
+/// Maps to: CC `useScheduledTasks.ts` `enqueueForLead` (:71-82), tagged
+/// `WORKLOAD_CRON` for the billing header's `cc_workload`. The REPL turn
+/// does not run inside its commands' workload yet (`handlePromptSubmit.ts:
+/// 457-472`, gap batch G1c-3d-3), so the tag is carried but not read.
 pub fn enqueue_cron_fire_prompt(prompt: &str) {
     enqueue_pending_notification(QueuedCommand {
         value: prompt.to_string(),
@@ -57,6 +58,7 @@ pub fn enqueue_cron_fire_prompt(prompt: &str) {
         is_meta: true,
         uuid: None,
         skip_slash_commands: false,
+        workload: Some(crate::utils::workload_context::WORKLOAD_CRON.to_string()),
     });
 }
 

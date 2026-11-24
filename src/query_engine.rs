@@ -1085,8 +1085,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // This existing constructor also builds the eager tool registry; keep
     // that read off the single-thread process executor as well.
     let context_permission = permission.clone();
+    // The ask's async context (its workload) goes with it (PORTING A5).
+    let context_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     let mut context = tokio::task::spawn_blocking(move || {
-        crate::tool::ToolUseContext::with_permission_context(context_permission)
+        context_async_context
+            .sync_scope(|| crate::tool::ToolUseContext::with_permission_context(context_permission))
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -1244,15 +1247,18 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     let prompt_clients = context.mcp_clients.clone();
     let prompt_overrides = overrides.clone();
     let prompt_model = initial_main_loop_model.clone();
+    let prompt_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     let prompt_parts = tokio::task::spawn_blocking(move || {
-        resolve_system_prompt(
-            &prompt_config,
-            &prompt_model,
-            &prompt_tools,
-            &additional_working_directories,
-            &prompt_clients,
-            &prompt_overrides,
-        )
+        prompt_async_context.sync_scope(|| {
+            resolve_system_prompt(
+                &prompt_config,
+                &prompt_model,
+                &prompt_tools,
+                &additional_working_directories,
+                &prompt_clients,
+                &prompt_overrides,
+            )
+        })
     })
     .await
     .map_err(|error| error.to_string())
@@ -1334,18 +1340,23 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // Maps to QueryEngine.ts:416 await processUserInput. The existing Rust
         // async submitter still includes synchronous local command callbacks;
         // run that whole subtree off the print executor, not just a warmed
-        // catalog.
+        // catalog. It runs inside the ask, so in its async context: a
+        // UserPromptSubmit hook's request is tagged with the ask's workload
+        // in CC (PORTING A5).
+        let input_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         match tokio::task::spawn_blocking(move || {
-            crate::utils::process_runtime::block_on_from_sync(async move {
-                submitter
-                    .submit_prompt_deferred_query_with_context(
-                        prompt,
-                        context,
-                        Vec::new(),
-                        Vec::new(),
-                        submitted_uuid,
-                    )
-                    .await
+            input_async_context.sync_scope(|| {
+                crate::utils::process_runtime::block_on_from_sync(async move {
+                    submitter
+                        .submit_prompt_deferred_query_with_context(
+                            prompt,
+                            context,
+                            Vec::new(),
+                            Vec::new(),
+                            submitted_uuid,
+                        )
+                        .await
+                })
             })
         })
         .await
@@ -1499,9 +1510,11 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
     // rejected plugin load fails the ask as `Promise.all` does.
     let init_skills_and_plugins = if output_sink.is_some() {
         let cwd = crate::utils::cwd::get_cwd();
+        let skills_async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         let (skills, plugins) = tokio::join!(
             tokio::task::spawn_blocking(move || {
-                crate::commands::get_slash_command_tool_skills(&cwd)
+                skills_async_context
+                    .sync_scope(|| crate::commands::get_slash_command_tool_skills(&cwd))
             }),
             crate::utils::plugins::plugin_loader::load_all_plugins_cache_only(),
         );

@@ -19,7 +19,9 @@ pub fn get_user_agent() -> String {
     let client_app = env_non_empty("CLAUDE_AGENT_SDK_CLIENT_APP")
         .map(|value| format!(", client-app/{value}"))
         .unwrap_or_default();
+    // `http.ts:32-33`: the turn's tag; an empty one adds nothing.
     let workload = crate::utils::workload_context::get_workload()
+        .filter(|value| !value.is_empty())
         .map(|value| format!(", workload/{value}"))
         .unwrap_or_default();
     let user_type = crate::utils::build_profile::build_audience().as_str();
@@ -84,6 +86,33 @@ mod tests {
                 crate::utils::build_profile::build_audience().as_str()
             )
         );
+    }
+
+    /// CC `http.ts:27-34`: inside a tagged turn the agent ends with
+    /// `workload/<tag>`; an empty tag, or none, adds nothing.
+    #[test]
+    fn user_agent_carries_the_turns_workload_like_official() {
+        use crate::utils::workload_context::WORKLOAD_STORAGE;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _guard = [
+            EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+            EnvVarGuard::unset("CLAUDE_AGENT_SDK_VERSION"),
+            EnvVarGuard::unset("CLAUDE_AGENT_SDK_CLIENT_APP"),
+        ];
+        let base = format!(
+            "claude-cli/{} ({}, sdk-cli",
+            crate::constants::product::USER_AGENT_VERSION,
+            crate::utils::build_profile::build_audience().as_str()
+        );
+        assert_eq!(
+            WORKLOAD_STORAGE.sync_scope(Some("cron".to_string()), get_user_agent),
+            format!("{base}, workload/cron)")
+        );
+        assert_eq!(
+            WORKLOAD_STORAGE.sync_scope(Some(String::new()), get_user_agent),
+            format!("{base})")
+        );
+        assert_eq!(get_user_agent(), format!("{base})"));
     }
 
     #[test]

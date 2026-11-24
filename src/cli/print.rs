@@ -266,7 +266,6 @@ pub fn run(config: &CliConfig) -> i32 {
         &crate::utils::settings::get_initial_settings(),
         config,
     );
-    crate::utils::workload_context::set_process_workload(config.workload.clone());
     crate::bootstrap::state::set_session_persistence_disabled(
         config.session_persistence == Some(false),
     );
@@ -433,6 +432,7 @@ pub fn run(config: &CliConfig) -> i32 {
         SharedSuggestionState::default(),
         text_input_stream(prompt),
         config.replay_user_messages,
+        config.workload.clone(),
     );
     if let Err(error) = runtime.block_on(session.read_input()) {
         json_line(ask_error_result(&error));
@@ -1425,15 +1425,17 @@ fn join_prompt_values(
     (text, Some(blocks))
 }
 
-/// Maps to: CC `print.ts:443-455` `canBatchWith`: only a prompt joins the
-/// head's ask, and only with the head's `isMeta`. CC also requires the same
-/// `workload`, which the port's `QueuedCommand` does not carry yet; its only
-/// producer, the cron scheduler, is not ported to print.
+/// Maps to: CC `print.ts:436-455` `canBatchWith`: only a prompt joins the
+/// head's ask, and only with the head's `workload` (so the combined turn is
+/// attributed correctly) and `isMeta` (so a hidden tick cannot merge into a
+/// user prompt and lose its marking).
 fn can_batch_with(
     head: &crate::utils::message_queue_manager::QueuedCommand,
     next: Option<&crate::utils::message_queue_manager::QueuedCommand>,
 ) -> bool {
-    next.is_some_and(|next| next.mode == "prompt" && next.is_meta == head.is_meta)
+    next.is_some_and(|next| {
+        next.mode == "prompt" && next.workload == head.workload && next.is_meta == head.is_meta
+    })
 }
 
 /// CC `isMainThread` in `run()` (`print.ts:1924`): commands no agent is
@@ -1773,6 +1775,9 @@ struct HeadlessStreaming {
     prompt_suggestions: bool,
     /// CC `shutdownPromptInjected` (`print.ts:1018`).
     shutdown_prompt_injected: bool,
+    /// CC `options.workload` (`print.ts:1006`), `--workload`: the tag of
+    /// every ask whose command carries none (`:2146`).
+    workload: Option<String>,
     suggestion: SharedSuggestionState,
     input: HeadlessInput,
     /// CC's `subscribeToCommandQueue` for `'now'` commands (`:1858-1863`).
@@ -1794,6 +1799,7 @@ impl HeadlessStreaming {
         suggestion: SharedSuggestionState,
         rx: async_channel::Receiver<Result<StructuredInput, String>>,
         replay_user_messages: bool,
+        workload: Option<String>,
     ) -> Self {
         let engine_control = engine.control_handle();
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1824,6 +1830,7 @@ impl HeadlessStreaming {
             held_back_result: HeldBackResult::default(),
             prompt_suggestions: false,
             shutdown_prompt_injected: false,
+            workload,
             suggestion,
             queue_changes: crate::utils::message_queue_manager::subscribe_to_command_queue(),
         }
@@ -2458,7 +2465,10 @@ impl HeadlessStreaming {
                 uuid: command.uuid.clone(),
                 message: serde_json::json!({"role": "user", "content": command.prompt_value()}),
             };
-            self.ask(command.value, replay_input).await?;
+            // `:2141-2146`: a cron fire carries its own tag; `--workload` is
+            // the rest's.
+            let workload = command.workload.clone().or_else(|| self.workload.clone());
+            self.ask(command.value, replay_input, workload).await?;
             // `:2216-2236`: the events queued so far go out before the
             // result, which waits while a background agent runs.
             let result = self
@@ -2591,13 +2601,15 @@ impl HeadlessStreaming {
             .inflight = Some(inflight);
     }
 
-    /// One `ask()` (`print.ts:2133-2246`), while the stdin loop takes the
-    /// user lines that arrive, and a `'now'` command queued meanwhile aborts
-    /// it (`:1858-1863`).
+    /// One `ask()` (`print.ts:2133-2246`) inside its workload scope
+    /// (`runWithWorkload`, `:2146`), while the stdin loop takes the user lines
+    /// that arrive, and a `'now'` command queued meanwhile aborts it
+    /// (`:1858-1863`). Only the ask is in the scope: the stdin loop is not.
     async fn ask(
         &mut self,
         prompt: String,
         replay_input: QueryEngineReplayInput,
+        workload: Option<String>,
     ) -> Result<(), String> {
         /// CC's queue subscription (`print.ts:1858-1863`). It runs inside
         /// the `enqueue` that changed the queue, so a `'now'` line aborts the
@@ -2621,7 +2633,9 @@ impl HeadlessStreaming {
             queue_changes,
             ..
         } = self;
-        let ask = crate::query_engine::ask(engine, prompt, Some(replay_input));
+        let ask = crate::utils::workload_context::run_with_workload(workload, || {
+            crate::query_engine::ask(engine, prompt, Some(replay_input))
+        });
         tokio::pin!(ask);
         loop {
             tokio::select! {
@@ -2930,6 +2944,7 @@ async fn run_stream_json(
         suggestion,
         input_rx,
         config.replay_user_messages,
+        config.workload.clone(),
     );
     if let Err(error) = session.read_input().await {
         // `print.ts:2424-2452`: `run()` threw; the result goes out and the
@@ -9472,6 +9487,7 @@ mod tests {
             std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("json", false)));
         let turn_result = TurnResult::default();
         let replay_user_messages = config.replay_user_messages;
+        let workload = config.workload.clone();
         let engine = QueryEngine::new(crate::query_engine::QueryEngineConfig {
             cli_config: config,
             schema: None,
@@ -9493,6 +9509,7 @@ mod tests {
             SharedSuggestionState::default(),
             rx,
             replay_user_messages,
+            workload,
         );
         (session, input, output)
     }
@@ -9550,8 +9567,7 @@ mod tests {
         );
     }
 
-    /// CC `print.ts:443-455` (`workload` aside, which no queued command here
-    /// carries).
+    /// CC `print.ts:443-455`: a prompt with the head's workload and meta flag.
     #[test]
     fn only_a_prompt_with_the_heads_meta_flag_batches_like_official() {
         use crate::utils::message_queue_manager::QueuedCommand;
@@ -9571,6 +9587,13 @@ mod tests {
         };
         assert!(!can_batch_with(&head, Some(&meta)));
         assert!(can_batch_with(&meta, Some(&meta)));
+        let cron = QueuedCommand {
+            workload: Some(crate::utils::workload_context::WORKLOAD_CRON.to_string()),
+            ..QueuedCommand::new("b", "prompt")
+        };
+        assert!(!can_batch_with(&head, Some(&cron)));
+        assert!(!can_batch_with(&cron, Some(&head)));
+        assert!(can_batch_with(&cron, Some(&cron)));
     }
 
     /// CC `print.ts:2015-2092`: only a notification with a `<status>` is an
@@ -10311,6 +10334,45 @@ mod tests {
         let requests = requests.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "{requests:#?}");
         assert_eq!(last_user_text(&requests[0]), "hello from text mode");
+    }
+
+    /// `cometix -p --workload cron` end to end (`main.tsx:3963`,
+    /// `print.ts:2146`): the launch hands `--workload` to the session, and
+    /// the ask's request carries it in the billing header.
+    #[test]
+    fn print_hands_its_workload_to_the_ask_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _attribution = EnvVarGuard::set("CLAUDE_CODE_ATTRIBUTION_HEADER", "1");
+        let fixture = PrintResumeFixture::new("text-mode-workload");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&server_runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let code = run(&CliConfig {
+            print: true,
+            prompt: Some("hello".to_string()),
+            workload: Some("cron".to_string()),
+            ..CliConfig::default()
+        });
+        server.abort();
+        assert_eq!(code, 0);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert!(requests[0].to_string().contains(" cc_workload=cron;"));
     }
 
     /// CC `print.ts:1924`, `:1935`: `run()` takes only the main thread's
@@ -11316,6 +11378,113 @@ mod tests {
         assert_eq!(
             suggestion["session_id"],
             crate::bootstrap::state::get_session_id()
+        );
+    }
+
+    /// CC `print.ts:2141-2146`: each ask runs in its command's workload, or
+    /// in `--workload` when the command has none: a scheduled fire queued
+    /// beside the user's prompt is asked on its own, and each request's
+    /// billing header carries its ask's tag. (The fire's `isMeta` already
+    /// keeps the two apart; `canBatchWith`'s workload condition is pinned by
+    /// `only_a_prompt_with_the_heads_meta_flag_batches_like_official`.)
+    #[test]
+    fn each_ask_carries_its_commands_workload_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _attribution = EnvVarGuard::set("CLAUDE_CODE_ATTRIBUTION_HEADER", "1");
+        let (_fixture, runtime) = session_fixture("ask-workload");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig {
+            workload: Some("batch".to_string()),
+            ..CliConfig::default()
+        });
+        // A scheduled fire as print's cron queues it (`:2711-2726`).
+        queue::enqueue(queue::QueuedCommand {
+            uuid: Some(uuid::Uuid::new_v4().to_string()),
+            priority: queue::QueuePriority::Later,
+            is_meta: true,
+            workload: Some(crate::utils::workload_context::WORKLOAD_CRON.to_string()),
+            ..queue::QueuedCommand::new("check the build", "prompt")
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        // The user's prompt first: 'next' before 'later'.
+        assert_eq!(last_user_block(&requests[0]), "go");
+        assert!(requests[0].to_string().contains(" cc_workload=batch;"));
+        assert_eq!(last_user_block(&requests[1]), "check the build");
+        assert!(requests[1].to_string().contains(" cc_workload=cron;"));
+        assert!(!requests[1].to_string().contains("cc_workload=batch"));
+    }
+
+    /// CC `print.ts:2146` against `:2278`: only the ask runs in `--workload`.
+    /// The prompt suggestion generated after it is in no scope, so its
+    /// request's billing header carries no tag — which a process-wide
+    /// `--workload` would give it.
+    #[test]
+    fn the_workload_does_not_reach_past_the_ask_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _enable = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION");
+        let _attribution = EnvVarGuard::set("CLAUDE_CODE_ATTRIBUTION_HEADER", "1");
+        let (_fixture, runtime) = session_fixture("ask-workload-scope");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            let text = request.to_string();
+            let suggestion = text.contains("[SUGGESTION MODE");
+            seen.lock().unwrap().push((
+                suggestion,
+                text.contains("x-anthropic-billing-header"),
+                text.contains("cc_workload="),
+            ));
+            ApiReply::Text(if suggestion { "run the tests" } else { "Done." }.to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig {
+            workload: Some("batch".to_string()),
+            ..CliConfig::default()
+        });
+        for line in suggestion_session_lines() {
+            input.try_send(sdk_user_line(line)).unwrap();
+        }
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [(false, true, true), (true, true, false)]
+        );
+        assert!(
+            written(&output)
+                .iter()
+                .any(|value| value["type"] == "prompt_suggestion")
         );
     }
 

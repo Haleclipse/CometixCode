@@ -96,6 +96,8 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// - `AGENT_CONTEXT` — CC `utils/agentContext.ts` `agentContextStorage`
 ///   (the shared object, see its doc)
 /// - `CWD_OVERRIDE` — CC `utils/cwd.ts` `cwdOverrideStorage`
+/// - `WORKLOAD_STORAGE` — CC `utils/workloadContext.ts` `workloadStorage`
+///   (a scope holding `None` is captured and re-entered as one: a boundary)
 ///
 /// The rule is that a capture goes wherever CC's store propagates, whether or
 /// not anything on the far side reads it today. The boundaries that do so:
@@ -104,8 +106,10 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// 2 of [`block_on_from_sync`] and its borrowed-future twin for async
 /// `canUseTool` callbacks (`hooks/use_can_use_tool.rs`), the
 /// `spawn_blocking` handoffs on an agent's path (`run_agent.rs`, the
-/// `spawn_query` handoff in `query_engine.rs`, the teammate system prompt in
-/// `in_process_runner.rs`), the AgentTool background launch / backgrounded
+/// `spawn_query` handoff in `query_engine.rs`, the four inside print's ask in
+/// `query_engine.rs#run_query` — the processUserInput subtree, the
+/// `ToolUseContext`, the system prompt, the skills — the teammate system
+/// prompt in `in_process_runner.rs`), the AgentTool background launch / backgrounded
 /// continuation / resume `Handle::spawn`s, the in-process teammate start, and
 /// the `void` / microtask / `setImmediate` work scheduled from inside an
 /// agent's chain (InstructionsLoaded and elicitation Notification hooks, the
@@ -118,8 +122,11 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// UI rendering, event callbacks, file watchers. The CwdChanged hook is a
 /// Promise continuation inside the caller's chain in CC (`Shell.ts:385-409`),
 /// but only the main thread reaches it — `preventCwdChanges = !isMainThread`
-/// (`BashTool.tsx:876-877`) — and the main thread has no store, so not
-/// capturing there is equivalent.
+/// (`BashTool.tsx:876-877`). The only store the main thread can hold is a
+/// print ask's workload, and CwdChanged runs through
+/// `executeHooksOutsideREPL` (`hooks.ts:3003`, `:4260-4275`), which does not
+/// run prompt or agent hooks (`:3152-3170`) while command and HTTP hooks do
+/// not read the workload; so not capturing there is equivalent.
 ///
 /// Limitation, and a review rejection item: inside a dedicated runtime
 /// entered with [`Self::sync_scope`], a task `tokio::spawn`ed locally reads
@@ -137,6 +144,7 @@ pub struct AsyncContextSnapshot {
     teammate_context: Option<crate::utils::teammate_context::TeammateContext>,
     agent_context: Option<crate::utils::agent_context::SharedAgentContext>,
     cwd_override: Option<PathBuf>,
+    workload: Option<Option<String>>,
 }
 
 impl AsyncContextSnapshot {
@@ -152,6 +160,9 @@ impl AsyncContextSnapshot {
                 .ok(),
             cwd_override: crate::utils::cwd::CWD_OVERRIDE
                 .try_with(PathBuf::clone)
+                .ok(),
+            workload: crate::utils::workload_context::WORKLOAD_STORAGE
+                .try_with(Clone::clone)
                 .ok(),
         }
     }
@@ -173,7 +184,14 @@ impl AsyncContextSnapshot {
             teammate_context,
             agent_context,
             cwd_override,
+            workload,
         } = self;
+        let future = match workload {
+            Some(workload) => Either::Left(
+                crate::utils::workload_context::WORKLOAD_STORAGE.scope(workload, future),
+            ),
+            None => Either::Right(future),
+        };
         let future = match cwd_override {
             Some(cwd) => Either::Left(crate::utils::cwd::CWD_OVERRIDE.scope(cwd, future)),
             None => Either::Right(future),
@@ -204,7 +222,14 @@ impl AsyncContextSnapshot {
             teammate_context,
             agent_context,
             cwd_override,
+            workload,
         } = self;
+        let body = move || match workload {
+            Some(workload) => {
+                crate::utils::workload_context::WORKLOAD_STORAGE.sync_scope(workload, body)
+            }
+            None => body(),
+        };
         let body = move || match cwd_override {
             Some(cwd) => crate::utils::cwd::CWD_OVERRIDE.sync_scope(cwd, body),
             None => body(),
