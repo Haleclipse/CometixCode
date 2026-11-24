@@ -1626,7 +1626,11 @@ struct HeadlessInput {
     /// everything after it wait for the ask to return.
     held: Option<Result<StructuredInput, String>>,
     /// CC `inputClosed`: the input ended, or `end_session` ended the loop.
+    /// Set through [`Self::close`].
     closed: bool,
+    /// Closed with the input: the cron scheduler reads it for `inputClosed`
+    /// and stops on it (`print.ts:4124-4125`).
+    closed_signal: async_channel::Sender<()>,
     initialized: bool,
     received_user_uuids: ReceivedMessageUuids,
     engine_control: crate::query_engine::QueryEngineControl,
@@ -1635,6 +1639,12 @@ struct HeadlessInput {
 }
 
 impl HeadlessInput {
+    /// CC `inputClosed = true; cronScheduler?.stop()` (`print.ts:4124-4125`).
+    fn close(&mut self) {
+        self.closed = true;
+        self.closed_signal.close();
+    }
+
     /// The next input: the one waiting first, then the next line; `None` once
     /// the input has closed.
     async fn next(&mut self) -> Option<Result<StructuredInput, String>> {
@@ -1647,7 +1657,7 @@ impl HeadlessInput {
         match self.rx.recv().await {
             Ok(input) => Some(input),
             Err(_) => {
-                self.closed = true;
+                self.close();
                 None
             }
         }
@@ -1665,7 +1675,7 @@ impl HeadlessInput {
             Ok(input) => Some(input),
             Err(async_channel::TryRecvError::Empty) => None,
             Err(async_channel::TryRecvError::Closed) => {
-                self.closed = true;
+                self.close();
                 None
             }
         }
@@ -1686,7 +1696,7 @@ impl HeadlessInput {
             return std::future::pending().await;
         }
         match self.rx.recv().await {
-            Err(_) => self.closed = true,
+            Err(_) => self.close(),
             Ok(Ok(StructuredInput::User(user))) => {
                 self.take_user(user);
             }
@@ -1787,6 +1797,16 @@ struct HeadlessStreaming {
     /// CC `idleTimeout = createIdleTimeoutManager(() => !running)`
     /// (`:1747`).
     idle_timeout: crate::utils::idle_timeout::IdleTimeoutManager,
+    /// The input's close, as the cron scheduler sees it
+    /// ([`HeadlessInput::closed_signal`]).
+    input_closed: async_channel::Receiver<()>,
+    /// The cron scheduler's `void run()` (`print.ts:2727`): a fire wakes the
+    /// session where CC's `running` is false — waiting for input or polling
+    /// the team lead's inbox.
+    cron_fires: (async_channel::Sender<()>, async_channel::Receiver<()>),
+    /// The cron scheduler's ticks in place of its 1 s interval, for a test
+    /// to drive.
+    cron_ticks: Option<async_channel::Receiver<()>>,
 }
 
 impl HeadlessStreaming {
@@ -1807,13 +1827,18 @@ impl HeadlessStreaming {
             let running = running.clone();
             move || !running.load(std::sync::atomic::Ordering::SeqCst)
         });
+        let (closed_signal, input_closed) = async_channel::bounded(1);
         Self {
             running,
             idle_timeout,
+            input_closed,
+            cron_fires: async_channel::unbounded(),
+            cron_ticks: None,
             input: HeadlessInput {
                 rx,
                 held: None,
                 closed: false,
+                closed_signal,
                 initialized: false,
                 received_user_uuids: ReceivedMessageUuids::default(),
                 engine_control: engine_control.clone(),
@@ -1838,25 +1863,43 @@ impl HeadlessStreaming {
 
     /// Maps to: CC `print.ts:2813-4124`, the stdin loop: each input is
     /// handled as it arrives, and one that queues a command starts `run()`,
-    /// which takes what arrives while it runs. It returns when the input
-    /// closes (`inputClosed`, `:4124`) and `run()` is not running; `Err` is
-    /// `run()`'s catch.
+    /// which takes what arrives while it runs. A scheduled task's fire
+    /// starts `run()` too. It returns when the input closes (`inputClosed`,
+    /// `:4124`) and `run()` is not running; `Err` is `run()`'s catch.
     async fn read_input(&mut self) -> Result<(), String> {
-        while let Some(input) = self.input.next().await {
-            if self.handle_input(input).await {
-                if let Err(error) = self.run().await {
-                    // `:2450`, in the catch.
-                    if let Some(abort) = self
-                        .suggestion
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .abort_controller
-                        .as_ref()
-                    {
-                        abort.abort();
-                    }
-                    return Err(error);
+        // `:2695-2734`: the cron scheduler starts before the stdin loop.
+        let cron = self.start_cron_scheduler();
+        loop {
+            let queued = tokio::select! {
+                // A fire first: in CC its `void run()` (`:2727`) started
+                // the run as it fired, before any input that comes after —
+                // the input closing included, which would leave the fired
+                // task's prompt queued and never asked. A wake for a command
+                // a `run()` already took finds the queue empty.
+                biased;
+                Ok(()) = self.cron_fires.1.recv() => {
+                    crate::utils::message_queue_manager::peek(is_main_thread).is_some()
                 }
+                input = self.input.next() => match input {
+                    Some(input) => self.handle_input(input).await,
+                    None => break,
+                },
+            };
+            if queued && let Err(error) = self.run().await {
+                // `:2450`, in the catch.
+                if let Some(abort) = self
+                    .suggestion
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abort_controller
+                    .as_ref()
+                {
+                    abort.abort();
+                }
+                if let Some(cron) = cron {
+                    cron.abort();
+                }
+                return Err(error);
             }
         }
         // `:4126-4138` and `run()`'s own close (`:2667-2674`): a suggestion
@@ -1885,6 +1928,39 @@ impl HeadlessStreaming {
         }
         crate::utils::hooks::async_hook_registry::finalize_pending_async_hooks().await;
         Ok(())
+    }
+
+    /// Maps to: CC `print.ts:2695-2734`: in a session with cron enabled
+    /// (`feature('AGENT_TRIGGERS')`, on in this port as for the cron tools
+    /// and the REPL scheduler, and `isKairosCronEnabled()`), the scheduler
+    /// runs from `scheduled_tasks.json` and the session's cron tasks. A
+    /// fire, while the input is open, queues [`scheduled_task_command`] and
+    /// starts `run()`; the scheduler is busy (`isLoading`) while `run()` runs
+    /// or once the input has closed, and stops when it closes. Its task is on
+    /// this runtime and, like CC's unref'd timers, keeps nothing alive; CC's
+    /// timers run outside every async-context scope, so nothing is carried
+    /// into it (PORTING A5).
+    fn start_cron_scheduler(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if !crate::tools::schedule_cron_tool::prompt::is_kairos_cron_enabled() {
+            return None;
+        }
+        // `:2710-2728` `onFire`.
+        let on_fire: std::sync::Arc<dyn Fn(&str) + Send + Sync> = std::sync::Arc::new({
+            let (input_closed, fires) = (self.input_closed.clone(), self.cron_fires.0.clone());
+            move |prompt: &str| {
+                if input_closed.is_closed() {
+                    return;
+                }
+                crate::utils::message_queue_manager::enqueue(scheduled_task_command(prompt));
+                let _ = fires.try_send(());
+            }
+        });
+        Some(tokio::spawn(drive_print_cron_scheduler(
+            on_fire,
+            self.running.clone(),
+            self.input_closed.clone(),
+            self.cron_ticks.take(),
+        )))
     }
 
     /// CC's stdin loop body (`print.ts:2816-4123`) for one input, with the
@@ -1986,7 +2062,7 @@ impl HeadlessStreaming {
                 )
                 .await
                 {
-                    self.input.closed = true;
+                    self.input.close();
                 }
                 // `:2911-2916`: a command queued before initialize — an
                 // interrupted turn resumed — runs once it is set up.
@@ -2131,9 +2207,9 @@ impl HeadlessStreaming {
     /// meanwhile; the input closing, or an `end_session`, ends the session
     /// there (no `run()` is running).
     ///
-    /// Deviation: a user line queued meanwhile is CC's second `run()`, beside
-    /// which the first poll goes on; here the poll ends and the run loop
-    /// takes the line, so there is one poller. CC's old poller can queue a
+    /// Deviation: a user line queued meanwhile, or a scheduled task's fire, is
+    /// CC's second `run()`, beside which the first poll goes on; here the poll
+    /// ends and the run loop takes the command, so there is one poller. CC's old poller can queue a
     /// teammate message (or the shutdown prompt) that the second run's ask
     /// picks up mid-turn as a queued command (`query.ts:1566-1578`), where
     /// Rust asks it as a turn of its own; and when its teammates leave it can
@@ -2302,6 +2378,14 @@ impl HeadlessStreaming {
                     break;
                 }
                 tokio::select! {
+                    // A scheduled task's fire first, as in `read_input`: its
+                    // `void run()` (`:2727`) started as it fired.
+                    biased;
+                    Ok(()) = self.cron_fires.1.recv() => {
+                        if crate::utils::message_queue_manager::peek(is_main_thread).is_some() {
+                            return TeamLeadPoll::Queued;
+                        }
+                    }
                     () = &mut wait => break,
                     input = self.input.next() => match input {
                         Some(input) => {
@@ -2646,6 +2730,96 @@ impl HeadlessStreaming {
             }
         }
     }
+}
+
+/// Maps to: CC `print.ts:2712-2726`, what a scheduled task's fire queues: the
+/// prompt under a new uuid, `later`, `isMeta` (system-generated: without it
+/// the prompt would show in the transcript when it fires mid-turn), and the
+/// `cron` workload for the billing header.
+///
+/// Gap: the engine's ask does not take `isMeta` yet (`print.ts:2154`), so
+/// the asked prompt is an ordinary user message — echoed with
+/// `--replay-user-messages` and recorded as visible — where CC's is meta.
+/// It comes with the task notifications' `isMeta`, which the port sets and
+/// CC does not (gap batch G1c-3d-2b).
+fn scheduled_task_command(prompt: &str) -> crate::utils::message_queue_manager::QueuedCommand {
+    use crate::utils::message_queue_manager::{QueuePriority, QueuedCommand};
+    QueuedCommand {
+        uuid: Some(uuid::Uuid::new_v4().to_string()),
+        priority: QueuePriority::Later,
+        is_meta: true,
+        workload: Some(crate::utils::workload_context::WORKLOAD_CRON.to_string()),
+        ..QueuedCommand::new(prompt, "prompt")
+    }
+}
+
+/// Maps to: CC `print.ts:2709-2733` with `cronScheduler.ts`'s timers: print's
+/// scheduler — no `dir`, so the project root's lock and file
+/// (`cronScheduler.ts:157`); no `onFireTask`, so a fire is `onFire(t.prompt)`
+/// (`:293-297`), the lead's and a teammate's alike; no assistant mode;
+/// `getCronJitterConfig`, a GrowthBook read, at its default. Each tick is
+/// CC's 1 s timers (`CronScheduler::on_tick`), with `isLoading` read then:
+/// `running || inputClosed`. The input closing stops it (`print.ts:4125`).
+/// A scheduler whose input closed before it started does not enable: CC's
+/// `start()` calls `enable()`, which returns at the `stopped` checks after
+/// its awaits (`cronScheduler.ts:403-416`); what `start()` does before them
+/// (auto-enabling scheduled tasks, `:478-485`) only the scheduler reads.
+/// `ticks` replaces the 1 s interval for a test.
+async fn drive_print_cron_scheduler(
+    on_fire: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    input_closed: async_channel::Receiver<()>,
+    ticks: Option<async_channel::Receiver<()>>,
+) {
+    use crate::utils::cron_scheduler::{CHECK_INTERVAL_MS, CronScheduler, CronSchedulerOptions};
+    if input_closed.is_closed() {
+        return;
+    }
+    let mut scheduler = CronScheduler::create(CronSchedulerOptions {
+        on_fire: Box::new({
+            let on_fire = on_fire.clone();
+            move |prompt| on_fire(prompt)
+        }),
+        assistant_mode: false,
+        get_jitter_config: Some(Box::new(|| {
+            crate::utils::cron_tasks::DEFAULT_CRON_JITTER_CONFIG.clone()
+        })),
+        is_killed: Some(Box::new(|| {
+            !crate::tools::schedule_cron_tool::prompt::is_kairos_cron_enabled()
+        })),
+    });
+    scheduler.start();
+    // `setInterval`: the first tick a period after the start.
+    let period = std::time::Duration::from_millis(CHECK_INTERVAL_MS);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let tick = async {
+            match &ticks {
+                Some(ticks) => ticks.recv().await.is_ok(),
+                None => {
+                    interval.tick().await;
+                    true
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            // Never sent to: it ends when the input closes.
+            _ = input_closed.recv() => break,
+            ticked = tick => {
+                if !ticked {
+                    break;
+                }
+                let is_loading = running.load(std::sync::atomic::Ordering::SeqCst)
+                    || input_closed.is_closed();
+                for task in scheduler.on_tick(is_loading) {
+                    on_fire(&task.prompt);
+                }
+            }
+        }
+    }
+    scheduler.stop();
 }
 
 /// Maps to: CC `structuredIO.ts:333-463` `processLine`, for one line the
@@ -8488,6 +8662,324 @@ mod tests {
             *asked.lock().unwrap(),
             ["go".to_string(), SHUTDOWN_TEAM_PROMPT.to_string()]
         );
+    }
+
+    /// Scheduled tasks on, with a session cron task due at the first check
+    /// (every minute, created ten minutes ago), and the scheduler's ticks in
+    /// the test's hands. The guards keep cron enabled for the test.
+    fn due_cron_task(session: &mut HeadlessStreaming) -> (EnvVarGuard, async_channel::Sender<()>) {
+        let guard = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_CRON");
+        crate::utils::cron_tasks::reset_cron_tasks_for_test();
+        crate::utils::cron_tasks::set_scheduled_tasks_enabled(true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        crate::utils::cron_tasks::add_session_cron_task(crate::utils::cron_tasks::CronTask {
+            id: "cron-1".to_string(),
+            cron: "* * * * *".to_string(),
+            prompt: "check the build".to_string(),
+            created_at: now - 10 * 60_000,
+            last_fired_at: None,
+            recurring: true,
+            permanent: false,
+            durable: Some(false),
+            agent_id: None,
+        });
+        // Capacity one: a send returns once the scheduler took the tick
+        // before, which it handles before it waits again.
+        let (ticks, rx) = async_channel::bounded(1);
+        session.cron_ticks = Some(rx);
+        (guard, ticks)
+    }
+
+    /// CC `print.ts:2709-2728`: a scheduled task due while the session waits
+    /// for input fires: its prompt is queued and run at once — its own ask,
+    /// tagged `cron` in the billing header.
+    #[test]
+    fn a_scheduled_task_runs_in_an_idle_session_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _attribution = EnvVarGuard::set("CLAUDE_CODE_ATTRIBUTION_HEADER", "1");
+        let (_fixture, runtime) = session_fixture("cron-idle-fire");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let (_cron, ticks) = due_cron_task(&mut session);
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                idle_reaches(&idle, 1).await;
+                ticks.send(()).await.unwrap();
+                idle_reaches(&idle, 2).await;
+                input.close();
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert_eq!(last_user_block(&requests[0]), "go");
+        assert!(!requests[0].to_string().contains("cc_workload="));
+        assert_eq!(last_user_block(&requests[1]), "check the build");
+        assert!(requests[1].to_string().contains(" cc_workload=cron;"));
+    }
+
+    /// CC `print.ts:2729` `isLoading: () => running || inputClosed`: a task
+    /// due while `run()` runs does not fire then; the first tick after it
+    /// ends fires it.
+    #[test]
+    fn a_scheduled_task_waits_while_a_turn_runs_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("cron-busy");
+        let (release, released) = async_channel::bounded::<()>(1);
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            let text = last_user_block(request);
+            seen.lock().unwrap().push(text.clone());
+            if text == "go" {
+                ApiReply::AfterSignal(
+                    released.clone(),
+                    Box::new(ApiReply::Text("Done.".to_string())),
+                )
+            } else {
+                ApiReply::Text("Done.".to_string())
+            }
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let (_cron, ticks) = due_cron_task(&mut session);
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                // The turn has reached the API and waits there.
+                while asked.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                // The second send returns once the first tick was handled.
+                ticks.send(()).await.unwrap();
+                ticks.send(()).await.unwrap();
+                assert!(
+                    queue::peek(|command| command.agent_id.is_none()).is_none(),
+                    "fired while the turn ran"
+                );
+                release.send(()).await.unwrap();
+                idle_reaches(&idle, 1).await;
+                // A tick after the turn fires the task (the second tick may
+                // have been handled during the turn or after it).
+                ticks.send(()).await.unwrap();
+                idle_reaches(&idle, 2).await;
+                input.close();
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["go".to_string(), "check the build".to_string()]
+        );
+    }
+
+    /// CC `print.ts:2711`, `:4124-4125`: once the input has closed nothing
+    /// fires, and the scheduler stops.
+    #[test]
+    fn the_input_closing_stops_the_scheduler_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("cron-closed");
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let (_cron, ticks) = due_cron_task(&mut session);
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let outcome = runtime.block_on(async {
+            let (outcome, ()) = tokio::join!(session.read_input(), async {
+                // The turn is over and the scheduler running; the task is
+                // due at its next tick.
+                idle_reaches(&idle, 1).await;
+                input.close();
+            });
+            // A tick after the close fires nothing, and the scheduler lets go
+            // of its ticks — it may have before this one.
+            let _ = ticks.send(()).await;
+            while !ticks.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            outcome
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        assert_eq!(*asked.lock().unwrap(), ["go".to_string()]);
+        assert!(queue::peek(|command| command.agent_id.is_none()).is_none());
+    }
+
+    /// CC `print.ts:2712-2726`: what a fire queues.
+    #[test]
+    fn a_scheduled_task_queues_a_hidden_later_cron_prompt_like_official() {
+        let command = scheduled_task_command("check the build");
+        assert_eq!(command.value, "check the build");
+        assert_eq!(command.mode, "prompt");
+        assert!(command.uuid.as_deref().is_some_and(|uuid| !uuid.is_empty()));
+        assert_eq!(
+            command.priority,
+            crate::utils::message_queue_manager::QueuePriority::Later
+        );
+        assert!(command.is_meta);
+        assert_eq!(command.workload.as_deref(), Some("cron"));
+        assert!(command.value_blocks.is_none() && command.agent_id.is_none());
+        assert!(!command.skip_slash_commands);
+    }
+
+    /// CC `print.ts:2727`: `void run()` with nothing queued — the command a
+    /// wake was for already taken — runs nothing: no turn, no
+    /// running/idle.
+    #[test]
+    fn a_wake_with_nothing_queued_runs_nothing_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("cron-stale-wake");
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(last_user_block(request));
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let wake = session.cron_fires.0.clone();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let (outcome, idle_after_wake) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                idle_reaches(&idle, 1).await;
+                wake.try_send(()).unwrap();
+                // The session has taken the wake.
+                while !wake.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let idle_after_wake = idle.load(std::sync::atomic::Ordering::SeqCst);
+                input.close();
+                idle_after_wake
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        assert_eq!(idle_after_wake, 1);
+        assert_eq!(*asked.lock().unwrap(), ["go".to_string()]);
+    }
+
+    /// CC `print.ts:2727` while the team lead polls (`running` is false
+    /// there): a fire starts the next turn at once.
+    #[test]
+    fn a_scheduled_task_runs_while_the_team_lead_polls_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("cron-team-lead-poll");
+        crate::utils::teammate_mailbox::clear_mailbox("team-lead", Some("alpha"));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            let text = last_user_block(request);
+            // The scheduled turn ends the team, so the poll ends after it.
+            if text == "check the build" {
+                alice_approves_shutdown();
+            }
+            seen.lock().unwrap().push(text);
+            ApiReply::Text("Done.".to_string())
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let store = runtime.block_on(session.engine.ensure_app_store_for_test());
+        store.replace_with(|state| {
+            state.team_context = Some(std::sync::Arc::new(led_team_context()));
+        });
+        let (_cron, ticks) = due_cron_task(&mut session);
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "go"}})))
+            .unwrap();
+        let idle = count_idle();
+        let (outcome, ()) = runtime.block_on(async {
+            tokio::join!(session.read_input(), async {
+                // The poll waits.
+                idle_reaches(&idle, 1).await;
+                ticks.send(()).await.unwrap();
+                // The scheduled turn, then alice's approval.
+                idle_reaches(&idle, 3).await;
+                input.close();
+            })
+        });
+        server.abort();
+        crate::utils::session_state::set_session_state_changed_listener(None);
+        outcome.unwrap();
+
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 3, "{asked:#?}");
+        assert_eq!(
+            asked[..2],
+            ["go".to_string(), "check the build".to_string()]
+        );
+        assert!(asked[2].starts_with("<teammate-message teammate_id=\"alice\""));
     }
 
     /// CC `print.ts:1169-1192`, `:4875-4885`: a session interrupted on its
