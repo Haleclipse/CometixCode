@@ -1229,10 +1229,10 @@ mod tests {
             load_conversation_for_resume(Some(ResumeSource::Log(listed(&path, "session"))), None)
                 .unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(
+        assert!(matches!(
             loaded.turn_interruption_state,
-            crate::utils::conversation::TurnInterruptionState::InterruptedPrompt
-        );
+            crate::utils::conversation::TurnInterruptionState::InterruptedPrompt { .. }
+        ));
         let uuids = loaded
             .entries
             .iter()

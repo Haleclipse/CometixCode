@@ -30,6 +30,18 @@ impl QueryEngineResumeSeed {
     pub(crate) fn processed(&self) -> Option<&crate::utils::session_restore::ProcessedResume> {
         self.processed.as_ref()
     }
+
+    /// CC `loadInitialMessages`'s `turnInterruptionState` (`print.ts:4887-4891`).
+    pub(crate) fn turn_interruption_state(
+        &self,
+    ) -> Option<&crate::utils::conversation::TurnInterruptionState> {
+        self.processed.as_ref().and_then(|processed| {
+            processed
+                .resume_restore_stores
+                .turn_interruption_state
+                .as_ref()
+        })
+    }
 }
 
 /// SDK replay metadata carried beside a submitted user message.
@@ -390,6 +402,20 @@ impl QueryEngine {
 
     pub(crate) fn push_history(&mut self, message: Message) {
         self.mutable_messages.push(message);
+    }
+
+    /// Maps to: CC `print.ts:4875-4885` `removeInterruptedMessage`, on print's
+    /// `mutableMessages`: the interrupted user message and the sentinel right
+    /// after it leave together (`splice(idx, 2)`).
+    pub(crate) fn remove_interrupted_message(&mut self, uuid: &str) {
+        if let Some(index) = self
+            .mutable_messages
+            .iter()
+            .position(|message| message.uuid() == uuid)
+        {
+            let end = (index + 2).min(self.mutable_messages.len());
+            self.mutable_messages.drain(index..end);
+        }
     }
 
     /// Maps to CC `QueryEngine.ts:1166-1168` `QueryEngine.getReadFileState()`.

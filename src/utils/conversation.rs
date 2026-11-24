@@ -62,19 +62,25 @@ pub struct DeserializeResult {
     pub turn_interruption_state: TurnInterruptionState,
 }
 
+/// Maps to: CC `conversationRecovery.ts:139-141` `TurnInterruptionState`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnInterruptionState {
     None,
-    /// Official converts interrupted_turn into this state after appending a
-    /// synthetic continuation message.
-    InterruptedPrompt,
+    /// `{kind: 'interrupted_prompt', message}`: the user message the session
+    /// was interrupted on — or, for an interruption mid-turn, the synthetic
+    /// continuation message appended for it (`:206-221`). Print's resume
+    /// removes it and queues its content again (`print.ts:1169-1192`).
+    InterruptedPrompt {
+        message: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum InternalInterruptionState {
     None,
     InterruptedTurn,
-    InterruptedPrompt,
+    /// `{kind: 'interrupted_prompt', message: lastMessage}` (`:323`).
+    InterruptedPrompt(serde_json::Value),
 }
 
 // ════════════════════════════════════════════════════════════
@@ -354,20 +360,27 @@ pub fn detect_and_append_sentinel(
     // Convert interrupted_turn into a synthetic continuation user message.
     let final_interruption = match interruption {
         InternalInterruptionState::InterruptedTurn => {
-            if let Some(continuation) =
-                normalize_messages(vec![crate::utils::messages::create_user_message_value(
-                    CONTINUATION_MESSAGE,
-                    true,
-                )])
-                .into_iter()
-                .next()
+            // Match official behavior: consumers only see interrupted_prompt,
+            // carrying the continuation message (`:206-221`).
+            match normalize_messages(vec![crate::utils::messages::create_user_message_value(
+                CONTINUATION_MESSAGE,
+                true,
+            )])
+            .into_iter()
+            .next()
             {
-                messages.push(continuation);
+                Some(continuation) => {
+                    messages.push(continuation.clone());
+                    TurnInterruptionState::InterruptedPrompt {
+                        message: continuation,
+                    }
+                }
+                None => TurnInterruptionState::None,
             }
-            // Match official behavior: consumers only see interrupted_prompt.
-            TurnInterruptionState::InterruptedPrompt
         }
-        InternalInterruptionState::InterruptedPrompt => TurnInterruptionState::InterruptedPrompt,
+        InternalInterruptionState::InterruptedPrompt(message) => {
+            TurnInterruptionState::InterruptedPrompt { message }
+        }
         InternalInterruptionState::None => TurnInterruptionState::None,
     };
 
@@ -426,7 +439,7 @@ fn detect_turn_interruption(messages: &[serde_json::Value]) -> InternalInterrupt
                 }
                 return InternalInterruptionState::InterruptedTurn;
             }
-            InternalInterruptionState::InterruptedPrompt
+            InternalInterruptionState::InterruptedPrompt(last.clone())
         }
         "attachment" => InternalInterruptionState::InterruptedTurn,
         _ => InternalInterruptionState::None,
@@ -1467,10 +1480,14 @@ mod tests {
             user_tool_result("result-1", "toolu_1"),
         ]);
 
-        assert!(matches!(
-            result.turn_interruption_state,
-            TurnInterruptionState::InterruptedPrompt
-        ));
+        // CC `conversationRecovery.ts:206-221`: the state carries the
+        // continuation message appended for the interrupted turn.
+        let TurnInterruptionState::InterruptedPrompt { message } = &result.turn_interruption_state
+        else {
+            panic!("{:?}", result.turn_interruption_state);
+        };
+        assert_eq!(user_text_value(message), Some(CONTINUATION_MESSAGE));
+        assert!(result.messages.contains(message));
         assert_eq!(result.messages.len(), 4);
         assert_eq!(
             user_text_value(&result.messages[2]),
@@ -1615,10 +1632,18 @@ mod tests {
             input.push(json!({"type":"system","uuid":"trailing-system"}));
             input.push(json!({"type":"progress","uuid":"trailing-progress"}));
             let result = deserialize_messages_with_interrupt_detection(input);
-            assert_eq!(
-                result.turn_interruption_state,
-                TurnInterruptionState::InterruptedPrompt
-            );
+            // CC `:323` carries the interrupted user message itself, `:219`
+            // the continuation message.
+            let TurnInterruptionState::InterruptedPrompt { message } =
+                &result.turn_interruption_state
+            else {
+                panic!("{:?}", result.turn_interruption_state);
+            };
+            if interrupted_tool {
+                assert_eq!(user_text_value(message), Some(CONTINUATION_MESSAGE));
+            } else {
+                assert_eq!(message["uuid"], "user-1");
+            }
             let sentinel_index = if interrupted_tool { 5 } else { 1 };
             if interrupted_tool {
                 assert_eq!(result.messages.len(), 6);
@@ -1732,15 +1757,20 @@ mod tests {
             let result = deserialize_messages_with_interrupt_detection(vec![original.clone()]);
             let source_state = case["interruption"].as_str().unwrap();
             let continued = source_state == "interrupted_turn";
-            assert_eq!(
-                result.turn_interruption_state,
-                if source_state == "none" {
-                    TurnInterruptionState::None
-                } else {
-                    TurnInterruptionState::InterruptedPrompt
-                },
-                "input: {original}"
-            );
+            match (&result.turn_interruption_state, source_state) {
+                (TurnInterruptionState::None, "none") => {}
+                (TurnInterruptionState::InterruptedPrompt { message }, "interrupted_turn") => {
+                    assert_eq!(
+                        user_text_value(message),
+                        Some(CONTINUATION_MESSAGE),
+                        "input: {original}"
+                    );
+                }
+                (TurnInterruptionState::InterruptedPrompt { message }, "interrupted_prompt") => {
+                    assert_eq!(message, &original, "input: {original}");
+                }
+                (state, expected) => panic!("{state:?} for {expected}: {original}"),
+            }
             assert_eq!(result.messages[0], original);
             assert_eq!(
                 result.messages.len(),
@@ -1777,7 +1807,10 @@ mod tests {
             let recovered = deserialize_messages_with_interrupt_detection(input);
             let interrupted = case["interruption"] == "interrupted_prompt";
             assert_eq!(
-                recovered.turn_interruption_state == TurnInterruptionState::InterruptedPrompt,
+                matches!(
+                    recovered.turn_interruption_state,
+                    TurnInterruptionState::InterruptedPrompt { .. }
+                ),
                 interrupted,
                 "{case}"
             );

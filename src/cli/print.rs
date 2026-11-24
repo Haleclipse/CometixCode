@@ -400,7 +400,11 @@ pub fn run(config: &CliConfig) -> i32 {
     structured_io.close_input();
     let handle_elicitation = sdk_handle_elicitation(&structured_io);
     let turn_result = TurnResult::default();
-    let engine = QueryEngine::new(QueryEngineConfig {
+    let turn_interruption_state = resume_seed
+        .as_ref()
+        .and_then(QueryEngineResumeSeed::turn_interruption_state)
+        .cloned();
+    let mut engine = QueryEngine::new(QueryEngineConfig {
         cli_config: config.clone(),
         schema: schema.clone(),
         resume_seed,
@@ -415,6 +419,7 @@ pub fn run(config: &CliConfig) -> i32 {
         user_specified_model,
         commands,
     });
+    resume_interrupted_turn(&mut engine, turn_interruption_state);
     crate::utils::process_signals::on(
         crate::utils::process_signals::Signal::Int,
         sigint_handler(engine.control_handle()),
@@ -437,6 +442,65 @@ pub fn run(config: &CliConfig) -> i32 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .finish(config)
+}
+
+/// Maps to: CC `print.ts:1169-1192`: with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`
+/// set to any non-empty value, a resumed session that was interrupted drops
+/// the interrupted message with the sentinel after it and queues the
+/// message's content as a prompt again, so the model sees it once. Nothing
+/// runs it here: the first user line or an initialize does (`:2911-2916`).
+///
+/// Deviation: CC queues the content as it is (`:1189`) and the ask keeps
+/// its blocks (`processTextPrompt.ts:88-92`); the port's engine asks with
+/// text only, so an image or document in the interrupted prompt is not seen
+/// again — the blocks ride along as the command's value, which the replay
+/// echoes. An SDK user line with such blocks is refused outright
+/// (`parse_stream_user_content`); content blocks reaching the engine is a
+/// gap of its own.
+fn resume_interrupted_turn(
+    engine: &mut QueryEngine,
+    state: Option<crate::utils::conversation::TurnInterruptionState>,
+) {
+    use crate::utils::process_env::JsTruthy as _;
+    let Some(crate::utils::conversation::TurnInterruptionState::InterruptedPrompt { message }) =
+        state
+    else {
+        return;
+    };
+    if crate::utils::process_env::var("CLAUDE_CODE_RESUME_INTERRUPTED_TURN")
+        .truthy()
+        .is_none()
+    {
+        return;
+    }
+    crate::utils::debug::log_for_debugging(
+        "[print.ts] Auto-resuming interrupted turn (kind: interrupted_prompt)",
+    );
+    if let Some(uuid) = message.get("uuid").and_then(serde_json::Value::as_str) {
+        engine.remove_interrupted_message(uuid);
+    }
+    let (text, blocks) = match message.pointer("/message/content") {
+        Some(serde_json::Value::String(text)) => (text.clone(), None),
+        Some(serde_json::Value::Array(blocks)) => (
+            blocks
+                .iter()
+                .filter(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                })
+                .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(blocks.clone()),
+        ),
+        _ => (String::new(), None),
+    };
+    crate::utils::message_queue_manager::enqueue(
+        crate::utils::message_queue_manager::QueuedCommand {
+            value_blocks: blocks,
+            uuid: Some(uuid::Uuid::new_v4().to_string()),
+            ..crate::utils::message_queue_manager::QueuedCommand::new(text, "prompt")
+        },
+    );
 }
 
 /// Maps to: CC `print.ts:5207-5225`, `getStructuredIO` with a string: the
@@ -1867,6 +1931,11 @@ impl HeadlessStreaming {
                             output,
                         );
                     };
+                let initialize = control
+                    .request
+                    .get("subtype")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("initialize");
                 // `end_session` (`:2850-2862`) leaves the loop, which is
                 // the input closing.
                 if handle_control_request(
@@ -1882,7 +1951,9 @@ impl HeadlessStreaming {
                 {
                     self.input.closed = true;
                 }
-                false
+                // `:2911-2916`: a command queued before initialize — an
+                // interrupted turn resumed — runs once it is set up.
+                initialize && crate::utils::message_queue_manager::has_commands_in_queue()
             }
             Ok(
                 StructuredInput::ControlResponse(..)
@@ -2511,7 +2582,11 @@ async fn run_stream_json(
         Err(error) => return fail(&error),
     };
     let turn_result = TurnResult::default();
-    let engine = QueryEngine::new(QueryEngineConfig {
+    let turn_interruption_state = resume_seed
+        .as_ref()
+        .and_then(QueryEngineResumeSeed::turn_interruption_state)
+        .cloned();
+    let mut engine = QueryEngine::new(QueryEngineConfig {
         cli_config: config.clone(),
         schema,
         resume_seed,
@@ -2522,6 +2597,7 @@ async fn run_stream_json(
         user_specified_model,
         commands,
     });
+    resume_interrupted_turn(&mut engine, turn_interruption_state);
     let engine_control = engine.control_handle();
     crate::utils::process_signals::on(
         crate::utils::process_signals::Signal::Int,
@@ -7619,6 +7695,312 @@ mod tests {
                 .any(|entry| std::path::Path::new(&entry.path) == target.as_path()),
             "{cached:#?}"
         );
+    }
+
+    /// CC `print.ts:1169-1192`, `:4875-4885`: a session interrupted on its
+    /// prompt, resumed with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` set to any
+    /// non-empty value, loses that prompt and the sentinel after it and
+    /// queues the prompt again under a new uuid; unset or empty, nothing
+    /// changes.
+    #[test]
+    fn an_interrupted_turn_is_queued_again_when_asked_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        let fixture = PrintResumeFixture::new("resume-interrupted-turn");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        // The transcript ends on the user's prompt.
+        fixture.write_session(&id, &[]);
+        let config = CliConfig {
+            resume: Some(id.clone()),
+            ..CliConfig::default()
+        };
+        let engine = |seed: Option<QueryEngineResumeSeed>| {
+            QueryEngine::new(crate::query_engine::QueryEngineConfig {
+                cli_config: config.clone(),
+                schema: None,
+                resume_seed: seed,
+                mcp_state: Some(crate::state::app_state_store::McpState::default()),
+                output_sink: None,
+                can_use_tool: crate::tool::CanUseToolCallback::default(),
+                handle_elicitation: crate::tool::HandleElicitationCallback::default(),
+                user_specified_model: None,
+                commands: crate::query_engine::headless_commands_for_tests(),
+            })
+        };
+
+        for (value, resumes) in [(None, false), (Some(""), false), (Some("0"), true)] {
+            queue::reset_command_queue();
+            let _resume = match value {
+                Some(value) => EnvVarGuard::set("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", value),
+                None => EnvVarGuard::unset("CLAUDE_CODE_RESUME_INTERRUPTED_TURN"),
+            };
+            let seed = load_headless_resume(&config, "text").unwrap().unwrap();
+            let state = seed.turn_interruption_state().cloned();
+            let Some(crate::utils::conversation::TurnInterruptionState::InterruptedPrompt {
+                message,
+            }) = &state
+            else {
+                panic!("{state:?}");
+            };
+            assert_eq!(message["uuid"], format!("{id}-user"));
+            let mut engine = engine(Some(seed));
+            // The prompt and the sentinel deserialization put after it.
+            let before = engine
+                .get_messages()
+                .iter()
+                .map(|message| message.uuid().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(before.len(), 2, "{before:?}");
+            assert_eq!(before[0], format!("{id}-user"));
+
+            resume_interrupted_turn(&mut engine, state);
+
+            let queued = queue::get_command_queue();
+            if resumes {
+                assert!(engine.get_messages().is_empty(), "{value:?}");
+                assert_eq!(queued.len(), 1, "{value:?}");
+                assert_eq!(queued[0].mode, "prompt");
+                assert_eq!(queued[0].value, "resume me");
+                // `enqueue`'s default (`messageQueueManager.ts:128-130`).
+                assert_eq!(
+                    queued[0].priority,
+                    crate::utils::message_queue_manager::QueuePriority::Next
+                );
+                assert!(
+                    queued[0]
+                        .uuid
+                        .as_deref()
+                        .is_some_and(|uuid| uuid != before[0])
+                );
+                assert!(!queued[0].is_meta);
+            } else {
+                assert_eq!(engine.get_messages().len(), 2, "{value:?}");
+                assert!(queued.is_empty(), "{value:?}");
+            }
+        }
+
+        let _resume = EnvVarGuard::set("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1");
+        let resume = |id: &str| {
+            queue::reset_command_queue();
+            let config = CliConfig {
+                resume: Some(id.to_string()),
+                ..CliConfig::default()
+            };
+            let seed = load_headless_resume(&config, "text").unwrap().unwrap();
+            let state = seed.turn_interruption_state().cloned();
+            let mut engine = engine(Some(seed));
+            resume_interrupted_turn(&mut engine, state);
+            let left = engine
+                .get_messages()
+                .iter()
+                .map(|message| message.uuid().to_string())
+                .collect::<Vec<_>>();
+            (left, queue::get_command_queue())
+        };
+
+        // Only the prompt and its sentinel go: what came before and the
+        // system line after them stay, in order.
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &id,
+            &[
+                serde_json::json!({"type":"assistant","uuid":format!("{id}-assistant"),
+                "parentUuid":format!("{id}-user"),"sessionId":id,"timestamp":"2026-10-29T01:00:01Z",
+                "message":{"role":"assistant","content":[{"type":"text","text":"Sure."}]}}),
+                serde_json::json!({"type":"user","uuid":format!("{id}-second"),
+                "parentUuid":format!("{id}-assistant"),"sessionId":id,
+                "timestamp":"2026-10-29T01:00:02Z","message":{"role":"user","content":"second"}}),
+                serde_json::json!({"type":"system","subtype":"local_command",
+                "uuid":format!("{id}-system"),"parentUuid":format!("{id}-second"),
+                "sessionId":id,"timestamp":"2026-10-29T01:00:03Z","level":"info",
+                "content":"<local-command-stdout>ok</local-command-stdout>"}),
+            ],
+        );
+        let (left, queued) = resume(&id);
+        assert_eq!(
+            left,
+            [
+                format!("{id}-user"),
+                format!("{id}-assistant"),
+                format!("{id}-system")
+            ]
+        );
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].value, "second");
+
+        // Interrupted mid-turn: the continuation message is queued, its
+        // content a text block (`conversationRecovery.ts:209-214`), with no
+        // isMeta of its own (`print.ts:1187-1191` sets none).
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(
+            &id,
+            &[
+                serde_json::json!({"type":"assistant","uuid":format!("{id}-assistant"),
+                "parentUuid":format!("{id}-user"),"sessionId":id,"timestamp":"2026-10-29T01:00:01Z",
+                "message":{"role":"assistant","content":[{"type":"tool_use","id":"read-1",
+                    "name":"Read","input":{"file_path":"/x"}}]}}),
+                serde_json::json!({"type":"user","uuid":format!("{id}-result"),
+                "parentUuid":format!("{id}-assistant"),"sessionId":id,
+                "timestamp":"2026-10-29T01:00:02Z","message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"read-1","content":"x"}]}}),
+            ],
+        );
+        let (left, queued) = resume(&id);
+        assert_eq!(
+            left,
+            [
+                format!("{id}-user"),
+                format!("{id}-assistant"),
+                format!("{id}-result")
+            ]
+        );
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].value, "Continue from where you left off.");
+        assert_eq!(
+            queued[0].value_blocks,
+            Some(vec![serde_json::json!({
+                "type": "text",
+                "text": "Continue from where you left off."
+            })])
+        );
+        assert!(!queued[0].is_meta);
+        queue::reset_command_queue();
+    }
+
+    /// CC `print.ts:1169-1192` through `run()`: `-p --resume` of a session
+    /// interrupted on its prompt, with the variable set, asks that prompt
+    /// again merged with the new one (`joinPromptValues`, `:428-434`), with
+    /// neither the old prompt nor its sentinel left in the history.
+    #[test]
+    fn a_resumed_print_session_asks_the_interrupted_prompt_again_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _resume = EnvVarGuard::set("CLAUDE_CODE_RESUME_INTERRUPTED_TURN", "1");
+        let fixture = PrintResumeFixture::new("resume-interrupted-run");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        fixture.write_session(&id, &[]);
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&server_runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let code = run(&CliConfig {
+            print: true,
+            prompt: Some("and then this".to_string()),
+            resume: Some(id),
+            ..CliConfig::default()
+        });
+        server.abort();
+        queue::reset_command_queue();
+        assert_eq!(code, 0);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[0]), "resume me\nand then this");
+        // Besides the user context prepended ahead of the conversation, the
+        // request holds the merged prompt only: no assistant (the sentinel)
+        // and no message that is the old prompt alone.
+        let messages = requests[0]["messages"].as_array().unwrap();
+        let text = |message: &serde_json::Value| match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        assert!(
+            messages
+                .iter()
+                .all(|message| message["role"] == "user" && text(message) != "resume me"),
+            "{messages:#?}"
+        );
+    }
+
+    /// CC `print.ts:2911-2916`: only an initialize starts `run()` for what
+    /// is queued — another control request does not — and one refused as
+    /// "Already initialized" still does (`handleInitializeRequest` returns
+    /// at `:4355-4366`, it does not throw); with nothing queued it does not.
+    #[test]
+    fn only_an_initialize_starts_the_queued_commands_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("initialize-starts-run");
+        let (mut session, _input, _output) = headless_session(CliConfig::default());
+        let control = |subtype: &str| {
+            sdk_user_line(serde_json::json!({"type": "control_request",
+                "request_id": subtype, "request": {"subtype": subtype}}))
+        };
+        queue::enqueue(queue::QueuedCommand::new("resume me", "prompt"));
+        runtime.block_on(async {
+            assert!(!session.handle_input(control("mcp_status")).await);
+            assert!(session.handle_input(control("initialize")).await);
+            assert!(session.input.initialized);
+            assert!(session.handle_input(control("initialize")).await);
+            queue::reset_command_queue();
+            assert!(!session.handle_input(control("initialize")).await);
+        });
+    }
+
+    /// CC `print.ts:2911-2916`: a command queued before initialize — an
+    /// interrupted turn resumed — runs once initialize has set the session
+    /// up, with no user line needed.
+    #[test]
+    fn initialize_runs_a_command_queued_before_it_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("initialize-runs-queued");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        queue::enqueue(queue::QueuedCommand::new("resume me", "prompt"));
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "control_request",
+                "request_id": "init", "request": {"subtype": "initialize"}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        assert_eq!(last_user_text(&requests[0]), "resume me");
+        assert_eq!(results(&written(&output)).len(), 1);
     }
 
     /// CC `print.ts:1147-1155`: the read cache starts from what the loaded

@@ -19826,10 +19826,10 @@ mod tests {
         assert_eq!(stores.entrypoint, Some(ResumeEntrypoint::CliFlag));
         // The transcript ends on a tool result: an interrupted turn, which
         // deserialization continues and reports as an interrupted prompt.
-        assert_eq!(
+        assert!(matches!(
             stores.turn_interruption_state,
-            Some(crate::utils::conversation::TurnInterruptionState::InterruptedPrompt)
-        );
+            Some(crate::utils::conversation::TurnInterruptionState::InterruptedPrompt { .. })
+        ));
         assert_eq!(stores.custom_title.as_deref(), Some("Saved title"));
         assert_eq!(stores.tag.as_deref(), Some("demo"));
         assert_eq!(stores.session_id.as_deref(), Some("session-1"));
