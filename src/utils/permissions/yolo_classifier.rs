@@ -367,6 +367,7 @@ pub fn build_transcript_entries(messages: &[Message]) -> Vec<TranscriptEntry> {
                         | UserContent::RawImage { .. }
                         | UserContent::Document { .. }
                         | UserContent::MetaDocument { .. }
+                        | UserContent::RawBlock { .. }
                         | UserContent::ToolResult(_) => None,
                     })
                     .collect::<Vec<_>>();

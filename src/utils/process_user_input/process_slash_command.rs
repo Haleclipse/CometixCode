@@ -570,6 +570,10 @@ pub(crate) fn prompt_slash_command_messages(
                 block,
                 is_meta: true,
             },
+            UserContent::RawBlock { block, .. } => UserContent::RawBlock {
+                block,
+                is_meta: true,
+            },
             UserContent::Document { media_type, data } => {
                 UserContent::MetaDocument { media_type, data }
             }

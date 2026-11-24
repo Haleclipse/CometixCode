@@ -215,7 +215,8 @@ fn render_user(
             UserContent::MetaText(_)
             | UserContent::MetaImage { .. }
             | UserContent::RawImage { is_meta: true, .. }
-            | UserContent::MetaDocument { .. } => {
+            | UserContent::MetaDocument { .. }
+            | UserContent::RawBlock { is_meta: true, .. } => {
                 // CC hides isMeta user messages in the render-list filter
                 // (Messages.tsx:597 shouldShowUserMessage,
                 // utils/messages.ts:4663); rows that still reach the renderer
@@ -227,9 +228,10 @@ fn render_user(
                 element! { UserImageMessage(image_id: Some(image_id), add_margin: add_margin) }
                     .into_any()
             }
-            UserContent::Document { .. } => {
-                // CC `UserMessage`'s switch has no `document` arm — default
-                // returns undefined (Message.tsx:349-351).
+            UserContent::Document { .. } | UserContent::RawBlock { is_meta: false, .. } => {
+                // CC `UserMessage`'s switch has only `text`, `image` and
+                // `tool_result` arms — any other block's default returns
+                // undefined (Message.tsx:349-351).
                 element! { View(height: 0u32) {} }.into_any()
             }
             UserContent::ToolResult(tool_result) => {

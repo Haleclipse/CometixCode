@@ -57,6 +57,18 @@ pub fn strip_images_from_messages(messages: &[Message]) -> Vec<Message> {
                             }
                         }
                         UserContent::Document { .. } => UserContent::Text("[document]".to_string()),
+                        // `:162-164`: a document whatever its source; any
+                        // other block stays.
+                        UserContent::RawBlock { block, is_meta }
+                            if block.get("type").and_then(serde_json::Value::as_str)
+                                == Some("document") =>
+                        {
+                            if is_meta {
+                                UserContent::MetaText("[document]".to_string())
+                            } else {
+                                UserContent::Text("[document]".to_string())
+                            }
+                        }
                         UserContent::ToolResult(mut result) => {
                             result.content_blocks = result
                                 .content_blocks
@@ -1493,6 +1505,36 @@ mod tests {
                 UserContent::MetaText("[image]".into()),
                 UserContent::MetaText("[image]".into()),
                 UserContent::MetaText("[document]".into())
+            ]
+        );
+    }
+
+    /// CC `compact.ts:162-164`: a document goes whatever its source; a block
+    /// that is neither image nor document stays.
+    #[test]
+    fn strip_media_replaces_raw_documents_and_keeps_other_raw_blocks() {
+        let search = serde_json::json!({"type":"search_result","source":"https://example.invalid",
+            "title":"t","content":[{"type":"text","text":"x"}]});
+        let mut user = crate::utils::messages::create_user_message("unused".into());
+        user.content = vec![
+            UserContent::from_content_block(
+                serde_json::json!({"type":"document","source":{"type":"url","url":"https://example.invalid/a.pdf"}}),
+                false,
+            ),
+            UserContent::from_content_block(search.clone(), false),
+        ];
+        let messages = strip_images_from_messages(&[Message::User(user)]);
+        let Message::User(user) = &messages[0] else {
+            panic!("user")
+        };
+        assert_eq!(
+            user.content,
+            vec![
+                UserContent::Text("[document]".into()),
+                UserContent::RawBlock {
+                    block: search,
+                    is_meta: false
+                }
             ]
         );
     }

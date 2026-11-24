@@ -296,6 +296,19 @@ pub enum UserContent {
         data: String,
     },
     ToolResult(ToolResult),
+    /// Lossless carrier for any other ContentBlockParam a user message holds
+    /// as sent — a document whose source is not plain base64 (URL, text,
+    /// content), a `search_result`, any block type the variants above do not
+    /// model. Rust-only, as [`Self::RawImage`]: CC has no counterpart, its
+    /// user content being `string | ContentBlockParam[]` (`messages.ts:476`),
+    /// every block a plain object kept as sent (`processTextPrompt.ts:89-94`
+    /// `createUserMessage({content: input})`) and handled by its `type` where
+    /// read; this enum models a few block types, and the rest need a place.
+    /// `is_meta` carries the enclosing UserMessage.isMeta, not an API field.
+    RawBlock {
+        block: serde_json::Value,
+        is_meta: bool,
+    },
 }
 
 impl UserContent {
@@ -325,6 +338,54 @@ impl UserContent {
             }
         } else {
             Self::RawImage { block, is_meta }
+        }
+    }
+
+    /// Representation-only ContentBlockParam adapter for a user message's
+    /// blocks as sent: text as text (its other fields — `cache_control`,
+    /// `citations` — are not carried), an image through
+    /// [`Self::from_image_block`], a document whose every field the base64
+    /// variants encode as one of them, and anything else whole as
+    /// [`Self::RawBlock`]. A `tool_result` is the caller's to parse first: as
+    /// a `RawBlock` it would not pair with its tool use.
+    pub(crate) fn from_content_block(block: serde_json::Value, is_meta: bool) -> Self {
+        match block.get("type").and_then(serde_json::Value::as_str) {
+            Some("text") => {
+                let text = block
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if is_meta {
+                    Self::MetaText(text)
+                } else {
+                    Self::Text(text)
+                }
+            }
+            Some("image") => Self::from_image_block(block, is_meta),
+            Some("document") => {
+                let simple = block
+                    .as_object()
+                    .filter(|object| object.len() == 2)
+                    .and_then(|_| block.get("source").and_then(serde_json::Value::as_object))
+                    .filter(|source| {
+                        source.len() == 3
+                            && source.get("type").and_then(serde_json::Value::as_str)
+                                == Some("base64")
+                    })
+                    .and_then(|source| {
+                        Some((
+                            source.get("media_type")?.as_str()?.to_string(),
+                            source.get("data")?.as_str()?.to_string(),
+                        ))
+                    });
+                match simple {
+                    Some((media_type, data)) if is_meta => Self::MetaDocument { media_type, data },
+                    Some((media_type, data)) => Self::Document { media_type, data },
+                    None => Self::RawBlock { block, is_meta },
+                }
+            }
+            _ => Self::RawBlock { block, is_meta },
         }
     }
 }
@@ -589,6 +650,12 @@ pub enum ToolResultContentBlock {
     /// top-level image into tool_result content. Serializes as the raw block.
     #[serde(untagged)]
     RawImage(serde_json::Value),
+    /// Any other block `smooshIntoToolResult` folds in from a user message's
+    /// [`UserContent::RawBlock`] (`messages.ts:2534-2600` concatenates the
+    /// siblings whatever their type). Serializes as the raw block; built for
+    /// the request only, never read back from a transcript.
+    #[serde(untagged)]
+    RawBlock(serde_json::Value),
 }
 
 impl<'de> Deserialize<'de> for ToolResultContentBlock {
@@ -1822,6 +1889,63 @@ pub struct CollapsedReadSearchGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A user message's blocks as sent: text as text, images and plain
+    /// base64 documents as their typed variants, and every other block whole
+    /// in [`UserContent::RawBlock`], meta as the envelope says.
+    #[test]
+    fn content_blocks_map_to_their_carriers_losslessly() {
+        use serde_json::json;
+        assert_eq!(
+            UserContent::from_content_block(json!({"type": "text", "text": "hi"}), false),
+            UserContent::Text("hi".into())
+        );
+        assert_eq!(
+            UserContent::from_content_block(json!({"type": "text", "text": "hi"}), true),
+            UserContent::MetaText("hi".into())
+        );
+        let pdf = json!({"type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": "cGRm"}});
+        assert_eq!(
+            UserContent::from_content_block(pdf.clone(), false),
+            UserContent::Document {
+                media_type: "application/pdf".into(),
+                data: "cGRm".into()
+            }
+        );
+        assert_eq!(
+            UserContent::from_content_block(pdf, true),
+            UserContent::MetaDocument {
+                media_type: "application/pdf".into(),
+                data: "cGRm".into()
+            }
+        );
+        let url_image =
+            json!({"type": "image", "source": {"type": "url", "url": "https://e.invalid/a.png"}});
+        assert_eq!(
+            UserContent::from_content_block(url_image.clone(), false),
+            UserContent::RawImage {
+                block: url_image,
+                is_meta: false
+            }
+        );
+        for raw in [
+            json!({"type": "document", "source": {"type": "url", "url": "https://e.invalid/a.pdf"}}),
+            json!({"type": "document", "title": "Notes",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": "cGRm"}}),
+            json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}}),
+            json!({"type": "search_result", "source": "https://e.invalid", "title": "t",
+                "content": [{"type": "text", "text": "x"}]}),
+        ] {
+            assert_eq!(
+                UserContent::from_content_block(raw.clone(), true),
+                UserContent::RawBlock {
+                    block: raw,
+                    is_meta: true
+                }
+            );
+        }
+    }
 
     #[test]
     fn stop_reason_serializes_official_snake_case_values() {

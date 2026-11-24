@@ -381,6 +381,22 @@ fn count_message_breakdown(messages: &[Message]) -> ContextMessageBreakdown {
                                 ) as u64)
                                     .max(1_000);
                         }
+                        // A block with a string `source.data` (a document) as
+                        // the typed media above, any other by its JSON — the
+                        // port's existing approximation; CC stringifies every
+                        // block (`analyzeContext.ts:819-835`).
+                        UserContent::RawBlock { block, .. } => {
+                            breakdown.user_message_tokens += match block
+                                .pointer("/source/data")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                Some(data) => (crate::services::token_estimation::rough_token_count_estimation(
+                                    data,
+                                ) as u64)
+                                    .max(1_000),
+                                None => estimate_json(block),
+                            };
+                        }
                         UserContent::Image { data, .. }
                         | UserContent::MetaImage { data, .. }
                         | UserContent::Document { data, .. }

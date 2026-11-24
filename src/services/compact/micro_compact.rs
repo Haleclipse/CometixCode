@@ -454,6 +454,15 @@ fn calculate_tool_result_tokens(tool_result: &crate::types::message::ToolResult)
                 crate::types::message::ToolResultContentBlock::Image { .. }
                 | crate::types::message::ToolResultContentBlock::Document { .. }
                 | crate::types::message::ToolResultContentBlock::RawImage(_) => 2_000,
+                // A raw document counts as the media above; anything else
+                // falls through as CC's reduce does.
+                crate::types::message::ToolResultContentBlock::RawBlock(block) => {
+                    if block.get("type").and_then(serde_json::Value::as_str) == Some("document") {
+                        2_000
+                    } else {
+                        0
+                    }
+                }
             })
             .sum();
     }

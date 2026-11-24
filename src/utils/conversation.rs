@@ -779,20 +779,15 @@ pub(crate) fn parse_user_content_block(
                 .and_then(serde_json::Value::as_bool)
                 == Some(true),
         )),
-        "document" => {
-            let source = block.get("source")?;
-            let media_type = source.get("media_type")?.as_str()?.to_string();
-            let data = source.get("data")?.as_str()?.to_string();
-            if enclosing_message
+        // A plain base64 document as the typed variants; any other (URL, text
+        // or content source, extra fields) whole.
+        "document" => Some(UserContent::from_content_block(
+            block.clone(),
+            enclosing_message
                 .get("isMeta")
                 .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                Some(UserContent::MetaDocument { media_type, data })
-            } else {
-                Some(UserContent::Document { media_type, data })
-            }
-        }
+                == Some(true),
+        )),
         "tool_result" => {
             let tool_use_id = block.get("tool_use_id")?.as_str()?.to_string();
             let is_error = block
@@ -870,7 +865,15 @@ pub(crate) fn parse_user_content_block(
                 tool_use_result: enclosing_message.get("toolUseResult").cloned(),
             }))
         }
-        _ => None,
+        // Any other block the user message held, as recorded: CC resumes the
+        // message as it was written.
+        _ => Some(UserContent::from_content_block(
+            block.clone(),
+            enclosing_message
+                .get("isMeta")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+        )),
     }
 }
 

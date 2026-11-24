@@ -185,6 +185,7 @@ pub fn selectable_user_messages_filter(message: &Message) -> bool {
                 | UserContent::MetaImage { .. }
                 | UserContent::RawImage { is_meta: true, .. }
                 | UserContent::MetaDocument { .. }
+                | UserContent::RawBlock { is_meta: true, .. }
         )
     ) || crate::utils::messages::is_synthetic_message(message)
         || user.is_compact_summary
@@ -444,6 +445,7 @@ pub fn messages_after_are_only_synthetic(messages: &[Message], from_index: usize
                         | UserContent::MetaImage { .. }
                         | UserContent::RawImage { is_meta: true, .. }
                         | UserContent::MetaDocument { .. }
+                        | UserContent::RawBlock { is_meta: true, .. }
                 )
             ),
             Message::Assistant(assistant) => !assistant.content.iter().any(|block| {

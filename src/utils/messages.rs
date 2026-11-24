@@ -710,6 +710,7 @@ pub fn should_show_user_message(
                 | UserContent::MetaImage { .. }
                 | UserContent::RawImage { is_meta: true, .. }
                 | UserContent::MetaDocument { .. }
+                | UserContent::RawBlock { is_meta: true, .. }
         )
     );
     if is_meta {
@@ -2083,6 +2084,7 @@ impl UserMessageCarrier for UserMessage {
                     | UserContent::MetaImage { .. }
                     | UserContent::RawImage { is_meta: true, .. }
                     | UserContent::MetaDocument { .. }
+                    | UserContent::RawBlock { is_meta: true, .. }
             )
         )
     }
@@ -2113,6 +2115,7 @@ impl UserMessageCarrier for UserMessage {
                     }
                 }
                 UserContent::RawImage { block, .. } => UserContent::RawImage { block, is_meta },
+                UserContent::RawBlock { block, .. } => UserContent::RawBlock { block, is_meta },
                 UserContent::Document { media_type, data }
                 | UserContent::MetaDocument { media_type, data } => {
                     if is_meta {
@@ -2296,6 +2299,7 @@ pub(crate) fn smoosh_into_tool_result(
         base.push(match block {
             UserContent::Text(s) | UserContent::MetaText(s) => Block::text(s),
             UserContent::RawImage { block, .. } => Block::RawImage(block),
+            UserContent::RawBlock { block, .. } => Block::RawBlock(block),
             UserContent::Image { media_type, data }
             | UserContent::MetaImage { media_type, data } => Block::Image {
                 source: ToolResultMediaSource {
@@ -2590,7 +2594,7 @@ pub fn normalize_messages_for_api(
 /// Rust-only adapter: the API `type` of a user content block, which CC's
 /// strip filter reads as `block.type`. The Rust enum encodes the type (and
 /// the envelope's isMeta) in the variant.
-fn user_block_type(block: &UserContent) -> &'static str {
+fn user_block_type(block: &UserContent) -> &str {
     match block {
         UserContent::Text(_) | UserContent::MetaText(_) => "text",
         UserContent::Image { .. }
@@ -2598,6 +2602,10 @@ fn user_block_type(block: &UserContent) -> &'static str {
         | UserContent::RawImage { .. } => "image",
         UserContent::Document { .. } | UserContent::MetaDocument { .. } => "document",
         UserContent::ToolResult(_) => "tool_result",
+        UserContent::RawBlock { block, .. } => block
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
     }
 }
 
@@ -6738,7 +6746,7 @@ mod attachment_completion_tests {
             media_type: "image/png".to_string(),
             data: "iVBORw0=".to_string(),
         };
-        let blocks = |messages: &[Message], uuid_text: &str| -> Vec<&'static str> {
+        let blocks = |messages: &[Message], uuid_text: &str| -> Vec<String> {
             messages
                 .iter()
                 .find_map(|message| {
@@ -6748,7 +6756,12 @@ mod attachment_completion_tests {
                             matches!(block, UserContent::MetaText(text) if text == uuid_text)
                         }) =>
                     {
-                        Some(user.content.iter().map(user_block_type).collect())
+                        Some(
+                            user.content
+                                .iter()
+                                .map(|block| user_block_type(block).to_string())
+                                .collect(),
+                        )
                     }
                     _ => None,
                 }
@@ -6792,6 +6805,30 @@ mod attachment_completion_tests {
         ]);
         assert_eq!(blocks(&normalized, "meta text"), ["text"]);
 
+        // A document held whole (a URL source) is a document too, by its
+        // `type`; a `search_result` beside it stays.
+        let raw_document = UserContent::from_content_block(
+            serde_json::json!({"type": "document", "source": {"type": "url", "url": "https://e.invalid/a.pdf"}}),
+            true,
+        );
+        let search = UserContent::from_content_block(
+            serde_json::json!({"type": "search_result", "source": "https://e.invalid", "title": "t",
+                "content": [{"type": "text", "text": "x"}]}),
+            true,
+        );
+        let normalized = normalize_messages_for_api(vec![
+            user_with(
+                "meta",
+                vec![
+                    UserContent::MetaText("meta text".into()),
+                    raw_document,
+                    search,
+                ],
+            ),
+            api_error(&errors::get_pdf_too_large_error_message()),
+        ]);
+        assert_eq!(blocks(&normalized, "meta text"), ["text", "search_result"]);
+
         // A non-meta message in between stops the walk.
         let normalized = normalize_messages_for_api(vec![
             user_with(
@@ -6801,7 +6838,7 @@ mod attachment_completion_tests {
             user_with("plain", vec![UserContent::Text("plain".into())]),
             api_error(&errors::get_pdf_too_large_error_message()),
         ]);
-        assert!(blocks(&normalized, "meta text").contains(&"document"));
+        assert!(blocks(&normalized, "meta text").contains(&"document".to_string()));
 
         // Any other error text strips nothing.
         let normalized = normalize_messages_for_api(vec![
@@ -6856,6 +6893,47 @@ mod attachment_completion_tests {
             api_error(&errors::get_pdf_too_large_error_message()),
         ]);
         assert_eq!(blocks(&normalized, "meta text"), ["text", "document"]);
+    }
+
+    /// A message of blocks held whole is meta as its envelope says: hidden
+    /// from the transcript (`messages.ts:4663`) and from rewind's selectable
+    /// prompts, and a merge's meta rewrite reaches them too (`put_content`).
+    #[test]
+    fn raw_blocks_carry_their_messages_meta_flag() {
+        let search = json!({"type": "search_result", "source": "https://e.invalid", "title": "t",
+            "content": [{"type": "text", "text": "x"}]});
+        let meta = crate::types::message::RenderableMessage::user_blocks(
+            "meta",
+            vec![UserContent::from_content_block(search.clone(), true)],
+        );
+        assert!(!should_show_user_message(&meta, false));
+        let plain = crate::types::message::RenderableMessage::user_blocks(
+            "plain",
+            vec![UserContent::from_content_block(search.clone(), false)],
+        );
+        assert!(should_show_user_message(&plain, false));
+        let Message::User(mut user) = user_with(
+            "u",
+            vec![UserContent::from_content_block(search.clone(), true)],
+        ) else {
+            unreachable!()
+        };
+        assert!(UserMessageCarrier::is_meta(&user));
+        assert!(
+            !crate::components::message_selector::selectable_user_messages_filter(&Message::User(
+                user.clone()
+            ))
+        );
+        let content = UserMessageCarrier::take_content(&mut user);
+        UserMessageCarrier::put_content(&mut user, content, false);
+        assert_eq!(
+            user.content,
+            [UserContent::RawBlock {
+                block: search,
+                is_meta: false
+            }]
+        );
+        assert!(!UserMessageCarrier::is_meta(&user));
     }
 
     /// CC `messages.ts:2307-2324`: with the synthetic error gone, a

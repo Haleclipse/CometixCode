@@ -1205,23 +1205,12 @@ fn transcript_user_content_blocks(
                     })
                 }
                 Some("image") => Some(crate::types::message::UserContent::from_image_block(block.clone(), is_meta)),
-                Some("document") => {
-                    let media_type = block
-                        .pointer("/source/media_type")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("application/pdf")
-                        .to_string();
-                    let data = block
-                        .pointer("/source/data")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    Some(if is_meta {
-                        crate::types::message::UserContent::MetaDocument { media_type, data }
-                    } else {
-                        crate::types::message::UserContent::Document { media_type, data }
-                    })
-                }
+                // A plain base64 document as the typed variants; any other
+                // (URL, text or content source, extra fields) whole.
+                Some("document") => Some(crate::types::message::UserContent::from_content_block(
+                    block.clone(),
+                    is_meta,
+                )),
                 Some("tool_result") => Some(crate::types::message::UserContent::ToolResult(
                     crate::types::message::ToolResult {
                         tool_use_id: crate::types::ids::ToolUseId(
@@ -1252,7 +1241,13 @@ fn transcript_user_content_blocks(
                         tool_use_result: None,
                     },
                 )),
-                _ => None,
+                // Any other block the user message held, as recorded — CC
+                // resumes the message as it was written.
+                Some(_) => Some(crate::types::message::UserContent::from_content_block(
+                    block.clone(),
+                    is_meta,
+                )),
+                None => None,
             },
         )
         .collect()
@@ -4928,6 +4923,7 @@ fn typed_message_entry(
                         | UserContent::MetaImage { .. }
                         | UserContent::RawImage { is_meta: true, .. }
                         | UserContent::MetaDocument { .. }
+                        | UserContent::RawBlock { is_meta: true, .. }
                 )
             });
             let content = message
@@ -4937,7 +4933,9 @@ fn typed_message_entry(
                     UserContent::Text(text) | UserContent::MetaText(text) => {
                         serde_json::json!({"type":"text","text":text})
                     }
-                    UserContent::RawImage { block, .. } => block.clone(),
+                    UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
+                        block.clone()
+                    }
                     UserContent::Image { media_type, data }
                     | UserContent::MetaImage { media_type, data } => serde_json::json!({
                         "type":"image",
@@ -12312,6 +12310,54 @@ mod raw_image_tests {
                 assert_eq!(
                     sdk.get("isSynthetic").cloned(),
                     is_meta.then_some(serde_json::Value::Bool(true))
+                );
+            }
+        }
+    }
+
+    /// A user message's other blocks — a URL or titled document, a
+    /// `search_result` — are recorded and resumed as written, through both
+    /// transcript readers, meta as the envelope says; CC resumes the message
+    /// it recorded.
+    #[test]
+    fn raw_blocks_roundtrip_as_recorded() {
+        let blocks = [
+            serde_json::json!({"type":"document","source":{"type":"url","url":"https://example.test/spec.pdf"}}),
+            serde_json::json!({"type":"document","title":"Spec","source":{"type":"base64","media_type":"application/pdf","data":"cGRm"}}),
+            serde_json::json!({"type":"search_result","source":"https://example.test","title":"t","content":[{"type":"text","text":"x"}]}),
+        ];
+        for is_meta in [false, true] {
+            for block in &blocks {
+                let wire = serde_json::json!({"type":"user","uuid":"raw-uuid","timestamp":"2026-11-24T00:00:00Z","isMeta":is_meta,"message":{"role":"user","content":[block]}});
+                let message = crate::utils::conversation::into_typed_messages(vec![wire])
+                    .pop()
+                    .unwrap();
+                let Message::User(user) = &message else {
+                    panic!("user expected");
+                };
+                assert_eq!(
+                    user.content,
+                    [UserContent::RawBlock {
+                        block: block.clone(),
+                        is_meta
+                    }]
+                );
+                let (stored, _) = typed_message_entry(&message).unwrap();
+                assert_eq!(stored["message"]["content"][0], *block);
+                assert_eq!(
+                    stored
+                        .get("isMeta")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    is_meta
+                );
+                let restored = crate::utils::conversation::into_typed_messages(vec![stored])
+                    .pop()
+                    .unwrap();
+                assert_eq!(restored, message);
+                assert_eq!(
+                    transcript_user_content_blocks(&serde_json::json!([block]), is_meta),
+                    user.content
                 );
             }
         }

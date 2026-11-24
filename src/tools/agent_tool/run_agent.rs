@@ -1547,6 +1547,10 @@ fn preload_agent_skill_messages_from_commands(
                     block,
                     is_meta: true,
                 },
+                UserContent::RawBlock { block, .. } => UserContent::RawBlock {
+                    block,
+                    is_meta: true,
+                },
                 UserContent::Document { media_type, data } => {
                     UserContent::MetaDocument { media_type, data }
                 }

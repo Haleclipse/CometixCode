@@ -625,6 +625,7 @@ pub(crate) fn sdk_user_message(
                 | UserContent::MetaImage { .. }
                 | UserContent::RawImage { is_meta: true, .. }
                 | UserContent::MetaDocument { .. }
+                | UserContent::RawBlock { is_meta: true, .. }
         )
     );
     let raw = envelope.content.iter().find_map(|block| match block {
@@ -714,7 +715,7 @@ pub(crate) fn user_content_value(content: &crate::types::message::UserContent) -
         UserContent::Text(text) | UserContent::MetaText(text) => {
             serde_json::json!({"type":"text","text":text})
         }
-        UserContent::RawImage { block, .. } => block.clone(),
+        UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => block.clone(),
         UserContent::Image { media_type, data } | UserContent::MetaImage { media_type, data } => {
             serde_json::json!({
                 "type":"image", "source":{"type":"base64","media_type":media_type,"data":data}

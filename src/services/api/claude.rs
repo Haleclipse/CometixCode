@@ -800,7 +800,9 @@ pub fn user_message_to_message_param(
                             "text": text,
                         })
                     }
-                    UserContent::RawImage { block, .. } => block.clone(),
+                    UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
+                        block.clone()
+                    }
                     UserContent::Image { media_type, data }
                     | UserContent::MetaImage { media_type, data } => {
                         serde_json::json!({
@@ -866,7 +868,9 @@ pub fn user_message_to_message_param(
                     "text": text,
                 })
             }
-            UserContent::RawImage { block, .. } => block.clone(),
+            UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
+                block.clone()
+            }
             UserContent::Image { media_type, data }
             | UserContent::MetaImage { media_type, data } => {
                 serde_json::json!({
@@ -12035,6 +12039,42 @@ mod raw_image_tests {
             serde_json::to_value(sdk).unwrap()["content"][0]["content"][0]["source"],
             image["source"]
         );
+    }
+
+    /// CC `processTextPrompt.ts:89-94` keeps a user message's blocks as sent
+    /// and `userMessageToMessageParam` spreads them into the request
+    /// (`claude.ts:588-631`): a URL document and a `search_result` reach the
+    /// API as they were — the last one with the cache marker when caching is
+    /// on — and through the SDK's params unchanged.
+    #[test]
+    fn raw_blocks_reach_the_api_as_sent() {
+        let document = serde_json::json!({"type": "document", "title": "Spec",
+            "source": {"type": "url", "url": "https://example.test/spec.pdf"}});
+        let search = serde_json::json!({"type": "search_result", "source": "https://example.test",
+            "title": "Result", "content": [{"type": "text", "text": "found"}]});
+        let mut user = crate::utils::messages::create_user_message(String::new());
+        user.content = vec![
+            UserContent::Text("read these".to_string()),
+            UserContent::from_content_block(document.clone(), false),
+            UserContent::from_content_block(search.clone(), false),
+        ];
+        for (add_cache, caching) in [(false, false), (true, false), (true, true)] {
+            let param = user_message_to_message_param(&user, add_cache, caching, None);
+            let value = serde_json::to_value(&param).unwrap();
+            assert_eq!(value["content"][1], document);
+            let mut last = value["content"][2].clone();
+            assert_eq!(
+                last.as_object_mut()
+                    .unwrap()
+                    .remove("cache_control")
+                    .is_some(),
+                caching
+            );
+            assert_eq!(last, search);
+            let sdk = serde_json::to_value(local_message_param_to_sdk(&param).unwrap()).unwrap();
+            assert_eq!(sdk["content"][1], document);
+            assert_eq!(sdk["content"][2], value["content"][2]);
+        }
     }
 
     #[test]

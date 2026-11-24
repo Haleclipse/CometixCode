@@ -236,6 +236,15 @@ fn rough_token_count_estimation_for_block(block: RoughTokenBlock<'_>) -> i64 {
             | UserContent::MetaImage { .. }
             | UserContent::RawImage { .. } => IMAGE_MAX_TOKEN_SIZE,
             UserContent::Document { .. } | UserContent::MetaDocument { .. } => IMAGE_MAX_TOKEN_SIZE,
+            // `:400-411` for a document, `:430-434`'s stringify catch-all
+            // for anything else.
+            UserContent::RawBlock { block, .. } => {
+                if block.get("type").and_then(serde_json::Value::as_str) == Some("document") {
+                    IMAGE_MAX_TOKEN_SIZE
+                } else {
+                    rough_token_count_estimation(&serde_json::to_string(block).unwrap_or_default())
+                }
+            }
             UserContent::ToolResult(result) => {
                 if result.content_blocks.is_empty() {
                     rough_token_count_estimation(&result.content)
@@ -256,6 +265,17 @@ fn rough_token_count_estimation_for_block(block: RoughTokenBlock<'_>) -> i64 {
                             | crate::types::message::ToolResultContentBlock::Document { .. }
                             | crate::types::message::ToolResultContentBlock::RawImage(_) => {
                                 IMAGE_MAX_TOKEN_SIZE
+                            }
+                            crate::types::message::ToolResultContentBlock::RawBlock(raw) => {
+                                if raw.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("document")
+                                {
+                                    IMAGE_MAX_TOKEN_SIZE
+                                } else {
+                                    rough_token_count_estimation(
+                                        &serde_json::to_string(raw).unwrap_or_default(),
+                                    )
+                                }
                             }
                         })
                         .sum()
@@ -426,6 +446,27 @@ mod tests {
         assert!(
             estimate > 50,
             "400 chars of encrypted payload must not estimate near zero, got {estimate}"
+        );
+    }
+
+    /// CC `tokenEstimation.ts:400-411`, `:430-434`: a document is the media
+    /// constant whatever its source; any other block is its stringified size.
+    #[test]
+    fn raw_blocks_estimate_as_media_or_by_their_serialized_size() {
+        let document = crate::types::message::UserContent::from_content_block(
+            serde_json::json!({"type":"document","source":{"type":"url","url":"https://e.invalid/a.pdf"}}),
+            false,
+        );
+        assert_eq!(
+            rough_token_count_estimation_for_block(RoughTokenBlock::User(&document)),
+            IMAGE_MAX_TOKEN_SIZE
+        );
+        let search = serde_json::json!({"type":"search_result","source":"https://e.invalid",
+            "title":"t","content":[{"type":"text","text":"x".repeat(400)}]});
+        let block = crate::types::message::UserContent::from_content_block(search.clone(), false);
+        assert_eq!(
+            rough_token_count_estimation_for_block(RoughTokenBlock::User(&block)),
+            rough_token_count_estimation(&serde_json::to_string(&search).unwrap())
         );
     }
 

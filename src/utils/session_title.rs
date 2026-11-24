@@ -53,6 +53,7 @@ pub fn extract_conversation_text(messages: &[Message]) -> String {
                     | UserContent::RawImage { .. }
                     | UserContent::Document { .. }
                     | UserContent::MetaDocument { .. }
+                    | UserContent::RawBlock { .. }
                     | UserContent::ToolResult(_) => None,
                 }))
             }

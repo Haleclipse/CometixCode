@@ -492,6 +492,7 @@ pub(crate) fn drop_text_in_brief_turns(messages: Vec<RenderableMessage>) -> Vec<
                             | UserContent::MetaImage { .. }
                             | UserContent::RawImage { is_meta: true, .. }
                             | UserContent::MetaDocument { .. }
+                            | UserContent::RawBlock { is_meta: true, .. }
                     )
                 );
                 if !is_tool_result && !is_meta {
