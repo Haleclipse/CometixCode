@@ -15,6 +15,7 @@ pub fn dispatch(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     open_local_command_ui(
         LocalCommandUi::AddDir {

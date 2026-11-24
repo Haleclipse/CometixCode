@@ -5,6 +5,7 @@ pub fn call(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> crate::utils::process_user_input::ProcessUserInputBaseResult {
     crate::utils::process_user_input::process_slash_command::system_display_local_command_result(
         uuid,
@@ -19,7 +20,7 @@ mod tests {
     fn output_style_matches_official_system_only_deprecation() {
         // CC output-style.tsx:4-8: exactly one onDone, display system, no write.
         let command = super::super::command();
-        let result = command.call.unwrap()(&command, "explanatory", None, &Default::default());
+        let result = command.call.unwrap()(&command, "explanatory", None, &Default::default(), &[]);
         assert!(!result.should_query);
         assert!(result.local_action.is_none());
         assert_eq!(result.messages.len(), 2);

@@ -94,11 +94,17 @@ pub enum CommandAvailability {
 /// typed `processSlashCommand` adapter. `is_enabled` is reevaluated by
 /// `get_commands`; `is_hidden` is the bool exposed by CC `CommandBase` and is
 /// materialized into the immutable Rust launch snapshot.
+///
+/// The last argument is a block input's blocks before the command text
+/// (`precedingInputBlocks`), which CC's dispatcher puts ahead of a local
+/// command's input row (`processSlashCommand.tsx:860-867`,
+/// `prepareUserContent`); a command that builds that row takes them along.
 pub type CommandCall = fn(
     &Command,
     &str,
     Option<String>,
     &crate::tool::ToolUseContext,
+    &[crate::types::message::UserContent],
 ) -> crate::utils::process_user_input::ProcessUserInputBaseResult;
 
 /// Maps to CC `PromptCommand.getPromptForCommand`: return content before the

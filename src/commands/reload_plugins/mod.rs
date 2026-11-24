@@ -18,12 +18,13 @@ fn dispatch(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> crate::utils::process_user_input::ProcessUserInputBaseResult {
     use crate::utils::process_user_input::process_slash_command::{
         SlashCommandAction, SlashCommandInvocation, local_text_command_input,
     };
     let invocation = SlashCommandInvocation::new(command.name.as_ref(), args);
-    let user_message = local_text_command_input(&invocation);
+    let user_message = local_text_command_input(&invocation, preceding_input_blocks);
     crate::utils::process_user_input::ProcessUserInputBaseResult {
         messages: Vec::new(),
         should_query: false,
@@ -54,6 +55,7 @@ mod tests {
             "ignored args",
             None,
             &crate::tool::ToolUseContext::default(),
+            &[],
         );
         assert!(!result.should_query);
         assert!(result.messages.is_empty());

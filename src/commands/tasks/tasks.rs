@@ -11,6 +11,7 @@ pub fn call(
     args: &str,
     _uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     open_local_command_ui(
         LocalCommandUi::Tasks {
@@ -27,7 +28,7 @@ mod tests {
     fn tasks_call_preserves_context_and_opens_local_dialog_without_query() {
         let command = Command::local_ui(super::super::NAME, super::super::DESCRIPTION);
         let context = crate::tool::ToolUseContext::default();
-        let result = call(&command, "", None, &context);
+        let result = call(&command, "", None, &context, &[]);
         assert!(!result.should_query);
         assert!(result.messages.is_empty());
         match result.local_action.unwrap() {

@@ -13,6 +13,7 @@ pub fn call(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
@@ -41,6 +42,7 @@ mod tests {
             "",
             Some("stats-command".to_string()),
             &crate::tool::ToolUseContext::default(),
+            &[],
         );
         assert!(!result.should_query);
         assert!(result.messages.is_empty());

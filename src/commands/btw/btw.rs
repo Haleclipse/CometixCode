@@ -405,6 +405,7 @@ pub fn call(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     let question = args.trim();
     if question.is_empty() {
@@ -548,6 +549,7 @@ mod tests {
             "  ",
             Some("btw-1".into()),
             &crate::tool::ToolUseContext::default(),
+            &[],
         );
         assert!(!result.should_query);
         assert!(result.local_action.is_none());
@@ -587,7 +589,7 @@ mod tests {
                 origin: None,
                 summarize_metadata: None,
             })]);
-        let result = call(&command, "what is caching?", None, &context);
+        let result = call(&command, "what is caching?", None, &context, &[]);
         let Some(SlashCommandAction::OpenLocalCommandUi {
             command:
                 LocalCommandUi::Btw {

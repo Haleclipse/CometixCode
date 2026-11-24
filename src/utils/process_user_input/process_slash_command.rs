@@ -800,18 +800,23 @@ pub(crate) fn model_visible_local_command_result(
     }
 }
 
-/// Maps to: CC `processSlashCommand.tsx:860-866` before awaiting local call.
-/// A3/A6: retain this envelope across the await instead of changing the
-/// input UUID/timestamp when the potentially slow command finishes. The
-/// row is the text alone; a block input's preceding blocks are gap batch
-/// G1d-2b.
+/// Maps to: CC `processSlashCommand.tsx:862-867` before awaiting local call:
+/// `createUserMessage({content: prepareUserContent({inputString:
+/// formatCommandInput(command, displayArgs), precedingInputBlocks})})`, a
+/// block input's blocks before the command text (`displayArgs` masks a
+/// sensitive command's args, `:861`; no CC 2.1.88 command sets
+/// `isSensitive`, so the port passes the args). A3/A6: retain this envelope
+/// across the await instead of changing the input UUID/timestamp when the
+/// potentially slow command finishes.
 pub(crate) fn local_text_command_input(
     invocation: &SlashCommandInvocation,
+    preceding_input_blocks: &[UserContent],
 ) -> crate::types::message::UserMessage {
-    crate::utils::messages::create_user_message(format_command_input_tags(
-        &invocation.command_name,
-        &invocation.args,
-    ))
+    let text = format_command_input_tags(&invocation.command_name, &invocation.args);
+    let mut message = crate::utils::messages::create_user_message(text.clone());
+    message.content =
+        crate::utils::messages::prepare_user_content(text, preceding_input_blocks.to_vec());
+    message
 }
 
 /// Maps to: CC `processSlashCommand.tsx:924-946` — a `type: 'local'`
@@ -1060,6 +1065,7 @@ macro_rules! define_local_ui_call {
             args: &str,
             _uuid: Option<String>,
             _context: &crate::tool::ToolUseContext,
+            _preceding_input_blocks: &[UserContent],
         ) -> ProcessUserInputBaseResult {
             open_local_command_ui($command, invocation(command, args))
         }
@@ -1089,6 +1095,7 @@ pub(crate) fn call_config(
     args: &str,
     _uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     open_local_command_ui(
         settings_ui(LocalSettingsTab::Config, context),
@@ -1101,6 +1108,7 @@ pub(crate) fn call_status(
     args: &str,
     _uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     open_local_command_ui(
         settings_ui(LocalSettingsTab::Status, context),
@@ -1113,6 +1121,7 @@ pub(crate) fn call_usage(
     args: &str,
     _uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     open_local_command_ui(
         settings_ui(LocalSettingsTab::Usage, context),
@@ -1129,6 +1138,7 @@ pub(crate) fn call_fast(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     use crate::utils::string_utils::JsTrim;
     let arg = args.js_trim().to_lowercase();
@@ -1159,6 +1169,7 @@ pub(crate) fn call_export(
     args: &str,
     _uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         local_action: Some(SlashCommandAction::ExportConversation {
@@ -1187,6 +1198,7 @@ pub(crate) fn call_resume(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     let invocation = invocation(command, args);
     if args.is_empty() {
@@ -1211,20 +1223,20 @@ pub(crate) fn call_resume(
 /// The command row of a `type: 'local'` command, built before `call`
 /// (CC `processSlashCommand.tsx:862`): `prepareUserContent({inputString,
 /// precedingInputBlocks})`. `precedingInputBlocks` only comes from array
-/// input (`processUserInput.ts:301-345`); the REPL submits a string, so it is
-/// empty, and the pasted images (`imageContentBlocks`) never reach this row.
-/// Print submits arrays, and its local commands (`/compact`, `/context`,
-/// `/cost`, `/advisor`, …) reach this row, but `Command.call` does not carry
-/// the blocks yet, so the row is the text alone (gap batch G1d-2b). Its id is
-/// fresh, as CC's `createUserMessage` mints it: the submitted id belongs to a
-/// prompt's own message, not to a local command's row (so an SDK message id
-/// never lands on it). The parameter stays for the callers' shape.
+/// input (`processUserInput.ts:301-345`): print's local commands (`/compact`,
+/// `/context`, `/cost`, `/advisor`, …) can get them; the REPL submits a
+/// string, so there they are empty, and the pasted images
+/// (`imageContentBlocks`) never reach this row. Its id is fresh, as CC's
+/// `createUserMessage` mints it: the submitted id belongs to a prompt's own
+/// message, not to a local command's row (so an SDK message id never lands
+/// on it). The `uuid` parameter stays for the callers' shape.
 pub(crate) fn local_command_input_row(
     command: &Command,
     args: &str,
     _uuid: Option<String>,
+    preceding_input_blocks: &[UserContent],
 ) -> crate::types::message::UserMessage {
-    local_text_command_input(&invocation(command, args))
+    local_text_command_input(&invocation(command, args), preceding_input_blocks)
 }
 
 pub(crate) fn call_compact(
@@ -1232,6 +1244,7 @@ pub(crate) fn call_compact(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
@@ -1241,7 +1254,7 @@ pub(crate) fn call_compact(
             custom_instructions: args.trim().to_string(),
             context: std::sync::Arc::new(context.clone()),
             invocation: invocation(command, args),
-            user_message: local_command_input_row(command, args, uuid),
+            user_message: local_command_input_row(command, args, uuid, preceding_input_blocks),
             synthetic_caveat_message: crate::utils::messages::create_synthetic_user_caveat_message(
             ),
         }),
@@ -1259,13 +1272,14 @@ pub(crate) fn call_clear(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
         should_query: false,
         allowed_tools: None,
         local_action: Some(SlashCommandAction::ClearConversation {
-            user_message: local_command_input_row(command, args, uuid),
+            user_message: local_command_input_row(command, args, uuid, preceding_input_blocks),
         }),
         query_source: QuerySource::Prompt,
         model: None,
@@ -1279,9 +1293,10 @@ pub(crate) fn call_version(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     local_text_command_messages(
-        local_command_input_row(command, args, uuid),
+        local_command_input_row(command, args, uuid, preceding_input_blocks),
         Ok(product::VERSION.to_string()),
     )
 }
@@ -1292,6 +1307,7 @@ pub(crate) fn call_context(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     let _ = uuid;
     let invocation = invocation(command, args);
@@ -1316,10 +1332,11 @@ pub(crate) fn call_context_noninteractive(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     let request = commands::context::ContextCommandRequest::new(context);
     local_text_command_messages(
-        local_command_input_row(command, args, uuid),
+        local_command_input_row(command, args, uuid, preceding_input_blocks),
         Ok(commands::context::context_noninteractive::call(&request)),
     )
 }
@@ -1330,6 +1347,7 @@ pub(crate) fn call_plan(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     match commands::plan::plan::call(args, context) {
         // CC `plan.tsx:83-87`: `onDone('Enabled plan mode', { shouldQuery })`
@@ -1367,6 +1385,7 @@ pub(crate) fn call_model(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     let state = context.get_app_state();
     match commands::model::call(args, Some(&state)) {
@@ -1391,6 +1410,7 @@ pub(crate) fn call_sandbox(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     match commands::sandbox::call(args) {
         // Every sandbox-toggle.tsx onDone, errors included, is `onDone(message)`.
@@ -1414,6 +1434,7 @@ pub(crate) fn call_effort(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     match commands::effort::effort::call(args, context) {
         commands::effort::effort::EffortCall::OpenPicker => open_local_command_ui(
@@ -1448,9 +1469,10 @@ pub(crate) fn call_vim(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     // The command row before `call` (`:862`, `:872`).
-    let user_message = local_command_input_row(command, args, uuid);
+    let user_message = local_command_input_row(command, args, uuid, preceding_input_blocks);
     // Seam: CC's `saveGlobalConfig` logs a failed write and returns
     // (`utils/config.ts:810-835`), so `vim.ts` never throws; the port's
     // `save_global_config` returns the error, which lands where CC's catch
@@ -1466,6 +1488,7 @@ pub(crate) fn call_terminal_setup(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         local_action: Some(SlashCommandAction::SetupTerminal {
@@ -1486,6 +1509,7 @@ pub(crate) fn call_mcp(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     open_local_command_ui(
         LocalCommandUi::Mcp {
@@ -1501,6 +1525,7 @@ pub(crate) fn call_copy(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     match crate::commands::copy::copy::call(&context.messages, args) {
         // copy.tsx:268/:278/:282 `onDone(...)`, all default.
@@ -1539,6 +1564,7 @@ pub(crate) fn call_rename(
     args: &str,
     uuid: Option<String>,
     context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     match crate::commands::rename::rename::call(context, args) {
         // CC rename.ts:27-30, 41-44, 82: each normal onDone requests
@@ -1594,6 +1620,7 @@ pub(crate) fn call_rewind(
     _args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
@@ -1612,6 +1639,7 @@ pub(crate) fn call_exit(
     _args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
@@ -1674,8 +1702,12 @@ pub fn process_slash_command(
 /// Maps to: CC `processSlashCommand.tsx:389-…` `processSlashCommand`.
 /// `preceding_input_blocks` are a block input's blocks before its command
 /// text (`precedingInputBlocks`, `processUserInput.ts:337-344`), which the
-/// command-input rows carry (`prepareUserContent`) — a `local` command's not
-/// yet (gap batch G1d-2b); a string input has none.
+/// command-input rows carry (`prepareUserContent`) — a `local` command's
+/// through its `Command.call`. A local-JSX command's row — built when its UI
+/// is done, or at dispatch for one that finishes at once (`/plan`, `/model`,
+/// `/effort`, `/copy`, …) — stays text: only print submits blocks, and print
+/// has no local-JSX command (see `local_command_ui_done_result`). A string
+/// input has none.
 pub fn process_slash_command_with_context(
     input: &str,
     uuid: Option<String>,
@@ -1854,12 +1886,13 @@ fn process_slash_command_inner(
             )
         });
     }
-    // CC :969 hands `imageContentBlocks` to prompt commands only; local and
-    // local-JSX command rows are text (see `local_command_input_row`). A
-    // local command's row does not carry `precedingInputBlocks` yet (`:860-
-    // 867`, gap batch G1d-2b).
+    // CC :969 hands `imageContentBlocks` to prompt commands only. A local
+    // command's row is its input text after `precedingInputBlocks`
+    // (`:862-867`; see `local_command_input_row`); CC's local-JSX rows carry
+    // them too (`:793-798`), the port's stay text, as print has no local-JSX
+    // command.
     if let Some(call) = command.call {
-        return call(command, args, uuid, context);
+        return call(command, args, uuid, context, &preceding_input_blocks);
     }
 
     let kind = match command.kind {
@@ -2720,6 +2753,130 @@ mod tests {
         );
     }
 
+    /// A block input's blocks before its command text, and the row CC makes
+    /// of them and a `local` command's input (`processSlashCommand.tsx:
+    /// 860-867`: `prepareUserContent({inputString: formatCommandInput(
+    /// command, args), precedingInputBlocks})`, built before `call`).
+    fn local_row_fixture(name: &str, args: &str) -> (Vec<UserContent>, Vec<UserContent>) {
+        let preceding = vec![UserContent::RawBlock {
+            block: serde_json::json!({"type": "document",
+                "source": {"type": "url", "url": "https://e.invalid/a.pdf"}}),
+            is_meta: false,
+        }];
+        let mut row = preceding.clone();
+        row.push(UserContent::Text(format_command_input_tags(name, args)));
+        (preceding, row)
+    }
+
+    /// A text result's row (`/cost`, `:924-935`).
+    #[test]
+    fn a_local_text_commands_row_carries_preceding_input_blocks_like_official() {
+        let (preceding, row) = local_row_fixture("cost", "");
+        let cost = process_slash_command_with_context(
+            "/cost",
+            None,
+            get_commands(),
+            &crate::tool::ToolUseContext::default(),
+            Vec::new(),
+            preceding,
+        );
+        let RenderableMessageKind::User { message } = &rows_after_caveat(&cost)[0].kind else {
+            panic!("expected the command row, got {:?}", cost.messages);
+        };
+        assert_eq!(message.content, row);
+    }
+
+    /// The first user row of a result: a local command's input row.
+    fn first_user_row(result: &ProcessUserInputBaseResult) -> Vec<UserContent> {
+        result
+            .messages
+            .iter()
+            .find_map(|row| match &row.kind {
+                RenderableMessageKind::User { message } => Some(message.content.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a user row in {:?}", result.messages))
+    }
+
+    /// `/version`'s text result (`:924-935`), which print reaches in
+    /// internal builds.
+    #[test]
+    fn a_version_row_carries_preceding_input_blocks_like_official() {
+        let (preceding, row) = local_row_fixture("version", "");
+        let mut version = get_commands()[0].clone();
+        version.name = std::borrow::Cow::Borrowed("version");
+        version.aliases.clear();
+        let result = call_version(
+            &version,
+            "",
+            None,
+            &crate::tool::ToolUseContext::default(),
+            &preceding,
+        );
+        assert_eq!(first_user_row(&result), row);
+    }
+
+    /// The non-interactive `/context`'s text result (`:924-935`).
+    #[test]
+    fn a_noninteractive_context_row_carries_preceding_input_blocks_like_official() {
+        let (preceding, row) = local_row_fixture("context", "");
+        let context_command = get_commands()
+            .iter()
+            .find(|command| command.name == "context" && command.kind == CommandKind::Local)
+            .expect("the non-interactive /context")
+            .clone();
+        let result = call_context_noninteractive(
+            &context_command,
+            "",
+            None,
+            &crate::tool::ToolUseContext::default(),
+            &preceding,
+        );
+        assert_eq!(first_user_row(&result), row);
+    }
+
+    /// The row `/compact` carries to the compaction (`:883-922`).
+    #[test]
+    fn a_compactions_row_carries_preceding_input_blocks_like_official() {
+        let (preceding, row) = local_row_fixture("compact", "keep the plan");
+        let compact = process_slash_command_with_context(
+            "/compact keep the plan",
+            None,
+            get_commands(),
+            &crate::tool::ToolUseContext::default(),
+            Vec::new(),
+            preceding,
+        );
+        let Some(SlashCommandAction::CompactConversation { user_message, .. }) =
+            &compact.local_action
+        else {
+            panic!("expected the compaction, got {:?}", compact.local_action);
+        };
+        assert_eq!(user_message.content, row);
+    }
+
+    /// The row an `/advisor` request carries to its awaited call.
+    #[test]
+    fn an_advisor_requests_row_carries_preceding_input_blocks_like_official() {
+        let (preceding, row) = local_row_fixture("advisor", "opus");
+        let advisor = crate::commands::advisor::command();
+        let dispatched = advisor.call.unwrap()(
+            &advisor,
+            "opus",
+            None,
+            &crate::tool::ToolUseContext::default(),
+            &preceding,
+        );
+        let Some(SlashCommandAction::Advisor { user_message, .. }) = &dispatched.local_action
+        else {
+            panic!(
+                "expected the advisor request, got {:?}",
+                dispatched.local_action
+            );
+        };
+        assert_eq!(user_message.content, row);
+    }
+
     fn disabled() -> bool {
         false
     }
@@ -2825,7 +2982,7 @@ mod tests {
     #[test]
     fn compact_keeps_the_caveat_command_and_a_later_stdout_like_official() {
         use crate::types::message::{Message, UserContent};
-        let command = local_text_command_input(&SlashCommandInvocation::new("compact", ""));
+        let command = local_text_command_input(&SlashCommandInvocation::new("compact", ""), &[]);
         let caveat = crate::utils::messages::create_synthetic_user_caveat_message();
         let before = chrono::Utc::now();
         let messages =
@@ -3664,10 +3821,10 @@ mod local_jsx_completion_tests {
                 "Error: load failed",
             ),
         ] {
-            let mut prepared = local_text_command_input(&invocation);
-            prepared
-                .content
-                .insert(0, UserContent::Text("preceding input".into()));
+            let prepared = local_text_command_input(
+                &invocation,
+                &[UserContent::Text("preceding input".into())],
+            );
             let original = prepared.clone();
             let result = local_text_command_result(prepared, output);
             assert!(!result.should_query);
@@ -3771,7 +3928,7 @@ mod local_jsx_completion_tests {
             .into_iter()
             .find(|command| command.name == "export")
             .unwrap();
-        let result = call_export(&command, "report.md", None, &context);
+        let result = call_export(&command, "report.md", None, &context, &[]);
         assert!(!result.should_query);
         assert!(result.messages.is_empty());
         let Some(SlashCommandAction::ExportConversation {

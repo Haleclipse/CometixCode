@@ -19,6 +19,7 @@ pub fn dispatch(
     args: &str,
     _uuid: Option<String>,
     _context: &ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),

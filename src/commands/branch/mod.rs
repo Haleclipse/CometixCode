@@ -28,6 +28,7 @@ pub fn dispatch(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> crate::utils::process_user_input::ProcessUserInputBaseResult {
     use crate::utils::process_user_input::process_slash_command::{
         SlashCommandAction, SlashCommandInvocation,
@@ -63,6 +64,7 @@ mod tests {
             "  title  ",
             None,
             &crate::tool::ToolUseContext::default(),
+            &[],
         );
         assert!(!result.should_query);
         assert!(result.messages.is_empty());

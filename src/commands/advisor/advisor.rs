@@ -15,9 +15,10 @@ pub fn dispatch(
     args: &str,
     _uuid: Option<String>,
     context: &ToolUseContext,
+    preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     let invocation = SlashCommandInvocation::new(command.name.as_ref(), args);
-    let user_message = local_text_command_input(&invocation);
+    let user_message = local_text_command_input(&invocation, preceding_input_blocks);
     ProcessUserInputBaseResult {
         messages: Vec::new(),
         should_query: false,

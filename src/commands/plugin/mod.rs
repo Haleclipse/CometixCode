@@ -21,6 +21,7 @@ fn dispatch(
     args: &str,
     _uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> crate::utils::process_user_input::ProcessUserInputBaseResult {
     use crate::utils::process_user_input::ProcessUserInputBaseResult;
     use crate::utils::process_user_input::process_slash_command::{
@@ -58,18 +59,18 @@ mod tests {
             vec!["plugins".to_string(), "marketplace".to_string()]
         );
         let context = crate::tool::ToolUseContext::default();
-        let validation = dispatch(&command, "validate a b", None, &context);
+        let validation = dispatch(&command, "validate a b", None, &context, &[]);
         assert!(validation.messages.is_empty());
         assert!(!validation.should_query);
         assert!(matches!(validation.local_action, Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi { command: crate::utils::process_user_input::process_slash_command::LocalCommandUi::PluginSettings { .. }, .. })));
         for args in ["help", "--help", "-h", "marketplace list", "market list"] {
-            let result = dispatch(&command, args, None, &context);
+            let result = dispatch(&command, args, None, &context, &[]);
             assert!(matches!(result.local_action, Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi { command: crate::utils::process_user_input::process_slash_command::LocalCommandUi::PluginSettings { .. }, .. })));
             assert!(result.messages.is_empty());
             assert!(!result.should_query);
         }
         for args in ["", "install", "marketplace", "marketplace add", "manage"] {
-            let result = dispatch(&command, args, None, &context);
+            let result = dispatch(&command, args, None, &context, &[]);
             assert!(matches!(result.local_action, Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi { command: crate::utils::process_user_input::process_slash_command::LocalCommandUi::PluginSettings { .. }, .. })));
             assert!(result.messages.is_empty());
             assert!(!result.should_query);

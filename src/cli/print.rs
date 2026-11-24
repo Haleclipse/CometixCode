@@ -6640,7 +6640,9 @@ mod tests {
     /// whatever the command answered with — a `local` command's, awaited
     /// inside `processSlashCommand` (`processSlashCommand.tsx:869-947`), the
     /// port's deferred `/compact` included. Here the compaction fails (there
-    /// is nothing to compact), its error rows come first, then the sizes.
+    /// is nothing to compact), its error rows come first — the command's row
+    /// led by the (resized) image before the command text (`:860-867`) —
+    /// then the sizes.
     #[test]
     fn a_deferred_commands_messages_precede_the_image_metadata_like_official() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -6655,11 +6657,15 @@ mod tests {
             .unwrap();
         let (_api, server) = spawn_messages_api(&runtime);
         let mut engine = headless_engine(None);
+        let image = serde_json::json!({"type": "image", "source": {"type": "base64",
+            "media_type": "image/png",
+            "data": crate::utils::image_resizer::png_base64(2500, 500)}});
+        let (resized, _) =
+            crate::utils::image_resizer::maybe_resize_and_downsample_image_block(image.clone())
+                .unwrap();
         let outcome = runtime.block_on(engine.submit_message(
             crate::utils::process_user_input::PromptValue::Blocks(vec![
-                serde_json::json!({"type": "image", "source": {"type": "base64",
-                    "media_type": "image/png",
-                    "data": crate::utils::image_resizer::png_base64(2500, 500)}}),
+                image,
                 serde_json::json!({"type": "text", "text": "/compact"}),
             ]),
             None,
@@ -6672,6 +6678,28 @@ mod tests {
             .iter()
             .position(|message| format!("{message:?}").contains("<local-command-stderr>"))
             .unwrap_or_else(|| panic!("the compaction's error rows: {history:#?}"));
+        let command_row = history
+            .iter()
+            .position(|message| {
+                matches!(message, Message::User(user)
+                    if format!("{:?}", user.content).contains("<command-name>/compact"))
+            })
+            .unwrap_or_else(|| panic!("the command row: {history:#?}"));
+        assert!(command_row < stderr, "{history:#?}");
+        let Message::User(command_row) = &history[command_row] else {
+            unreachable!()
+        };
+        assert!(
+            matches!(
+                command_row.content.as_slice(),
+                [
+                    crate::types::message::UserContent::Image { data, .. },
+                    crate::types::message::UserContent::Text(text),
+                ] if *data == resized["source"]["data"] && text.starts_with("<command-name>/compact")
+            ),
+            "{:#?}",
+            command_row.content
+        );
         let last = history.len() - 1;
         assert!(stderr < last, "{history:#?}");
         assert!(

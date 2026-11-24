@@ -13,6 +13,7 @@ pub fn call(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     let value = if crate::utils::auth::is_claude_ai_subscriber() {
         let mut value = if crate::services::claude_ai_limits::current_limits().is_using_overage {
@@ -30,5 +31,8 @@ pub fn call(
     } else {
         crate::cost_tracker::format_total_cost()
     };
-    local_text_command_messages(local_command_input_row(command, args, uuid), Ok(value))
+    local_text_command_messages(
+        local_command_input_row(command, args, uuid, preceding_input_blocks),
+        Ok(value),
+    )
 }

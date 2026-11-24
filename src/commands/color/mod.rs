@@ -27,6 +27,7 @@ pub fn dispatch(
     args: &str,
     _uuid: Option<String>,
     context: &ToolUseContext,
+    _preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
@@ -61,7 +62,8 @@ mod tests {
         assert_eq!(command.argument_hint.as_deref(), Some("<color|default>"));
         assert!(command.immediate);
         assert!(!command.supports_non_interactive);
-        let result = command.call.unwrap()(&command, "  GREEN  ", None, &ToolUseContext::default());
+        let result =
+            command.call.unwrap()(&command, "  GREEN  ", None, &ToolUseContext::default(), &[]);
         assert!(result.messages.is_empty());
         assert!(!result.should_query);
         assert!(matches!(

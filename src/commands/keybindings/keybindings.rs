@@ -89,6 +89,7 @@ pub fn call(
     args: &str,
     uuid: Option<String>,
     _context: &crate::tool::ToolUseContext,
+    preceding_input_blocks: &[crate::types::message::UserContent],
 ) -> ProcessUserInputBaseResult {
     ProcessUserInputBaseResult {
         messages: Vec::new(),
@@ -98,7 +99,10 @@ pub fn call(
             invocation: SlashCommandInvocation::new(command.name.as_ref(), args),
             user_message:
                 crate::utils::process_user_input::process_slash_command::local_command_input_row(
-                    command, args, uuid,
+                    command,
+                    args,
+                    uuid,
+                    preceding_input_blocks,
                 ),
         }),
         query_source: QuerySource::Prompt,
@@ -207,6 +211,7 @@ mod tests {
             "",
             Some("keybindings-command".to_string()),
             &crate::tool::ToolUseContext::default(),
+            &[],
         );
         assert!(!result.should_query);
         assert!(result.messages.is_empty());
