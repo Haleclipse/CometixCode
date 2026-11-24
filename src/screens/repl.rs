@@ -825,8 +825,12 @@ fn try_start_query(
     // starting a turn" — ahead of the guard, and "Fire and forget - turn
     // starts immediately, write happens in background".
     if let Some((team_name, agent_name)) = teammate_marked_active_at_turn_start() {
+        // The `void` keeps the turn's async context (PORTING A5).
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
         let mark_active = move || {
-            crate::utils::swarm::team_helpers::set_member_active(&team_name, &agent_name, true);
+            async_context.sync_scope(|| {
+                crate::utils::swarm::team_helpers::set_member_active(&team_name, &agent_name, true);
+            });
         };
         match crate::utils::process_runtime::runtime_handle_for_detached_work() {
             Some(runtime) => {
@@ -4586,16 +4590,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // CC fires generateSessionTitle as a void promise from onQueryImpl. The
     // Rust submit handler runs on whatever executor drives the render loop,
     // so the fire-and-forget ride shares the REPL's resident-consumer channel
-    // pattern instead of assuming a tokio context.
-    let haiku_title_channel =
-        hooks.use_const(|| std::sync::Arc::new(async_channel::unbounded::<String>()));
+    // pattern instead of assuming a tokio context. The text comes with the
+    // turn's async context, which CC's `void` keeps (a scheduled task's turn
+    // names the session under its workload, PORTING A5).
+    let haiku_title_channel = hooks.use_const(|| {
+        std::sync::Arc::new(async_channel::unbounded::<(
+            String,
+            crate::utils::process_runtime::AsyncContextSnapshot,
+        )>())
+    });
     let haiku_title_tx = haiku_title_channel.0.clone();
     hooks.use_future({
         let haiku_title_rx = haiku_title_channel.1.clone();
         let mut haiku_title_for_generation = haiku_title;
         let haiku_title_attempted_for_generation = Arc::clone(&haiku_title_attempted);
         async move {
-            while let Ok(text) = haiku_title_rx.recv().await {
+            while let Ok((text, async_context)) = haiku_title_rx.recv().await {
                 // The production render loop is tokio-driven; a mock render
                 // loop (futures executor) has no reactor and therefore no
                 // network domain — treat it as the failure path below.
@@ -4605,7 +4615,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     continue;
                 }
                 let abort = crate::tool::AbortController::default();
-                match crate::utils::session_title::generate_session_title(&text, &abort).await {
+                match async_context
+                    .scope(crate::utils::session_title::generate_session_title(
+                        &text, &abort,
+                    ))
+                    .await
+                {
                     Some(title) => haiku_title_for_generation.set(Some(title)),
                     // Maps to CC's rejection/None handler: reopen the gate so
                     // the next submission retries.
@@ -6875,7 +6890,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let stdout_for_copy = stdout_for_copy.clone();
             let mock_pump_tx_for_copy = mock_pump_tx_for_copy.clone();
             let notification_store = notification_store.clone();
-            async move {
+            // The command runs in its caller's async context — a turn's
+            // workload included — as CC's awaited `call` does (PORTING A5).
+            crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
@@ -6914,7 +6931,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                 }
                 let _ = mock_pump_tx_for_copy.try_send(());
-            }
+            })
         }
     });
 
@@ -6932,7 +6949,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             async_channel::Sender<LocalCommandResult>,
         )| {
             let mock_pump = mock_pump.clone();
-            async move {
+            // In its caller's async context (PORTING A5), across the
+            // blocking worker too.
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            async_context.clone().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends, or handed to the
                 // dialog it opens.
@@ -6940,8 +6960,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // Construct and render non-Send iocraft elements entirely on
                 // one blocking worker; only the owned result crosses threads.
                 let result = match crate::utils::process_runtime::runtime_handle_for_detached_work() {
-                    Some(runtime) => runtime.spawn_blocking(move || futures::executor::block_on(
-                        crate::commands::export::export::call(&context, &args)))
+                    Some(runtime) => runtime.spawn_blocking(move || async_context.sync_scope(|| futures::executor::block_on(
+                        crate::commands::export::export::call(&context, &args))))
                         .await.map_err(std::io::Error::other).and_then(|result| result),
                     None => Err(std::io::Error::other("Process runtime unavailable for export")),
                 };
@@ -6974,7 +6994,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     Err(error) => crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string())),
                 }
                 let _ = mock_pump.try_send(());
-            }
+            })
         }
     });
 
@@ -6990,14 +7010,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         )| {
             let store = store.clone();
             let mock_pump = mock_pump.clone();
-            async move {
+            // In its caller's async context (PORTING A5), on the process
+            // runtime too.
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            async_context.clone().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
                 let output = match crate::utils::process_runtime::runtime_handle_for_detached_work() {
-                    Some(runtime) => runtime.spawn(async move {
+                    Some(runtime) => runtime.spawn(async_context.scope(async move {
                         crate::commands::reload_plugins::reload_plugins::call(&store).await
-                    }).await.map_err(anyhow::Error::from).and_then(|result| result),
+                    })).await.map_err(anyhow::Error::from).and_then(|result| result),
                     None => Err(anyhow::anyhow!("Process runtime unavailable for plugin reload")),
                 };
                 let output = output.map_err(|error| {
@@ -7011,7 +7034,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .into(),
                 );
                 let _ = mock_pump.try_send(());
-            }
+            })
         }
     });
 
@@ -7035,16 +7058,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             async_channel::Sender<LocalCommandResult>,
         )| {
             let mock_pump = mock_pump.clone();
-            async move {
+            // In its caller's async context (PORTING A5), on the process
+            // runtime too: validating the model is a request (`sideQuery`).
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            async_context.clone().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
                 let output = match crate::utils::process_runtime::runtime_handle_for_detached_work()
                 {
                     Some(runtime) => runtime
-                        .spawn(async move {
+                        .spawn(async_context.scope(async move {
                             crate::commands::advisor::advisor::call(&args, &context).await
-                        })
+                        }))
                         .await
                         .map_err(|error| format!("Error: {error}"))
                         .and_then(|result| result),
@@ -7061,7 +7087,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 );
                 let _ = invocation;
                 let _ = mock_pump.try_send(());
-            }
+            })
         }
     });
 
@@ -7075,7 +7101,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             async_channel::Sender<LocalCommandResult>,
         )| {
             let mock_pump = mock_pump.clone();
-            async move {
+            // In its caller's async context (PORTING A5), on the process
+            // runtime too.
+            let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            async_context.clone().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
@@ -7085,9 +7114,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let result = match crate::utils::process_runtime::runtime_handle_for_detached_work()
                 {
                     Some(runtime) => runtime
-                        .spawn(async move {
+                        .spawn(async_context.scope(async move {
                             crate::commands::terminal_setup::terminal_setup::call(theme).await
-                        })
+                        }))
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|result| result),
@@ -7112,7 +7141,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     )),
                 }
                 let _ = mock_pump.try_send(());
-            }
+            })
         }
     });
 
@@ -7129,7 +7158,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         )| {
             let mock_pump = mock_pump.clone();
             let notification_store = notification_store.clone();
-            async move {
+            // In its caller's async context (PORTING A5).
+            crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
@@ -7168,7 +7198,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                 }
                 let _ = mock_pump.try_send(());
-            }
+            })
         }
     });
 
@@ -7193,7 +7223,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         )| {
             let app_store_for_rename = app_store_for_rename.clone();
             let mock_pump_tx_for_rename = mock_pump_tx_for_rename.clone();
-            async move {
+            // In its caller's async context (PORTING A5): naming the session
+            // is a request (`queryHaiku`).
+            crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
                 // `execute_user_input` awaits it and lands the rows sent
                 // through it; dropped when this work ends.
                 let work_done = work_done;
@@ -7232,7 +7264,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     )));
                 }
                 let _ = mock_pump_tx_for_rename.try_send(());
-            }
+            })
         }
     });
 
@@ -7352,7 +7384,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 Arc::clone(&has_interruptible_tool_in_progress);
             let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
             let loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths_for_submit.clone();
-            async move {
+            // CC `handlePromptSubmit.ts:453-472`: the turn — every command's
+            // `processUserInput` and the query it starts — runs in the
+            // commands' shared workload, which the query actor's context
+            // snapshot carries on (`cc_workload` in the billing header). The
+            // wait and the re-enqueue ahead of it make no request.
+            let turn_workload =
+                crate::utils::handle_prompt_submit::turn_workload(&request.commands);
+            crate::utils::workload_context::run_with_workload(turn_workload, move || async move {
                 let ExecuteUserInputParams {
                     commands: queued_commands,
                     typed,
@@ -7454,6 +7493,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     let shell_command = first_command.value.clone();
                     #[cfg(test)]
                     let worker_gate = tests::BASH_WORKER_GATE.lock().unwrap().take();
+                    // The turn's async context goes with the work it hands
+                    // to another thread here and below (PORTING A5).
+                    let shell_async_context =
+                        crate::utils::process_runtime::AsyncContextSnapshot::capture();
                     std::thread::spawn(move || {
                         // A test holds the worker here; dropping its sender
                         // makes the worker die before it answers.
@@ -7467,9 +7510,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         });
                         let context =
                             crate::tool::ToolUseContext::default().with_app_store(shell_store);
-                        let _ = shell_done.send(crate::tools::bash_tool::bash_output(
-                            &args, &context, None, None,
-                        ));
+                        let _ = shell_done.send(shell_async_context.sync_scope(|| {
+                            crate::tools::bash_tool::bash_output(&args, &context, None, None)
+                        }));
                     });
                     // A worker that ended without a result (it panicked) is
                     // CC's throw out of `processBashCommand`: no rows, and the
@@ -7860,7 +7903,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let initial_agent = initial_main_thread_agent_definition_for_submit.clone();
                         let agent_definitions = app_snapshot.agent_definitions.clone();
                         let sender = resume_processing_tx_for_submit.clone();
-                        std::thread::spawn(move || {
+                        let async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
+                        std::thread::spawn(move || async_context.sync_scope(|| {
                             let prepared = crate::commands::branch::branch::call(&args);
                             let (success_message, result) = match prepared {
                                 Ok(prepared) => (
@@ -7879,7 +7924,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             };
                             let result = result.map_err(|error| format!("Failed to branch conversation: {error}"));
                             let _ = sender.send_blocking((Some(invocation), success_message, result, None, Some(done)));
-                        });
+                        }));
                     }
                     Some(SlashCommandAction::ResumeByArg { arg, invocation }) => {
                         let app_snapshot = app_store_for_submit.get();
@@ -7894,7 +7939,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let project_path = crate::bootstrap::state::get_original_cwd()
                             .display()
                             .to_string();
-                        std::thread::spawn(move || {
+                        let async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
+                        std::thread::spawn(move || async_context.sync_scope(|| {
                             let result = resume::resolve_arg(&project_path, &arg)
                                 .map_err(|error| error.to_string())
                                 .and_then(|resolved| {
@@ -7916,7 +7963,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                     })
                                 });
                             let _ = sender.send_blocking((Some(invocation), None, result, None, Some(done)));
-                        });
+                        }));
                     }
                     Some(SlashCommandAction::SetSessionColor { args, context, invocation }) => {
                         color_action_for_submit((args, context, invocation, action_is_immediate, done));
@@ -7947,10 +7994,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             .clone()
                             .map(Arc::unwrap_or_clone);
                         let sender = context_processing_tx_for_submit.clone();
+                        let async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
                         std::thread::spawn(move || {
-                            let result = futures::executor::block_on(
-                                crate::commands::context::context::call(&request),
-                            );
+                            let result = async_context.sync_scope(|| {
+                                futures::executor::block_on(crate::commands::context::context::call(
+                                    &request,
+                                ))
+                            });
                             let _ = sender.send_blocking((invocation, result, done));
                         });
                     }
@@ -7972,6 +8023,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         let worker_sender = sender.clone();
                         let worker_rows = (synthetic_caveat_message.clone(), user_message.clone());
                         let worker_done = done.clone();
+                        // Compacting is a request: it carries the turn's
+                        // workload, as CC's awaited `call` does.
+                        let async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
                         let spawn_result = std::thread::Builder::new()
                             .name("cometix-compact".to_string())
                             .stack_size(8 * 1024 * 1024)
@@ -7980,14 +8035,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 .enable_all()
                                 .build()
                             {
-                                Ok(runtime) => runtime.block_on(async {
+                                Ok(runtime) => async_context.sync_scope(|| runtime.block_on(async {
                                     crate::commands::compact::compact::call(
                                         messages,
                                         &context,
                                         &custom_instructions,
                                     )
                                     .await
-                                }),
+                                })),
                                 Err(error) => Err(format!("Failed to start compact runtime: {error}")),
                             };
                             let _ = worker_sender.send_blocking((worker_rows, result, worker_done));
@@ -8011,16 +8066,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         invocation,
                     }) => {
                         let sender = plan_processing_tx_for_submit.clone();
+                        let async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
                         std::thread::spawn(move || {
-                            let result = crate::commands::plan::plan::inspect_plan(&request);
+                            let result = async_context
+                                .sync_scope(|| crate::commands::plan::plan::inspect_plan(&request));
                             let _ = sender.send_blocking((invocation, result, done));
                         });
                     }
                     Some(SlashCommandAction::EditKeybindings { user_message, .. }) => {
                         let sender = keybindings_processing_tx_for_submit.clone();
+                        let async_context =
+                            crate::utils::process_runtime::AsyncContextSnapshot::capture();
                         std::thread::spawn(move || {
-                            let result =
-                                crate::commands::keybindings::keybindings::prepare_keybindings_file();
+                            let result = async_context.sync_scope(
+                                crate::commands::keybindings::keybindings::prepare_keybindings_file,
+                            );
                             let _ = sender.send_blocking((user_message, result, done));
                         });
                     }
@@ -8170,7 +8231,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                                 if !synthetic {
                                     haiku_title_attempted_for_submit
                                         .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    let _ = haiku_title_tx_for_submit.try_send(text);
+                                    let _ = haiku_title_tx_for_submit.try_send((
+                                        text,
+                                        crate::utils::process_runtime::AsyncContextSnapshot::capture(),
+                                    ));
                                 }
                             }
                         }
@@ -8250,6 +8314,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                             #[cfg(test)]
                             let query_handle = if let Some(probe) = query_probe.as_ref() {
                                 probe.started_queries.lock().unwrap().push(params);
+                                tests::STARTED_QUERY_WORKLOADS
+                                    .lock()
+                                    .unwrap()
+                                    .push(crate::utils::workload_context::get_workload());
                                 probe.next_handle()
                             } else { spawn_query(params, production_deps()) };
                             #[cfg(not(test))]
@@ -8278,7 +8346,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }
                 }
                 finish();
-            }
+            })
         }
     });
     // Maps to: CC `REPL.tsx:5144-5189` `executeQueuedInput`: the queue
@@ -11413,6 +11481,11 @@ mod tests {
         assert_eq!(state.file_history.snapshots.len(), 1);
         assert_eq!(state.file_history.snapshots[0].message_id, "submitted-row");
     }
+
+    /// The workload in scope where the REPL started each probed query — what
+    /// the query actor's context snapshot would carry.
+    pub(super) static STARTED_QUERY_WORKLOADS: std::sync::LazyLock<Mutex<Vec<Option<String>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
     #[derive(Clone)]
     pub(super) struct ReplActiveQueryProbe {
@@ -23839,6 +23912,82 @@ mod tests {
         drop(running_events);
     }
 
+    /// CC `queueProcessor.ts:78-85` with `handlePromptSubmit.ts:457-464`: a
+    /// scheduled task's prompt and a prompt typed meanwhile, queued behind a
+    /// running query, are dequeued as one group; someone is waiting on it,
+    /// so the turn runs untagged.
+    #[tokio::test]
+    async fn a_turn_mixing_a_scheduled_task_with_a_typed_prompt_is_untagged_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        STARTED_QUERY_WORKLOADS.lock().unwrap().clear();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (running, running_events, _running_commands) = held_query_handle("running-query");
+        let (next, _next_events, _next_commands) = held_query_handle("dequeued-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: running,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([next]))),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+
+        eprintln!("mixed: waiting for the running query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("running-query".to_string())) {
+                break;
+            }
+        }
+        crate::hooks::use_scheduled_tasks::enqueue_cron_fire_prompt("check the build");
+        crate::utils::message_queue_manager::enqueue(
+            crate::utils::message_queue_manager::QueuedCommand::new("typed prompt", "prompt"),
+        );
+        running_events
+            .send(QueryEvent::Terminal(
+                crate::query::transitions::Terminal::new("completed"),
+            ))
+            .await
+            .unwrap();
+        eprintln!("mixed: waiting for the dequeued group's query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("dequeued-query".to_string())) {
+                break;
+            }
+        }
+        assert_eq!(probe.started_queries.lock().unwrap().len(), 1);
+        assert_eq!(
+            crate::utils::message_queue_manager::get_command_queue_length(),
+            0,
+            "both were dequeued as one group"
+        );
+        assert_eq!(*STARTED_QUERY_WORKLOADS.lock().unwrap(), [None]);
+        drop(running_events);
+    }
+
     /// CC `useQueueProcessor` also re-runs on the queue snapshot: a
     /// notification queued while the REPL is idle (a background agent that
     /// finished) is taken at once and starts its turn.
@@ -23850,6 +23999,7 @@ mod tests {
         // A dequeued turn extracts a session title (`REPL.tsx:3585-3621`);
         // keep it from calling the model here.
         let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        STARTED_QUERY_WORKLOADS.lock().unwrap().clear();
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -23901,6 +24051,69 @@ mod tests {
         assert_eq!(
             started[0].input,
             "<task-notification>agent finished</task-notification>"
+        );
+        // Untagged: the turn's workload is none (`handlePromptSubmit.ts:457-472`).
+        assert_eq!(*STARTED_QUERY_WORKLOADS.lock().unwrap(), [None]);
+    }
+
+    /// CC `useScheduledTasks.ts:71-82` with `handlePromptSubmit.ts:453-472`:
+    /// a scheduled task's prompt, queued tagged `cron`, runs a turn in that
+    /// workload — the query starts in its scope, so its requests carry
+    /// `cc_workload=cron`.
+    #[tokio::test]
+    async fn a_scheduled_task_turn_runs_in_its_workload_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        STARTED_QUERY_WORKLOADS.lock().unwrap().clear();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, _events, _commands) = held_query_handle("cron-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+        let state = || {
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            (snapshot.query_active, snapshot.query_id.clone())
+        };
+
+        eprintln!("cron: waiting for the idle REPL");
+        frames.next().await.expect("the REPL ended");
+        assert_eq!(state(), (false, None));
+        crate::hooks::use_scheduled_tasks::enqueue_cron_fire_prompt("check the build");
+        eprintln!("cron: waiting for its turn");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if state() == (true, Some("cron-query".to_string())) {
+                break;
+            }
+        }
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].input, "check the build");
+        assert_eq!(
+            *STARTED_QUERY_WORKLOADS.lock().unwrap(),
+            [Some("cron".to_string())]
         );
     }
 
@@ -24352,6 +24565,7 @@ mod tests {
     fn serve_compact_summaries(
         listener: tokio::net::TcpListener,
         release: Option<tokio::sync::oneshot::Receiver<()>>,
+        seen_headers: Option<Arc<Mutex<Vec<String>>>>,
     ) -> tokio::task::JoinHandle<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         tokio::spawn(async move {
@@ -24376,6 +24590,9 @@ mod tests {
                     continue;
                 };
                 let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+                if let Some(seen) = &seen_headers {
+                    seen.lock().unwrap().push(headers.clone());
+                }
                 let length: usize = headers
                     .lines()
                     .find_map(|line| {
@@ -24441,7 +24658,7 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap()),
         );
         let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-repl-compact");
-        let server = serve_compact_summaries(listener, None);
+        let server = serve_compact_summaries(listener, None, None);
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -24569,6 +24786,92 @@ mod tests {
         );
     }
 
+    /// CC `handlePromptSubmit.ts:472`: a scheduled task whose prompt is
+    /// `/compact` runs it inside the turn's `cron` workload — the compaction
+    /// is a local command awaited in `processUserInput` — so its request
+    /// carries the tag, which the port's compact worker thread takes along.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_scheduled_compact_requests_in_the_cron_workload_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::tls_provider::install_crypto_provider();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let _auto = EnvVarGuard::set("DISABLE_AUTO_COMPACT", "1");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _url = EnvVarGuard::set(
+            "ANTHROPIC_BASE_URL",
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-repl-compact");
+        let seen_headers = Arc::new(Mutex::new(Vec::new()));
+        let server = serve_compact_summaries(listener, None, Some(seen_headers.clone()));
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let initial_messages = Arc::new(vec![
+            Message::User(crate::utils::messages::create_user_message(
+                "before compact".to_string(),
+            )),
+            Message::Assistant(crate::utils::messages::create_assistant_message(
+                "earlier reply".to_string(),
+            )),
+        ]);
+        let (handle, _events, _commands) = held_query_handle("unused-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(
+                        app_store: Some(store.clone()),
+                        initial_messages: Some(initial_messages),
+                    )
+                }
+            }
+        };
+        let (_keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+
+        frames.next().await.expect("the REPL ended");
+        crate::hooks::use_scheduled_tasks::enqueue_cron_fire_prompt("/compact");
+        let stdout_tag = format!("<{}>", crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG);
+        eprintln!("cron compact: waiting for the command's stdout row");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            let snapshot = probe.snapshot.lock().unwrap();
+            let snapshot = snapshot.as_ref().expect("a rendered snapshot");
+            if snapshot
+                .model_messages
+                .iter()
+                .any(|message| user_text_of(message).contains(&stdout_tag))
+            {
+                break;
+            }
+        }
+        server.abort();
+
+        let headers = seen_headers.lock().unwrap().clone();
+        assert!(!headers.is_empty());
+        assert!(
+            headers
+                .iter()
+                .all(|headers| headers.to_ascii_lowercase().contains(", workload/cron)")),
+            "{headers:#?}"
+        );
+    }
+
     /// CC `REPL.tsx:3273-3295`, `:6224`, `:6230-6231`: while a manual
     /// `/compact` waits on its summary (`compact.ts:406-429`), the spinner
     /// reads `Compacting conversation` in the system blue; once the
@@ -24590,7 +24893,7 @@ mod tests {
         );
         let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test-repl-compact-progress");
         let (release, released) = tokio::sync::oneshot::channel();
-        let server = serve_compact_summaries(listener, Some(released));
+        let server = serve_compact_summaries(listener, Some(released), None);
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,

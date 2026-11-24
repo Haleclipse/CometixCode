@@ -115,6 +115,21 @@ pub fn queued_command_for_enqueue(
     command
 }
 
+/// Maps to CC `handlePromptSubmit.ts:453-464`, `executeUserInput`'s turn
+/// workload: the commands' workload when every one of them carries the same
+/// one, so a cron prompt the queue processor batched with a prompt someone
+/// typed — a human waiting — leaves the turn untagged. The turn then runs in
+/// it (`runWithWorkload`, `:472`).
+pub fn turn_workload(
+    commands: &[crate::utils::message_queue_manager::QueuedCommand],
+) -> Option<String> {
+    let first = commands.first()?.workload.as_ref()?;
+    commands
+        .iter()
+        .all(|command| command.workload.as_ref() == Some(first))
+        .then(|| first.clone())
+}
+
 /// Maps to CC `types/textInputTypes.ts:367-369` `isValidImagePaste`: an
 /// image paste with content.
 pub fn is_valid_image_paste(
@@ -779,6 +794,32 @@ mod tests {
                 if content.contains("queued prompt denied by fixture")
                     && content.ends_with("Original prompt: queued hello")
         )));
+    }
+
+    /// CC `handlePromptSubmit.ts:457-464`: the turn is tagged only when every
+    /// command carries the same workload; a human prompt batched with a cron
+    /// one leaves it untagged.
+    #[test]
+    fn a_turn_takes_its_commands_shared_workload_like_official() {
+        use crate::utils::message_queue_manager::QueuedCommand;
+        let cron = |value: &str| QueuedCommand {
+            workload: Some("cron".to_string()),
+            ..QueuedCommand::new(value, "prompt")
+        };
+        let typed = QueuedCommand::new("typed", "prompt");
+        assert_eq!(turn_workload(&[]), None);
+        assert_eq!(turn_workload(&[typed.clone()]), None);
+        assert_eq!(
+            turn_workload(&[cron("a"), cron("b")]).as_deref(),
+            Some("cron")
+        );
+        assert_eq!(turn_workload(&[cron("a"), typed.clone()]), None);
+        assert_eq!(turn_workload(&[typed, cron("a")]), None);
+        let other = QueuedCommand {
+            workload: Some("batch".to_string()),
+            ..QueuedCommand::new("c", "prompt")
+        };
+        assert_eq!(turn_workload(&[cron("a"), other]), None);
     }
 
     /// CC `handlePromptSubmit.ts:476-512`: a task notification dequeued

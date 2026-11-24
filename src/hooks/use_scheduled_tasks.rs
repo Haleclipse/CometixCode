@@ -43,9 +43,10 @@ pub fn scheduled_task_fire_content() -> String {
 
 /// Enqueue a fired cron prompt for the lead REPL.
 /// Maps to: CC `useScheduledTasks.ts` `enqueueForLead` (:71-82), tagged
-/// `WORKLOAD_CRON` for the billing header's `cc_workload`. The REPL turn
-/// does not run inside its commands' workload yet (`handlePromptSubmit.ts:
-/// 457-472`, gap batch G1c-3d-3), so the tag is carried but not read.
+/// `WORKLOAD_CRON` for the billing header's `cc_workload`: a turn of such
+/// prompts alone runs in that workload (`handlePromptSubmit.ts:453-472`,
+/// `handle_prompt_submit::turn_workload`); batched with a typed prompt, or
+/// taken mid-turn as a queued command, it runs in that turn's.
 pub fn enqueue_cron_fire_prompt(prompt: &str) {
     enqueue_pending_notification(QueuedCommand {
         value: prompt.to_string(),

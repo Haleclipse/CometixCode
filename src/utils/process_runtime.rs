@@ -109,8 +109,12 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// `spawn_query` handoff in `query_engine.rs`, the four inside print's ask in
 /// `query_engine.rs#run_query` — the processUserInput subtree, the
 /// `ToolUseContext`, the system prompt, the skills — the teammate system
-/// prompt in `in_process_runner.rs`), the AgentTool background launch / backgrounded
-/// continuation / resume `Handle::spawn`s, the in-process teammate start, and
+/// prompt in `in_process_runner.rs`), the work a REPL turn
+/// (`screens/repl.rs#execute_user_input`, run in the turn's workload) hands
+/// off — its local commands' threads and async handlers, the session-title
+/// generation, the teammate-active mark — the AgentTool background launch /
+/// backgrounded continuation / resume `Handle::spawn`s, the in-process
+/// teammate start, and
 /// the `void` / microtask / `setImmediate` work scheduled from inside an
 /// agent's chain (InstructionsLoaded and elicitation Notification hooks, the
 /// remote plan snapshot from ExitPlanMode and `normalizeToolInput`, the
@@ -123,7 +127,7 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// Promise continuation inside the caller's chain in CC (`Shell.ts:385-409`),
 /// but only the main thread reaches it — `preventCwdChanges = !isMainThread`
 /// (`BashTool.tsx:876-877`). The only store the main thread can hold is a
-/// print ask's workload, and CwdChanged runs through
+/// workload (a print ask's, a REPL turn's), and CwdChanged runs through
 /// `executeHooksOutsideREPL` (`hooks.ts:3003`, `:4260-4275`), which does not
 /// run prompt or agent hooks (`:3152-3170`) while command and HTTP hooks do
 /// not read the workload; so not capturing there is equivalent.
