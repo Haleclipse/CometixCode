@@ -529,6 +529,19 @@ pub struct PromptSubmission {
     pub pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
     /// Maps to: CC `onSubmit(..., { fromKeybinding: true })`.
     pub from_keybinding: bool,
+    /// Maps to: CC `onSubmit`'s `speculationAccept` (`REPL.tsx:4245-4249`),
+    /// which PromptInput passes when the suggestion's running speculation is
+    /// accepted (`PromptInput.tsx:1367-1380`).
+    pub speculation_accept: Option<SpeculationAccept>,
+}
+
+/// Maps to: CC `speculationAccept` (`REPL.tsx:4245-4249`): the speculation
+/// and the session's saved time as PromptInput saw them. Its `setAppState`
+/// member is the REPL's own store here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeculationAccept {
+    pub state: crate::state::app_state_store::ActiveSpeculationState,
+    pub speculation_session_time_saved_ms: u64,
 }
 
 /// Maps to: CC `onAgentSubmit(input, task, helpers)` (`PromptInput.tsx:290-294`):
@@ -2787,33 +2800,40 @@ pub fn PromptInput<'a>(
         });
         let input_matches_suggestion = input_param.js_trim().is_empty()
             || suggestion_text.as_deref() == Some(input_param.as_str());
-        let mut accepts_speculation = false;
+        let mut speculation_accept = None;
         if let Some(suggestion_text) = suggestion_text
             && input_matches_suggestion
             && !has_images
             && !viewing_agent
         {
-            if app_store.as_ref().is_some_and(|store| {
-                matches!(
-                    store.get().speculation,
-                    crate::state::app_state_store::SpeculationState::Active(_)
-                )
-            }) {
+            let active_speculation = app_store.as_ref().and_then(|store| {
+                let state = store.get();
+                match &state.speculation {
+                    crate::state::app_state_store::SpeculationState::Active(active) => {
+                        Some(SpeculationAccept {
+                            state: active.clone(),
+                            speculation_session_time_saved_ms: state
+                                .speculation_session_time_saved_ms,
+                        })
+                    }
+                    crate::state::app_state_store::SpeculationState::Idle => None,
+                }
+            });
+            if let Some(accept) = active_speculation {
                 // `:1362-1381`: the suggestion is accepted and its
                 // speculation injected; `skipReset`, as the reset would abort
-                // the speculation first. The REPL takes it as accepted while
-                // the submitted text is the suggestion's.
+                // the speculation first.
                 prompt_suggestion_hook.mark_accepted();
                 prompt_suggestion_hook.log_outcome_at_submission(&suggestion_text, true);
                 input_param = suggestion_text;
-                accepts_speculation = true;
+                speculation_accept = Some(accept);
             } else if prompt_suggestion_state.shown_at > 0 {
                 // `:1383-1387`.
                 prompt_suggestion_hook.mark_accepted();
                 input_param = suggestion_text;
             }
         }
-        if !accepts_speculation {
+        if speculation_accept.is_none() {
             // `:1390-1418` (`@name` direct messages under agent swarms):
             // `utils/directMemberMessage.ts` is not ported.
 
@@ -2861,7 +2881,7 @@ pub fn PromptInput<'a>(
         // leader's submission. An accepted speculation's text is the
         // suggestion as it is, whatever the input mode, and its history entry
         // carries no pasted contents (`REPL.tsx:4477-4482`).
-        let (text, submitted_pasted_contents) = if accepts_speculation {
+        let (text, submitted_pasted_contents) = if speculation_accept.is_some() {
             (input_param, BTreeMap::new())
         } else {
             (
@@ -2884,6 +2904,7 @@ pub fn PromptInput<'a>(
             text,
             pasted_contents: submitted_pasted_contents,
             from_keybinding: false,
+            speculation_accept,
         });
     }
 
@@ -4907,6 +4928,9 @@ mod tests {
     #[derive(Default, Props)]
     struct SubmittingPromptProps {
         submitted: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+        /// Each submission's `speculation_accept`, as the speculation's id and
+        /// the session's saved time.
+        accepted: Option<Arc<std::sync::Mutex<Vec<Option<(String, u64)>>>>>,
         controlled_input: Option<PromptInputTextUpdate>,
     }
 
@@ -4920,12 +4944,18 @@ mod tests {
     ) -> impl Into<AnyElement<'static>> {
         let mut count = hooks.use_state(|| 0usize);
         let submitted = props.submitted.clone().unwrap_or_default();
+        let accepted = props.accepted.clone().unwrap_or_default();
         element! {
             View(flex_direction: FlexDirection::Column, width: 100pct) {
                 PromptInput(
                     controlled_input: props.controlled_input.clone(),
                     on_submit: move |submission: PromptSubmission| {
                         submitted.lock().unwrap().push(submission.text);
+                        accepted.lock().unwrap().push(
+                            submission.speculation_accept.map(|accept| {
+                                (accept.state.id, accept.speculation_session_time_saved_ms)
+                            }),
+                        );
                         count.set(count.get() + 1);
                     },
                     on_exit: move |_| {},
@@ -4949,6 +4979,8 @@ mod tests {
         let store = crate::state::store::AppStore::new(initial, None);
         let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let submitted_for_tree = submitted.clone();
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::<Option<(String, u64)>>::new()));
+        let accepted_for_tree = accepted.clone();
         let app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
@@ -4957,8 +4989,11 @@ mod tests {
                     crate::state::app_state::AppStateProvider(
                         prebuilt_store: Some(store.clone()),
                         children: crate::state::app_state::ProviderChildren::new(move || {
-                            element!(SubmittingPrompt(submitted: Some(submitted_for_tree.clone())))
-                                .into_any()
+                            element!(SubmittingPrompt(
+                                submitted: Some(submitted_for_tree.clone()),
+                                accepted: Some(accepted_for_tree.clone()),
+                            ))
+                            .into_any()
                         }),
                     )
                 }
@@ -4976,6 +5011,8 @@ mod tests {
         );
 
         assert_eq!(submitted.lock().unwrap().as_slice(), ["run the tests"]);
+        // No speculation runs: an ordinary submit of the suggestion.
+        assert_eq!(accepted.lock().unwrap().as_slice(), [None]);
         assert!(store.get().prompt_suggestion.text.is_none());
     }
 
@@ -5035,8 +5072,15 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let store = shown_suggestion_store("run the tests");
         let abort = install_active_speculation(&store);
+        store.replace_with(|state| state.speculation_session_time_saved_ms = 42);
+        let speculation_id = match &store.get().speculation {
+            crate::state::app_state_store::SpeculationState::Active(active) => active.id.clone(),
+            crate::state::app_state_store::SpeculationState::Idle => unreachable!(),
+        };
         let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let submitted_for_tree = submitted.clone();
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::<Option<(String, u64)>>::new()));
+        let accepted_for_tree = accepted.clone();
         let app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
@@ -5045,8 +5089,11 @@ mod tests {
                     crate::state::app_state::AppStateProvider(
                         prebuilt_store: Some(store.clone()),
                         children: crate::state::app_state::ProviderChildren::new(move || {
-                            element!(SubmittingPrompt(submitted: Some(submitted_for_tree.clone())))
-                                .into_any()
+                            element!(SubmittingPrompt(
+                                submitted: Some(submitted_for_tree.clone()),
+                                accepted: Some(accepted_for_tree.clone()),
+                            ))
+                            .into_any()
                         }),
                     )
                 }
@@ -5071,6 +5118,12 @@ mod tests {
         );
 
         assert_eq!(submitted.lock().unwrap().as_slice(), ["run the tests"]);
+        // `:1367-1380`: the speculation and the session's saved time go to the
+        // REPL with the submit.
+        assert_eq!(
+            accepted.lock().unwrap().as_slice(),
+            [Some((speculation_id, 42))]
+        );
         let state = store.get();
         assert_eq!(
             state.prompt_suggestion.text.as_deref(),

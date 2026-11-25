@@ -850,6 +850,152 @@ pub async fn abort_speculation(context: &ToolUseContext) {
     }
 }
 
+/// Maps to: CC `handleSpeculationAccept`'s `deps` (`speculation.ts:840-844`).
+pub struct HandleSpeculationAcceptDeps {
+    /// CC `setMessages`, which `handleSpeculationAccept` only appends to.
+    pub set_messages: Arc<dyn Fn(Vec<Message>) + Send + Sync>,
+    /// CC `readFileState`, a ref: its current cache, read and replaced.
+    pub read_file_state:
+        Arc<dyn Fn() -> crate::utils::file_state_cache::FileStateCache + Send + Sync>,
+    pub set_read_file_state:
+        Arc<dyn Fn(crate::utils::file_state_cache::FileStateCache) + Send + Sync>,
+    pub cwd: String,
+}
+
+/// Maps to: CC `handleSpeculationAccept` (`speculation.ts:835-991`): the
+/// accepted suggestion's speculated turn joins the conversation. The
+/// returned future yields CC's `queryRequired` — whether a follow-up query
+/// must regenerate what the speculation did not complete.
+///
+/// Like the async function it maps, it runs synchronously up to its first
+/// await before returning: the suggestion is cleared, the user's message
+/// appended and the speculation aborted (`acceptSpeculation`'s `abort()`,
+/// `:737`) in the caller's turn, so the submit's frame shows them; the rest
+/// runs where the caller awaits the future.
+///
+/// The acceptance runs on the speculation's own context, as its other
+/// readers do; its store is the REPL's. CC's `catch` (`:959-990`) has no
+/// counterpart: none of these steps fails here (`copyOverlayToMain` swallows
+/// its own errors in CC too, `:99-117`).
+pub fn handle_speculation_accept(
+    speculation_state: ActiveSpeculationState,
+    speculation_session_time_saved_ms: u64,
+    set_app_state: crate::state::store::AppStore,
+    input: String,
+    deps: HandleSpeculationAcceptDeps,
+) -> impl std::future::Future<Output = bool> + Send + 'static {
+    // `:849-868`: `logOutcomeAtSubmission` kept the suggestion (`skipReset`)
+    // so the speculation would not be aborted before this.
+    set_app_state.set_state(|prev| {
+        if prev.prompt_suggestion.text.is_none() && prev.prompt_suggestion.prompt_id.is_none() {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut next = (**prev).clone();
+        next.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState::default();
+        crate::state::store::UpdateDecision::Replace {
+            next: Arc::new(next),
+            result: (),
+        }
+    });
+
+    // `:870-872`.
+    let speculation_messages = speculation_state
+        .messages
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut clean_messages = prepare_messages_for_injection(&speculation_messages);
+
+    // `:874-876`: the user's message first, for instant feedback.
+    (deps.set_messages)(vec![Message::User(
+        crate::utils::messages::create_user_message(input.clone()),
+    )]);
+
+    // `acceptSpeculation`'s `abort()` (`:737`), before its first await.
+    speculation_state.abort_controller.abort();
+
+    async move {
+        // `:878-884`.
+        let result = accept_active_speculation(
+            &speculation_state.cache_safe_params.tool_use_context,
+            &speculation_state,
+            clean_messages.len(),
+        )
+        .await;
+        let is_complete = matches!(result.boundary, Some(CompletionBoundary::Complete { .. }));
+
+        // `:886-896`: a follow-up query needs the conversation to end with a
+        // user message, so trailing assistant messages go.
+        if !is_complete {
+            let keep = clean_messages
+                .iter()
+                .rposition(|message| !matches!(message, Message::Assistant(_)))
+                .map_or(0, |index| index + 1);
+            clean_messages.truncate(keep);
+        }
+
+        // `:898-905`.
+        let time_saved_ms = result.time_saved_ms;
+        let new_session_total = speculation_session_time_saved_ms + time_saved_ms;
+        let feedback_message = create_speculation_feedback_message(
+            &clean_messages,
+            result.boundary.as_ref(),
+            time_saved_ms,
+            new_session_total,
+        );
+
+        // `:907-918`.
+        (deps.set_messages)(clean_messages.clone());
+        let extracted = crate::utils::query_helpers::extract_read_files_from_messages(
+            &crate::utils::session_storage::typed_messages_as_transcript_values(&clean_messages),
+            &deps.cwd,
+            crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
+        );
+        (deps.set_read_file_state)(crate::utils::file_state_cache::merge_file_state_caches(
+            &(deps.read_file_state)(),
+            &crate::utils::file_state_cache::FileStateCache::from_entries(extracted),
+        ));
+
+        // `:920-922`.
+        if let Some(feedback_message) = feedback_message {
+            (deps.set_messages)(vec![feedback_message]);
+        }
+
+        // `:929-956`: a fully completed speculation promotes its pipelined
+        // suggestion and speculates on it, the accepted turn added to its
+        // context.
+        if is_complete && let Some(pipelined) = speculation_state.pipelined_suggestion.clone() {
+            set_app_state.replace_with(|state| {
+                state.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
+                    text: Some(pipelined.text.clone()),
+                    prompt_id: Some(pipelined.prompt_id.clone()),
+                    shown_at: now_ms(),
+                    accepted_at: 0,
+                    generation_request_id: pipelined.generation_request_id.clone(),
+                };
+            });
+            let mut cache = Arc::unwrap_or_clone(speculation_state.cache_safe_params.clone());
+            let mut augmented = cache.fork_context_messages.as_ref().clone();
+            augmented.push(Message::User(crate::utils::messages::create_user_message(
+                input,
+            )));
+            augmented.extend(clean_messages);
+            cache.fork_context_messages = Arc::new(augmented);
+            // `void startSpeculation(...)`, on the process runtime (PORTING
+            // A3).
+            if let Some(handle) = crate::utils::process_runtime::runtime_handle_for_detached_work()
+            {
+                handle.spawn(async move {
+                    let _ = start_speculation(pipelined.text, cache, true).await;
+                });
+            }
+        }
+
+        // `:958`.
+        !is_complete
+    }
+}
+
 /// Maps to CC `prepareMessagesForInjection(...)`.
 pub fn prepare_messages_for_injection(messages: &[Message]) -> Vec<Message> {
     let successful_ids = messages
@@ -934,6 +1080,235 @@ mod tests {
             }),
             pipelined_suggestion: None,
         }
+    }
+
+    struct ConfigRestore;
+    impl Drop for ConfigRestore {
+        fn drop(&mut self) {
+            crate::utils::config::set_test_global_config(None);
+        }
+    }
+
+    fn assistant_text(text: &str) -> Message {
+        Message::Assistant(AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![AssistantContent::Text(text.to_string())],
+            model: None,
+            stop_reason: Some(StopReason::EndTurn),
+            usage: None,
+        })
+    }
+
+    fn message_text(message: &Message) -> String {
+        match message {
+            Message::User(user) => user
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    UserContent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            Message::Assistant(assistant) => assistant
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    AssistantContent::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => String::new(),
+        }
+    }
+
+    /// A speculation on `store` with a suggestion shown for it, and the deps
+    /// recording what `handle_speculation_accept` appends and the read-file
+    /// cache it writes; the current cache holds one entry, `current.txt`.
+    #[allow(clippy::type_complexity)]
+    fn accept_fixture(
+        boundary: Option<CompletionBoundary>,
+        messages: Vec<Message>,
+        pipelined: Option<PipelinedSuggestion>,
+    ) -> (
+        crate::state::store::AppStore,
+        ActiveSpeculationState,
+        HandleSpeculationAcceptDeps,
+        Arc<Mutex<Vec<Vec<Message>>>>,
+        Arc<Mutex<Option<crate::utils::file_state_cache::FileStateCache>>>,
+    ) {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
+            text: Some("run the tests".to_string()),
+            prompt_id: Some("user_intent".to_string()),
+            shown_at: 1,
+            accepted_at: 2,
+            generation_request_id: None,
+        };
+        let store = crate::state::store::AppStore::new(initial, None);
+        let mut active = active_state(&uuid::Uuid::new_v4().simple().to_string());
+        active.cache_safe_params = Arc::new(CacheSafeParams {
+            system_prompt: Vec::new(),
+            user_context: Default::default(),
+            system_context: Default::default(),
+            tool_use_context: ToolUseContext::default().with_app_store(store.clone()),
+            fork_context_messages: Arc::new(Vec::new()),
+        });
+        active.messages = Arc::new(Mutex::new(messages));
+        active.boundary = boundary;
+        active.pipelined_suggestion = pipelined;
+        store.replace_with(|state| state.speculation = SpeculationState::Active(active.clone()));
+        let appended = Arc::new(Mutex::new(Vec::<Vec<Message>>::new()));
+        let written = Arc::new(Mutex::new(None));
+        let deps = HandleSpeculationAcceptDeps {
+            set_messages: Arc::new({
+                let appended = Arc::clone(&appended);
+                move |messages| appended.lock().unwrap().push(messages)
+            }),
+            read_file_state: Arc::new(|| {
+                crate::utils::file_state_cache::FileStateCache::from_entries(vec![
+                    crate::utils::query_helpers::ReadFileStateEntry {
+                        path: "/current.txt".to_string(),
+                        content: Some("current".to_string()),
+                        timestamp_ms: Some(1),
+                        offset: None,
+                        limit: None,
+                        is_partial_view: false,
+                        source: crate::utils::query_helpers::ReadFileStateSource::Read,
+                    },
+                ])
+            }),
+            set_read_file_state: Arc::new({
+                let written = Arc::clone(&written);
+                move |cache| *written.lock().unwrap() = Some(cache)
+            }),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        };
+        (store, active, deps, appended, written)
+    }
+
+    fn user_text(text: &str) -> Message {
+        Message::User(crate::utils::messages::create_user_message(
+            text.to_string(),
+        ))
+    }
+
+    /// CC `speculation.ts:849-958` for a speculation that completed with a
+    /// pipelined suggestion: the suggestion is cleared, the user's message
+    /// and the speculated reply are appended in that order, the read-file
+    /// cache is replaced, the pipelined suggestion is promoted as shown, and
+    /// no follow-up query is required.
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepting_a_complete_speculation_injects_it_and_promotes_the_next_like_official() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        // Promoting starts a speculation on the pipelined suggestion; with
+        // speculation off the start returns at once (`:409`).
+        let _config = ConfigRestore;
+        let mut config = crate::utils::config::load_global_config();
+        config.speculation_enabled = Some(false);
+        crate::utils::config::set_test_global_config(Some(config));
+        let (store, active, deps, appended, written) = accept_fixture(
+            Some(CompletionBoundary::Complete {
+                completed_at: now_ms(),
+                output_tokens: 4,
+            }),
+            vec![assistant_text("already done")],
+            Some(PipelinedSuggestion {
+                text: "run the final checks".to_string(),
+                prompt_id: "user_intent".to_string(),
+                generation_request_id: None,
+            }),
+        );
+
+        // An hour saved earlier this session.
+        let acceptance = handle_speculation_accept(
+            active.clone(),
+            3_600_000,
+            store.clone(),
+            "run the tests".to_string(),
+            deps,
+        );
+        // The synchronous part: the suggestion cleared, the user's message
+        // appended, the speculation aborted — before anything is awaited.
+        assert_eq!(store.get().prompt_suggestion.text, None);
+        assert_eq!(appended.lock().unwrap().len(), 1);
+        assert!(active.abort_controller.is_aborted());
+        let query_required = acceptance.await;
+
+        assert!(!query_required);
+        let appended = appended.lock().unwrap();
+        assert_eq!(
+            appended[0].iter().map(message_text).collect::<Vec<_>>(),
+            ["run the tests"]
+        );
+        assert!(matches!(appended[0][0], Message::User(_)));
+        assert_eq!(
+            appended[1].iter().map(message_text).collect::<Vec<_>>(),
+            ["already done"]
+        );
+        // `:900-905`: the feedback, the internal build's only, totals the
+        // session's saved time with this one.
+        if crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::TelemetryPayloads,
+        ) {
+            assert_eq!(appended.len(), 3, "{appended:?}");
+            assert!(
+                format!("{:?}", appended[2]).contains("this session"),
+                "{appended:?}"
+            );
+        } else {
+            assert_eq!(appended.len(), 2, "{appended:?}");
+        }
+        // `:915-918`: the current cache merged with what was read, so the
+        // current entry stays.
+        let mut written = written.lock().unwrap().take().expect("the cache replaced");
+        assert!(written.get(std::path::Path::new("/current.txt")).is_some());
+        let state = store.get();
+        assert_eq!(
+            state.prompt_suggestion.text.as_deref(),
+            Some("run the final checks")
+        );
+        assert!(state.prompt_suggestion.shown_at > 0);
+        assert_eq!(state.prompt_suggestion.accepted_at, 0);
+        assert!(matches!(state.speculation, SpeculationState::Idle));
+    }
+
+    /// CC `speculation.ts:886-896`, `:958`: an incomplete speculation drops
+    /// its trailing assistant messages, so the follow-up query starts from a
+    /// user message; it promotes nothing, and a query is required.
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepting_an_incomplete_speculation_requires_a_query_like_official() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (store, active, deps, appended, _) = accept_fixture(
+            None,
+            vec![user_text("a step"), assistant_text("half way")],
+            Some(PipelinedSuggestion {
+                text: "not promoted".to_string(),
+                prompt_id: "user_intent".to_string(),
+                generation_request_id: None,
+            }),
+        );
+
+        let query_required =
+            handle_speculation_accept(active, 0, store.clone(), "run the tests".to_string(), deps)
+                .await;
+
+        assert!(query_required);
+        let appended = appended.lock().unwrap();
+        assert_eq!(
+            appended[0].iter().map(message_text).collect::<Vec<_>>(),
+            ["run the tests"]
+        );
+        // `findLastIndex(m => m.type !== 'assistant')`: up to the last
+        // non-assistant message, which stays.
+        assert_eq!(
+            appended[1].iter().map(message_text).collect::<Vec<_>>(),
+            ["a step"],
+            "{appended:?}"
+        );
+        let state = store.get();
+        assert_eq!(state.prompt_suggestion.text, None);
+        assert!(matches!(state.speculation, SpeculationState::Idle));
     }
 
     /// Maps to: CC `speculation.ts:319-321`. `!==` is REFERENCE inequality, so

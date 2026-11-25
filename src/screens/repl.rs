@@ -1962,14 +1962,6 @@ fn current_time_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct SpeculationAcceptanceOutcome {
-    input: String,
-    clean_messages: Vec<Message>,
-    result: Option<crate::services::prompt_suggestion::speculation::SpeculationResult>,
-    active: crate::state::app_state_store::ActiveSpeculationState,
-}
-
 /// Maps to: CC `ExecuteUserInputParams` (`handlePromptSubmit.ts:81-84`), the
 /// part `execute_user_input` cannot read from REPL state. CC's `onSubmit` is
 /// itself `async` (`REPL.tsx:4241-4242`) and awaits `handlePromptSubmit`
@@ -5337,8 +5329,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         }
     });
+    // CC `REPL.tsx:4563-4582`: the rest of an accepted speculation's
+    // `handleSpeculationAccept`, awaited here on the render task, and the
+    // `onQuery([], …)` that follows when it did not complete.
+    #[allow(clippy::type_complexity)]
     let speculation_acceptance_channel = hooks.use_const(|| {
-        std::sync::Arc::new(async_channel::unbounded::<SpeculationAcceptanceOutcome>())
+        std::sync::Arc::new(async_channel::unbounded::<(
+            std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+            crate::state::app_state_store::ActiveSpeculationState,
+        )>())
     });
     let speculation_acceptance_tx = speculation_acceptance_channel.0.clone();
     let speculation_acceptance_rx = speculation_acceptance_channel.1.clone();
@@ -5349,187 +5348,73 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let reset_timing_refs = Arc::clone(&reset_timing_refs);
         let mock_pump_tx = mock_pump_tx.clone();
         let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+        #[cfg(test)]
+        let query_probe = active_query_probe.clone();
         async move {
-            while let Ok(outcome) = speculation_acceptance_rx.recv().await {
-                let is_complete = matches!(
-                    outcome
-                        .result
-                        .as_ref()
-                        .and_then(|result| result.boundary.as_ref()),
-                    Some(crate::state::app_state_store::CompletionBoundary::Complete { .. })
-                );
-                let mut clean_messages = outcome.clean_messages;
-                if !is_complete {
-                    while matches!(clean_messages.last(), Some(Message::Assistant(_))) {
-                        clean_messages.pop();
-                    }
+            while let Ok((acceptance, active)) = speculation_acceptance_rx.recv().await {
+                if !acceptance.await {
+                    continue;
                 }
-                let feedback_message = outcome.result.as_ref().and_then(|result| {
-                    crate::services::prompt_suggestion::speculation::create_speculation_feedback_message(
-                        &clean_messages,
-                        result.boundary.as_ref(),
-                        result.time_saved_ms,
-                        app_store.get().speculation_session_time_saved_ms,
-                    )
-                });
-                let user_message = Message::User(crate::types::message::UserMessage {
-                    uuid: uuid::Uuid::new_v4().to_string(),
-                    timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::UserContent::Text(
-                        outcome.input.clone(),
-                    )],
-                    is_compact_summary: false,
-                    plan_content: None,
-                    image_paste_ids: None,
-                    is_visible_in_transcript_only: false,
-                    mcp_meta: None,
-                    source_tool_assistant_uuid: None,
-                    permission_mode: None,
-                    origin: None,
-                    summarize_metadata: None,
-                });
-                let mut injected_messages = clean_messages.clone();
-                injected_messages.extend(feedback_message);
-                let transcript_values =
-                    crate::utils::session_storage::typed_messages_as_transcript_values(
-                        &clean_messages,
-                    );
-                // CC `REPL.tsx:4575` passes `cwd: getOriginalCwd()` into
-                // `handleSpeculationAccept` (`speculation.ts:910-913`).
-                let cwd = crate::bootstrap::state::get_original_cwd();
-                let extracted = crate::utils::query_helpers::extract_read_files_from_messages(
-                    &transcript_values,
-                    &cwd.to_string_lossy(),
-                    crate::utils::file_state_cache::READ_FILE_STATE_CACHE_SIZE,
-                );
-                // `speculation.ts:915-918`: the ref points at the live cache
-                // merged with what the accepted messages read.
-                let live = read_file_state.read().snapshot();
-                read_file_state.set(crate::tool::SharedFileStateCache::from_entries(
-                    crate::utils::file_state_cache::merge_file_state_caches(
-                        &crate::utils::file_state_cache::FileStateCache::from_entries(live),
-                        &crate::utils::file_state_cache::FileStateCache::from_entries(extracted),
-                    )
-                    .entries_lru_to_mru(),
-                ));
-
-                // Speculation-injected completed turns append as plain
-                // `Message` entries — CC appends the accepted messages whole
-                // and decides visibility at render (its
-                // `prepareMessagesForInjection`, speculation.ts:203-272, is
-                // model-side API hygiene, not a render projection). The old
-                // dual-carrier ModelOnly+Row split existed only for the
-                // hydrating projection's row drops, which the render-list
-                // filter and the per-block components now own.
-                let mut entries = history_state.read().as_ref().clone();
-                entries.extend(
-                    injected_messages
-                        .iter()
-                        .cloned()
-                        .map(HistoryEntry::Message),
-                );
-                let entries = Arc::new(entries);
-                history_state.set(Arc::clone(&entries));
+                // `handle_speculation_accept` has put the accepted messages in
+                // the history.
+                let entries = history_state.read().clone();
                 let history = history_model_messages(&entries);
                 let rendered = project_history_rows(&entries);
-                // B3 flip-audit: CC's single accept-time clear
-                // (speculation.ts:851-857) guards on text==null &&
-                // promptId==null → return prev. This outcome-side clear is
-                // the second half of Cometix's async split (the submit-side
-                // clear already ran), so with the guard it is silent at
-                // runtime and the notification count matches CC.
-                app_store.set_state(|prev| {
-                    if prev.prompt_suggestion.text.is_none()
-                        && prev.prompt_suggestion.prompt_id.is_none()
-                    {
-                        return crate::state::store::UpdateDecision::Same(());
-                    }
-                    let mut next = (**prev).clone();
-                    next.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState::default();
-                    crate::state::store::UpdateDecision::Replace {
-                        next: Arc::new(next),
-                        result: (),
-                    }
-                });
-
-                if is_complete {
-                    if let Some(pipelined) = outcome.active.pipelined_suggestion.clone() {
-                        app_store.replace_with(|state| {
-                            state.prompt_suggestion =
-                                crate::state::app_state_store::PromptSuggestionState {
-                                    text: Some(pipelined.text.clone()),
-                                    prompt_id: Some(pipelined.prompt_id.clone()),
-                                    shown_at: current_time_millis(),
-                                    accepted_at: 0,
-                                    generation_request_id: pipelined.generation_request_id.clone(),
-                                };
-                        });
-                        let mut cache =
-                            Arc::unwrap_or_clone(outcome.active.cache_safe_params.clone());
-                        let mut augmented = cache.fork_context_messages.as_ref().clone();
-                        augmented.push(user_message);
-                        augmented.extend(clean_messages);
-                        cache.fork_context_messages = Arc::new(augmented);
-                        tokio::spawn(async move {
-                            let _ =
-                                crate::services::prompt_suggestion::speculation::start_speculation(
-                                    pipelined.text,
-                                    cache,
-                                    true,
-                                )
-                                .await;
-                        });
-                    }
-                } else {
-                    let cache = outcome.active.cache_safe_params;
-                    let mut tool_use_context = cache.tool_use_context.clone();
-                    tool_use_context.messages = history.clone();
-                    tool_use_context.app_store = crate::tool::AppStoreRef::new(app_store.clone());
-                    tool_use_context.read_file_state = read_file_state.read().clone();
-                    tool_use_context.loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
-                    tool_use_context.content_replacement_state =
-                        content_replacement_state.read().clone();
-                    // The cached context may carry an earlier query's setter;
-                    // this turn writes the REPL's set like every other turn.
-                    tool_use_context.set_in_progress_tool_use_ids =
-                        set_in_progress_tool_use_ids.clone();
-                    let params = crate::query::QueryParams {
-                        turn_id: Uuid::new_v4().to_string(),
-                        // The accepted user turn is already in typed history;
-                        // CC calls `onQuery([])` for this continuation.
-                        input: String::new(),
-                        messages: rendered,
-                        model_messages: history,
-                        system_prompt: cache.system_prompt.clone(),
-                        user_context: cache.user_context.clone(),
-                        system_context: cache.system_context.clone(),
-                        query_source: crate::constants::query_source::QuerySource::Prompt,
-                        token_budget: None,
-                        task_budget: None,
-                        max_turns: None,
-                        fallback_model: None,
-                        max_output_tokens_override: None,
-                        skip_cache_write: false,
-                        tool_use_context,
+                let cache = active.cache_safe_params;
+                let mut tool_use_context = cache.tool_use_context.clone();
+                tool_use_context.messages = history.clone();
+                tool_use_context.app_store = crate::tool::AppStoreRef::new(app_store.clone());
+                tool_use_context.read_file_state = read_file_state.read().clone();
+                tool_use_context.loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+                tool_use_context.content_replacement_state =
+                    content_replacement_state.read().clone();
+                // The cached context may carry an earlier query's setter;
+                // this turn writes the REPL's set like every other turn.
+                tool_use_context.set_in_progress_tool_use_ids =
+                    set_in_progress_tool_use_ids.clone();
+                let params = crate::query::QueryParams {
+                    turn_id: Uuid::new_v4().to_string(),
+                    // The accepted user turn is already in typed history;
+                    // CC calls `onQuery([])` for this continuation.
+                    input: String::new(),
+                    messages: rendered,
+                    model_messages: history,
+                    system_prompt: cache.system_prompt.clone(),
+                    user_context: cache.user_context.clone(),
+                    system_context: cache.system_context.clone(),
+                    query_source: crate::constants::query_source::QuerySource::Prompt,
+                    token_budget: None,
+                    task_budget: None,
+                    max_turns: None,
+                    fallback_model: None,
+                    max_output_tokens_override: None,
+                    skip_cache_write: false,
+                    tool_use_context,
+                };
+                // `onQuery([])`: the accepted turn is already in history,
+                // so a refusal has nothing to queue.
+                if let Some(generation) = try_start_query(&query_guard, &*reset_timing_refs, &[]) {
+                    // `onQuery([])` prepares the IDE integration too, from
+                    // the store's clients (`REPL.tsx:3566-3569`).
+                    prepare_ide_integration_for_query(&app_store.get().mcp.clients);
+                    stream_mode.set(SpinnerMode::Responding);
+                    response_length_ref.set(0);
+                    #[cfg(test)]
+                    let query_handle = if let Some(probe) = query_probe.as_ref() {
+                        probe.started_queries.lock().unwrap().push(params);
+                        probe.next_handle()
+                    } else {
+                        spawn_query(params, production_deps())
                     };
-                    // `onQuery([])`: the accepted turn is already in history,
-                    // so a refusal has nothing to queue.
-                    if let Some(generation) =
-                        try_start_query(&query_guard, &*reset_timing_refs, &[])
-                    {
-                        // `onQuery([])` prepares the IDE integration too, from
-                        // the store's clients (`REPL.tsx:3566-3569`).
-                        prepare_ide_integration_for_query(&app_store.get().mcp.clients);
-                        stream_mode.set(SpinnerMode::Responding);
-                        response_length_ref.set(0);
-                        run_query(
-                            &mut active_query,
-                            &mut running_queries,
-                            spawn_query(params, production_deps()),
-                            generation,
-                        );
-                        let _ = mock_pump_tx.try_send(());
-                    }
+                    #[cfg(not(test))]
+                    let query_handle = spawn_query(params, production_deps());
+                    run_query(
+                        &mut active_query,
+                        &mut running_queries,
+                        query_handle,
+                        generation,
+                    );
+                    let _ = mock_pump_tx.try_send(());
                 }
             }
         }
@@ -8629,6 +8514,64 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let permission_queue_for_submit = permission_queue;
     let execute_user_input_for_submit = execute_user_input.clone();
     let mut on_submit = move |submission: PromptSubmission| {
+        // CC `REPL.tsx:4563-4582`: an accepted speculation is handled before
+        // `handlePromptSubmit`, by `handleSpeculationAccept`; a follow-up query
+        // runs when it did not complete. Accepting forces `submitsNow`
+        // (`:4506-4508` → `:4525`).
+        if let Some(accept) = submission.speculation_accept.clone() {
+            // `:4524-4528`: `setIDESelection(undefined)`, `clearBuffer()` (the
+            // remount, as on every submit here) and `tipPickedThisTurnRef`.
+            let mut ide_selection = ide_selection_for_submit;
+            if ide_selection.read().is_some() {
+                ide_selection.set(None);
+            }
+            restored_input_for_submit.set(None);
+            prompt_input_generation_for_submit
+                .set(prompt_input_generation_for_submit.get().wrapping_add(1));
+            crate::services::tips::reset_tip_picked_this_turn();
+            classifier_approvals.set(ClassifierApprovalsState::default());
+            streaming_text_preview.set(None);
+            let input = submission.text.clone();
+            let store = app_store_for_submit.clone();
+            let deps =
+                crate::services::prompt_suggestion::speculation::HandleSpeculationAcceptDeps {
+                    set_messages: Arc::new(move |messages: Vec<Message>| {
+                        let mut history_state = history_state;
+                        let mut entries = history_state.read().as_ref().clone();
+                        entries.extend(messages.into_iter().map(HistoryEntry::Message));
+                        history_state.set(Arc::new(entries));
+                    }),
+                    read_file_state: Arc::new(move || {
+                        crate::utils::file_state_cache::FileStateCache::from_entries(
+                            read_file_state.read().snapshot(),
+                        )
+                    }),
+                    set_read_file_state: Arc::new(move |cache| {
+                        let mut read_file_state = read_file_state;
+                        read_file_state.set(crate::tool::SharedFileStateCache::from_entries(
+                            cache.entries_lru_to_mru(),
+                        ));
+                    }),
+                    // CC `REPL.tsx:4575` `cwd: getOriginalCwd()`.
+                    cwd: crate::bootstrap::state::get_original_cwd()
+                        .to_string_lossy()
+                        .into_owned(),
+                };
+            // Its synchronous part runs now, in this turn; the rest is
+            // awaited on the render task below, where the REPL's other state
+            // writes are made.
+            let acceptance =
+                crate::services::prompt_suggestion::speculation::handle_speculation_accept(
+                    accept.state.clone(),
+                    accept.speculation_session_time_saved_ms,
+                    store,
+                    input,
+                    deps,
+                );
+            let _ =
+                speculation_acceptance_tx_for_submit.try_send((Box::pin(acceptance), accept.state));
+            return;
+        }
         // CC `handlePromptSubmit.ts:188`: an empty input submits nothing,
         // images or not — PromptInput lets an image-only input through
         // (`PromptInput.tsx:1421-1423`).
@@ -8754,87 +8697,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             });
             return;
         }
-        let accepted_speculation = {
-            let snapshot = app_store_for_submit.get();
-            match &snapshot.speculation {
-                crate::state::app_state_store::SpeculationState::Active(active)
-                    if snapshot.prompt_suggestion.text.as_deref() == Some(text.as_str()) =>
-                {
-                    Some(active.clone())
-                }
-                _ => None,
-            }
-        };
-        if let Some(active) = accepted_speculation {
-            // Speculation accept forces `submitsNow` (REPL.tsx:4506-4508 → :4525).
-            clear_ide_selection_for_submit();
-            classifier_approvals.set(ClassifierApprovalsState::default());
-            streaming_text_preview.set(None);
-            // B3 flip-audit: CC speculation.ts:852-857 — `if (text === null
-            // && promptId === null) return prev` before the clearing spread.
-            app_store_for_submit.set_state(|prev| {
-                if prev.prompt_suggestion.text.is_none()
-                    && prev.prompt_suggestion.prompt_id.is_none()
-                {
-                    return crate::state::store::UpdateDecision::Same(());
-                }
-                let mut next = (**prev).clone();
-                next.prompt_suggestion =
-                    crate::state::app_state_store::PromptSuggestionState::default();
-                crate::state::store::UpdateDecision::Replace {
-                    next: Arc::new(next),
-                    result: (),
-                }
-            });
-            // C3c-4: one `Message` entry carries both the accepted user row
-            // and its model history (the dual write with two different uuids
-            // collapsed into CC's single-array push).
-            let user_message = Message::User(crate::types::message::UserMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text(text.clone())],
-                is_compact_summary: false,
-                plan_content: None,
-                image_paste_ids: None,
-                is_visible_in_transcript_only: false,
-                mcp_meta: None,
-                source_tool_assistant_uuid: None,
-                permission_mode: None,
-                origin: None,
-                summarize_metadata: None,
-            });
-            let mut entries = history_state.read().as_ref().clone();
-            entries.push(HistoryEntry::Message(user_message));
-            history_state.set(Arc::new(entries));
-            let clean_messages =
-                crate::services::prompt_suggestion::speculation::prepare_messages_for_injection(
-                    &active
-                        .messages
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                );
-            let context = active.cache_safe_params.tool_use_context.clone();
-            let sender = speculation_acceptance_tx_for_submit.clone();
-            tokio::spawn(async move {
-                let result = Some(
-                    crate::services::prompt_suggestion::speculation::accept_active_speculation(
-                        &context,
-                        &active,
-                        clean_messages.len(),
-                    )
-                    .await,
-                );
-                let _ = sender
-                    .send(SpeculationAcceptanceOutcome {
-                        input: text,
-                        clean_messages,
-                        result,
-                        active,
-                    })
-                    .await;
-            });
-            return;
-        }
         let is_query_active_for_immediate = query_guard_for_on_submit.is_active()
             || is_external_loading_state.get()
             || !pending_responses.read().is_empty();
@@ -8909,6 +8771,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             text: command,
             pasted_contents: std::collections::BTreeMap::new(),
             from_keybinding: true,
+            speculation_accept: None,
         });
     }
 
@@ -21066,11 +20929,13 @@ mod tests {
             .iter()
             .map(|canvas| canvas_lines(canvas).join("\n"))
             .collect::<Vec<_>>();
+        // The suggestion is the placeholder before Enter; once the reply is
+        // in, it has been cleared, so this is the accepted user message.
         assert!(
-            rendered
-                .iter()
-                .any(|text| text.contains("continue the work")),
-            "accepted user prompt should render immediately"
+            rendered.iter().any(|text| {
+                text.contains("already speculated reply") && text.contains("continue the work")
+            }),
+            "accepted user prompt should render with the reply"
         );
         assert!(
             rendered
@@ -21087,6 +20952,133 @@ mod tests {
         assert!(
             rendered.iter().all(|text| !text.contains("Working…")),
             "completed speculation must not start a duplicate ordinary query"
+        );
+    }
+
+    /// CC `REPL.tsx:4563-4582` with `speculation.ts:886-896`: accepting a
+    /// speculation that did not complete appends the user's message and the
+    /// speculated turn up to its last non-assistant message, then runs one
+    /// follow-up query (`onQuery([])`) on that history.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_incomplete_accepted_speculation_runs_a_follow_up_query_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", &PathBuf::from("0"));
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.prompt_suggestion_enabled = true;
+        initial.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
+            text: Some("continue the work".to_string()),
+            prompt_id: Some("prompt-spec".to_string()),
+            shown_at: 1,
+            accepted_at: 0,
+            generation_request_id: None,
+        };
+        let store = crate::state::store::AppStore::new(initial, None);
+        let cache = Arc::new(crate::utils::forked_agent::CacheSafeParams {
+            system_prompt: vec!["system".to_string()],
+            user_context: Default::default(),
+            system_context: Default::default(),
+            tool_use_context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
+            fork_context_messages: Arc::new(Vec::new()),
+        });
+        store.replace_with(|state| {
+            state.speculation = crate::state::app_state_store::SpeculationState::Active(
+                crate::state::app_state_store::ActiveSpeculationState {
+                    id: uuid::Uuid::new_v4().simple().to_string(),
+                    abort_controller: crate::tool::AbortController::default(),
+                    start_time: current_time_millis().saturating_sub(100),
+                    messages: Arc::new(std::sync::Mutex::new(vec![
+                        Message::User(crate::utils::messages::create_user_message(
+                            "a speculated step".to_string(),
+                        )),
+                        Message::Assistant(crate::types::message::AssistantMessage {
+                            uuid: uuid::Uuid::new_v4().to_string(),
+                            timestamp: chrono::Utc::now(),
+                            content: vec![crate::types::message::AssistantContent::Text(
+                                "half way".to_string(),
+                            )],
+                            model: None,
+                            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                            usage: None,
+                        }),
+                    ])),
+                    written_paths: Arc::new(std::sync::Mutex::new(Default::default())),
+                    boundary: None,
+                    suggestion_length: 17,
+                    tool_use_count: 0,
+                    is_pipelined: false,
+                    cache_safe_params: cache,
+                    pipelined_suggestion: None,
+                },
+            );
+        });
+        let (probe, _query_channels) = held_query_probe("speculation-follow-up");
+        let theme = *theme::current();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl(app_store: Some(store.clone()))
+                    }
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(100, 30),
+            ));
+        eprintln!("follow-up: waiting for the suggestion");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if canvas_lines(&frame)
+                .join("\n")
+                .contains("continue the work")
+            {
+                break;
+            }
+        }
+        keys.try_send(key(KeyCode::Enter)).unwrap();
+        // The query starts with a visible change (the spinner) after it is
+        // recorded.
+        eprintln!("follow-up: waiting for the follow-up query");
+        loop {
+            frames.next().await.expect("the REPL ended");
+            if !probe.started_queries.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+
+        let started = probe.started_queries.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        // The conversation's user and assistant turns; the internal build
+        // also appends the speculation's feedback, a system message.
+        let user_texts = started[0]
+            .model_messages
+            .iter()
+            .filter(|message| matches!(message, Message::User(_) | Message::Assistant(_)))
+            .map(|message| match message {
+                Message::User(user) => Some(
+                    user.content
+                        .iter()
+                        .filter_map(|block| match block {
+                            crate::types::message::UserContent::Text(text) => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            user_texts[user_texts.len().saturating_sub(2)..],
+            [
+                Some("continue the work".to_string()),
+                Some("a speculated step".to_string())
+            ],
+            "{:?}",
+            started[0].model_messages
         );
     }
 
