@@ -1249,6 +1249,226 @@ fn sdk_handle_elicitation(bridge: &SdkControlBridge) -> crate::tool::HandleElici
 /// `elicitationRegistered`, `print.ts`), for the life of the print session.
 type ElicitationRegistered = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
+/// CC `feature('KAIROS') || feature('KAIROS_CHANNELS')`, the build gate of
+/// print's channel registration (`print.ts:4674`, `:4789`).
+fn channels_built() -> bool {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels)
+}
+
+/// What `gateChannelServer` reads, read now (the session's `--channels`
+/// list included).
+fn channel_gate_context() -> crate::services::mcp::channel_notification::ChannelRuntimeGateContext {
+    let policy_settings = crate::utils::settings::get_settings_for_source(
+        crate::utils::settings::constants::SettingSource::Policy,
+    );
+    crate::services::mcp::channel_notification::channel_gate_context_from_readonly_runtime(
+        policy_settings.as_ref(),
+    )
+}
+
+/// Whether the server declared `experimental['claude/channel']`, the gate's
+/// first check (`channelNotification.ts:200`).
+fn declares_channel_capability(
+    connected: &crate::services::mcp::types::ConnectedMcpServer,
+) -> bool {
+    use crate::services::mcp::channel_notification::CHANNEL_EXPERIMENTAL_CAPABILITY;
+    connected
+        .capabilities
+        .experimental
+        .as_ref()
+        .is_some_and(|experimental| experimental.contains_key(CHANNEL_EXPERIMENTAL_CAPABILITY))
+}
+
+/// CC `gateChannelServer(name, capabilities, pluginSource)` for a connected
+/// server, on the inputs `context` holds.
+fn gate_channel_connection(
+    connected: &crate::services::mcp::types::ConnectedMcpServer,
+    context: &crate::services::mcp::channel_notification::ChannelRuntimeGateContext,
+) -> crate::services::mcp::channel_notification::ChannelGateResult {
+    crate::services::mcp::channel_notification::gate_channel_server_from_context(
+        &connected.name,
+        declares_channel_capability(connected),
+        context.channels_enabled,
+        context.has_claude_ai_oauth,
+        context.subscription.as_deref(),
+        context.policy_channels_enabled,
+        &context.session_channels,
+        connected.config.plugin_source.as_deref(),
+        &context.allowlist,
+    )
+}
+
+/// The channel message handler print binds (`print.ts:4733-4758`,
+/// `:4809-4834`): each message logged and queued as the interactive register
+/// block queues it — a meta prompt at `next`, not a slash command
+/// (`enqueue_channel_message_notification`) — for the drain to take between
+/// turns. CC also stamps `origin: {kind: 'channel', server}`, which the
+/// port's queued command does not carry yet, so a message taken mid-turn is
+/// worded as the user's. `tengu_mcp_channel_message` is analytics, not ported.
+fn set_channel_message_handler(connected: &crate::services::mcp::types::ConnectedMcpServer) {
+    use crate::services::mcp::channel_notification::{
+        CHANNEL_MESSAGE_NOTIFICATION_METHOD, enqueue_channel_message_notification,
+        parse_channel_message_notification_params,
+    };
+    use futures::FutureExt as _;
+    let name = connected.name.clone();
+    connected
+        .client
+        .set_notification_handler(CHANNEL_MESSAGE_NOTIFICATION_METHOD, move |params| {
+            match parse_channel_message_notification_params(params.as_ref()) {
+                Ok(parsed) => {
+                    // CC `content.slice(0, 80)`: UTF-16 code units.
+                    let preview = String::from_utf16_lossy(
+                        &parsed.content.encode_utf16().take(80).collect::<Vec<_>>(),
+                    );
+                    crate::utils::log::log_mcp_debug(
+                        &name,
+                        &format!("notifications/claude/channel: {preview}"),
+                    );
+                    enqueue_channel_message_notification(
+                        &name,
+                        &parsed.content,
+                        parsed.meta.as_ref(),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(server = %name, error = %error, "invalid MCP channel notification");
+                }
+            }
+            futures::future::ready(()).boxed()
+        });
+}
+
+/// Maps to: CC `print.ts:4662-4768` `handleChannelEnable`, the
+/// `channel_enable` control request (`:3297-3309`): refused in a build
+/// without channels (`:4674-4676`), otherwise [`enable_channel`] decides and
+/// this answers (`:4760-4767`).
+fn handle_channel_enable(
+    request_id: &str,
+    server_name: Option<&serde_json::Value>,
+    connection_pool: &[crate::services::mcp::types::McpServerConnection],
+) {
+    if !channels_built() {
+        control_error(request_id, "channels feature not available in this build");
+        return;
+    }
+    match enable_channel(server_name, connection_pool, channel_gate_context) {
+        Ok(()) => control_success(request_id, None),
+        Err(error) => control_error(request_id, &error),
+    }
+}
+
+/// CC `handleChannelEnable` past its build gate (`print.ts:4678-4758`): the
+/// connected server the request's `serverName` names (`c.name ===
+/// serverName`: only a string names one; the error prints the value as JS
+/// does, `undefined` when absent); its plugin source with a marketplace; the
+/// `{plugin, marketplace}` entry appended to the session's `--channels`
+/// list unless it is there; the gate on the inputs `gate_context` reads once
+/// the entry is in — a skip removes the entry it appended and answers with
+/// the reason; a register binds the channel handler. `Err` is the error
+/// answer's message. `tengu_mcp_channel_enable` is analytics, not ported.
+fn enable_channel(
+    server_name: Option<&serde_json::Value>,
+    connection_pool: &[crate::services::mcp::types::McpServerConnection],
+    gate_context: impl FnOnce() -> crate::services::mcp::channel_notification::ChannelRuntimeGateContext,
+) -> Result<(), String> {
+    use crate::bootstrap::state::{ChannelEntry, get_allowed_channels, set_allowed_channels};
+    // `:4680-4685`: only a connected client has a client to bind.
+    let wanted = server_name.and_then(serde_json::Value::as_str);
+    let connected = connection_pool
+        .iter()
+        .find_map(|connection| {
+            connection
+                .as_connected()
+                .filter(|connected| Some(connected.name.as_str()) == wanted)
+        })
+        .ok_or_else(|| {
+            format!(
+                "server {} is not connected",
+                server_name.map_or_else(|| "undefined".to_string(), crate::utils::zod::js_string)
+            )
+        })?;
+    let server_name = connected.name.as_str();
+    // `:4687-4696`.
+    let plugin_source = connected.config.plugin_source.as_deref();
+    let parsed =
+        plugin_source.map(crate::utils::plugins::plugin_identifier::parse_plugin_identifier);
+    let Some((name, marketplace)) = parsed.and_then(|parsed| {
+        parsed
+            .marketplace
+            .filter(|marketplace| !marketplace.is_empty())
+            .map(|marketplace| (parsed.name, marketplace))
+    }) else {
+        return Err(format!(
+            "server {server_name} is not plugin-sourced; channel_enable requires a marketplace plugin"
+        ));
+    };
+    // `:4698-4711`: appended once.
+    let prior = get_allowed_channels();
+    let already = prior.iter().any(|existing| {
+        matches!(existing, ChannelEntry::Plugin { name: existing_name, marketplace: existing_marketplace, .. }
+            if *existing_name == name && *existing_marketplace == marketplace)
+    });
+    if !already {
+        let mut channels = prior.clone();
+        channels.push(ChannelEntry::plugin(name, marketplace, false));
+        set_allowed_channels(channels);
+    }
+    // `:4713-4722`.
+    if let crate::services::mcp::channel_notification::ChannelGateResult::Skip { reason, .. } =
+        gate_channel_connection(connected, &gate_context())
+    {
+        if !already {
+            set_allowed_channels(prior);
+        }
+        return Err(reason);
+    }
+    crate::utils::log::log_mcp_debug(server_name, "Channel notifications registered");
+    set_channel_message_handler(connected);
+    Ok(())
+}
+
+/// Maps to: CC `print.ts:4786-4835` `reregisterChannelHandlerAfterReconnect`:
+/// in a build with channels (`:4789`), a connected server the gate registers
+/// gets the channel handler again — its client may be new after a reconnect
+/// or a toggle, or the server connected late (`:1995-2002`).
+fn reregister_channel_handler_after_reconnect(
+    connection: &crate::services::mcp::types::McpServerConnection,
+) {
+    if channels_built() {
+        reregister_channel_handler(connection, channel_gate_context);
+    }
+}
+
+/// CC `reregisterChannelHandlerAfterReconnect` past its build gate
+/// (`:4790-4834`), on the gate inputs `gate_context` reads. Those are read
+/// only for a connected server that declares the capability, as CC's gate
+/// reads nothing past a missing one — this runs for every client before
+/// every command. The plugin id CC looks up is analytics only.
+fn reregister_channel_handler(
+    connection: &crate::services::mcp::types::McpServerConnection,
+    gate_context: impl FnOnce() -> crate::services::mcp::channel_notification::ChannelRuntimeGateContext,
+) {
+    let Some(connected) = connection.as_connected() else {
+        return;
+    };
+    if !declares_channel_capability(connected) {
+        return;
+    }
+    if !matches!(
+        gate_channel_connection(connected, &gate_context()),
+        crate::services::mcp::channel_notification::ChannelGateResult::Register
+    ) {
+        return;
+    }
+    crate::utils::log::log_mcp_debug(
+        &connected.name,
+        "Channel notifications re-registered after reconnect",
+    );
+    set_channel_message_handler(connected);
+}
+
 /// Maps to: CC `print.ts:1255-1385` `registerElicitationHandlers(clients)`.
 /// On each connected, non-SDK client it has not registered yet, it installs a
 /// request handler — the elicitation hooks first; when none answers, the SDK
@@ -2652,13 +2872,22 @@ impl HeadlessStreaming {
                     }
                 }
             }
-            // `:1984-1994`: the clients read fresh for every command.
-            register_elicitation_handlers(
-                &self.engine.mcp_state().clients,
-                &self.elicitation_registered,
-                &self.handle_elicitation,
-                &self.output,
-            );
+            // `:1984-2002`: the clients read fresh for every command, each
+            // given its elicitation handlers and, when the gate registers
+            // it, its channel handler (servers allowlisted by `--channels`
+            // or `channel_enable`; binding again replaces).
+            {
+                let mcp = self.engine.mcp_state();
+                register_elicitation_handlers(
+                    &mcp.clients,
+                    &self.elicitation_registered,
+                    &self.handle_elicitation,
+                    &self.output,
+                );
+                for client in &mcp.clients {
+                    reregister_channel_handler_after_reconnect(client);
+                }
+            }
             // `:1962`, `:2006-2008`: every command of the batch that has a
             // uuid, an empty one included.
             let batch_uuids = batch
@@ -3543,6 +3772,15 @@ async fn handle_control_request(
                 Some(serde_json::json!({"mcpServers": servers})),
             );
         }
+        "channel_enable" => {
+            // CC `print.ts:3297-3309`: the pool is the clients `mcp_status`
+            // reads.
+            handle_channel_enable(
+                &control.request_id,
+                control.request.get("serverName"),
+                &engine.mcp_state().clients,
+            );
+        }
         "mcp_reconnect" => {
             let Some(server_name) = control
                 .request
@@ -3581,10 +3819,11 @@ async fn handle_control_request(
             let error = mcp_reconnect_error(&server.server);
             // CC `print.ts:3154-3175`: the handler's `setAppState`.
             engine.set_app_state(|state| set_app_state_mcp_server(state, server_name, &server));
-            // CC `:3194-3195`: a connected result gets the elicitation
-            // handlers at once.
+            // CC `:3194-3196`: a connected result gets the elicitation
+            // handlers and its channel handler at once.
             if server.server.as_connected().is_some() {
                 register_elicitation(std::slice::from_ref(&server.server));
+                reregister_channel_handler_after_reconnect(&server.server);
             }
             crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
                 engine.mcp_state_mut(),
@@ -3661,10 +3900,12 @@ async fn handle_control_request(
                     engine.set_app_state(|state| {
                         set_app_state_mcp_server(state, server_name, &server)
                     });
-                    // CC `:3285-3286`: an enable that connected gets the
-                    // elicitation handlers at once, as `mcp_reconnect` does.
+                    // CC `:3285-3287`: an enable that connected gets the
+                    // elicitation handlers and its channel handler at once,
+                    // as `mcp_reconnect` does.
                     if enabled && server.server.as_connected().is_some() {
                         register_elicitation(std::slice::from_ref(&server.server));
+                        reregister_channel_handler_after_reconnect(&server.server);
                     }
                     crate::services::mcp::use_manage_mcp_connections::apply_mcp_server_update(
                         engine.mcp_state_mut(),
@@ -5779,6 +6020,308 @@ mod tests {
         )
         .await;
         assert!(registered.lock().unwrap().is_empty());
+    }
+
+    /// A connected record with no connection behind it, from `plugin_source`,
+    /// declaring `claude/channel` when `channel` is set. A plugin's server is
+    /// named `plugin:<plugin>:<server>`, the name a plugin `--channels` entry
+    /// matches (`findChannelEntry`, `channelNotification.ts:161-173`).
+    fn channel_connection(
+        name: &str,
+        plugin_source: Option<&str>,
+        channel: bool,
+    ) -> crate::services::mcp::types::McpServerConnection {
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        let mut config = ScopedMcpServerConfig::stdio_for_test(name);
+        config.plugin_source = plugin_source.map(str::to_owned);
+        let mut server = McpServerConnection::connected_for_test(name, config);
+        if let McpServerConnection::Connected(connected) = &mut server {
+            connected.capabilities.experimental = Some(
+                channel
+                    .then(|| {
+                        (
+                            crate::services::mcp::channel_notification::CHANNEL_EXPERIMENTAL_CAPABILITY
+                                .to_string(),
+                            serde_json::Map::new(),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        server
+    }
+
+    /// The gate's inputs, everything open, the session's `--channels` list as
+    /// it is when the gate reads it, and `allowlist` the approved plugins.
+    fn channel_gate_now(
+        allowlist: &[(&str, &str)],
+    ) -> crate::services::mcp::channel_notification::ChannelRuntimeGateContext {
+        use crate::services::mcp::channel_allowlist::ChannelAllowlistEntry;
+        use crate::services::mcp::channel_notification::{
+            ChannelAllowlistSource, ChannelRuntimeGateContext, EffectiveChannelAllowlist,
+        };
+        ChannelRuntimeGateContext {
+            channels_enabled: true,
+            has_claude_ai_oauth: true,
+            subscription: Some("max".to_string()),
+            policy_channels_enabled: None,
+            session_channels: crate::bootstrap::state::get_allowed_channels(),
+            allowlist: EffectiveChannelAllowlist {
+                entries: allowlist
+                    .iter()
+                    .map(|(plugin, marketplace)| ChannelAllowlistEntry {
+                        plugin: plugin.to_string(),
+                        marketplace: marketplace.to_string(),
+                    })
+                    .collect(),
+                source: ChannelAllowlistSource::Ledger,
+            },
+        }
+    }
+
+    /// A message the server's channel handler gets queues as CC's enqueue
+    /// does (`print.ts:4734-4757`); `false` when the server has no handler.
+    fn channel_handler_queues_a_message(
+        connection: &crate::services::mcp::types::McpServerConnection,
+    ) -> bool {
+        use crate::services::mcp::channel_notification::CHANNEL_MESSAGE_NOTIFICATION_METHOD;
+        use crate::utils::message_queue_manager::{clear_command_queue, get_command_queue};
+        let connected = connection.as_connected().expect("connected");
+        let Some(handler) = connected
+            .client
+            .notification_handler_for_test(CHANNEL_MESSAGE_NOTIFICATION_METHOD)
+        else {
+            return false;
+        };
+        clear_command_queue();
+        futures::executor::block_on(handler(Some(serde_json::json!({
+            "content": "hello",
+            "meta": { "thread_ts": "1" }
+        }))));
+        let queue = get_command_queue();
+        clear_command_queue();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].mode, "prompt");
+        assert!(queue[0].is_meta);
+        assert!(queue[0].skip_slash_commands);
+        assert_eq!(
+            queue[0].value,
+            format!(
+                "<channel source=\"{}\" thread_ts=\"1\">\nhello\n</channel>",
+                connected.name
+            )
+        );
+        true
+    }
+
+    /// CC `handleChannelEnable` (`print.ts:4680-4697`): a server that is not
+    /// connected — a `serverName` that is absent or not a string names none,
+    /// and prints as JS prints it — or whose plugin source names no
+    /// marketplace, is refused before the `--channels` list is touched.
+    #[test]
+    fn channel_enable_refuses_a_server_it_cannot_enable() {
+        use crate::bootstrap::state::{get_allowed_channels, set_allowed_channels};
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        set_allowed_channels(Vec::new());
+        let telegram = serde_json::json!("telegram");
+        let pending = McpServerConnection::pending(
+            "telegram",
+            ScopedMcpServerConfig::stdio_for_test("telegram"),
+        );
+        let open = || channel_gate_now(&[("telegram", "claude-plugins")]);
+        for pool in [Vec::new(), vec![pending]] {
+            assert_eq!(
+                enable_channel(Some(&telegram), &pool, open),
+                Err("server telegram is not connected".to_string())
+            );
+        }
+        let pool = [
+            channel_connection("undefined", Some("undefined@claude-plugins"), true),
+            channel_connection("5", Some("5@claude-plugins"), true),
+        ];
+        assert_eq!(
+            enable_channel(None, &pool, open),
+            Err("server undefined is not connected".to_string())
+        );
+        assert_eq!(
+            enable_channel(Some(&serde_json::json!(5)), &pool, open),
+            Err("server 5 is not connected".to_string())
+        );
+        for source in [None, Some(""), Some("telegram"), Some("telegram@")] {
+            assert_eq!(
+                enable_channel(
+                    Some(&telegram),
+                    &[channel_connection("telegram", source, true)],
+                    open
+                ),
+                Err(
+                    "server telegram is not plugin-sourced; channel_enable requires a marketplace plugin"
+                        .to_string()
+                ),
+                "{source:?}"
+            );
+        }
+        assert!(get_allowed_channels().is_empty());
+    }
+
+    /// CC `print.ts:4699-4722`: the entry goes in before the gate reads the
+    /// list, and a skip takes out only the entry it put in.
+    #[test]
+    fn channel_enable_rolls_back_only_the_entry_a_skipped_gate_appended() {
+        use crate::bootstrap::state::{ChannelEntry, get_allowed_channels, set_allowed_channels};
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let other = ChannelEntry::server("planner", true);
+        set_allowed_channels(vec![other.clone()]);
+        let telegram = serde_json::json!("plugin:telegram:telegram");
+        let server = channel_connection(
+            "plugin:telegram:telegram",
+            Some("telegram@claude-plugins"),
+            true,
+        );
+        let mut gate_saw = Vec::new();
+        assert_eq!(
+            enable_channel(Some(&telegram), std::slice::from_ref(&server), || {
+                let context = channel_gate_now(&[]);
+                gate_saw = context.session_channels.clone();
+                context
+            }),
+            Err("plugin telegram@claude-plugins is not on the approved channels allowlist (use --dangerously-load-development-channels for local dev)".to_string())
+        );
+        assert_eq!(
+            gate_saw,
+            [
+                other.clone(),
+                ChannelEntry::plugin("telegram", "claude-plugins", false)
+            ]
+        );
+        assert_eq!(get_allowed_channels(), [other.clone()]);
+        assert!(!channel_handler_queues_a_message(&server));
+
+        // Listed already, here as a dev entry: nothing is appended and the
+        // skip keeps it.
+        let listed = ChannelEntry::plugin("telegram", "claude-plugins", true);
+        set_allowed_channels(vec![other.clone(), listed.clone()]);
+        let undeclared = channel_connection(
+            "plugin:telegram:telegram",
+            Some("telegram@claude-plugins"),
+            false,
+        );
+        let mut gate_saw = Vec::new();
+        assert_eq!(
+            enable_channel(Some(&telegram), std::slice::from_ref(&undeclared), || {
+                let context = channel_gate_now(&[]);
+                gate_saw = context.session_channels.clone();
+                context
+            }),
+            Err("server did not declare claude/channel capability".to_string())
+        );
+        assert_eq!(gate_saw, [other.clone(), listed.clone()]);
+        assert_eq!(get_allowed_channels(), [other, listed]);
+    }
+
+    /// CC `print.ts:4724-4758`: a register binds the handler that queues each
+    /// channel message for the drain; enabling again appends no second entry.
+    /// The lookup takes the connected client of that name, past a pending one
+    /// (`:4680-4682`).
+    #[test]
+    fn channel_enable_binds_the_channel_handler_once_the_gate_registers() {
+        use crate::bootstrap::state::{ChannelEntry, get_allowed_channels, set_allowed_channels};
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        set_allowed_channels(Vec::new());
+        let server = channel_connection(
+            "plugin:telegram:telegram",
+            Some("telegram@claude-plugins"),
+            true,
+        );
+        let pool = [
+            channel_connection(
+                "plugin:planner:planner",
+                Some("planner@claude-plugins"),
+                true,
+            ),
+            McpServerConnection::pending(
+                "plugin:telegram:telegram",
+                ScopedMcpServerConfig::stdio_for_test("plugin:telegram:telegram"),
+            ),
+            server.clone(),
+        ];
+        let telegram = serde_json::json!("plugin:telegram:telegram");
+        let approved = || channel_gate_now(&[("telegram", "claude-plugins")]);
+        assert_eq!(enable_channel(Some(&telegram), &pool, approved), Ok(()));
+        assert!(channel_handler_queues_a_message(&server));
+        assert!(!channel_handler_queues_a_message(&pool[0]));
+        assert_eq!(enable_channel(Some(&telegram), &pool, approved), Ok(()));
+        assert_eq!(
+            get_allowed_channels(),
+            [ChannelEntry::plugin("telegram", "claude-plugins", false)]
+        );
+    }
+
+    /// CC `reregisterChannelHandlerAfterReconnect` (`print.ts:4790-4834`): a
+    /// connected server the gate registers gets the handler again; one the
+    /// gate skips gets nothing. The gate's inputs are not read for a
+    /// connection that is not connected or a server without the capability
+    /// (`:4790`, `channelNotification.ts:200`).
+    #[test]
+    fn a_reconnected_channel_server_is_bound_again_only_when_the_gate_registers() {
+        use crate::bootstrap::state::{ChannelEntry, set_allowed_channels};
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        set_allowed_channels(vec![ChannelEntry::plugin(
+            "telegram",
+            "claude-plugins",
+            false,
+        )]);
+        let approved = || channel_gate_now(&[("telegram", "claude-plugins")]);
+        let server = channel_connection(
+            "plugin:telegram:telegram",
+            Some("telegram@claude-plugins"),
+            true,
+        );
+        reregister_channel_handler(&server, approved);
+        assert!(channel_handler_queues_a_message(&server));
+
+        let unapproved = channel_connection(
+            "plugin:telegram:telegram",
+            Some("telegram@claude-plugins"),
+            true,
+        );
+        reregister_channel_handler(&unapproved, || channel_gate_now(&[]));
+        assert!(!channel_handler_queues_a_message(&unapproved));
+        let unlisted = channel_connection(
+            "plugin:planner:planner",
+            Some("planner@claude-plugins"),
+            true,
+        );
+        reregister_channel_handler(&unlisted, approved);
+        assert!(!channel_handler_queues_a_message(&unlisted));
+
+        let not_read =
+            || -> crate::services::mcp::channel_notification::ChannelRuntimeGateContext {
+                panic!("the gate's inputs were read")
+            };
+        reregister_channel_handler(
+            &McpServerConnection::pending(
+                "plugin:telegram:telegram",
+                ScopedMcpServerConfig::stdio_for_test("plugin:telegram:telegram"),
+            ),
+            not_read,
+        );
+        let undeclared = channel_connection(
+            "plugin:telegram:telegram",
+            Some("telegram@claude-plugins"),
+            false,
+        );
+        reregister_channel_handler(&undeclared, not_read);
+        assert!(!channel_handler_queues_a_message(&undeclared));
     }
 
     fn sdk_stream() -> Vec<serde_json::Value> {
