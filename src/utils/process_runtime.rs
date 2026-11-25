@@ -116,7 +116,10 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// off — its local commands' threads and async handlers, the session-title
 /// generation, the teammate-active mark — the AgentTool background launch /
 /// backgrounded continuation / resume `Handle::spawn`s, the in-process
-/// teammate start, and
+/// teammate start, the background session
+/// (`tasks/local_main_session_task.rs#start_background_session`), the prompt
+/// suggestion chain (the stop hook's `void executePromptSuggestion`, its
+/// first speculation, the pipelined suggestion's generation), and
 /// the `void` / microtask / `setImmediate` work scheduled from inside an
 /// agent's chain (InstructionsLoaded and elicitation Notification hooks, the
 /// remote plan snapshot from ExitPlanMode and `normalizeToolInput`, the

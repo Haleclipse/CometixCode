@@ -4,8 +4,9 @@
 //! The upstream function performs several side-effecting actions at turn end:
 //! stop hooks, task/teammate hooks, prompt suggestions, memory extraction,
 //! auto-dream, and cache-safe parameter writes. Cometix executes the official
-//! Stop hook seam when configured, while keeping unrelated side-effecting
-//! background systems as explicit TODO seams.
+//! Stop hook seam when configured, saves the cache-safe parameters and starts
+//! the prompt suggestion, while keeping the other side-effecting background
+//! systems as explicit TODO seams.
 
 use crate::constants::query_source::QuerySource;
 use crate::services::hooks::lifecycle::HookProgress;
@@ -104,10 +105,12 @@ pub struct StopHookParams {
 /// Maps to: CC `query/stopHooks.ts` `handleStopHooks(...)`.
 ///
 /// Production loads the merged hooks settings and executes configured Stop
-/// hooks through `services::hooks::lifecycle::execute_stop_hooks(...)`. The
-/// remaining upstream side effects (prompt suggestions, extract memories,
-/// auto-dream, and teammate/task hooks) intentionally stay TODO seams here
-/// rather than being folded into `query.rs`.
+/// hooks through `services::hooks::lifecycle::execute_stop_hooks(...)`, and
+/// starts the prompt suggestion
+/// ([`execute_prompt_suggestion_in_background`]). The remaining upstream side
+/// effects (extract memories, auto-dream, and teammate/task hooks)
+/// intentionally stay TODO seams here rather than being folded into
+/// `query.rs`.
 /// Maps to: CC `handleStopHooks` saving `CacheSafeParams` for `/btw` and
 /// side_question SDK control requests. Only main-session sources overwrite.
 fn maybe_save_cache_safe_params(
@@ -158,6 +161,30 @@ fn stop_hooks_config(tool_use_context: &ToolUseContext) -> RegisteredHooks {
     crate::services::hooks::load_hooks_config_with_session_hooks(&session_id)
 }
 
+/// Maps to: CC `stopHooks.ts:139` `void executePromptSuggestion(stopHookContext)`
+/// — a process-wide background promise that outlives the turn, with the
+/// caller's `AsyncLocalStorage`. The query actor runs on a runtime of its own
+/// that the turn's end shuts down, cancelling its tasks, so the work goes to
+/// the process runtime with the async context captured (PORTING A3, A5).
+/// `execute` is `execute_prompt_suggestion` in production.
+fn execute_prompt_suggestion_in_background<F, Fut>(cache_safe_params: CacheSafeParams, execute: F)
+where
+    F: FnOnce(CacheSafeParams) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    // Only an embedding that never published a process runtime gets `None`;
+    // the interactive entry publishes it before the REPL starts, and print
+    // and the SDK never run a `Prompt`-sourced turn.
+    let Some(handle) = crate::utils::process_runtime::runtime_handle_for_detached_work() else {
+        crate::utils::debug::log_for_debugging(
+            "Prompt suggestion: no process runtime to run the generation on",
+        );
+        return;
+    };
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    handle.spawn(async_context.scope(execute(cache_safe_params)));
+}
+
 /// `Err(())` when a yield finds the consumer gone (CC: the generator was
 /// returned at that `yield`), the convention of query.rs's own yields.
 #[cfg(not(test))]
@@ -171,12 +198,10 @@ pub async fn handle_stop_hooks(params: StopHookParams) -> Result<StopHookResult,
         && !crate::utils::env_utils::is_bare_mode()
     {
         if let Some(cache_safe_params) = cache_safe_params {
-            tokio::spawn(async move {
-                crate::services::prompt_suggestion::prompt_suggestion::execute_prompt_suggestion(
-                    std::sync::Arc::unwrap_or_clone(cache_safe_params),
-                )
-                .await;
-            });
+            execute_prompt_suggestion_in_background(
+                std::sync::Arc::unwrap_or_clone(cache_safe_params),
+                crate::services::prompt_suggestion::prompt_suggestion::execute_prompt_suggestion,
+            );
         }
     }
     // No early return on `stop_hook_active`: CC only hands it to the hooks
@@ -1675,5 +1700,47 @@ mod tests {
         let result = handle_stop_hooks(stop_hook_params_for_tests()).await;
 
         assert_eq!(result, Ok(StopHookResult::default()));
+    }
+
+    /// CC `stopHooks.ts:139`: `void executePromptSuggestion(...)` outlives the
+    /// turn and keeps the caller's async context. Spawned from a runtime like
+    /// the query actor's, the work still runs to its end after that runtime
+    /// is shut down — as the actor's is when the turn ends — and sees the
+    /// workload of the scope it was spawned from. Were it cancelled, its
+    /// sender would drop and the receive below would fail at once.
+    #[test]
+    fn the_prompt_suggestion_outlives_the_query_runtime_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Option<String>>();
+        let query_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        query_runtime.block_on(crate::utils::workload_context::run_with_workload(
+            Some("cron".to_string()),
+            || async {
+                execute_prompt_suggestion_in_background(
+                    CacheSafeParams {
+                        system_prompt: Vec::new(),
+                        user_context: Default::default(),
+                        system_context: Default::default(),
+                        tool_use_context: ToolUseContext::default(),
+                        fork_context_messages: std::sync::Arc::new(Vec::new()),
+                    },
+                    move |_| async move {
+                        let _ = release_rx.recv().await;
+                        let _ = done_tx.send(crate::utils::workload_context::get_workload());
+                    },
+                );
+            },
+        ));
+        // The turn ends: the query's runtime goes, cancelling its tasks.
+        query_runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+        // A cancelled task has dropped the receiver; the receive below then
+        // reports it.
+        let _ = release_tx.send_blocking(());
+
+        assert_eq!(done_rx.recv().unwrap(), Some("cron".to_string()));
     }
 }

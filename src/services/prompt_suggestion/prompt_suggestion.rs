@@ -423,15 +423,13 @@ pub fn should_filter_suggestion(suggestion: Option<&str>, _prompt_id: PromptVari
 
 /// Fire-and-forget stop-hook consumer owner.
 pub async fn execute_prompt_suggestion(cache_safe_params: CacheSafeParams) {
+    // CC `promptSuggestion.ts:189` `currentAbortController = new
+    // AbortController()`: the previous run's controller is replaced, not
+    // aborted.
     let abort_controller = AbortController::default();
-    {
-        let mut current = CURRENT_ABORT_CONTROLLER
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(previous) = current.replace(abort_controller.clone()) {
-            previous.abort();
-        }
-    }
+    *CURRENT_ABORT_CONTROLLER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(abort_controller.clone());
     let messages = cache_safe_params.fork_context_messages.clone();
     let tool_use_context = cache_safe_params.tool_use_context.clone();
     let result = try_generate_suggestion(
@@ -458,12 +456,29 @@ pub async fn execute_prompt_suggestion(cache_safe_params: CacheSafeParams) {
             state.prompt_suggestion.accepted_at = 0;
             state.prompt_suggestion.generation_request_id = generated.generation_request_id;
         });
+        // CC `promptSuggestion.ts:215` `void startSpeculation(...)`: on the
+        // process runtime, with the async context (PORTING A3, A5).
         if super::speculation::is_speculation_enabled() {
-            let speculation_cache = cache_safe_params.clone();
-            tokio::spawn(async move {
-                let _ = super::speculation::start_speculation(suggestion, speculation_cache, false)
-                    .await;
-            });
+            match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+                Some(handle) => {
+                    let speculation_cache = cache_safe_params.clone();
+                    let async_context =
+                        crate::utils::process_runtime::AsyncContextSnapshot::capture();
+                    handle.spawn(async_context.scope(async move {
+                        let _ = super::speculation::start_speculation(
+                            suggestion,
+                            speculation_cache,
+                            false,
+                        )
+                        .await;
+                    }));
+                }
+                // Only an embedding that never published a process runtime
+                // gets here; the interactive entry publishes it first.
+                None => crate::utils::debug::log_for_debugging(
+                    "Prompt suggestion: no process runtime to start speculation on",
+                ),
+            }
         }
     }
     let mut current = CURRENT_ABORT_CONTROLLER

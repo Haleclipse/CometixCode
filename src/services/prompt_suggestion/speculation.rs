@@ -565,7 +565,9 @@ where
     let pipeline_abort = abort_controller.clone();
     let pipeline_messages = messages.clone();
     let pipeline_cache = cache_safe_params.clone();
-    tokio::spawn(async move {
+    // CC `speculation.ts:673` `void generatePipelinedSuggestion(...)`, spawned
+    // below.
+    let pipeline = async move {
         if crate::services::prompt_suggestion::prompt_suggestion::get_suggestion_suppress_reason(
             &pipeline_context.get_app_state(),
         )
@@ -622,7 +624,19 @@ where
                 generation_request_id: generated.generation_request_id,
             });
         });
-    });
+    };
+    // On the process runtime, with the async context (PORTING A3, A5). Only
+    // an embedding that never published one gets `None`.
+    match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+        Some(handle) => {
+            handle.spawn(
+                crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(pipeline),
+            );
+        }
+        None => crate::utils::debug::log_for_debugging(
+            "Speculation: no process runtime to generate the pipelined suggestion on",
+        ),
+    }
 
     Ok(())
 }
@@ -982,12 +996,18 @@ pub fn handle_speculation_accept(
             augmented.extend(clean_messages);
             cache.fork_context_messages = Arc::new(augmented);
             // `void startSpeculation(...)`, on the process runtime (PORTING
-            // A3).
-            if let Some(handle) = crate::utils::process_runtime::runtime_handle_for_detached_work()
-            {
-                handle.spawn(async move {
-                    let _ = start_speculation(pipelined.text, cache, true).await;
-                });
+            // A3). Nothing to capture (A5): the acceptance runs from the
+            // REPL's submit, before `handlePromptSubmit`, on no agent chain
+            // and outside the turn's workload.
+            match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+                Some(handle) => {
+                    handle.spawn(async move {
+                        let _ = start_speculation(pipelined.text, cache, true).await;
+                    });
+                }
+                None => crate::utils::debug::log_for_debugging(
+                    "Speculation: no process runtime to speculate on the pipelined suggestion",
+                ),
             }
         }
 
