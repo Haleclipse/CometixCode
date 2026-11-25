@@ -1782,8 +1782,10 @@ fn is_recordable_message(message: &Message) -> bool {
 /// summaries, the sidechain record and the final result read final values.
 ///
 /// It deliberately does NOT reach the already-emitted progress payloads — see
-/// [`forward_subagent_progress_from_message`] for why that matches CC.
-fn apply_assistant_delta_to_agent_messages(
+/// [`forward_subagent_progress_from_message`] for why that matches CC. A
+/// background session's `bgMessages` take the same write
+/// (`tasks::local_main_session_task`).
+pub(crate) fn apply_assistant_delta_to_agent_messages(
     agent_messages: &mut [Message],
     uuid: &str,
     stop_reason: Option<crate::types::message::StopReason>,

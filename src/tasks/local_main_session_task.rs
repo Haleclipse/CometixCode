@@ -8,12 +8,10 @@
 //! structure with `agentType: 'main-session'` (CC `:54-57`) and live in
 //! `AppState.tasks` as `TaskState::LocalAgent`.
 //!
-//! SEAM (driver missing): `startBackgroundSession` (CC `:338-479`) spawns an
-//! independent `query()` loop feeding progress into the task — its caller is
-//! the REPL backgrounding action (CC `screens/REPL.tsx:3403`), which the Rust
-//! REPL does not own yet, so the query-driving loop (and its private
-//! `ToolActivity`/`MAX_RECENT_ACTIVITIES` helpers, CC `:324-330`) is not
-//! ported. The state machine, notification, and foreground flip land first.
+//! [`start_background_session`] (CC `:338-479`) runs the independent query
+//! that feeds the task. Its caller is the REPL's backgrounding action (CC
+//! `screens/REPL.tsx:3332-3428`), which CC 2.1.88 reaches only through a
+//! branch its build turns off (`SessionBackgroundHint.tsx:64-79`).
 
 use crate::constants::xml::{
     OUTPUT_FILE_TAG, STATUS_TAG, SUMMARY_TAG, TASK_ID_TAG, TASK_NOTIFICATION_TAG, TOOL_USE_ID_TAG,
@@ -322,6 +320,342 @@ pub fn is_main_session_task(task: &LocalAgentTaskState) -> bool {
     task.task_type == "local_agent" && task.agent_type == "main-session"
 }
 
+/// Maps to: CC `LocalMainSessionTask.ts:324-325` — the recent activities
+/// kept for display. CC's private `ToolActivity` (`:327-330`, `{toolName,
+/// input}`) is what the task's `progress.recentActivities` holds, so the
+/// entries are `local_agent_task::ToolActivity` with those two fields set.
+const MAX_RECENT_ACTIVITIES: usize = 5;
+
+/// Maps to: CC `LocalMainSessionTask.ts:338-479` `startBackgroundSession`: a
+/// fresh background session with `messages` — an independent query on
+/// `query_params` with those messages, registered as a main-session task
+/// whose progress and messages it keeps current; the caller's foreground
+/// query runs on as before. Returns the task id.
+pub fn start_background_session(
+    messages: Vec<crate::types::message::Message>,
+    query_params: crate::query::QueryParams,
+    description: &str,
+    store: &AppStore,
+    agent_definition: Option<AgentDefinition>,
+) -> String {
+    start_background_session_with_deps(
+        messages,
+        query_params,
+        description,
+        store,
+        agent_definition,
+        crate::query::deps::production_deps(),
+    )
+    .0
+}
+
+/// [`start_background_session`] on the given query deps, the seam its tests
+/// drive the model through; it also returns the session's task on the
+/// process runtime, which they wait for.
+pub(crate) fn start_background_session_with_deps<D: crate::query::deps::QueryDeps>(
+    messages: Vec<crate::types::message::Message>,
+    query_params: crate::query::QueryParams,
+    description: &str,
+    store: &AppStore,
+    agent_definition: Option<AgentDefinition>,
+    deps: D,
+) -> (String, Option<tokio::task::JoinHandle<()>>) {
+    // CC `:351-355`.
+    let MainSessionTaskRegistration {
+        task_id,
+        abort_controller,
+    } = register_main_session_task(description, store, agent_definition, None);
+
+    // CC `:357-362`: the pre-backgrounding conversation goes to the task's
+    // isolated transcript at once, so TaskOutput shows the context; the
+    // later messages follow one by one (`:413-419`).
+    let sidechain =
+        crate::utils::session_storage::SidechainTranscriptRecorder::start(&task_id, &messages);
+
+    // CC `:364-373`. CC wraps the session in this context so a skill it
+    // invokes is scoped to the task's agent id (`SkillTool.ts:1088-1093`,
+    // `processSlashCommand.tsx:1198-1203`) and survives `/clear`; the port
+    // scopes skills by `ToolUseContext.agent_id` instead
+    // (`process_slash_command.rs`), which is the main thread's here, so that
+    // effect is not reproduced (registered).
+    let agent_context = crate::utils::agent_context::AgentContext::Subagent(
+        crate::utils::agent_context::SubagentContext {
+            agent_id: task_id.clone(),
+            parent_session_id: None,
+            subagent_name: Some("main-session".to_string()),
+            is_built_in: Some(true),
+            invoking_request_id: None,
+            invocation_kind: None,
+            invocation_emitted: false,
+        },
+    );
+
+    // CC `void runWithAgentContext(...)` (`:375`): the session outlives the
+    // turn that started it, so it runs on the process runtime, with the
+    // caller's async-context stores carried over (PORTING A3, A5).
+    let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() else {
+        // CC's `catch` (`:472-475`) for a session that cannot start at all.
+        crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+            "background session {task_id}: no process runtime to run it on"
+        )));
+        complete_main_session_task(&task_id, false, store);
+        return (task_id, None);
+    };
+    let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+    let run = BackgroundSessionRun {
+        task_id: task_id.clone(),
+        description: description.to_string(),
+        store: store.clone(),
+        abort_controller,
+        sidechain,
+    };
+    let session = runtime.spawn(async_context.scope(async move {
+        crate::utils::agent_context::run_with_agent_context(agent_context, || {
+            run.drive(messages, query_params, deps)
+        })
+        .await;
+    }));
+    (task_id, Some(session))
+}
+
+/// What one background session's loop owns.
+struct BackgroundSessionRun {
+    task_id: String,
+    description: String,
+    store: AppStore,
+    abort_controller: AbortController,
+    sidechain: crate::utils::session_storage::SidechainTranscriptRecorder,
+}
+
+impl BackgroundSessionRun {
+    /// CC `:376-476`: the query loop, then the task's completion.
+    async fn drive<D: crate::query::deps::QueryDeps>(
+        mut self,
+        messages: Vec<crate::types::message::Message>,
+        mut query_params: crate::query::QueryParams,
+        deps: D,
+    ) {
+        // CC `query({messages: bgMessages, ...queryParams})` (`:383-386`).
+        // CC's `query()` takes no input to process; the port's runs its
+        // at-mention attachments for a prompt's input, which the foreground
+        // turn already did.
+        let mut bg_messages = messages;
+        query_params.input = String::new();
+        query_params.messages = Vec::new();
+        query_params.model_messages = bg_messages.clone();
+        // CC's `for await` drives an async generator: the pull transport
+        // resumes the query only once a yield is handled, returns a thrown
+        // error as the terminal's exception, and stops the query when closed,
+        // as leaving the loop returns the generator. `spawn_query_generator`
+        // hydrates an empty tool pool synchronously (PORTING A4), so it is
+        // handed off the runtime with the stores carried (A5).
+        let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+        let handle = match tokio::task::spawn_blocking(move || {
+            async_context.sync_scope(|| crate::query::spawn_query_generator(query_params, deps))
+        })
+        .await
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.fail(&error.to_string());
+                return;
+            }
+        };
+        let advance = || {
+            if let Some(resume) = &handle.resume {
+                resume.advance();
+            }
+        };
+        let close = || {
+            if let Some(resume) = &handle.resume {
+                resume.close();
+            }
+            handle.events.close();
+        };
+
+        let mut recent_activities = Vec::<local_agent_task::ToolActivity>::new();
+        let mut tool_count = 0usize;
+        let mut token_count = 0u64;
+        let outcome = loop {
+            let Ok(event) = handle.events.recv().await else {
+                break Err("the query ended without returning".to_string());
+            };
+            let message = match event {
+                // The generator's return value, not a yield; an exception is
+                // CC's throw (`:472-475`).
+                crate::query::QueryEvent::Terminal(terminal) => {
+                    break terminal.exception.map_or(Ok(()), Err);
+                }
+                // Not a yield either: CC writes `message_delta`'s usage and
+                // stop reason onto the last yielded assistant in place
+                // (`claude.ts:2244-2248`), the object `bgMessages`, the task
+                // and the transcript write share.
+                crate::query::QueryEvent::AssistantDelta {
+                    uuid,
+                    stop_reason,
+                    usage,
+                } => {
+                    crate::tools::agent_tool::run_agent::apply_assistant_delta_to_agent_messages(
+                        &mut bg_messages,
+                        &uuid,
+                        stop_reason.clone(),
+                        usage.clone(),
+                    );
+                    self.sidechain
+                        .apply_assistant_delta(&uuid, stop_reason, usage);
+                    self.publish(&bg_messages, token_count, tool_count, &recent_activities);
+                    advance();
+                    continue;
+                }
+                // Callbacks, not yields.
+                crate::query::QueryEvent::StreamingToolUseStarted { .. }
+                | crate::query::QueryEvent::SetInProgressToolUse { .. } => {
+                    advance();
+                    continue;
+                }
+                crate::query::QueryEvent::Message(message)
+                | crate::query::QueryEvent::ModelMessage(message) => Some(message),
+                _ => None,
+            };
+
+            // CC `:387-401`: a yield after the abort leaves the loop, so the
+            // completion is not reached. The `chat:killAgents` path has
+            // already marked the task notified and emitted; the stopTask path
+            // has not.
+            if self.abort_controller.is_aborted() {
+                let mut already_notified = false;
+                local_agent_task::update_task_state(&self.task_id, &self.store, |task| {
+                    already_notified = task.notified;
+                    (!already_notified).then(|| LocalAgentTaskState {
+                        notified: true,
+                        ..task.clone()
+                    })
+                });
+                if !already_notified {
+                    crate::utils::sdk_event_queue::emit_task_terminated_sdk(
+                        &self.task_id,
+                        crate::utils::sdk_event_queue::SdkTaskStatus::Stopped,
+                        crate::utils::sdk_event_queue::TaskTerminatedSdkOptions {
+                            summary: Some(self.description.clone()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                close();
+                self.sidechain.flush();
+                return;
+            }
+
+            // CC `:403-409`: user, assistant and system messages only.
+            let Some(message) = message.filter(|message| {
+                matches!(
+                    message,
+                    crate::types::message::Message::User(_)
+                        | crate::types::message::Message::Assistant(_)
+                        | crate::types::message::Message::System(_)
+                )
+            }) else {
+                advance();
+                continue;
+            };
+            bg_messages.push(message.clone());
+            // CC `:413-419`: each message written as it comes, chained to the
+            // last.
+            self.sidechain.record(&message);
+
+            // CC `:421-437`.
+            if let crate::types::message::Message::Assistant(assistant) = &message {
+                for block in &assistant.content {
+                    match block {
+                        crate::types::message::AssistantContent::Text(text) => {
+                            token_count = token_count.saturating_add(
+                                crate::services::token_estimation::rough_token_count_estimation(
+                                    text,
+                                )
+                                .max(0) as u64,
+                            );
+                        }
+                        crate::types::message::AssistantContent::ToolUse(tool_use) => {
+                            tool_count += 1;
+                            recent_activities.push(local_agent_task::ToolActivity {
+                                tool_name: tool_use.name.clone(),
+                                input: tool_use.input.clone(),
+                                activity_description: None,
+                                is_search: false,
+                                is_read: false,
+                            });
+                            if recent_activities.len() > MAX_RECENT_ACTIVITIES {
+                                recent_activities.remove(0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            self.publish(&bg_messages, token_count, tool_count, &recent_activities);
+            advance();
+        };
+        close();
+
+        match outcome {
+            // CC `:471`.
+            Ok(()) => {
+                self.sidechain.flush();
+                complete_main_session_task(&self.task_id, true, &self.store);
+            }
+            Err(error) => self.fail(&error),
+        }
+    }
+
+    /// CC's `catch` (`:472-475`): the error logged, the task failed.
+    fn fail(mut self, error: &str) {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(format!(
+            "background session {}: {error}",
+            self.task_id
+        )));
+        self.sidechain.flush();
+        complete_main_session_task(&self.task_id, false, &self.store);
+    }
+
+    /// CC `:439-468`: the task takes the counts and the messages, unless
+    /// neither changed. The recent activities are replaced only when the
+    /// tool count moved. CC's task shares the `bgMessages` array, so it sees
+    /// every message as it is pushed; the store here holds a copy, which is
+    /// written whenever it differs.
+    fn publish(
+        &self,
+        bg_messages: &[crate::types::message::Message],
+        token_count: u64,
+        tool_count: usize,
+        recent_activities: &[local_agent_task::ToolActivity],
+    ) {
+        local_agent_task::update_task_state(&self.task_id, &self.store, |task| {
+            let prev = task.progress.as_ref();
+            if prev.is_some_and(|prev| {
+                prev.token_count == token_count && prev.tool_use_count == tool_count
+            }) && task.messages == bg_messages
+            {
+                return None;
+            }
+            let recent_activities = match prev {
+                Some(prev) if prev.tool_use_count == tool_count => prev.recent_activities.clone(),
+                _ => recent_activities.to_vec(),
+            };
+            Some(LocalAgentTaskState {
+                progress: Some(local_agent_task::AgentProgress {
+                    token_count,
+                    tool_use_count: tool_count,
+                    recent_activities,
+                    ..Default::default()
+                }),
+                messages: bg_messages.to_vec(),
+                ..task.clone()
+            })
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +815,552 @@ mod tests {
             let _ = crate::utils::task::disk_output::cleanup_task_output(id);
         }
         crate::utils::message_queue_manager::clear_command_queue();
+    }
+
+    /// One completed content block, as `claude.rs` builds it: its own uuid,
+    /// a message identity, no stop reason yet.
+    fn block(content: crate::types::message::AssistantContent) -> crate::types::message::Message {
+        crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![
+                content,
+                crate::types::message::AssistantContent::MessageIdentity(
+                    crate::types::message::AssistantMessageIdentity::new(
+                        Some("req_background".to_string()),
+                        Some("msg_background".to_string()),
+                    ),
+                ),
+            ],
+            model: Some("claude-sonnet-4-6".to_string()),
+            stop_reason: None,
+            usage: None,
+        })
+    }
+
+    /// The model: the first call answers with a text block and `tool_uses`
+    /// calls of a tool the session does not have (input `{"index": i}`),
+    /// every later call with one text block. With `hold`, the answer to that
+    /// call (by index) waits until the test lets it out. With `fail`, the
+    /// call panics: the query's thread dies without returning, as an error no
+    /// catch in CC's `query()` takes would leave it. (A thrown model error is
+    /// not that: `query()` catches it, yields an error message and returns.)
+    #[derive(Clone)]
+    struct BackgroundSessionDeps {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        hold: Option<(usize, async_channel::Receiver<()>)>,
+        tool_uses: usize,
+        fail: bool,
+    }
+
+    impl BackgroundSessionDeps {
+        fn new(hold: Option<(usize, async_channel::Receiver<()>)>) -> Self {
+            Self {
+                calls: Arc::default(),
+                hold,
+                tool_uses: 1,
+                fail: false,
+            }
+        }
+    }
+
+    fn missing_tool_activity(index: usize) -> local_agent_task::ToolActivity {
+        local_agent_task::ToolActivity {
+            tool_name: "NoSuchTool".to_string(),
+            input: serde_json::json!({"index": index}),
+            activity_description: None,
+            is_search: false,
+            is_read: false,
+        }
+    }
+
+    impl crate::query::deps::QueryDeps for BackgroundSessionDeps {
+        fn call_model(
+            &self,
+            _request: crate::query::deps::CallModelRequest,
+        ) -> crate::query::deps::CallModelStreamFuture {
+            use crate::services::api::claude::QueryModelStreamItem;
+            use crate::types::message::{AssistantContent, Message, StopReason, ToolUseBlock};
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let first = call == 0;
+            let hold = self
+                .hold
+                .clone()
+                .filter(|(held_call, _)| *held_call == call);
+            let tool_uses = self.tool_uses;
+            let fail = self.fail;
+            Box::pin(async move {
+                if let Some((_, release)) = hold {
+                    let _ = release.recv().await;
+                }
+                if fail {
+                    panic!("the query dies");
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
+                let (blocks, stop_reason) = if first {
+                    let mut blocks = vec![block(AssistantContent::Text("hello world".to_string()))];
+                    blocks.extend((0..tool_uses).map(|index| {
+                        block(AssistantContent::ToolUse(ToolUseBlock {
+                            id: crate::types::ids::ToolUseId(format!("toolu_background_{index}")),
+                            name: "NoSuchTool".to_string(),
+                            input: missing_tool_activity(index).input,
+                        }))
+                    }));
+                    (blocks, StopReason::ToolUse)
+                } else {
+                    (
+                        vec![block(AssistantContent::Text("done".to_string()))],
+                        StopReason::EndTurn,
+                    )
+                };
+                for message in blocks {
+                    let Message::Assistant(assistant) = message else {
+                        unreachable!()
+                    };
+                    tx.send(QueryModelStreamItem::Assistant(assistant))
+                        .await
+                        .ok();
+                }
+                tx.send(QueryModelStreamItem::AssistantDelta {
+                    stop_reason: Some(stop_reason),
+                    usage: None,
+                })
+                .await
+                .ok();
+                Ok(rx)
+            })
+        }
+    }
+
+    fn background_query_params() -> crate::query::QueryParams {
+        crate::query::QueryParams {
+            turn_id: "background-turn".to_string(),
+            input: String::new(),
+            messages: Vec::new(),
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: crate::constants::query_source::QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            fallback_model: None,
+            max_output_tokens_override: None,
+            skip_cache_write: false,
+            tool_use_context: crate::tool::ToolUseContext::default(),
+        }
+    }
+
+    /// The task once `done` holds, waiting on the store's own notifications.
+    fn wait_for_task(
+        store: &AppStore,
+        task_id: &str,
+        done: impl Fn(&LocalAgentTaskState) -> bool,
+    ) -> LocalAgentTaskState {
+        let (changed, changes) = async_channel::unbounded::<()>();
+        let subscription = store.subscribe(Arc::new(move || {
+            let _ = changed.try_send(());
+        }));
+        let task = futures::executor::block_on(async {
+            loop {
+                if let Some(task) = local_agent_task::get_local_agent_task(task_id, store) {
+                    if done(&task) {
+                        return task;
+                    }
+                }
+                eprintln!("background session: waiting for task {task_id} to change");
+                changes.recv().await.unwrap();
+            }
+        });
+        subscription.unsubscribe();
+        task
+    }
+
+    /// Waits for the session's task on the process runtime to end, then
+    /// returns the task as it left it.
+    fn finished(
+        store: &AppStore,
+        task_id: &str,
+        session: Option<tokio::task::JoinHandle<()>>,
+    ) -> LocalAgentTaskState {
+        eprintln!("background session: waiting for session {task_id} to end");
+        futures::executor::block_on(session.expect("the session runs")).unwrap();
+        entry(store, task_id)
+    }
+
+    /// CC `startBackgroundSession` (`LocalMainSessionTask.ts:338-479`): the
+    /// session's query runs on the task. While it runs, the task holds the
+    /// session's user, assistant and system messages after the ones it
+    /// started with, the text's estimated tokens, the tool use and its
+    /// activity as `{toolName, input}`. Then it completes, keeping its last
+    /// message (`completeMainSessionTask`, `:191`) with `message_delta`'s
+    /// stop reason written onto it.
+    #[test]
+    fn a_background_session_runs_its_query_on_the_task_like_official() {
+        use crate::types::message::{AssistantContent, Message, StopReason, UserContent};
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let store = store();
+        let initial = Message::User(crate::utils::messages::create_user_message(
+            "investigate".to_string(),
+        ));
+        let (release, held) = async_channel::bounded(1);
+        let rough = crate::services::token_estimation::rough_token_count_estimation;
+        let text_of = |message: &Message| match message {
+            Message::Assistant(assistant) => {
+                assistant.content.iter().find_map(|content| match content {
+                    AssistantContent::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+
+        let (task_id, session) = start_background_session_with_deps(
+            vec![initial.clone()],
+            background_query_params(),
+            "investigate",
+            &store,
+            None,
+            BackgroundSessionDeps::new(Some((1, held))),
+        );
+        // The model's second answer is held: the tool has answered.
+        let running = wait_for_task(&store, &task_id, |task| {
+            task.messages.iter().any(|message| {
+                matches!(message, Message::User(user)
+                    if user.content.iter().any(|content| matches!(content, UserContent::ToolResult(_))))
+            })
+        });
+        assert_eq!(running.status, "running");
+        assert!(is_main_session_task(&running));
+        assert_eq!(running.messages[0], initial);
+        assert!(running.messages.iter().all(|message| matches!(
+            message,
+            Message::User(_) | Message::Assistant(_) | Message::System(_)
+        )));
+        assert_eq!(
+            running
+                .messages
+                .iter()
+                .filter_map(text_of)
+                .collect::<Vec<_>>(),
+            ["hello world"]
+        );
+        let progress = running.progress.expect("the session's progress");
+        assert_eq!(progress.token_count, rough("hello world") as u64);
+        assert_eq!(progress.tool_use_count, 1);
+        assert_eq!(progress.recent_activities, [missing_tool_activity(0)]);
+
+        release.try_send(()).unwrap();
+        let task = finished(&store, &task_id, session);
+        assert_eq!(task.status, "completed");
+        let [last] = task.messages.as_slice() else {
+            panic!("completion keeps the last message: {:#?}", task.messages);
+        };
+        assert_eq!(text_of(last).as_deref(), Some("done"));
+        let Message::Assistant(last) = last else {
+            unreachable!()
+        };
+        assert_eq!(last.stop_reason, Some(StopReason::EndTurn));
+        let progress = task.progress.expect("the session's progress");
+        assert_eq!(
+            progress.token_count,
+            (rough("hello world") + rough("done")) as u64
+        );
+        assert_eq!(progress.tool_use_count, 1);
+
+        crate::utils::message_queue_manager::clear_command_queue();
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    /// CC `:357-363`, `:409-418`: the session's transcript is the task's own
+    /// file — the conversation it started with first, then each message as it
+    /// comes, chained to the one before, the last assistant with its
+    /// `message_delta` values.
+    #[test]
+    fn a_background_session_writes_its_own_transcript_like_official() {
+        use crate::utils::session_storage::{
+            clear_agent_transcript_subdir, flush_session_storage, get_agent_transcript_path,
+            is_session_write_enabled, reset_session_file_pointer, set_test_projects_dir_override,
+        };
+        use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+        let _env_lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let _write_enabled = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip_history = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        assert!(is_session_write_enabled());
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-background-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _projects = set_test_projects_dir_override(root.join("projects"));
+        let cwd = root.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _project = PinnedProjectDir::at(&cwd);
+        crate::bootstrap::state::switch_session("session-background", None);
+        crate::utils::session_storage::clear_session_metadata();
+        reset_session_file_pointer();
+
+        let store = store();
+        let initial = crate::types::message::Message::User(
+            crate::utils::messages::create_user_message("investigate".to_string()),
+        );
+        let (task_id, session) = start_background_session_with_deps(
+            vec![initial.clone()],
+            background_query_params(),
+            "investigate",
+            &store,
+            None,
+            BackgroundSessionDeps::new(None),
+        );
+        finished(&store, &task_id, session);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(flush_session_storage())
+            .unwrap();
+
+        let rows: Vec<serde_json::Value> =
+            std::fs::read_to_string(get_agent_transcript_path(&task_id))
+                .expect("the session's transcript")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["user", "assistant", "assistant", "user", "assistant"],
+            "{rows:#?}"
+        );
+        assert_eq!(rows[0]["uuid"], initial.uuid());
+        assert!(rows[0]["parentUuid"].is_null());
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1]["parentUuid"], pair[0]["uuid"], "{rows:#?}");
+        }
+        assert_eq!(rows[1]["message"]["content"][0]["text"], "hello world");
+        assert_eq!(rows[4]["message"]["content"][0]["text"], "done");
+        assert_eq!(rows[4]["message"]["stop_reason"], "end_turn");
+
+        crate::utils::message_queue_manager::clear_command_queue();
+        clear_agent_transcript_subdir(&task_id);
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A session whose task is aborted before the model answers; `notified`
+    /// is the task's flag at the abort. Returns the task as the session left
+    /// it and the SDK's `task_notification` events.
+    fn aborted_session(notified: bool) -> (String, LocalAgentTaskState, Vec<serde_json::Value>) {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::message_queue_manager::clear_command_queue();
+        // The SDK event queue takes events in a non-interactive session.
+        crate::bootstrap::state::set_is_interactive(false);
+        let _ = crate::utils::sdk_event_queue::drain_sdk_events();
+        let store = store();
+        let (release, held) = async_channel::bounded(1);
+
+        let (task_id, session) = start_background_session_with_deps(
+            vec![crate::types::message::Message::User(
+                crate::utils::messages::create_user_message("investigate".to_string()),
+            )],
+            background_query_params(),
+            "investigate",
+            &store,
+            None,
+            BackgroundSessionDeps::new(Some((0, held))),
+        );
+        local_agent_task::update_task_state(&task_id, &store, |task| {
+            Some(LocalAgentTaskState {
+                notified,
+                ..task.clone()
+            })
+        });
+        entry(&store, &task_id).abort_controller.abort();
+        release.try_send(()).unwrap();
+        let task = finished(&store, &task_id, session);
+        let events = crate::utils::sdk_event_queue::drain_sdk_events()
+            .into_iter()
+            .filter(|event| event["subtype"] == "task_notification")
+            .collect();
+        (task_id, task, events)
+    }
+
+    /// CC `:387-401`: a session whose task is aborted leaves its loop at the
+    /// next yield — marked notified, a `stopped` SDK event emitted, and no
+    /// completion.
+    #[test]
+    fn an_aborted_background_session_stops_without_completing_like_official() {
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        let (task_id, task, stopped) = aborted_session(false);
+
+        assert!(task.notified);
+        assert_eq!(task.status, "running", "the completion is not reached");
+        assert_eq!(stopped.len(), 1, "{stopped:#?}");
+        assert_eq!(stopped[0]["task_id"], task_id.as_str());
+        assert_eq!(stopped[0]["status"], "stopped");
+        assert_eq!(stopped[0]["summary"], "investigate");
+        assert_eq!(
+            crate::utils::message_queue_manager::get_command_queue_length(),
+            0,
+            "no completion notification"
+        );
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    /// CC `:390-398`: a task the `chat:killAgents` path already marked
+    /// notified (and emitted for) gets no second `stopped` event.
+    #[test]
+    fn an_aborted_background_session_already_notified_emits_nothing_like_official() {
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        let (task_id, task, stopped) = aborted_session(true);
+
+        assert!(task.notified);
+        assert_eq!(task.status, "running");
+        assert!(stopped.is_empty(), "{stopped:#?}");
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    /// CC `:403-409`: only user, assistant and system messages join the
+    /// session. With one turn, the last thing the query yields is its
+    /// `max_turns_reached` attachment, after the tool's result; completion
+    /// keeps the last message the session took (`:191`), the tool's result.
+    #[test]
+    fn a_background_session_takes_no_attachment_like_official() {
+        use crate::types::message::{Message, UserContent};
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let store = store();
+        let mut query_params = background_query_params();
+        query_params.max_turns = Some(1);
+
+        let (task_id, session) = start_background_session_with_deps(
+            vec![Message::User(crate::utils::messages::create_user_message(
+                "investigate".to_string(),
+            ))],
+            query_params,
+            "investigate",
+            &store,
+            None,
+            BackgroundSessionDeps::new(None),
+        );
+        let task = finished(&store, &task_id, session);
+
+        assert_eq!(task.status, "completed");
+        let [Message::User(last)] = task.messages.as_slice() else {
+            panic!(
+                "the tool's result is the last message: {:#?}",
+                task.messages
+            );
+        };
+        assert!(
+            last.content
+                .iter()
+                .any(|content| matches!(content, UserContent::ToolResult(_))),
+            "{last:#?}"
+        );
+        crate::utils::message_queue_manager::clear_command_queue();
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    /// CC `:472-475`: a query that throws past its own catches fails the
+    /// task. The port's query either returns such an error as its terminal's
+    /// exception or, here, dies without returning at all.
+    #[test]
+    fn a_background_session_whose_query_dies_fails_the_task_like_official() {
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let store = store();
+        let mut deps = BackgroundSessionDeps::new(None);
+        deps.fail = true;
+
+        let (task_id, session) = start_background_session_with_deps(
+            vec![crate::types::message::Message::User(
+                crate::utils::messages::create_user_message("investigate".to_string()),
+            )],
+            background_query_params(),
+            "investigate",
+            &store,
+            None,
+            deps,
+        );
+        let task = finished(&store, &task_id, session);
+
+        assert_eq!(task.status, "failed");
+        crate::utils::message_queue_manager::clear_command_queue();
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
+    }
+
+    /// CC `:428-433`: every tool use counts, and the recent activities keep
+    /// the last five.
+    #[test]
+    fn a_background_session_keeps_the_last_five_activities_like_official() {
+        let _task_lock = TEST_LOCAL_AGENT_TASK_LOCK.lock().unwrap();
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::message_queue_manager::clear_command_queue();
+        let store = store();
+        let mut deps = BackgroundSessionDeps::new(None);
+        deps.tool_uses = 6;
+
+        let (task_id, session) = start_background_session_with_deps(
+            vec![crate::types::message::Message::User(
+                crate::utils::messages::create_user_message("investigate".to_string()),
+            )],
+            background_query_params(),
+            "investigate",
+            &store,
+            None,
+            deps,
+        );
+        let task = finished(&store, &task_id, session);
+
+        let progress = task.progress.expect("the session's progress");
+        assert_eq!(progress.tool_use_count, 6);
+        assert_eq!(
+            progress.recent_activities,
+            (1..6).map(missing_tool_activity).collect::<Vec<_>>()
+        );
+        crate::utils::message_queue_manager::clear_command_queue();
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
     }
 }
