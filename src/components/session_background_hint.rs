@@ -1,16 +1,24 @@
 //! Maps to: CC `components/SessionBackgroundHint.tsx`.
 //!
-//! The normal-prompt sibling owns the foreground-task binding. The source
-//! session-background feature is compiled out; its hint remains hidden in the
-//! live caller, while the existing display props support rendering tests.
+//! The normal-prompt sibling owns the foreground-task binding. Its session
+//! backgrounding — a double Ctrl+B while a query runs, the first press
+//! showing this hint — is behind [`SESSION_BACKGROUNDING_ENABLED`], which CC
+//! 2.1.88's build fixes false, so the hint never shows.
 
 use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
 use iocraft::prelude::*;
+use std::sync::Arc;
 
+/// CC `isEnvTruthy("false")` (`SessionBackgroundHint.tsx:65`, `:76`): the
+/// build replaced the environment read with a literal, so session
+/// backgrounding is off.
+const SESSION_BACKGROUNDING_ENABLED: bool = false;
+
+/// Maps to: CC `SessionBackgroundHint.tsx:21-24` `Props`.
 #[derive(Default, Props)]
 pub struct SessionBackgroundHintProps {
+    pub on_background_session: Option<Arc<dyn Fn() + Send + Sync>>,
     pub is_loading: bool,
-    pub show_session_hint: bool,
 }
 
 /// Maps to: CC `SessionBackgroundHint.tsx` tmux shortcut branch.
@@ -41,6 +49,13 @@ pub fn SessionBackgroundHint(
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
+    // CC `:41-47`: `showSessionHint` is the double press's pending state —
+    // the first press shows the hint, a second within the window backgrounds
+    // the session.
+    let double_press = crate::hooks::use_double_press::use_double_press(&mut hooks);
+    let show_session_hint = double_press.is_pending();
+    let is_loading = props.is_loading;
+    let on_background_session = props.on_background_session.clone();
     // CC SessionBackgroundHint.tsx:50-80: registration follows foreground
     // state, while the callback rechecks current state and the disable flag.
     crate::keybindings::use_keybinding::use_keybinding(
@@ -48,7 +63,7 @@ pub fn SessionBackgroundHint(
         runtime,
         "task:background",
         crate::keybindings::types::ContextName::Task,
-        move || has_foreground,
+        move || has_foreground || (SESSION_BACKGROUNDING_ENABLED && is_loading),
         move || {
             if crate::utils::env_utils::is_env_truthy(
                 crate::utils::process_env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(),
@@ -63,6 +78,14 @@ pub fn SessionBackgroundHint(
                         config.has_used_background_task = Some(true);
                     });
                 }
+            } else if SESSION_BACKGROUNDING_ENABLED && is_loading {
+                // CC `:64-70`: the double press backgrounds the session.
+                double_press.press();
+                if double_press.take_triggered()
+                    && let Some(on_background_session) = &on_background_session
+                {
+                    on_background_session();
+                }
             }
             true
         },
@@ -76,7 +99,7 @@ pub fn SessionBackgroundHint(
     );
     let shortcut =
         session_background_shortcut(&base_shortcut, crate::utils::env::get().terminal.as_deref());
-    if !session_background_hint_should_render(props.is_loading, props.show_session_hint) {
+    if !session_background_hint_should_render(props.is_loading, show_session_hint) {
         return element! { View(width: 0u32, height: 0u32) }.into_any();
     }
 
@@ -395,42 +418,74 @@ mod tests {
         assert!(!session_background_hint_should_render(true, false));
     }
 
+    /// CC `:90-92`: without a first press the hint is hidden, loading or not.
+    /// The press that shows it is behind `isEnvTruthy("false")` (`:64-70`), so
+    /// in this build it never shows.
     #[test]
-    fn session_background_hint_renders_keyboard_hint() {
-        let text = element! {
-            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(), None,
-            ))) {
-            SessionBackgroundHint(
-                is_loading: true,
-                show_session_hint: true,
-            )
+    fn session_background_hint_without_a_press_renders_empty() {
+        for is_loading in [false, true] {
+            let text = element! {
+                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(
+                    crate::state::app_state_store::AppState::default(), None,
+                ))) {
+                SessionBackgroundHint(is_loading: is_loading)
+                }
             }
+            .render(Some(80))
+            .to_string();
+            assert_eq!(text, "", "is_loading={is_loading}");
         }
-        .render(Some(80))
-        .to_string();
-
-        // The tmux branch is `session_background_shortcut`'s (tested above);
-        // the shortcut itself comes from `useShortcutDisplay`.
-        let expected =
-            session_background_shortcut("ctrl+b", crate::utils::env::get().terminal.as_deref());
-        assert!(
-            text.contains(&format!("{expected} to background")),
-            "canvas=\n{text}"
-        );
     }
 
+    /// CC `:64-80`: with session backgrounding off, Ctrl+B while a query runs
+    /// and no foreground task is up is not taken — the binding is inactive
+    /// and `onBackgroundSession` is never called.
     #[test]
-    fn session_background_hint_hidden_renders_empty() {
-        let text = element! {
-            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(), None,
-            ))) {
-            SessionBackgroundHint(is_loading: false, show_session_hint: true)
+    fn ctrl_b_while_loading_does_not_background_the_session_in_this_build() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let on_background_session: Arc<dyn Fn() + Send + Sync> = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let app = element! {
+            ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            SessionBackgroundHint(
+                                is_loading: true,
+                                on_background_session: Some(Arc::clone(&on_background_session)),
+                            )
+                        }.into_any()),
+                    )
+                }
             }
         }
-        .render(Some(80))
-        .to_string();
-        assert_eq!(text, "");
+        .into_any();
+        let mut ctrl_b = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('b'));
+        ctrl_b.modifiers = KeyModifiers::CONTROL;
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (90, 6),
+            crate::utils::test_render::KeyBatch::each(vec![
+                TerminalEvent::Key(ctrl_b.clone()),
+                TerminalEvent::Key(ctrl_b),
+            ]),
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            played
+                .frames
+                .iter()
+                .all(|frame| !frame.to_string().contains("to background")),
+            "the hint never shows"
+        );
     }
 }

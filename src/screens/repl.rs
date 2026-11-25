@@ -1119,10 +1119,9 @@ fn apply_repl_query_turn_context(
     // Maps to: CC `REPL.tsx:3750` `toolUseContext.renderedSystemPrompt =
     // systemPrompt` — the parent's rendered prompt bytes are frozen at turn
     // start so fork spawn/resume can share the parent's prompt cache
-    // (`Tool.ts:293-299`). CC's other write site, `REPL.tsx:3371`
-    // (`handleBackgroundQuery`, Ctrl+B session backgrounding), belongs to a
-    // flow this port has not built; when it lands it must write this field the
-    // same way.
+    // (`Tool.ts:293-299`). CC's other write site, `REPL.tsx:3371`, is
+    // `handleBackgroundQuery` (Ctrl+B session backgrounding), which writes it
+    // the same way.
     params.tool_use_context.rendered_system_prompt = Some(system_prompt.clone());
     params.system_prompt = system_prompt;
     params.user_context = user_context;
@@ -4891,6 +4890,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `/compact` sharing its abortController with the forked
     // summary request so the ordinary cancel owner can stop compaction.
     let mut active_compact_abort = hooks.use_state(|| Option::<crate::tool::AbortController>::None);
+    // Maps to CC `REPL.tsx:1279-1284` `abortController`, the part a
+    // foregrounded background task holds: `useSessionBackgrounding` hands
+    // Escape the task's controller (`useSessionBackgrounding.ts:124-127`).
+    // The port keeps a local query's and a compaction's controllers in
+    // `active_query` and `active_compact_abort`.
+    let foreground_task_abort = hooks.use_state(|| Option::<crate::tool::AbortController>::None);
     // Maps to CC `userInputOnProcessing` (`REPL.tsx:1340-1342`): the input of
     // the submit in flight, set by `onSubmit` for a prompt that is not a slash
     // command (`:4529-4544`) and by `processUserInput` for a prompt-mode,
@@ -6246,6 +6251,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     let active_query_for_on_cancel = active_query;
     let active_compact_for_on_cancel = active_compact_abort;
+    let foreground_task_abort_for_on_cancel = foreground_task_abort;
     let permission_queue_for_cancel = permission_queue;
     let history_state_for_cancel = history_state;
     let streaming_preview_for_cancel = streaming_text_preview;
@@ -6299,12 +6305,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
         // Maps to: CC `REPL.tsx:2846` `resetLoadingState()`.
         reset_loading_state_for_cancel();
+        // CC `:2864`, `:2869` `abortController?.abort('user-cancel')`.
         if let Some(handle) = active_query_for_on_cancel.read().clone() {
             let _ = handle.commands.try_send(QueryCommand::Abort);
-            handle.abort_controller.abort();
+            handle.abort_controller.abort_with_reason("user-cancel");
         }
         if let Some(abort) = active_compact_for_on_cancel.read().clone() {
-            abort.abort();
+            abort.abort_with_reason("user-cancel");
+        }
+        // Maps to CC `REPL.tsx:2869` and `:2876`: a foregrounded task's
+        // controller is aborted, then the slot is cleared so a later Escape
+        // does not see a stale aborted signal.
+        let mut foreground_task_abort = foreground_task_abort_for_on_cancel;
+        let held = foreground_task_abort.read().clone();
+        if let Some(abort) = held {
+            abort.abort_with_reason("user-cancel");
+            foreground_task_abort.set(None);
         }
         // The cleared permission queue no longer holds the pump: wake it to
         // read the aborted query's last events, as CC's generator runs on.
@@ -6326,6 +6342,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .read()
                     .as_ref()
                     .is_some_and(|abort| !abort.is_aborted())
+                // CC `abortSignal: abortController?.signal` (`:2909`) for a
+                // foregrounded task.
+                || foreground_task_abort
+                    .read()
+                    .as_ref()
+                    .is_some_and(|abort| !abort.is_aborted())
         })
     };
     let cancel_request_on_cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(on_cancel);
@@ -6333,6 +6355,184 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let on_cancel = Arc::clone(&cancel_request_on_cancel);
         move || on_cancel()
     };
+
+    // Maps to: CC `REPL.tsx:3331-3428` `handleBackgroundQuery` (Ctrl+B
+    // session backgrounding): the foreground query stops and a background
+    // session takes over this conversation. CC 2.1.88 reaches it only through
+    // `SessionBackgroundHint`'s branch its build turns off.
+    let handle_background_query = hooks.use_async_handler({
+        let store = app_store.clone();
+        let commands = commands.clone();
+        let initial_tools = initial_tools.clone();
+        let overrides = system_prompt_overrides.clone();
+        let can_use_tool_for_session = can_use_tool.clone();
+        let thinking = thinking_config.clone();
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+        let terminal_title = terminal_tab_title.clone();
+        let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
+        move |()| {
+            // CC `:3334`: the foreground query stops so the background one
+            // takes over. CC's one `abortController` is the query's, or a
+            // compaction's, which the port keeps apart.
+            if let Some(handle) = active_query.read().clone() {
+                handle.abort_controller.abort_with_reason("background");
+                let _ = handle.commands.try_send(QueryCommand::Abort);
+            }
+            if let Some(abort) = active_compact_abort.read().clone() {
+                abort.abort_with_reason("background");
+            }
+            // CC `:3335-3340`: notifications the abort may produce go to the
+            // background session, so the queue processor does not start a
+            // foreground query for them.
+            let removed_notifications =
+                crate::utils::message_queue_manager::remove_by_filter(|command| {
+                    command.mode == "task-notification"
+                });
+            // CC `:3343-3348` `getToolUseContext(messagesRef.current, [], new
+            // AbortController(), mainLoopModel)`.
+            let state = store.get();
+            let agent = main_thread_agent_definition.read().clone();
+            let mut context = build_repl_process_user_input_context(
+                (*state.tool_permission_context).clone(),
+                &store,
+                history_model_messages(&history_state.read()),
+                read_file_state.read().clone(),
+                loaded_nested_memory_paths.clone(),
+                content_replacement_state.read().clone(),
+                &initial_tools,
+                commands.clone(),
+                debug,
+                &overrides,
+                agent.as_deref(),
+                &can_use_tool_for_session,
+                &thinking,
+                repl_response_length_sink(response_length_ref),
+                repl_stream_mode_sink(stream_mode),
+                repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                repl_set_local_ui(active_local_command_ui),
+            );
+            // CC `:3296-3299`, two members CC's builder has and the port's
+            // installs per turn (`apply_repl_query_turn_context`), which this
+            // path does not take: the session's tools mark their rows in
+            // progress and set the ref interrupt-on-submit reads.
+            install_repl_interruptible_tool_sink(&mut context, &has_interruptible_tool_in_progress);
+            context.set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+            let main_loop_model = repl_main_loop_model(&state);
+            let store = store.clone();
+            let overrides = overrides.clone();
+            let terminal_title = terminal_title.clone();
+            async move {
+                // CC `:3350-3371`: the system prompt, the contexts, and the
+                // prompt the context records as rendered.
+                let additional_working_directories: Vec<String> = state
+                    .tool_permission_context
+                    .additional_working_directories
+                    .keys()
+                    .cloned()
+                    .collect();
+                let default_system_prompt = crate::constants::prompts::get_system_prompt(
+                    &context.tools,
+                    &main_loop_model,
+                    &additional_working_directories,
+                    &context.mcp_clients,
+                );
+                let user_context = crate::context::get_user_context();
+                let system_context = crate::context::get_system_context();
+                let system_prompt =
+                    overrides.apply_with_agent(default_system_prompt, agent.as_deref(), None, None);
+                let mut context = context;
+                context.rendered_system_prompt = Some(system_prompt.clone());
+
+                // CC `:3373-3401`: the taken notifications as attachments,
+                // less those the query already yielded into the history (by
+                // prompt text: their commands carry no uuid). CC reads
+                // `messagesRef.current` again here (`:3386`, `:3404`), so what
+                // the aborted query appended meanwhile is included.
+                let messages = history_model_messages(&history_state.read());
+                let existing_prompts: std::collections::HashSet<String> = messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::Attachment(message) => match &message.attachment {
+                            crate::utils::attachments::Attachment::QueuedCommand {
+                                prompt,
+                                command_mode: Some(mode),
+                                ..
+                            } if mode == "task-notification" => prompt.as_str().map(str::to_string),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                let unique_notifications =
+                    crate::utils::attachments::get_queued_command_attachments(
+                        &removed_notifications,
+                    )
+                    .into_iter()
+                    .map(|attachment| attachment.model_message)
+                    .filter(|message| match message {
+                        Message::Attachment(message) => match &message.attachment {
+                            crate::utils::attachments::Attachment::QueuedCommand {
+                                prompt, ..
+                            } => prompt
+                                .as_str()
+                                .is_none_or(|prompt| !existing_prompts.contains(prompt)),
+                            _ => false,
+                        },
+                        _ => false,
+                    });
+                let mut session_messages = messages;
+                session_messages.extend(unique_notifications);
+
+                // CC `:3403-3416`.
+                crate::tasks::local_main_session_task::start_background_session(
+                    session_messages,
+                    crate::query::QueryParams {
+                        turn_id: uuid::Uuid::new_v4().to_string(),
+                        input: String::new(),
+                        messages: Vec::new(),
+                        model_messages: Vec::new(),
+                        system_prompt,
+                        user_context,
+                        system_context,
+                        query_source: crate::constants::query_source::QuerySource::Prompt,
+                        token_budget: None,
+                        task_budget: None,
+                        max_turns: None,
+                        fallback_model: None,
+                        max_output_tokens_override: None,
+                        skip_cache_write: false,
+                        tool_use_context: context,
+                    },
+                    &terminal_title,
+                    &store,
+                    agent.as_deref().cloned(),
+                );
+            }
+        }
+    });
+    // Maps to: CC `REPL.tsx:3430-3436` `useSessionBackgrounding`.
+    let handle_background_session =
+        crate::hooks::use_session_backgrounding::use_session_backgrounding(
+            &mut hooks,
+            crate::hooks::use_session_backgrounding::UseSessionBackgroundingProps {
+                // CC `setMessages`: the conversation replaced whole.
+                set_messages: Arc::new(move |messages: Vec<Message>| {
+                    let mut history_state = history_state;
+                    history_state.set(Arc::new(seed_history_entries(&messages, &[])));
+                }),
+                set_is_loading: Arc::clone(&set_is_external_loading),
+                reset_loading_state: Arc::clone(&reset_loading_state),
+                set_abort_controller: Arc::new(move |controller| {
+                    let mut foreground_task_abort = foreground_task_abort;
+                    foreground_task_abort.set(controller);
+                }),
+                on_background_query: {
+                    let handle_background_query = handle_background_query.clone();
+                    Arc::new(move || handle_background_query(()))
+                },
+            },
+        );
     // Maps to: CC REPL.tsx:2050-2056 `showBashesDialog` — the REPL's, so it
     // survives PromptInput unmounting; PromptInput renders the dialog.
     let mut show_bashes_dialog = hooks.use_state(|| false);
@@ -8470,12 +8670,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // when every running tool opted into `cancel`; otherwise leave the
             // current query untouched and let the idle queue processor drain
             // this command later.
+            // `params.abortController?.abort('interrupt')` (`:331`) aborts
+            // CC's one controller: the local query's, else a foregrounded
+            // task's (`useSessionBackgrounding.ts:124-127`).
             if has_interruptible_tool_in_progress_for_submit
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 if let Some(handle) = active_query_for_submit.read().clone() {
                     handle.abort_controller.abort_with_reason("interrupt");
                     let _ = handle.commands.try_send(QueryCommand::Abort);
+                } else if let Some(abort) = foreground_task_abort.read().clone() {
+                    abort.abort_with_reason("interrupt");
                 }
             }
             if let Some(queued) = crate::utils::handle_prompt_submit::queued_command_for_submission(
@@ -11414,6 +11619,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // CC REPL.tsx:6865: same visibility/lifetime as PromptInput,
                     // after it in sibling order; never a global Task context.
                     crate::components::session_background_hint::SessionBackgroundHint(
+                        on_background_session: Some(Arc::clone(&handle_background_session)),
                         is_loading: is_loading,
                     )
                     }
@@ -14859,6 +15065,88 @@ mod tests {
             "{:?}",
             resumed.messages
         );
+    }
+
+    /// CC `useSessionBackgrounding.ts:91-127` wired at `REPL.tsx:3430-3436`,
+    /// with `cancelRequestProps.abortSignal` (`:2909`) and `onCancel`
+    /// (`:2869-2876`): a running foregrounded background session fills the
+    /// main view with its messages and keeps the REPL loading (`:1336`), and
+    /// Escape aborts the session's controller.
+    #[test]
+    fn a_foregrounded_background_session_fills_the_view_and_escape_aborts_it_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        crate::utils::message_queue_manager::clear_command_queue();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let registration = crate::tasks::local_main_session_task::register_main_session_task(
+            "background work",
+            &store,
+            None,
+            None,
+        );
+        crate::tasks::local_agent_task::append_message_to_local_agent(
+            &registration.task_id,
+            Message::User(crate::utils::messages::create_user_message(
+                "the session's own question".to_string(),
+            )),
+            &store,
+        );
+        crate::tasks::local_main_session_task::foreground_main_session_task(
+            &registration.task_id,
+            &store,
+        )
+        .expect("a local_agent task");
+        let (probe, _query_channels) = held_query_probe("background-session");
+        let theme = *theme::current();
+        let app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl(app_store: Some(store.clone()))
+                    }
+                }
+            }
+        }
+        .into_any();
+
+        // Escape goes once the session's message and its spinner show (the
+        // wait is the check: the spinner's verb ends in `… (`, which nothing
+        // else on this screen draws). The cancel handler aborts on the key.
+        let played = crate::utils::test_render::play_keys(
+            app,
+            (100, 32),
+            vec![crate::utils::test_render::KeyBatch::until(
+                "the session's message and its spinner",
+                |text| text.contains("the session's own question") && text.contains("… ("),
+                vec![key(KeyCode::Esc)],
+            )],
+        );
+        let rendered = render_script_frames(&played.frames);
+        assert!(
+            registration.abort_controller.is_aborted(),
+            "Escape aborts the foregrounded session; frames=\n{rendered}"
+        );
+        assert_eq!(
+            registration.abort_controller.reason().as_deref(),
+            Some("user-cancel")
+        );
+        // CC `:2846` `resetLoadingState()` ends the external loading; the
+        // task itself goes back only once its query sees the abort and
+        // changes it, and no query runs here. The end state is the frame
+        // after Escape; the exit frame must not bring the spinner back.
+        let settled = canvas_lines(played.settled.last().unwrap()).join("\n");
+        assert!(!settled.contains("… ("), "frames=\n{rendered}");
+        assert!(
+            settled.contains("the session's own question"),
+            "frames=\n{rendered}"
+        );
+        let exit_frame = canvas_lines(played.frames.last().unwrap()).join("\n");
+        assert!(!exit_frame.contains("… ("), "frames=\n{rendered}");
+        let _ = crate::utils::task::disk_output::cleanup_task_output(&registration.task_id);
     }
 
     #[test]
@@ -21456,6 +21744,8 @@ mod tests {
             }
         }
         assert!(abort.is_aborted());
+        // CC `REPL.tsx:2869` `abortController?.abort('user-cancel')`.
+        assert_eq!(abort.reason().as_deref(), Some("user-cancel"));
         assert!(matches!(
             query_command_rx.try_recv(),
             Ok(crate::query::QueryCommand::Abort)

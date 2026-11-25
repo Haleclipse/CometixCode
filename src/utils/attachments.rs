@@ -1961,8 +1961,10 @@ pub(crate) const INLINE_NOTIFICATION_MODES: [&str; 2] = ["prompt", "task-notific
 
 /// Maps to: CC `utils/attachments.ts:1046-1083` `getQueuedCommandAttachments`
 /// — a pure projection over the caller-drained snapshot (the drain itself is
-/// CC query.ts:1566-1578 / query.rs `drain_queued_commands_snapshot`).
-fn get_queued_command_attachments(
+/// CC query.ts:1566-1578 / query.rs `drain_queued_commands_snapshot`). The
+/// REPL's session backgrounding projects the notifications it takes from the
+/// queue the same way (`REPL.tsx:3373-3375`).
+pub(crate) fn get_queued_command_attachments(
     queued_commands: &[crate::utils::message_queue_manager::QueuedCommand],
 ) -> Vec<AttachmentContinuation> {
     queued_commands
