@@ -5332,11 +5332,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // CC `REPL.tsx:4563-4582`: the rest of an accepted speculation's
     // `handleSpeculationAccept`, awaited here on the render task, and the
     // `onQuery([], …)` that follows when it did not complete.
+    // Each acceptance comes with the commands of the render that submitted it,
+    // as CC's `onQuery` reads its render's (`getToolUseContext`'s
+    // dependencies, `:3307-3308`); this future is created once, at mount.
     #[allow(clippy::type_complexity)]
     let speculation_acceptance_channel = hooks.use_const(|| {
         std::sync::Arc::new(async_channel::unbounded::<(
             std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
-            crate::state::app_state_store::ActiveSpeculationState,
+            std::sync::Arc<Vec<crate::commands::Command>>,
         )>())
     });
     let speculation_acceptance_tx = speculation_acceptance_channel.0.clone();
@@ -5348,40 +5351,64 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let reset_timing_refs = Arc::clone(&reset_timing_refs);
         let mock_pump_tx = mock_pump_tx.clone();
         let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+        let initial_tools = initial_tools.clone();
+        let system_prompt_overrides = system_prompt_overrides.clone();
+        let can_use_tool = can_use_tool.clone();
+        let thinking_config = thinking_config.clone();
+        let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
         #[cfg(test)]
         let query_probe = active_query_probe.clone();
         async move {
-            while let Ok((acceptance, active)) = speculation_acceptance_rx.recv().await {
+            while let Ok((acceptance, commands)) = speculation_acceptance_rx.recv().await {
                 if !acceptance.await {
                     continue;
                 }
-                // `handle_speculation_accept` has put the accepted messages in
-                // the history.
-                let entries = history_state.read().clone();
-                let history = history_model_messages(&entries);
-                let rendered = project_history_rows(&entries);
-                let cache = active.cache_safe_params;
-                let mut tool_use_context = cache.tool_use_context.clone();
-                tool_use_context.messages = history.clone();
-                tool_use_context.app_store = crate::tool::AppStoreRef::new(app_store.clone());
-                tool_use_context.read_file_state = read_file_state.read().clone();
-                tool_use_context.loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
-                tool_use_context.content_replacement_state =
-                    content_replacement_state.read().clone();
-                // The cached context may carry an earlier query's setter;
-                // this turn writes the REPL's set like every other turn.
-                tool_use_context.set_in_progress_tool_use_ids =
-                    set_in_progress_tool_use_ids.clone();
-                let params = crate::query::QueryParams {
+                // `onQuery([], newAbortController, true, [], mainLoopModel)`:
+                // the accepted turn is already in the history, so a refusal
+                // has nothing to queue.
+                let Some(generation) = try_start_query(&query_guard, &*reset_timing_refs, &[])
+                else {
+                    continue;
+                };
+                // `onQueryImpl` writes the command's allowed tools, here none,
+                // before the `shouldQuery` gate (`:3624-3653`).
+                let command_permission_context = apply_repl_command_allowed_tools(&app_store, &[]);
+                // One read of the history `handle_speculation_accept` has
+                // written, for the context and the query alike (CC's
+                // `latestMessages`, `:3918`).
+                let entries_snapshot = Arc::clone(&*history_state.read());
+                // `:3674-3679` `getToolUseContext(messagesIncludingNewMessages,
+                // [], abortController, mainLoopModelParam)`, built fresh.
+                let main_thread_agent = main_thread_agent_definition.read().clone();
+                let context = build_repl_process_user_input_context(
+                    (*app_store.get().tool_permission_context).clone(),
+                    &app_store,
+                    history_model_messages(&entries_snapshot),
+                    read_file_state.read().clone(),
+                    loaded_nested_memory_paths.clone(),
+                    content_replacement_state.read().clone(),
+                    &initial_tools,
+                    commands.clone(),
+                    debug,
+                    &system_prompt_overrides,
+                    main_thread_agent.as_deref(),
+                    &can_use_tool,
+                    &thinking_config,
+                    repl_response_length_sink(response_length_ref),
+                    repl_stream_mode_sink(stream_mode),
+                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                    repl_set_local_ui(active_local_command_ui),
+                );
+                // The messages, the prompts and the contexts are the turn's,
+                // written by `apply_repl_query_turn_context` below.
+                let mut params = crate::query::QueryParams {
                     turn_id: Uuid::new_v4().to_string(),
-                    // The accepted user turn is already in typed history;
-                    // CC calls `onQuery([])` for this continuation.
                     input: String::new(),
-                    messages: rendered,
-                    model_messages: history,
-                    system_prompt: cache.system_prompt.clone(),
-                    user_context: cache.user_context.clone(),
-                    system_context: cache.system_context.clone(),
+                    messages: Vec::new(),
+                    model_messages: Vec::new(),
+                    system_prompt: Default::default(),
+                    user_context: Default::default(),
+                    system_context: Default::default(),
                     query_source: crate::constants::query_source::QuerySource::Prompt,
                     token_budget: None,
                     task_budget: None,
@@ -5389,33 +5416,62 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     fallback_model: None,
                     max_output_tokens_override: None,
                     skip_cache_write: false,
-                    tool_use_context,
+                    tool_use_context: context,
                 };
-                // `onQuery([])`: the accepted turn is already in history,
-                // so a refusal has nothing to queue.
-                if let Some(generation) = try_start_query(&query_guard, &*reset_timing_refs, &[]) {
-                    // `onQuery([])` prepares the IDE integration too, from
-                    // the store's clients (`REPL.tsx:3566-3569`).
-                    prepare_ide_integration_for_query(&app_store.get().mcp.clients);
-                    stream_mode.set(SpinnerMode::Responding);
-                    response_length_ref.set(0);
-                    #[cfg(test)]
-                    let query_handle = if let Some(probe) = query_probe.as_ref() {
-                        probe.started_queries.lock().unwrap().push(params);
-                        probe.next_handle()
-                    } else {
-                        spawn_query(params, production_deps())
-                    };
-                    #[cfg(not(test))]
-                    let query_handle = spawn_query(params, production_deps());
-                    run_query(
-                        &mut active_query,
-                        &mut running_queries,
-                        query_handle,
-                        generation,
-                    );
-                    let _ = mock_pump_tx.try_send(());
-                }
+                // `:3700-3725`: both kill switches settle before the query.
+                let gate_snapshot = app_store.get();
+                tokio::join!(
+                    crate::utils::permissions::bypass_permissions_killswitch::check_and_disable_bypass_permissions_if_needed(
+                        &command_permission_context,
+                        &app_store,
+                    ),
+                    crate::utils::permissions::bypass_permissions_killswitch::check_and_disable_auto_mode_if_needed(
+                        &command_permission_context,
+                        &app_store,
+                        Some(gate_snapshot.fast_mode),
+                    ),
+                );
+                apply_repl_query_turn_context(
+                    &mut params,
+                    &app_store,
+                    &entries_snapshot,
+                    content_replacement_state.read().clone(),
+                    main_thread_agent.as_deref(),
+                    &initial_tools,
+                    // `onQuery([], …, mainLoopModel)`: the session's model,
+                    // no effort of its own.
+                    None,
+                    None,
+                    &system_prompt_overrides,
+                    &can_use_tool,
+                    &has_interruptible_tool_in_progress,
+                    &set_in_progress_tool_use_ids,
+                    &thinking_config,
+                    // The builder above applied the builder-owned fields.
+                    None,
+                    repl_response_length_sink(response_length_ref),
+                    repl_stream_mode_sink(stream_mode),
+                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                    repl_set_local_ui(active_local_command_ui),
+                );
+                stream_mode.set(SpinnerMode::Responding);
+                response_length_ref.set(0);
+                #[cfg(test)]
+                let query_handle = if let Some(probe) = query_probe.as_ref() {
+                    probe.started_queries.lock().unwrap().push(params);
+                    probe.next_handle()
+                } else {
+                    spawn_query(params, production_deps())
+                };
+                #[cfg(not(test))]
+                let query_handle = spawn_query(params, production_deps());
+                run_query(
+                    &mut active_query,
+                    &mut running_queries,
+                    query_handle,
+                    generation,
+                );
+                let _ = mock_pump_tx.try_send(());
             }
         }
     });
@@ -8562,14 +8618,14 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // writes are made.
             let acceptance =
                 crate::services::prompt_suggestion::speculation::handle_speculation_accept(
-                    accept.state.clone(),
+                    accept.state,
                     accept.speculation_session_time_saved_ms,
                     store,
                     input,
                     deps,
                 );
-            let _ =
-                speculation_acceptance_tx_for_submit.try_send((Box::pin(acceptance), accept.state));
+            let _ = speculation_acceptance_tx_for_submit
+                .try_send((Box::pin(acceptance), commands_for_submit.clone()));
             return;
         }
         // CC `handlePromptSubmit.ts:188`: an empty input submits nothing,
@@ -20975,11 +21031,21 @@ mod tests {
             generation_request_id: None,
         };
         let store = crate::state::store::AppStore::new(initial, None);
+        // The speculation's cached parameters, each marked so the follow-up
+        // shows it did not reuse them: an aborted controller on the context,
+        // a sentinel in the user context, the system prompt `["system"]`.
+        let cached_context = {
+            let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
+            context.abort_controller.abort();
+            context
+        };
         let cache = Arc::new(crate::utils::forked_agent::CacheSafeParams {
             system_prompt: vec!["system".to_string()],
-            user_context: Default::default(),
+            user_context: [("cachedSentinel".to_string(), "cached".to_string())]
+                .into_iter()
+                .collect(),
             system_context: Default::default(),
-            tool_use_context: crate::tool::ToolUseContext::default().with_app_store(store.clone()),
+            tool_use_context: cached_context,
             fork_context_messages: Arc::new(Vec::new()),
         });
         store.replace_with(|state| {
@@ -21013,6 +21079,9 @@ mod tests {
                 },
             );
         });
+        // A skill's allowed tools from an earlier turn, which `onQueryImpl`
+        // resets for the follow-up (`REPL.tsx:3624-3653`).
+        apply_repl_command_allowed_tools(&store, &["Bash".to_string()]);
         let (probe, _query_channels) = held_query_probe("speculation-follow-up");
         let theme = *theme::current();
         let mut app = element! {
@@ -21040,8 +21109,9 @@ mod tests {
             }
         }
         keys.try_send(key(KeyCode::Enter)).unwrap();
-        // The query starts with a visible change (the spinner) after it is
-        // recorded.
+        // The admitted turn shows the spinner, whose animation keeps drawing
+        // frames; the query is recorded within the same poll once the kill
+        // switches, which have already run in this process, return.
         eprintln!("follow-up: waiting for the follow-up query");
         loop {
             frames.next().await.expect("the REPL ended");
@@ -21052,6 +21122,30 @@ mod tests {
 
         let started = probe.started_queries.lock().unwrap();
         assert_eq!(started.len(), 1);
+        // `onQuery([])` runs `onQueryImpl` (`:3552-3848`): the allowed tools
+        // reset and the system prompt built for this turn, not the
+        // speculation's cached one.
+        assert_eq!(
+            store
+                .get()
+                .tool_permission_context
+                .always_allow_rules
+                .get(&crate::types::permissions::PermissionRuleSource::Command),
+            Some(&Vec::new())
+        );
+        assert!(!started[0].system_prompt.is_empty());
+        assert_ne!(started[0].system_prompt, vec!["system".to_string()]);
+        // `getToolUseContext` builds a fresh context with its own controller
+        // and the turn's setters, not the speculation's cached one.
+        assert!(!started[0].tool_use_context.abort_controller.is_aborted());
+        assert!(!started[0].user_context.contains_key("cachedSentinel"));
+        assert!(
+            started[0]
+                .tool_use_context
+                .set_has_interruptible_tool_in_progress
+                .0
+                .is_some()
+        );
         // The conversation's user and assistant turns; the internal build
         // also appends the speculation's feedback, a system message.
         let user_texts = started[0]
