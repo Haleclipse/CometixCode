@@ -169,6 +169,7 @@ fn start_stall_watchdog(
                     priority: crate::utils::message_queue_manager::QueuePriority::Next,
                     agent_id: agent_id.clone(),
                     is_meta: false,
+                    origin: None,
                     uuid: None,
                     skip_slash_commands: false,
                     workload: None,
@@ -245,6 +246,7 @@ fn enqueue_shell_notification(
             agent_id: agent_id.map(str::to_string),
             // `:219-224`: neither meta nor skipping slash commands.
             is_meta: false,
+            origin: None,
             uuid: None,
             skip_slash_commands: false,
             workload: None,

@@ -70,6 +70,11 @@ pub struct QueuedCommand {
     pub priority: QueuePriority,
     pub agent_id: Option<String>,
     pub is_meta: bool,
+    /// Maps to: CC `types/textInputTypes.ts:336-341` `origin`: where the
+    /// command came from, stamped onto the user message it becomes; `None`
+    /// is the keyboard. Only channel messages set it
+    /// (`enqueue_channel_message_notification`).
+    pub origin: Option<crate::types::message::MessageOrigin>,
     pub uuid: Option<String>,
     pub skip_slash_commands: bool,
     /// Maps to: CC `types/textInputTypes.ts:342-349` `workload`: the tag the
@@ -92,6 +97,7 @@ impl QueuedCommand {
             priority: QueuePriority::Next,
             agent_id: None,
             is_meta: false,
+            origin: None,
             uuid: None,
             skip_slash_commands: false,
             workload: None,
@@ -371,13 +377,21 @@ pub fn is_queued_command_editable(command: &QueuedCommand) -> bool {
     is_prompt_input_mode_editable(&command.mode) && !command.is_meta
 }
 
-/// Maps to CC `messageQueueManager.ts:368-376` `isQueuedCommandVisible`.
-///
-/// The current Rust carrier has no channel-origin field or feature-gated
-/// channel preview.  For the represented fields, visibility is exactly the
-/// editable predicate; task notifications/meta commands remain hidden from
-/// the prompt preview.
+/// Maps to CC `messageQueueManager.ts:368-375` `isQueuedCommandVisible`: the
+/// editable commands, and in a build with channels a channel message too —
+/// shown so the keyboard user sees what arrived, never editable (raw XML).
 pub fn is_queued_command_visible(command: &QueuedCommand) -> bool {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    if (feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels))
+        && command
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            == Some("channel")
+    {
+        return true;
+    }
     is_queued_command_editable(command)
 }
 
@@ -603,6 +617,7 @@ mod tests {
             priority: QueuePriority::Next,
             agent_id: None,
             is_meta: false,
+            origin: None,
             uuid: None,
             skip_slash_commands: false,
             workload: None,

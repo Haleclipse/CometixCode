@@ -7644,6 +7644,10 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         context: command_context.clone(),
                     }
                 });
+                // CC stamps `cmd.origin ?? …` onto every command's user
+                // messages (`handlePromptSubmit.ts:503-512`); this branch does
+                // not, as no command reaching it has an origin: only channel
+                // messages carry one, and they skip slash commands.
                 let result = if let Some((mcp_command, args)) = mcp_prompt {
                     let turn_id = first_command
                         .uuid

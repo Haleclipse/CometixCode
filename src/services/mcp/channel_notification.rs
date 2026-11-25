@@ -386,9 +386,10 @@ pub fn gate_channel_server_from_context(
     ChannelGateResult::Register
 }
 
-/// Maps to: CC `useManageMCPConnections.ts` channel notification handler's
-/// `enqueue({ mode: 'prompt', priority: 'next', isMeta: true,
-/// skipSlashCommands: true })` call.
+/// Maps to: CC `useManageMCPConnections.ts:523-530` and `print.ts:4749-4756`,
+/// `:4825-4832`, the channel notification handlers' `enqueue({ mode:
+/// 'prompt', value: wrapChannelMessage(...), priority: 'next', isMeta: true,
+/// origin: { kind: 'channel', server }, skipSlashCommands: true })`.
 pub fn enqueue_channel_message_notification(
     server_name: &str,
     content: &str,
@@ -398,6 +399,7 @@ pub fn enqueue_channel_message_notification(
         QueuedCommand::new(wrap_channel_message(server_name, content, meta), "prompt");
     command.priority = QueuePriority::Next;
     command.is_meta = true;
+    command.origin = Some(serde_json::json!({ "kind": "channel", "server": server_name }));
     command.skip_slash_commands = true;
     enqueue(command);
 }
@@ -658,9 +660,22 @@ mod tests {
         let queue = get_command_queue();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].mode, "prompt");
+        assert_eq!(queue[0].priority, QueuePriority::Next);
         assert!(queue[0].is_meta);
+        assert_eq!(
+            queue[0].origin,
+            Some(serde_json::json!({"kind": "channel", "server": "slack"}))
+        );
         assert!(queue[0].skip_slash_commands);
         assert!(queue[0].value.contains("<channel source=\"slack\">"));
+        // CC `isQueuedCommandVisible` (`messageQueueManager.ts:368-375`): a
+        // meta command is shown only through the channel branch, which a
+        // build with KAIROS or KAIROS_CHANNELS has.
+        use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+        assert_eq!(
+            crate::utils::message_queue_manager::is_queued_command_visible(&queue[0]),
+            feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels)
+        );
         clear_command_queue();
     }
 }

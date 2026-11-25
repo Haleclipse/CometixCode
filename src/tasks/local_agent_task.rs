@@ -961,6 +961,7 @@ pub fn enqueue_agent_notification_xml(notification: String) {
             priority: crate::utils::message_queue_manager::QueuePriority::Later,
             agent_id: None,
             is_meta: false,
+            origin: None,
             uuid: None,
             skip_slash_commands: false,
             workload: None,

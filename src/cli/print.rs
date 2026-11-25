@@ -1301,11 +1301,12 @@ fn gate_channel_connection(
 
 /// The channel message handler print binds (`print.ts:4733-4758`,
 /// `:4809-4834`): each message logged and queued as the interactive register
-/// block queues it — a meta prompt at `next`, not a slash command
+/// block queues it — a meta prompt at `next` from the channel (`origin:
+/// {kind: 'channel', server}`), not a slash command
 /// (`enqueue_channel_message_notification`) — for the drain to take between
-/// turns. CC also stamps `origin: {kind: 'channel', server}`, which the
-/// port's queued command does not carry yet, so a message taken mid-turn is
-/// worded as the user's. `tengu_mcp_channel_message` is analytics, not ported.
+/// turns, or a running turn to take as a `queued_command` attachment, which
+/// the origin words as channel content. `tengu_mcp_channel_message` is
+/// analytics, not ported.
 fn set_channel_message_handler(connected: &crate::services::mcp::types::ConnectedMcpServer) {
     use crate::services::mcp::channel_notification::{
         CHANNEL_MESSAGE_NOTIFICATION_METHOD, enqueue_channel_message_notification,

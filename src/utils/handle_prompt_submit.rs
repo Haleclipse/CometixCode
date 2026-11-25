@@ -511,16 +511,20 @@ impl HandlePromptSubmit {
             })
             .await;
             let mut result = result;
-            // CC `handlePromptSubmit.ts:497-512`: an idle-dequeued
-            // task-notification's user messages carry `origin: {kind:
-            // 'task-notification'}` (`cmd.origin` has no carrier on the
-            // port's `QueuedCommand`), and stay visible rather than meta.
-            if command.mode == "task-notification" {
+            // CC `handlePromptSubmit.ts:497-512`: the command's user messages
+            // carry its origin (a channel message's), or for a
+            // task-notification `{kind: 'task-notification'}`, which stays
+            // visible rather than meta.
+            let origin = command.origin.clone().or_else(|| {
+                (command.mode == "task-notification")
+                    .then(|| serde_json::json!({ "kind": "task-notification" }))
+            });
+            if let Some(origin) = origin {
                 for message in &mut result.messages {
                     if let crate::types::message::RenderableMessageKind::User { message, .. } =
                         &mut message.kind
                     {
-                        message.origin = Some(serde_json::json!({ "kind": "task-notification" }));
+                        message.origin = Some(origin.clone());
                     }
                 }
             }
@@ -880,6 +884,54 @@ mod tests {
             user.origin,
             Some(serde_json::json!({"kind": "task-notification"}))
         );
+    }
+
+    /// CC `handlePromptSubmit.ts:503-512`: a channel message dequeued while
+    /// idle carries its `cmd.origin` onto its user message, and a command's
+    /// own origin wins over the task-notification one (`cmd.origin ?? …`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_idle_channel_message_carries_its_origin_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        crate::services::mcp::channel_notification::enqueue_channel_message_notification(
+            "plugin:telegram:telegram",
+            "hello",
+            None,
+        );
+        let channel = queue::dequeue(|_| true).expect("the queued channel message");
+        let origin = serde_json::json!({"kind": "channel", "server": "plugin:telegram:telegram"});
+        let notification = queue::QueuedCommand {
+            origin: Some(origin.clone()),
+            ..queue::QueuedCommand::new("<task-notification/>", "task-notification")
+        };
+        let handler = HandlePromptSubmit::new(Arc::new(Vec::new()));
+        for command in [channel, notification] {
+            let submitted = handler
+                .submit_queued_commands_deferred_query_with_context(
+                    vec![command],
+                    crate::tool::ToolUseContext::default(),
+                )
+                .await;
+            let origins = submitted
+                .messages
+                .iter()
+                .filter_map(|message| match &message.kind {
+                    RenderableMessageKind::User { message, .. } => Some(message.origin.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(!origins.is_empty(), "{:#?}", submitted.messages);
+            assert!(
+                origins
+                    .iter()
+                    .all(|stamped| stamped.as_ref() == Some(&origin)),
+                "{origins:?}"
+            );
+        }
     }
 
     /// CC `executeUserInput` (`handlePromptSubmit.ts:514-521`): a batch's

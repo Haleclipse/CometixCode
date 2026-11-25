@@ -1973,10 +1973,12 @@ fn get_queued_command_attachments(
 }
 
 /// Maps to: CC `utils/attachments.ts:1060-1081` — the per-command
-/// `queued_command` attachment payload. `pastedContents` image blocks
-/// (:1061-1071) have no Rust carrier yet (`QueuedCommand` lacks the field;
-/// paste/bridge seam), so `prompt` is the command's value as queued: its
-/// blocks when it was sent as blocks, otherwise the string.
+/// `queued_command` attachment payload. CC appends the image blocks built
+/// from the command's `pastedContents` after its text (:1062-1071); the port
+/// does not build them yet, though `QueuedCommand.pasted_contents` carries
+/// them, so `prompt` is the command's value as queued — its blocks when it
+/// was sent as blocks, otherwise the string — and a pasted image queued
+/// during a turn reaches the model as text only.
 fn queued_command_attachment(
     command: &crate::utils::message_queue_manager::QueuedCommand,
 ) -> AttachmentContinuation {
@@ -1985,14 +1987,14 @@ fn queued_command_attachment(
         // CC `source_uuid: _.uuid` (:1075).
         source_uuid: command.uuid.clone(),
         // CC `imagePasteIds: getImagePasteIds(_.pastedContents)` (:1076) —
-        // absent until the pastedContents carrier exists.
+        // not built yet, with the image blocks above.
         image_paste_ids: None,
         // CC `commandMode: _.mode` (:1077).
         command_mode: Some(command.mode.clone()),
-        // CC `origin: _.origin` (:1078) — the Rust QueuedCommand has no
-        // origin field yet. Current human/task-notification queue producers
-        // therefore use the source commandMode fallback at normalization.
-        origin: None,
+        // CC `origin: _.origin` (:1078): a channel message's, which the
+        // normalization words as untrusted channel content; the others have
+        // none and take the commandMode fallback there.
+        origin: command.origin.clone(),
         // CC `isMeta: _.isMeta` (:1079): enqueue sites only ever set `true`,
         // so a `false` projects back to the absent field.
         is_meta: command.is_meta.then_some(true),
@@ -3977,6 +3979,7 @@ mod tests {
                 priority: crate::utils::message_queue_manager::QueuePriority::Later,
                 agent_id: None,
                 is_meta: true,
+                origin: None,
                 uuid: Some("queued-1".to_string()),
                 skip_slash_commands: true,
                 workload: None,
@@ -3993,6 +3996,7 @@ mod tests {
                 priority: crate::utils::message_queue_manager::QueuePriority::Next,
                 agent_id: None,
                 is_meta: false,
+                origin: None,
                 uuid: None,
                 skip_slash_commands: false,
                 workload: None,
@@ -4043,6 +4047,65 @@ mod tests {
             }
             other => panic!("unexpected queued command model message: {other:?}"),
         }
+    }
+
+    /// CC `origin: _.origin` (:1078): a channel message the turn takes
+    /// mid-turn keeps its origin, so the model reads it as untrusted channel
+    /// content (`messages.ts:5505-5506`), not as a message from the user.
+    #[tokio::test]
+    async fn a_queued_channel_message_reaches_the_model_as_channel_content_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        let _queue_lock = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::clear_command_queue();
+        crate::services::mcp::channel_notification::enqueue_channel_message_notification(
+            "plugin:telegram:telegram",
+            "hello",
+            None,
+        );
+        let snapshot = queue::get_command_queue();
+        queue::clear_command_queue();
+
+        let attachments = get_attachments(GetAttachmentMessagesParams {
+            tool_use_context: &mut ToolUseContext::default(),
+            messages: &[],
+            query_source: &QuerySource::Prompt,
+            queued_commands: snapshot,
+        })
+        .await;
+        let queued = attachments
+            .iter()
+            .find_map(|attachment| match &attachment.model_message {
+                Message::Attachment(message)
+                    if matches!(message.attachment, Attachment::QueuedCommand { .. }) =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .expect("the channel message's queued_command attachment");
+        let Attachment::QueuedCommand { origin, .. } = &queued.attachment else {
+            unreachable!()
+        };
+        assert_eq!(
+            origin,
+            &Some(serde_json::json!({"kind": "channel", "server": "plugin:telegram:telegram"}))
+        );
+        let normalized =
+            crate::utils::messages::normalize_attachment_for_api(queued, Some("claude-opus-4-6"));
+        let [message] = normalized.as_slice() else {
+            panic!("one user message: {normalized:#?}");
+        };
+        // CC makes the message meta when the attachment has an origin.
+        let crate::types::message::UserContent::MetaText(text) = &message.content[0] else {
+            panic!("meta text expected: {:?}", message.content[0]);
+        };
+        assert!(
+            text.contains(
+                "A message arrived from plugin:telegram:telegram while you were working:\n<channel source=\"plugin:telegram:telegram\">\nhello\n</channel>"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("This is NOT from your user"), "{text}");
     }
 
     /// CC `isMeta: _.isMeta` (:1079) leaves the field undefined when the
@@ -4390,6 +4453,7 @@ mod tests {
                 priority: crate::utils::message_queue_manager::QueuePriority::Later,
                 agent_id: None,
                 is_meta: true,
+                origin: None,
                 uuid: None,
                 skip_slash_commands: true,
                 workload: None,
