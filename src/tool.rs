@@ -319,13 +319,10 @@ pub struct AbortController {
     /// foreground commands when a new queued message arrives.
     reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     parents: std::sync::Arc<Vec<AbortController>>,
-    /// Cached own SDK pair — [`AbortController::signal`] reuses this for the turn.
-    own_sdk: std::sync::Arc<
-        std::sync::Mutex<Option<(anthropic_sdk::AbortHandle, anthropic_sdk::AbortSignal)>>,
-    >,
-    /// Handles that must abort when this controller aborts: own handle +
-    /// descendants that registered via parent fan-out.
-    linked_handles: std::sync::Arc<std::sync::Mutex<Vec<anthropic_sdk::AbortHandle>>>,
+    /// Cached own SDK signal — [`AbortController::signal`] reuses it for the
+    /// turn — with the listener that aborts it, registered on this controller
+    /// and every ancestor and removed with the last clone of this controller.
+    own_sdk: std::sync::Arc<std::sync::Mutex<Option<(anthropic_sdk::AbortSignal, AbortListener)>>>,
     /// Abort listeners that this controller's abort runs: its own and its
     /// descendants' (see [`AbortController::add_abort_listener`]).
     listeners: AbortListenerRegistry,
@@ -393,7 +390,6 @@ impl Default for AbortController {
             reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
             parents: std::sync::Arc::new(Vec::new()),
             own_sdk: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            linked_handles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             listeners: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -406,7 +402,6 @@ impl AbortController {
             reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
             parents: std::sync::Arc::new(vec![parent]),
             own_sdk: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            linked_handles: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             listeners: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -487,19 +482,10 @@ impl AbortController {
         }
         self.aborted
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // Poisoned mutex still carries handles we must cancel (Escape mid-classify).
-        {
-            let handles = self
-                .linked_handles
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for handle in handles.iter() {
-                handle.abort();
-            }
-        }
         // The `abort` event: this controller's listeners and its
-        // descendants', run outside the lock since a listener may register
-        // or drop others. Each runs once (`{ once: true }`).
+        // descendants' — the SDK signals [`Self::signal`] handed out among
+        // them — run outside the lock since a listener may register or drop
+        // others. Each runs once (`{ once: true }`).
         let listeners = std::mem::take(
             &mut *self
                 .listeners
@@ -536,10 +522,19 @@ impl AbortController {
 
     /// Maps to: CC `AbortController.signal` — the accessor every call site uses
     /// (`AgentTool.tsx:680`, `WebSearchTool.ts:277`, `utils.ts:419`, …).
-    /// **One pair per controller.**
+    /// **One signal per controller.**
     ///
-    /// Registers on parents so parent abort cancels this signal (CC AbortSignal
-    /// tree: parent abort is visible to child signals).
+    /// It aborts when this controller or any ancestor does: CC's
+    /// `createChildAbortController` (`utils/abortController.ts:68-99`) passes
+    /// a parent's abort down level by level, so a request made on a
+    /// descendant's signal is cancelled from any level above it. The signal
+    /// is aborted from an abort listener, which [`Self::add_abort_listener`]
+    /// registers on the whole chain. CC's parent keeps its handler until the
+    /// child aborts (`:89-95`) and holds the child weakly; here the listener
+    /// is removed with the last clone of this controller instead, so while a
+    /// signal is in use its caller must hold a clone of the controller (every
+    /// caller does: the controller is a borrowed context's, a local, or moved
+    /// into the task that uses the signal).
     ///
     /// Named `sdk_abort_signal` until now, apparently to flag that the return
     /// type comes from `anthropic_sdk`. CC's `.signal` returns a different type
@@ -551,28 +546,23 @@ impl AbortController {
             .own_sdk
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, signal)) = own.as_ref() {
+        if let Some((signal, _)) = own.as_ref() {
             return signal.clone();
         }
 
         let (handle, signal) = anthropic_sdk::AbortSignal::pair();
+        let listener = {
+            let handle = handle.clone();
+            self.add_abort_listener(move |_| handle.abort())
+        };
+        // An abort that lands during the registration runs the listener; one
+        // before it does not (a listener added to an aborted signal never
+        // runs), so the state is read again now that the listener is in.
         if self.is_aborted() {
             handle.abort();
         }
-        self.register_linked_handle(handle.clone());
-        for parent in self.parents.iter() {
-            parent.register_linked_handle(handle.clone());
-        }
-        *own = Some((handle, signal.clone()));
+        *own = Some((signal.clone(), listener));
         signal
-    }
-
-    fn register_linked_handle(&self, handle: anthropic_sdk::AbortHandle) {
-        let mut handles = self
-            .linked_handles
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        handles.push(handle);
     }
 }
 
@@ -2898,6 +2888,60 @@ mod tests {
         parent.abort();
         assert!(signal.is_aborted());
         assert!(child.is_aborted());
+    }
+
+    /// CC `createChildAbortController` (`utils/abortController.ts:68-99`)
+    /// passes an abort down level by level, so a request made on a
+    /// grandchild's signal is cancelled by the root's abort — the foreground
+    /// subagent's request, several levels below the turn the user stops.
+    #[test]
+    fn abort_controller_root_abort_cancels_a_grandchild_sdk_signal() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let grandchild = AbortController::child_of(child.clone());
+        let great_grandchild = AbortController::child_of(grandchild.clone());
+        let signals = [grandchild.signal(), great_grandchild.signal()];
+        assert!(signals.iter().all(|signal| !signal.is_aborted()));
+        root.abort_with_reason("interrupt");
+        assert!(signals.iter().all(anthropic_sdk::AbortSignal::is_aborted));
+    }
+
+    /// CC's child signal exists from construction, so an ancestor's abort has
+    /// already aborted it (`propagateAbort`); the port creates the SDK signal
+    /// on first use, so one first taken after an ancestor aborted must start
+    /// aborted.
+    #[test]
+    fn abort_controller_sdk_signal_taken_after_an_ancestor_abort_starts_aborted() {
+        let root = AbortController::default();
+        let grandchild = AbortController::child_of(AbortController::child_of(root.clone()));
+        root.abort();
+        assert!(grandchild.signal().is_aborted());
+    }
+
+    /// A controller whose signal was taken leaves nothing behind on its
+    /// ancestors once its last clone is gone, so a long-lived ancestor does not
+    /// gather its descendants' listeners. CC's parent holds the child weakly
+    /// and drops its handler when the child aborts (`:80-96`); the port drops
+    /// it with the controller (see [`AbortController::signal`]).
+    #[test]
+    fn dropped_controller_leaves_no_sdk_signal_listener_on_its_ancestors() {
+        let root = AbortController::default();
+        let child = AbortController::child_of(root.clone());
+        let grandchild = AbortController::child_of(child.clone());
+        let signal = grandchild.signal();
+        let clone = grandchild.clone();
+        assert_eq!(root.listeners.lock().unwrap().len(), 1);
+        assert_eq!(child.listeners.lock().unwrap().len(), 1);
+
+        drop(grandchild);
+        assert_eq!(root.listeners.lock().unwrap().len(), 1, "a clone remains");
+        drop(clone);
+        assert!(root.listeners.lock().unwrap().is_empty());
+        assert!(child.listeners.lock().unwrap().is_empty());
+        // What this pins is the cleanup, not a contract: a caller holds a
+        // clone of the controller while it uses the signal.
+        root.abort();
+        assert!(!signal.is_aborted(), "the released listener is gone");
     }
 
     fn recording_listener(

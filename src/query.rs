@@ -14076,6 +14076,104 @@ mod tests {
         );
     }
 
+    /// CC aborts a request made on any descendant of the controller the user
+    /// stops (`utils/abortController.ts:68-99`): a foreground subagent's query
+    /// runs several levels below the turn. Here only an ancestor two levels
+    /// above the query's context aborts — no `QueryCommand` — and the model
+    /// call, which like the HTTP request ends only when its signal aborts,
+    /// ends the query as aborted.
+    #[test]
+    fn query_actor_request_is_cancelled_by_an_ancestor_abort_like_official() {
+        /// Tells the test, once it holds the request's signal, whether that
+        /// signal was already aborted — so the abort lands after the signal
+        /// was taken, whatever runs between the request's start and its call.
+        #[derive(Clone, Debug)]
+        struct SignalBoundStreamDeps {
+            got_signal: async_channel::Sender<bool>,
+        }
+
+        impl crate::query::deps::QueryDeps for SignalBoundStreamDeps {
+            fn call_model(
+                &self,
+                request: crate::query::deps::CallModelRequest,
+            ) -> crate::query::deps::CallModelStreamFuture {
+                let signal = request.options.abort_signal;
+                let _ = self.got_signal.try_send(
+                    signal
+                        .as_ref()
+                        .is_some_and(anthropic_sdk::AbortSignal::is_aborted),
+                );
+                Box::pin(async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    tokio::spawn(async move {
+                        if let Some(mut signal) = signal {
+                            signal.aborted().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                        drop(tx);
+                    });
+                    Ok(rx)
+                })
+            }
+        }
+
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let root = crate::tool::AbortController::default();
+        let context = crate::tool::ToolUseContext {
+            abort_controller: crate::tool::AbortController::child_of(
+                crate::tool::AbortController::child_of(root.clone()),
+            ),
+            ..crate::tool::ToolUseContext::default()
+        };
+        // The actor's controller as `spawn_query` makes it: a child of its
+        // context's, three levels below `root`.
+        let actor_abort = create_query_abort_controller(&context);
+        let params = QueryParams {
+            turn_id: "turn-ancestor-abort".to_string(),
+            input: "wait".to_string(),
+            messages: vec![RenderableMessage::user("u1", "wait")],
+            model_messages: Vec::new(),
+            system_prompt: Vec::new(),
+            user_context: std::collections::BTreeMap::new(),
+            system_context: std::collections::BTreeMap::new(),
+            query_source: QuerySource::Prompt,
+            token_budget: None,
+            task_budget: None,
+            max_turns: None,
+            fallback_model: None,
+            max_output_tokens_override: None,
+            skip_cache_write: false,
+            tool_use_context: context,
+        };
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        let (got_signal, signal_taken) = async_channel::unbounded();
+
+        let terminal = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let actor = run_query_actor_with_abort(
+                    params,
+                    SignalBoundStreamDeps { got_signal },
+                    event_tx,
+                    command_rx,
+                    actor_abort,
+                );
+                let driver = async {
+                    let already_aborted = signal_taken.recv().await.unwrap();
+                    assert!(!already_aborted, "nothing aborted before the request");
+                    root.abort();
+                };
+                let (terminal, _) = tokio::join!(actor, driver);
+                terminal
+            });
+
+        assert_eq!(terminal.reason, "aborted_streaming");
+    }
+
     /// Maps to: CC `query.ts:1045-1046` — `if (signal.reason !== 'interrupt')`.
     /// A submit-interrupt is followed immediately by the queued user message
     /// that caused it, so CC skips the marker; only the REPL's submit paths
