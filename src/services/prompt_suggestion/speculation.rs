@@ -824,9 +824,10 @@ fn schedule_overlay_cleanup(path: PathBuf) {
     }
 }
 
-/// Maps to CC `abortSpeculation(setAppState)` for non-REPL state mutations.
-/// The suggestion text is intentionally untouched; only the precomputed active
-/// response is invalidated. Returns false for idle/duplicate notifications.
+/// Maps to CC `abortSpeculation(setAppState)` (`speculation.ts:802-833`),
+/// synchronous as CC's is, the overlay removed in the background: the
+/// precomputed active response is invalidated, the suggestion text left
+/// alone. Returns false for idle/duplicate notifications.
 pub fn abort_speculation_for_store(store: &crate::state::store::AppStore) -> bool {
     let Some(active) = take_active_speculation_from_store(store) else {
         return false;

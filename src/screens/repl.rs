@@ -8629,6 +8629,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let permission_queue_for_submit = permission_queue;
     let execute_user_input_for_submit = execute_user_input.clone();
     let mut on_submit = move |submission: PromptSubmission| {
+        // CC `handlePromptSubmit.ts:188`: an empty input submits nothing,
+        // images or not — PromptInput lets an image-only input through
+        // (`PromptInput.tsx:1421-1423`).
+        {
+            use crate::utils::string_utils::JsTrim;
+            if submission.text.js_trim().is_empty() {
+                return;
+            }
+        }
         let from_keybinding = submission.from_keybinding;
         let text = crate::utils::prompt_history::expand_pasted_text_refs(
             &submission.text,

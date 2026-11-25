@@ -76,6 +76,7 @@ use crate::state::app_state::use_app_state;
 use crate::state::app_state_store::FooterItem;
 use crate::tools::agent_tool::agent_color_manager::parse_agent_color_name;
 use crate::types::permissions::PermissionMode;
+use crate::utils::process_env::JsTruthy as _;
 use crate::utils::prompt_editor::{EditorResult, ExternalEditorRuntime};
 use crate::utils::prompt_history;
 use crate::utils::string_utils::JsTrim;
@@ -500,27 +501,6 @@ fn cycle_viewed_teammate_permission_mode(
     true
 }
 
-/// Maps to CC `PromptInput.tsx:1444-1447`: a suggestion that was on screen is
-/// settled before the input is routed. `logOutcomeAtSubmission` logs its
-/// outcome, then `resetSuggestion()` aborts the speculation and clears it
-/// (`usePromptSuggestion.ts:66-79`, `:158`). The outcome event is not
-/// ported, as on the leader's path.
-fn reset_shown_prompt_suggestion(
-    app_store: Option<&crate::state::store::AppStore>,
-    suggestion: &crate::state::app_state_store::PromptSuggestionState,
-) {
-    if suggestion.text.as_deref().is_none_or(str::is_empty) || suggestion.shown_at == 0 {
-        return;
-    }
-    let Some(store) = app_store else {
-        return;
-    };
-    crate::services::prompt_suggestion::speculation::abort_speculation_for_store(store);
-    store.replace_with(|state| {
-        state.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState::default();
-    });
-}
-
 fn external_editor_api_key_status(status: VerificationStatus) -> ApiKeyVerificationStatus {
     match status {
         VerificationStatus::Valid => ApiKeyVerificationStatus::Valid,
@@ -532,26 +512,15 @@ fn external_editor_api_key_status(status: VerificationStatus) -> ApiKeyVerificat
     }
 }
 
-fn visible_prompt_suggestion(
-    state: &crate::state::app_state_store::PromptSuggestionState,
-    input: &str,
-    is_loading: bool,
+/// Maps to: CC `PromptInput.tsx:1515-1519` `showPromptSuggestion`, over the
+/// hook's `suggestion`.
+fn show_prompt_suggestion(
+    suggestion: Option<&str>,
     prompt_mode: bool,
     has_typeahead: bool,
     viewing_agent: bool,
-) -> Option<String> {
-    (!is_loading && input.is_empty() && prompt_mode && !has_typeahead && !viewing_agent)
-        .then(|| state.text.clone())
-        .flatten()
-}
-
-fn current_time_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
+) -> bool {
+    prompt_mode && !has_typeahead && suggestion.truthy().is_some() && !viewing_agent
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,38 +645,65 @@ pub struct PromptInputProps<'a> {
     pub set_show_bashes_dialog: Handler<bool>,
 }
 
-/// Maps to: CC PromptInput.tsx:1148-1160 `onChange` — cancel pending prompt
-/// suggestion / speculation work and reset autocomplete for the new text.
-/// Called from the text input's change event for typed edits, and from the
-/// render-body `prev_input` diff for programmatic ones.
+/// The part of CC's `onChange` (`PromptInput.tsx:1155-1161`) every edit made
+/// through it runs: the help closes, and pending prompt suggestion and
+/// speculation work is cancelled. The port's `onChange` callers are the text
+/// input's change event and the edits CC routes through `onChange` but the
+/// port makes in place: arrow-key history (`:1225-1231`), the footer's `x`
+/// on the viewed agent (`:2379`), type-to-exit from a footer pill
+/// (`:2451`), vim normal-mode edits (`VimTextInput`'s `onChange`) and the
+/// character typed after an image chip (`useTextInput.ts:435`). Edits CC
+/// makes through `trackAndSetInput` (`:382-388`) — Tab accepting the
+/// suggestion, undo, stash, the queue pop, the history picker and search,
+/// controlled updates — do not run it: a speculation keeps running for the
+/// Enter that accepts it.
+fn cancel_on_change(
+    app_store: Option<&crate::state::store::AppStore>,
+    mut help_open: iocraft::hooks::State<bool>,
+) {
+    // `:1155`.
+    if help_open.get() {
+        help_open.set(false);
+    }
+    // `:1160-1161`: `abortSpeculation(setAppState)` is synchronous.
+    crate::services::prompt_suggestion::prompt_suggestion::abort_prompt_suggestion();
+    if let Some(store) = app_store {
+        crate::services::prompt_suggestion::speculation::abort_speculation_for_store(store);
+    }
+}
+
+/// Maps to: CC PromptInput.tsx:1148-1203 `onChange` as the text input's
+/// change event runs it: [`cancel_on_change`], then the reset every change
+/// gets.
 fn on_input_text_changed(
     app_store: Option<&crate::state::store::AppStore>,
+    text: &str,
+    prev_input: iocraft::hooks::State<String>,
+    typeahead_selection_reset: iocraft::hooks::Ref<bool>,
+    autocomplete_dismissed_input: iocraft::hooks::State<Option<String>>,
+    help_open: iocraft::hooks::State<bool>,
+) {
+    cancel_on_change(app_store, help_open);
+    on_input_text_replaced(
+        text,
+        prev_input,
+        typeahead_selection_reset,
+        autocomplete_dismissed_input,
+    );
+}
+
+/// Any change to the input, typed or programmatic: the typeahead's selection
+/// resets for the new text (CC's `useTypeahead` recomputes its suggestions
+/// for every input) and a dismissed autocomplete may show again.
+fn on_input_text_replaced(
     text: &str,
     mut prev_input: iocraft::hooks::State<String>,
     mut typeahead_selection_reset: iocraft::hooks::Ref<bool>,
     mut autocomplete_dismissed_input: iocraft::hooks::State<Option<String>>,
-    mut help_open: iocraft::hooks::State<bool>,
 ) {
-    crate::services::prompt_suggestion::prompt_suggestion::abort_prompt_suggestion();
-    if let Some(active) = app_store.and_then(|store| {
-        let state = store.get();
-        match &state.speculation {
-            crate::state::app_state_store::SpeculationState::Active(active) => Some(active.clone()),
-            crate::state::app_state_store::SpeculationState::Idle => None,
-        }
-    }) {
-        active.abort_controller.abort();
-        let context = active.cache_safe_params.tool_use_context.clone();
-        tokio::spawn(async move {
-            crate::services::prompt_suggestion::speculation::abort_speculation(&context).await;
-        });
-    }
     prev_input.set(text.to_string());
     typeahead_selection_reset.set(true);
     autocomplete_dismissed_input.set(None);
-    if help_open.get() {
-        help_open.set(false);
-    }
 }
 
 #[component]
@@ -761,8 +757,10 @@ pub fn PromptInput<'a>(
     let initial_app_state = app_store.as_ref().map(|store| store.get());
     let prompt_suggestion_state =
         use_app_state(&mut hooks, |state| state.prompt_suggestion.clone());
-    let prompt_suggestion_viewing_agent =
-        use_app_state(&mut hooks, |state| state.viewing_agent_task_id.is_some());
+    // CC `!viewingAgentTaskId` (`:1355-1360`, `:1519`): JS truthiness.
+    let prompt_suggestion_viewing_agent = use_app_state(&mut hooks, |state| {
+        state.viewing_agent_task_id.as_deref().truthy().is_some()
+    });
     // CC `PromptInputQueuedCommands.tsx:96` — `!!s.viewingAgentTaskId`: any
     // viewed agent, teammate or local_agent, hides the queue preview.
     let queued_commands_viewing_agent =
@@ -1095,6 +1093,7 @@ pub fn PromptInput<'a>(
     // focus's history-search term is not here: the search state is
     // declared after this handler.
     let footer_pill_selected_at_render = raw_footer_selection.is_some();
+    let app_store_for_vim = app_store.clone();
     hooks.use_propagated_terminal_events(move |event| {
         if !vim_enabled
             || local_command_ui_active
@@ -1134,6 +1133,15 @@ pub fn PromptInput<'a>(
             return;
         }
         let current = input.read().clone();
+        // CC's normal-mode edits reach the input through `VimTextInput`'s
+        // `onChange` (`useVimInput.ts:89`, `:120`).
+        let before_edit = current.clone();
+        let app_store_for_edit = app_store_for_vim.as_ref();
+        let cancel_if_edited = move || {
+            if *input.read() != before_edit {
+                cancel_on_change(app_store_for_edit, help_open);
+            }
+        };
         let cursor =
             crate::utils::cursor::Cursor::from_text(current, vim_columns, cursor_offset.get());
         let pending_vim_command = *vim_pending_command.read();
@@ -1162,6 +1170,7 @@ pub fn PromptInput<'a>(
                 }
                 _ => {}
             }
+            cancel_if_edited();
             event.stop_propagation();
             return;
         }
@@ -1236,6 +1245,7 @@ pub fn PromptInput<'a>(
             KeyCode::Char(_) => {}
             _ => return,
         }
+        cancel_if_edited();
         if let Some(next) = next_cursor {
             cursor_offset.set(next.offset());
         }
@@ -1246,6 +1256,7 @@ pub fn PromptInput<'a>(
 
     // Keep typed text separated from an image chip. Cursor movement already
     // treats chips atomically; this mirrors CC's post-image spacing filter.
+    let app_store_for_chip = app_store.clone();
     hooks.use_propagated_terminal_events(move |event| {
         if local_command_ui_active
             || prompt_dialog_active
@@ -1279,6 +1290,9 @@ pub fn PromptInput<'a>(
                 .chars()
                 .all(|ch| ch.is_ascii_digit())
         {
+            // The filtered character still reaches `onChange`
+            // (`useTextInput.ts:435`).
+            cancel_on_change(app_store_for_chip.as_ref(), help_open);
             insert_search_dialog_text(input, cursor_offset, ch.to_string());
             event.stop_propagation();
         }
@@ -1766,13 +1780,15 @@ pub fn PromptInput<'a>(
                     };
                     // The selected row IS the viewed agent: `x` types into
                     // the steering input instead, through CC's `onChange`,
-                    // which deselects the footer (`:1194-1199`); the undo
-                    // snapshot and the rest of `onChange` follow from the
-                    // render-body input diff, as for the type-to-exit path.
+                    // which deselects the footer (`:1194-1199`) and cancels
+                    // as every `onChange` does; the undo snapshot and the
+                    // autocomplete reset follow from the render-body input
+                    // diff, as for the type-to-exit path.
                     if view_selection_mode
                         == crate::state::app_state_store::ViewSelectionMode::ViewingAgent
                         && viewing_agent_task_id.as_deref() == Some(task.task_id.as_str())
                     {
+                        cancel_on_change(store.as_ref(), help_open);
                         select(None);
                         let mut current = input.read().clone();
                         let offset =
@@ -1838,6 +1854,8 @@ pub fn PromptInput<'a>(
             {
                 return;
             }
+            // CC `:2451`: type-to-exit goes through `onChange`.
+            cancel_on_change(store.as_ref(), help_open);
             select(None);
             let mut current = input.read().clone();
             let offset = crate::utils::cursor::clamp_cursor(&current, cursor_offset.get());
@@ -1996,6 +2014,16 @@ pub fn PromptInput<'a>(
         )
     });
 
+    // Maps to: CC `:713-721` — the prompt suggestion the forked agent in the
+    // query loop generated.
+    let prompt_suggestion_hook = crate::hooks::use_prompt_suggestion::use_prompt_suggestion(
+        &mut hooks,
+        crate::hooks::use_prompt_suggestion::UsePromptSuggestionProps {
+            input_value: &input.read(),
+            is_assistant_responding: props.is_loading,
+        },
+    );
+
     let typeahead_input = input.read().clone();
     // Maps to: CC PromptInput.tsx:1508 — suppress the canonical suggestions,
     // so history navigation never competes with an invisible autocomplete.
@@ -2044,15 +2072,13 @@ pub fn PromptInput<'a>(
     // `prev_input == input` and nothing here writes. This render-body diff
     // is the fallback for the programmatic edits (undo, stash, suggestion
     // accept, controlled updates, …) that set `input` without going through
-    // the text input.
+    // the text input — CC's `trackAndSetInput`, which is not `onChange`.
     if prev_input.read().as_str() != input.read().as_str() {
-        on_input_text_changed(
-            app_store.as_ref(),
+        on_input_text_replaced(
             &input.read(),
             prev_input,
             typeahead_selection_reset,
             autocomplete_dismissed_input,
-            help_open,
         );
     }
 
@@ -2242,6 +2268,7 @@ pub fn PromptInput<'a>(
     let commands_for_events = Arc::clone(&commands);
     let mut autocomplete_dismissed_input_for_events = autocomplete_dismissed_input;
     let prompt_suggestion_for_keys = prompt_suggestion_state.clone();
+    let prompt_suggestion_hook_for_keys = prompt_suggestion_hook.clone();
     let app_store_for_suggestion_keys = app_store.clone();
     let mut input_mode_for_suggestion_keys = input_mode;
     let mut notifications_for_typeahead = notifications.clone();
@@ -2316,12 +2343,9 @@ pub fn PromptInput<'a>(
                     Some(crate::hooks::use_typeahead::KeyDownEffect::AcceptPromptSuggestion) => {
                         let suggestion =
                             prompt_suggestion_for_keys.text.clone().unwrap_or_default();
-                        // markAccepted()
-                        if let Some(store) = app_store_for_suggestion_keys.as_ref() {
-                            store.replace_with(|state| {
-                                state.prompt_suggestion.accepted_at = current_time_millis();
-                            });
-                        }
+                        // `useTypeahead` calls the `markAccepted` PromptInput
+                        // hands it (`PromptInput.tsx:1509`).
+                        prompt_suggestion_hook_for_keys.mark_accepted();
                         // acceptSuggestionText(suggestionText)
                         let (mode, value) =
                             crate::hooks::use_typeahead::accept_suggestion_text(&suggestion);
@@ -2649,7 +2673,11 @@ pub fn PromptInput<'a>(
     }
 
     // Deferred submit/cycle actions — props handlers live outside terminal
-    // event closure lifetimes.
+    // event closure lifetimes. Each submit path only collects the input it
+    // calls CC's `onSubmit` with; the one body below runs for each.
+    // (`isSubmittingSlashCommand`, the second argument, feeds only the
+    // dropdown check the body does not port.)
+    let mut submit_requests: Vec<String> = Vec::new();
     if should_submit_suggestion.get() {
         should_submit_suggestion.set(false);
         let selected_suggestion = typeahead_suggestions
@@ -2689,124 +2717,18 @@ pub fn PromptInput<'a>(
             input.set(text.clone());
             autocomplete_dismissed_input.set(Some(text));
             typeahead_selected.set(0);
-        } else if let Some(task) = (!text.js_trim().is_empty())
-            .then(|| active_agent_task(app_store.as_ref()))
-            .flatten()
-        {
-            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
-            hand_input_to_agent(
-                input,
-                cursor_offset,
-                undo_stack,
-                last_edit_snapshot,
-                pasted_contents,
-            );
-            typeahead_selected.set(0);
-            (props.on_agent_submit)(AgentSubmission {
-                input: text.js_trim_end().to_string(),
-                task,
-            });
-        } else if !text.js_trim().is_empty() {
-            let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
-            let submitted_pasted_contents = pasted_contents.read().clone();
-            prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
-            arrow_history.reset();
-            restore_stash_or_clear(
-                input,
-                cursor_offset,
-                pasted_contents,
-                stashed_prompt,
-                input_mode,
-            );
-            typeahead_selected.set(0);
-            submit_count += 1;
-            (props.on_submit)(PromptSubmission {
-                text,
-                pasted_contents: submitted_pasted_contents,
-                from_keybinding: false,
-            });
+        } else {
+            // `applyCommandSuggestion` (`commandSuggestions.ts:536`):
+            // `onSubmit(newInput, true)`.
+            submit_requests.push(text);
         }
     }
 
     if should_submit_action.get() {
         should_submit_action.set(false);
-        let raw_text = input.read().clone();
-        let submitted_pasted_contents = pasted_contents.read().clone();
-        let has_images = submitted_pasted_contents.values().any(|content| {
-            matches!(
-                content,
-                input_paste::PastedContent::Image { data: Some(_), .. }
-            )
-        });
-        // CC `:1355-1360`: a suggestion is the leader's; it is not taken while
-        // an agent is in view.
-        let viewing_agent = app_store
-            .as_ref()
-            .is_some_and(|store| store.get().viewing_agent_task_id.is_some());
-        let accepted_suggestion = raw_text.trim().is_empty()
-            && !has_images
-            && prompt_suggestion_state.shown_at > 0
-            && prompt_suggestion_state.text.is_some()
-            && !viewing_agent;
-        let text = if accepted_suggestion {
-            prompt_suggestion_state.text.clone().unwrap_or_default()
-        } else {
-            raw_text
-        };
-        let agent_task = if text.js_trim().is_empty() {
-            None
-        } else {
-            active_agent_task(app_store.as_ref())
-        };
-        if let Some(task) = agent_task {
-            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
-            hand_input_to_agent(
-                input,
-                cursor_offset,
-                undo_stack,
-                last_edit_snapshot,
-                pasted_contents,
-            );
-            typeahead_selected.set(0);
-            (props.on_agent_submit)(AgentSubmission {
-                input: text.js_trim_end().to_string(),
-                task,
-            });
-        } else if !text.js_trim().is_empty() {
-            let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
-            prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
-            arrow_history.reset();
-            restore_stash_or_clear(
-                input,
-                cursor_offset,
-                pasted_contents,
-                stashed_prompt,
-                input_mode,
-            );
-            typeahead_selected.set(0);
-            submit_count += 1;
-            if prompt_suggestion_state.text.is_some() {
-                if let Some(store) = app_store.as_ref() {
-                    store.replace_with(|state| {
-                        if matches!(
-                            state.speculation,
-                            crate::state::app_state_store::SpeculationState::Active(_)
-                        ) && accepted_suggestion
-                        {
-                            state.prompt_suggestion.accepted_at = current_time_millis();
-                        } else {
-                            state.prompt_suggestion =
-                                crate::state::app_state_store::PromptSuggestionState::default();
-                        }
-                    });
-                }
-            }
-            (props.on_submit)(PromptSubmission {
-                text,
-                pasted_contents: submitted_pasted_contents,
-                from_keybinding: false,
-            });
-        }
+        // CC `:2136`: `chat:submit` calls `onSubmit(input)`. A custom-title
+        // suggestion's Enter also lands here (CC `useTypeahead.tsx:1548`).
+        submit_requests.push(input.read().clone());
     }
 
     if should_cycle_permission_mode.get() {
@@ -2817,98 +2739,152 @@ pub fn PromptInput<'a>(
     }
 
     if let Some(text) = history_search.take_pending_submit() {
-        // CC `:1323-1342`: nothing is submitted while a footer pill that is
-        // still shown is selected — Ctrl+R is a Global binding, so a search
-        // can start from one — or while an agent is being selected. History
-        // search keeps the Enter, so the store is as it was at the key.
-        let blocked = app_store.as_ref().is_some_and(|store| {
+        // CC `:498-501`: a history search match is submitted through
+        // `onSubmit(entry.display)`. History search keeps the Enter, so the
+        // store is as it was at the key.
+        submit_requests.push(text);
+    }
+
+    if let Some(text) = text_input.take_pending_submit() {
+        // The text input's own Enter (`onSubmit={onSubmit}`).
+        submit_requests.push(text);
+    }
+
+    // Maps to: CC `:1319-1490` `onSubmit`, the one body every submit path
+    // calls.
+    for input_param in submit_requests {
+        // `:1321`.
+        let mut input_param = input_param.js_trim_end().to_string();
+        // `:1323-1341`, read fresh from the store: nothing is submitted while
+        // a footer pill that is still shown is selected — Ctrl+R is a Global
+        // binding, so a search can start from one — or while an agent is
+        // being selected, where Enter confirms the selection.
+        if app_store.as_ref().is_some_and(|store| {
             let state = store.get();
             state
                 .footer_selection
                 .is_some_and(|item| footer_items.contains(&item))
                 || state.view_selection_mode.is_selecting()
+        }) {
+            continue;
+        }
+        // `:1344-1346`.
+        let has_images = pasted_contents
+            .read()
+            .values()
+            .any(|content| matches!(content, input_paste::PastedContent::Image { .. }));
+        // `:1348-1387`: an empty input, or the suggestion itself, takes the
+        // suggestion — not with images attached, and only in the leader's
+        // view.
+        let suggestion_text = prompt_suggestion_state.text.clone().truthy();
+        let viewing_agent = app_store.as_ref().is_some_and(|store| {
+            store
+                .get()
+                .viewing_agent_task_id
+                .as_deref()
+                .truthy()
+                .is_some()
         });
-        let agent_task = if text.js_trim().is_empty() || blocked {
-            None
-        } else {
-            active_agent_task(app_store.as_ref())
-        };
-        if let Some(task) = agent_task {
-            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
-            hand_input_to_agent(
-                input,
-                cursor_offset,
-                undo_stack,
-                last_edit_snapshot,
-                pasted_contents,
-            );
-            typeahead_selected.set(0);
-            (props.on_agent_submit)(AgentSubmission {
-                input: text.js_trim_end().to_string(),
-                task,
-            });
-        } else if !blocked && !text.js_trim().is_empty() {
-            let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
-            let submitted_pasted_contents = pasted_contents.read().clone();
-            prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
-            arrow_history.reset();
-            restore_stash_or_clear(
-                input,
-                cursor_offset,
-                pasted_contents,
-                stashed_prompt,
-                input_mode,
-            );
-            typeahead_selected.set(0);
-            submit_count += 1;
-            (props.on_submit)(PromptSubmission {
-                text,
-                pasted_contents: submitted_pasted_contents,
-                from_keybinding: false,
-            });
+        let input_matches_suggestion = input_param.js_trim().is_empty()
+            || suggestion_text.as_deref() == Some(input_param.as_str());
+        let mut accepts_speculation = false;
+        if let Some(suggestion_text) = suggestion_text
+            && input_matches_suggestion
+            && !has_images
+            && !viewing_agent
+        {
+            if app_store.as_ref().is_some_and(|store| {
+                matches!(
+                    store.get().speculation,
+                    crate::state::app_state_store::SpeculationState::Active(_)
+                )
+            }) {
+                // `:1362-1381`: the suggestion is accepted and its
+                // speculation injected; `skipReset`, as the reset would abort
+                // the speculation first. The REPL takes it as accepted while
+                // the submitted text is the suggestion's.
+                prompt_suggestion_hook.mark_accepted();
+                prompt_suggestion_hook.log_outcome_at_submission(&suggestion_text, true);
+                input_param = suggestion_text;
+                accepts_speculation = true;
+            } else if prompt_suggestion_state.shown_at > 0 {
+                // `:1383-1387`.
+                prompt_suggestion_hook.mark_accepted();
+                input_param = suggestion_text;
+            }
         }
-    }
+        if !accepts_speculation {
+            // `:1390-1418` (`@name` direct messages under agent swarms):
+            // `utils/directMemberMessage.ts` is not ported.
 
-    if let Some(text) = text_input.take_pending_submit() {
-        let agent_task = if text.js_trim().is_empty() {
-            None
-        } else {
-            active_agent_task(app_store.as_ref())
-        };
-        if let Some(task) = agent_task {
-            reset_shown_prompt_suggestion(app_store.as_ref(), &prompt_suggestion_state);
-            hand_input_to_agent(
-                input,
-                cursor_offset,
-                undo_stack,
-                last_edit_snapshot,
-                pasted_contents,
-            );
-            typeahead_selected.set(0);
-            (props.on_agent_submit)(AgentSubmission {
-                input: text.js_trim_end().to_string(),
-                task,
-            });
-        } else if !text.js_trim().is_empty() {
-            let text = input_modes::prepend_mode_character_to_input(&text, input_mode.get());
-            let submitted_pasted_contents = pasted_contents.read().clone();
-            prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
-            arrow_history.reset();
-            restore_stash_or_clear(
-                input,
-                cursor_offset,
-                pasted_contents,
-                stashed_prompt,
-                input_mode,
-            );
-            typeahead_selected.set(0);
-            submit_count += 1;
-            (props.on_submit)(PromptSubmission {
-                text,
-                pasted_contents: submitted_pasted_contents,
-                from_keybinding: false,
-            });
+            // `:1422-1425`.
+            if input_param.js_trim().is_empty() && !has_images {
+                continue;
+            }
+            // `:1427-1442` (no early return while the suggestions dropdown
+            // shows) keeps the text input's Enter from submitting beside
+            // `useTypeahead`'s own Enter on the dropdown, which submits the
+            // command itself with `isSubmittingSlashCommand`. The port routes
+            // Enter once, at the key: `chat:submit` takes the typeahead's
+            // submit while command suggestions show and stays inactive while
+            // others do (see its binding above). Checking the dropdown here
+            // again, a render after the key, would drop a submit the key
+            // already routed.
+
+            // `:1445-1447`.
+            if prompt_suggestion_state.text.as_deref().truthy().is_some()
+                && prompt_suggestion_state.shown_at > 0
+            {
+                prompt_suggestion_hook.log_outcome_at_submission(&input_param, false);
+            }
+            // `:1450` `removeNotification('stash-hint')`: the stash hint
+            // notification is not ported.
+
+            // `:1452-1462`: route the input to the agent in view.
+            if let Some(task) = active_agent_task(app_store.as_ref()) {
+                hand_input_to_agent(
+                    input,
+                    cursor_offset,
+                    undo_stack,
+                    last_edit_snapshot,
+                    pasted_contents,
+                );
+                typeahead_selected.set(0);
+                (props.on_agent_submit)(AgentSubmission {
+                    input: input_param,
+                    task,
+                });
+                continue;
+            }
         }
+        // `:1464-1469` (and `:1367-1380` for an accepted speculation): the
+        // leader's submission. An accepted speculation's text is the
+        // suggestion as it is, whatever the input mode, and its history entry
+        // carries no pasted contents (`REPL.tsx:4477-4482`).
+        let (text, submitted_pasted_contents) = if accepts_speculation {
+            (input_param, BTreeMap::new())
+        } else {
+            (
+                input_modes::prepend_mode_character_to_input(&input_param, input_mode.get()),
+                pasted_contents.read().clone(),
+            )
+        };
+        prompt_history::add_to_history_with_pasted(&text, &submitted_pasted_contents);
+        arrow_history.reset();
+        restore_stash_or_clear(
+            input,
+            cursor_offset,
+            pasted_contents,
+            stashed_prompt,
+            input_mode,
+        );
+        typeahead_selected.set(0);
+        submit_count += 1;
+        (props.on_submit)(PromptSubmission {
+            text,
+            pasted_contents: submitted_pasted_contents,
+            from_keybinding: false,
+        });
     }
 
     if let Some(direction) = text_input.take_pending_history() {
@@ -2955,6 +2931,7 @@ pub fn PromptInput<'a>(
                     input.set(with_mode);
                     cursor_offset.set(cursor_offset.get().saturating_add(1));
                 }
+                let history_index_before = arrow_history.history_index.get();
                 let reached_footer =
                     arrow_history.navigate(direction, input, cursor_offset, pasted_contents);
                 if reached_footer && direction == HistoryDirection::Down && !footer_items.is_empty()
@@ -2991,6 +2968,12 @@ pub fn PromptInput<'a>(
                 cursor_offset.set(cursor_offset.get().min(value.len()));
                 input.set(value);
                 typeahead_selected.set(0);
+                // CC `:1225-1231`: a history entry is set through `onChange`
+                // — only when navigation moved (`useArrowKeyHistory.tsx:130`).
+                // The queue pop above is `trackAndSetInput` (`:1675`).
+                if arrow_history.history_index.get() != history_index_before {
+                    cancel_on_change(app_store.as_ref(), help_open);
+                }
             }
         }
     }
@@ -3104,17 +3087,22 @@ pub fn PromptInput<'a>(
     // CC `showPromptSuggestion` (`:1515-1519`) and the placeholder
     // (`:2599-2602`) gate on `!viewingAgentTaskId`, any viewed task, not only
     // a teammate with a name.
-    let prompt_suggestion = visible_prompt_suggestion(
-        &prompt_suggestion_state,
-        &input_for_placeholder,
-        props.is_loading,
+    let show_prompt_suggestion = show_prompt_suggestion(
+        prompt_suggestion_hook.suggestion.as_deref(),
         input_mode.get() == PromptInputMode::Prompt,
         has_suggestions,
         prompt_suggestion_viewing_agent,
     );
-    if prompt_suggestion_state.text.is_some()
+    if show_prompt_suggestion {
+        // CC `:1520-1522`.
+        prompt_suggestion_hook.mark_shown();
+    }
+    // CC `:1524-1543`: a suggestion the input or a response hides before it
+    // is ever shown is dropped (`logSuggestionSuppressed('timing')` is
+    // telemetry).
+    if prompt_suggestion_state.text.as_deref().truthy().is_some()
+        && prompt_suggestion_hook.suggestion.is_none()
         && prompt_suggestion_state.shown_at == 0
-        && (props.is_loading || !input_for_placeholder.is_empty())
         && !prompt_suggestion_viewing_agent
     {
         if let Some(store) = app_store.as_ref() {
@@ -3137,30 +3125,13 @@ pub fn PromptInput<'a>(
                 }
             });
         }
-    } else if prompt_suggestion.is_some() && prompt_suggestion_state.shown_at == 0 {
-        if let Some(store) = app_store.as_ref() {
-            // P3 §3a: render-body write — after shown_at is stamped the
-            // guard must return `prev` untouched or each notify pass
-            // schedules another frame after the B3 flip (unbounded render
-            // loop).
-            store.set_state(|prev| {
-                if !(prev.prompt_suggestion.shown_at == 0 && prev.prompt_suggestion.text.is_some())
-                {
-                    return crate::state::store::UpdateDecision::Same(());
-                }
-                let mut next = (**prev).clone();
-                next.prompt_suggestion.shown_at = current_time_millis();
-                crate::state::store::UpdateDecision::Replace {
-                    next: Arc::new(next),
-                    result: (),
-                }
-            });
-        }
     }
     let placeholder = if input_mode.get() == PromptInputMode::Bash {
         Some("Enter shell command…".to_string())
+    } else if show_prompt_suggestion {
+        prompt_suggestion_hook.suggestion.clone()
     } else {
-        prompt_suggestion.or(prompt_placeholder)
+        prompt_placeholder
     };
 
     let render_suggestions = if !has_suggestions {
@@ -4922,22 +4893,21 @@ mod tests {
 
     #[test]
     fn prompt_suggestion_visibility_matches_official_empty_idle_gate() {
-        let state = crate::state::app_state_store::PromptSuggestionState {
-            text: Some("run the tests".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            visible_prompt_suggestion(&state, "", false, true, false, false).as_deref(),
-            Some("run the tests")
-        );
-        assert!(visible_prompt_suggestion(&state, "x", false, true, false, false).is_none());
-        assert!(visible_prompt_suggestion(&state, "", true, true, false, false).is_none());
-        assert!(visible_prompt_suggestion(&state, "", false, true, true, false).is_none());
+        // CC `:1515-1519` over the hook's suggestion, which is already none
+        // while responding or typing (`usePromptSuggestion.ts:37-38`).
+        let text = Some("run the tests");
+        assert!(show_prompt_suggestion(text, true, false, false));
+        assert!(!show_prompt_suggestion(None, true, false, false));
+        assert!(!show_prompt_suggestion(Some(""), true, false, false));
+        assert!(!show_prompt_suggestion(text, false, false, false));
+        assert!(!show_prompt_suggestion(text, true, true, false));
+        assert!(!show_prompt_suggestion(text, true, false, true));
     }
 
     #[derive(Default, Props)]
     struct SubmittingPromptProps {
         submitted: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+        controlled_input: Option<PromptInputTextUpdate>,
     }
 
     /// PromptInput recording each submission and showing how many it has
@@ -4953,6 +4923,7 @@ mod tests {
         element! {
             View(flex_direction: FlexDirection::Column, width: 100pct) {
                 PromptInput(
+                    controlled_input: props.controlled_input.clone(),
                     on_submit: move |submission: PromptSubmission| {
                         submitted.lock().unwrap().push(submission.text);
                         count.set(count.get() + 1);
@@ -5008,14 +4979,10 @@ mod tests {
         assert!(store.get().prompt_suggestion.text.is_none());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn normal_typing_aborts_active_speculation() {
-        // Mirror the process runtime published by the production entrypoint.
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
+    /// Puts an active speculation in `store` and returns its controller.
+    fn install_active_speculation(
+        store: &crate::state::store::AppStore,
+    ) -> crate::tool::AbortController {
         let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
         let cache = Arc::new(crate::utils::forked_agent::CacheSafeParams {
             system_prompt: Vec::new(),
@@ -5030,7 +4997,7 @@ mod tests {
                 crate::state::app_state_store::ActiveSpeculationState {
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     abort_controller: abort.clone(),
-                    start_time: current_time_millis(),
+                    start_time: 0,
                     messages: Arc::new(std::sync::Mutex::new(Vec::new())),
                     written_paths: Arc::new(std::sync::Mutex::new(Default::default())),
                     boundary: None,
@@ -5042,6 +5009,245 @@ mod tests {
                 },
             );
         });
+        abort
+    }
+
+    fn shown_suggestion_store(text: &str) -> crate::state::store::AppStore {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.prompt_suggestion_enabled = true;
+        initial.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
+            text: Some(text.to_string()),
+            prompt_id: Some("user_intent".to_string()),
+            shown_at: 1,
+            accepted_at: 0,
+            generation_request_id: None,
+        };
+        crate::state::store::AppStore::new(initial, None)
+    }
+
+    /// CC `PromptInput.tsx:1352-1381`: the input matching the suggestion —
+    /// here filled by Tab — with its speculation running accepts the
+    /// speculation: the suggestion is marked accepted and kept
+    /// (`logOutcomeAtSubmission(text, {skipReset: true})`), the speculation
+    /// is not aborted, and the suggestion's text is submitted.
+    #[test]
+    fn tab_then_enter_accepts_the_running_speculation_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = shown_suggestion_store("run the tests");
+        let abort = install_active_speculation(&store);
+        let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let submitted_for_tree = submitted.clone();
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store.clone()),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            element!(SubmittingPrompt(submitted: Some(submitted_for_tree.clone())))
+                                .into_any()
+                        }),
+                    )
+                }
+            }
+        }
+        .into_any();
+        // The placeholder draws the suggestion before Tab too; the empty
+        // input's shortcuts hint going away shows the input took it. Enter
+        // submits through a deferred action, after its key's frame.
+        play_keys(
+            app,
+            (90, 24),
+            vec![
+                KeyBatch::after("? for shortcuts", vec![key(KeyCode::Tab)]),
+                KeyBatch::until(
+                    "the input filled with the suggestion",
+                    |text| text.contains("❯ run the tests") && !text.contains("? for shortcuts"),
+                    vec![key(KeyCode::Enter)],
+                ),
+                KeyBatch::after("submitted=1", Vec::new()),
+            ],
+        );
+
+        assert_eq!(submitted.lock().unwrap().as_slice(), ["run the tests"]);
+        let state = store.get();
+        assert_eq!(
+            state.prompt_suggestion.text.as_deref(),
+            Some("run the tests")
+        );
+        assert!(state.prompt_suggestion.accepted_at > 0);
+        assert!(matches!(
+            state.speculation,
+            crate::state::app_state_store::SpeculationState::Active(_)
+        ));
+        assert!(!abort.is_aborted());
+    }
+
+    /// CC `:1352-1381` with `REPL.tsx:4477-4482`: an accepted speculation is
+    /// submitted as the suggestion itself — in bash mode too, not as a shell
+    /// command.
+    #[test]
+    fn an_accepted_speculation_in_bash_mode_submits_the_suggestion_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = shown_suggestion_store("run the tests");
+        let abort = install_active_speculation(&store);
+        let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let submitted_for_tree = submitted.clone();
+        let bash_mode = PromptInputTextUpdate {
+            revision: 1,
+            text: String::new(),
+            mode: Some(PromptInputMode::Bash),
+            pasted_contents: None,
+            cursor_offset: None,
+        };
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store.clone()),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            element!(SubmittingPrompt(
+                                submitted: Some(submitted_for_tree.clone()),
+                                controlled_input: Some(bash_mode.clone()),
+                            ))
+                            .into_any()
+                        }),
+                    )
+                }
+            }
+        }
+        .into_any();
+        play_keys(
+            app,
+            (90, 24),
+            vec![
+                KeyBatch::after("Enter shell command", vec![key(KeyCode::Enter)]),
+                KeyBatch::after("submitted=1", Vec::new()),
+            ],
+        );
+
+        assert_eq!(submitted.lock().unwrap().as_slice(), ["run the tests"]);
+        assert!(!abort.is_aborted());
+    }
+
+    /// CC `:1225-1231`: arrow-key history sets the entry through `onChange`,
+    /// which cancels a running speculation (`:1160-1161`) — unlike Tab's
+    /// `trackAndSetInput`.
+    #[test]
+    fn arrow_key_history_aborts_the_running_speculation_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        prompt_history::add_to_history("an earlier prompt");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let abort = install_active_speculation(&store);
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store.clone()),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            PromptInput(on_submit: move |_| {}, on_exit: move |_| {})
+                        }.into_any()),
+                    )
+                }
+            }
+        }
+        .into_any();
+        let played = play_keys(
+            app,
+            (90, 24),
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Up)]),
+                KeyBatch::after("❯ an earlier prompt", Vec::new()),
+            ],
+        );
+
+        assert!(abort.is_aborted(), "{}", played.settled.last().unwrap());
+        assert!(matches!(
+            store.get().speculation,
+            crate::state::app_state_store::SpeculationState::Idle
+        ));
+    }
+
+    /// CC `:1155`: `onChange` closes the help, so a history entry set
+    /// through it does too.
+    #[test]
+    fn arrow_key_history_closes_the_help_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _skip = EnvVarGuard::unset("CLAUDE_CODE_SKIP_PROMPT_HISTORY");
+        prompt_history::add_to_history("an earlier prompt");
+        let text = prompt_with_initial_after_batches(
+            None,
+            None,
+            None,
+            None,
+            false,
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Char('?'))]),
+                KeyBatch::after("! for bash mode", vec![key(KeyCode::Up)]),
+                KeyBatch::after("❯ an earlier prompt", Vec::new()),
+            ],
+        );
+
+        assert!(!text.contains("! for bash mode"), "canvas=\n{text}");
+    }
+
+    /// CC `:1445-1447`: whatever path calls `onSubmit` — here the text
+    /// input's own Enter, with no keybinding runtime — a shown suggestion is
+    /// settled at submission and reset. (Typing has already aborted any
+    /// speculation, `:1162`; the reset's own abort is the hook's test.)
+    #[test]
+    fn the_text_inputs_own_submit_settles_a_shown_suggestion_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = shown_suggestion_store("run the tests");
+        let submitted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let submitted_for_tree = submitted.clone();
+        let app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(store.clone()),
+                    children: crate::state::app_state::ProviderChildren::new(move || {
+                        element!(SubmittingPrompt(submitted: Some(submitted_for_tree.clone())))
+                            .into_any()
+                    }),
+                )
+            }
+        }
+        .into_any();
+        play_keys(
+            app,
+            (90, 24),
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Char('x'))]),
+                KeyBatch::after("❯ x", vec![key(KeyCode::Enter)]),
+                KeyBatch::after("submitted=1", Vec::new()),
+            ],
+        );
+
+        assert_eq!(submitted.lock().unwrap().as_slice(), ["x"]);
+        assert!(store.get().prompt_suggestion.text.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn normal_typing_aborts_active_speculation() {
+        // Mirror the process runtime published by the production entrypoint.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let abort = install_active_speculation(&store);
         let mut app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
