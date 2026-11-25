@@ -4690,7 +4690,29 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Maps to CC `REPL.tsx:1371` `wasQueryActiveRef`, and the test runtime's
     // loading queue alongside it (see the reset where both are read).
     let mut was_query_active_ref = hooks.use_ref(|| false);
-    let mut was_external_loading_ref = hooks.use_ref(|| false);
+    let mut was_test_runtime_loading_ref = hooks.use_ref(|| false);
+    // Maps to CC `REPL.tsx:1324-1331` `isExternalLoading`: loading that does
+    // not go through the query guard — remote sessions and a foregrounded
+    // background task (`useSessionBackgrounding`). CC starts it true for a
+    // remote session with an initial prompt; the remote hooks are not
+    // ported, so it starts false.
+    let is_external_loading_state = hooks.use_state(|| false);
+    // Maps to CC `:1377-1388` `setIsExternalLoading`: every call that turns
+    // it on restarts the turn clock the spinner reads, as `onQuery` does for
+    // a local query. Setting the value it already has renders nothing, as
+    // React's state setter bails out on an equal value.
+    let set_is_external_loading: Arc<dyn Fn(bool) + Send + Sync> = {
+        let reset_timing_refs = Arc::clone(&reset_timing_refs);
+        Arc::new(move |value| {
+            let mut is_external_loading_state = is_external_loading_state;
+            if is_external_loading_state.get() != value {
+                is_external_loading_state.set(value);
+            }
+            if value {
+                reset_timing_refs();
+            }
+        })
+    };
     // Maps to CC `REPL.tsx:1390-1392` `swarmStartTimeRef`: the start of the
     // first long turn that ended while in-process teammates still ran.
     // `swarmBudgetInfoRef` (`:1393-1395`) waits on the token budget's REPL
@@ -5108,15 +5130,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // AppStore (CC useAppState + useSetAppState), not a transitional lens.
     let permission_store = app_store.clone();
     // Maps to: CC `REPL.tsx:2108-2128` `resetLoadingState`. Not mapped:
-    // `setIsExternalLoading(false)` — the port's external source is the mock
-    // runtime's `pending_responses` queue, which drains itself;
     // `apiMetricsRef` and `endInteractionSpan`, unported
-    // (`docs/QUERY_GUARD_CENSUS.md`). `stop_hook_spinner_state` is not in
-    // CC's: CC derives `stopHookSpinnerSuffix` from the messages (`:5490`),
-    // the port keeps it as state and clears it with the turn.
+    // (`docs/QUERY_GUARD_CENSUS.md`). The test runtime's loading queue
+    // (`pending_responses`) drains itself. `stop_hook_spinner_state` is not
+    // in CC's: CC derives `stopHookSpinnerSuffix` from the messages
+    // (`:5490`), the port keeps it as state and clears it with the turn.
     let reset_loading_state: Arc<dyn Fn() + Send + Sync> = {
         let permission_store = permission_store.clone();
+        let set_is_external_loading = Arc::clone(&set_is_external_loading);
         Arc::new(move || {
+            // CC `:2113`.
+            set_is_external_loading(false);
             let mut user_input_on_processing = user_input_on_processing;
             if user_input_on_processing.read().is_some() {
                 user_input_on_processing.set(None);
@@ -8411,14 +8435,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             &submission.pasted_contents,
         );
         // CC `queryGuard.isActive || isExternalLoading`
-        // (`handlePromptSubmit.ts:251,313`). The permission-queue term is the
-        // port's: a worker's permission request can show with no local query,
-        // and the pump holds every query's events while a permission row is
-        // queued, so a turn started under it would stall until it is
-        // answered (CC streams it behind the dialog).
+        // (`handlePromptSubmit.ts:251,313`), the two halves kept apart as
+        // the submit predicates take them. The test runtime's loading queue
+        // and the permission-queue term are the port's: a worker's permission
+        // request can show with no local query, and the pump holds every
+        // query's events while a permission row is queued, so a turn started
+        // under it would stall until it is answered (CC streams it behind the
+        // dialog).
         let query_guard_active = query_guard_for_on_submit.is_active()
             || !pending_responses_for_submit.read().is_empty()
             || !permission_queue_for_submit.read().is_empty();
+        let external_loading = is_external_loading_state.get();
         // While the SessionStart hooks run nothing has reserved the guard
         // yet (`handlePromptSubmit.ts:437` comes after `awaitPendingHooks()`,
         // `REPL.tsx:4664`), so a submit made then is not queued here: it
@@ -8430,13 +8457,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             crate::utils::handle_prompt_submit::is_immediate_local_ui_submission(
                 &text,
                 &commands_for_submit,
-                query_guard_active,
+                query_guard_active || external_loading,
                 from_keybinding,
             );
         if crate::utils::handle_prompt_submit::should_queue_submitted_input(
             input_mode,
             query_guard_active,
-            false,
+            external_loading,
             immediate_local_ui,
         ) {
             // Maps to CC `handlePromptSubmit.ts` queue branch: interrupt only
@@ -8594,8 +8621,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             });
             return;
         }
-        let is_query_active_for_immediate =
-            query_guard_for_on_submit.is_active() || !pending_responses.read().is_empty();
+        let is_query_active_for_immediate = query_guard_for_on_submit.is_active()
+            || is_external_loading_state.get()
+            || !pending_responses.read().is_empty();
         // Everything but the immediate local-jsx path (`REPL.tsx:4302-4430`)
         // processes now and clears here, before the SessionStart wait and
         // whatever the submit then does (`:4525`).
@@ -8724,8 +8752,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // A queued permission request is not loading — CC's poll
                 // pushes worker requests into `toolUseConfirmQueue` while the
                 // leader stays idle.
-                let is_loading_now =
-                    query_guard_for_inbox.is_active() || !pending_responses.read().is_empty();
+                let is_loading_now = query_guard_for_inbox.is_active()
+                    || is_external_loading_state.get()
+                    || !pending_responses.read().is_empty();
                 // CC `handleIncomingPrompt` (REPL.tsx:5347-5365) is the
                 // poll's `onSubmitMessage`: it refuses while the query guard is
                 // active or a typed prompt/bash command is queued, and a
@@ -9014,6 +9043,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 // started under a worker's request would stall until it is
                 // answered, where CC streams it behind the dialog.
                 let is_loading_now = query_guard_for_cron.is_active()
+                    || is_external_loading_state.get()
                     || !pending_responses.read().is_empty()
                     || !permission_queue.read().is_empty();
 
@@ -9692,26 +9722,27 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let hint_recommendation_snapshot = hint_recommendation.read().clone();
     let current_permission = permission_queue.read().first().cloned();
     // Maps to: CC `REPL.tsx:1336` `isLoading = isQueryActive ||
-    // isExternalLoading`; the port's delayed mock responses
-    // (`pending_responses`) are an external loading source.
-    let query_is_loading = query_guard.is_active() || !pending_responses.read().is_empty();
+    // isExternalLoading`; the test runtime's delayed mock responses
+    // (`pending_responses`) are a further external loading source.
+    let query_is_loading = query_guard.is_active()
+        || is_external_loading_state.get()
+        || !pending_responses.read().is_empty();
     // Maps to CC `REPL.tsx:1362-1374` (INC-4549): the render that first sees
     // the query active restarts the turn clock, so the spinner it shows
-    // never reads the clock's 0. CC's external loading sources
-    // (`setIsExternalLoading(true)`, `:1382-1388`: remote, direct-connect and
-    // SSH sessions, session backgrounding) are not ported; only the test
-    // runtime's `pending_responses` queue loads externally here, and it
-    // restarts the clock as it starts.
+    // never reads the clock's 0. CC's external loading restarts it in
+    // `setIsExternalLoading` (`:1382-1388`, `set_is_external_loading` here);
+    // the test runtime's `pending_responses` queue has no setter and restarts
+    // it as it starts.
     let is_query_active = query_guard.is_active();
     if is_query_active && !was_query_active_ref.get() {
         reset_timing_refs();
     }
     was_query_active_ref.set(is_query_active);
-    let is_external_loading = !pending_responses.read().is_empty();
-    if is_external_loading && !was_external_loading_ref.get() {
+    let test_runtime_loading = !pending_responses.read().is_empty();
+    if test_runtime_loading && !was_test_runtime_loading_ref.get() {
         reset_timing_refs();
     }
-    was_external_loading_ref.set(is_external_loading);
+    was_test_runtime_loading_ref.set(test_runtime_loading);
     let user_input_on_processing_active = user_input_on_processing
         .read()
         .as_ref()
