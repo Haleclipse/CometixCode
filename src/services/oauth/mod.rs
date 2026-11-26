@@ -6,4 +6,6 @@
 //! user-authorized L2 constant in `constants/oauth.rs` keeps final OAuth
 //! credential side effects default-closed at their source-owned outlets.
 
+pub mod auth_code_listener;
 pub mod client;
+pub mod crypto;

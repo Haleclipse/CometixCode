@@ -6,11 +6,87 @@
 //! and API-key creation remain explicit partial seams.
 
 use crate::constants::oauth::{
-    CLAUDE_AI_INFERENCE_SCOPE, CLAUDE_AI_OAUTH_SCOPES, get_oauth_config,
+    ALL_OAUTH_SCOPES, CLAUDE_AI_INFERENCE_SCOPE, CLAUDE_AI_OAUTH_SCOPES, get_oauth_config,
 };
 use crate::utils::auth::ClaudeAiOAuthTokensSnapshot;
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The options of CC `buildAuthUrl` (`services/oauth/client.ts:46-67`).
+#[derive(Clone, Debug, Default)]
+pub struct BuildAuthUrlOptions<'a> {
+    pub code_challenge: &'a str,
+    pub state: &'a str,
+    pub port: u16,
+    pub is_manual: bool,
+    pub login_with_claude_ai: bool,
+    pub inference_only: bool,
+    pub org_uuid: Option<&'a str>,
+    pub login_hint: Option<&'a str>,
+    pub login_method: Option<&'a str>,
+}
+
+/// Maps to: CC `services/oauth/client.ts:46-105` `buildAuthUrl`: the
+/// authorize URL with its query appended as `URLSearchParams.append` writes
+/// it (`application/x-www-form-urlencoded`, which `url`'s `append_pair`
+/// shares). `orgUUID`, `login_hint` and `login_method` are appended only
+/// when truthy, so an empty string adds nothing.
+pub fn build_auth_url(options: &BuildAuthUrlOptions<'_>) -> anyhow::Result<String> {
+    let config = get_oauth_config()?;
+    let auth_url_base = if options.login_with_claude_ai {
+        &config.claude_ai_authorize_url
+    } else {
+        &config.console_authorize_url
+    };
+    let mut auth_url = url::Url::parse(auth_url_base)?;
+    let redirect_uri = if options.is_manual {
+        config.manual_redirect_url.clone()
+    } else {
+        format!("http://localhost:{}/callback", options.port)
+    };
+    let scope = if options.inference_only {
+        CLAUDE_AI_INFERENCE_SCOPE.to_string()
+    } else {
+        ALL_OAUTH_SCOPES.join(" ")
+    };
+    {
+        let mut query = append_search_params(&mut auth_url);
+        // This tells the login page to show Claude Max upsell (`:72`).
+        query.append_pair("code", "true");
+        query.append_pair("client_id", &config.client_id);
+        query.append_pair("response_type", "code");
+        query.append_pair("redirect_uri", &redirect_uri);
+        query.append_pair("scope", &scope);
+        query.append_pair("code_challenge", options.code_challenge);
+        query.append_pair("code_challenge_method", "S256");
+        query.append_pair("state", options.state);
+        let optional = [
+            ("orgUUID", options.org_uuid),
+            ("login_hint", options.login_hint),
+            ("login_method", options.login_method),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                query.append_pair(name, value);
+            }
+        }
+    }
+    Ok(auth_url.to_string())
+}
+
+/// The query of `url` as `URLSearchParams.append` leaves it: a query the URL
+/// already has is parsed and re-serialized (`?k` becomes `?k=`, `%20` becomes
+/// `+`), where `url`'s `query_pairs_mut` keeps it as it was. Appending goes
+/// through the returned serializer.
+fn append_search_params(
+    url: &mut url::Url,
+) -> url::form_urlencoded::Serializer<'_, url::UrlQuery<'_>> {
+    let existing = url.query_pairs().into_owned().collect::<Vec<_>>();
+    url.set_query(None);
+    let mut query = url.query_pairs_mut();
+    query.extend_pairs(existing);
+    query
+}
 
 /// Maps to: CC `services/oauth/client.ts:38-40` `shouldUseClaudeAIAuth`.
 pub fn should_use_claude_ai_auth(scopes: Option<&[String]>) -> bool {
@@ -256,5 +332,54 @@ mod tests {
         assert_eq!(body["refresh_token"], "old-refresh");
         assert_eq!(body["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
         assert_eq!(body["scope"], CLAUDE_AI_OAUTH_SCOPES.join(" "));
+    }
+
+    /// CC `buildAuthUrl` (`client.ts:46-105`) on the Node and Bun values of
+    /// `tests/fixtures/oracles/generators/sl1_oauth_oracle.mjs`: the base by
+    /// `loginWithClaudeAi`, the localhost or manual redirect, all scopes or the
+    /// inference one, the form encoding (`~` as `%7E`, space as `+`), and the
+    /// optional parameters only when truthy.
+    #[test]
+    fn build_auth_url_matches_node_and_bun() {
+        let cases = include_str!("../../../tests/fixtures/oracles/sl1-oauth-2.1.88/cases.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|case| case.get("url").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let input = &case["input"];
+            let text = |key: &str| input[key].as_str();
+            let flag = |key: &str| input[key].as_bool().unwrap_or(false);
+            let options = BuildAuthUrlOptions {
+                code_challenge: text("codeChallenge").unwrap(),
+                state: text("state").unwrap(),
+                port: input["port"].as_u64().unwrap() as u16,
+                is_manual: flag("isManual"),
+                login_with_claude_ai: flag("loginWithClaudeAi"),
+                inference_only: flag("inferenceOnly"),
+                org_uuid: text("orgUUID"),
+                login_hint: text("loginHint"),
+                login_method: text("loginMethod"),
+            };
+            assert_eq!(build_auth_url(&options).unwrap(), case["url"], "{input}");
+        }
+    }
+
+    /// `URLSearchParams.append` re-serializes a query the base already has,
+    /// as an ant local config base may (Node and Bun values).
+    #[test]
+    fn appending_reserializes_an_existing_query_like_node_and_bun() {
+        let cases = include_str!("../../../tests/fixtures/oracles/sl1-oauth-2.1.88/cases.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|case| case.get("appended").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let mut url = url::Url::parse(case["base"].as_str().unwrap()).unwrap();
+            append_search_params(&mut url).append_pair("code", "true");
+            assert_eq!(url.as_str(), case["appended"], "{case}");
+        }
     }
 }

@@ -32,6 +32,20 @@ pub const CLAUDE_AI_OAUTH_SCOPES: [&str; 5] = [
     "user:mcp_servers",
     "user:file_upload",
 ];
+/// Maps to: CC `constants/oauth.ts:35` `CONSOLE_SCOPE`.
+const CONSOLE_SCOPE: &str = "org:create_api_key";
+/// Maps to: CC `constants/oauth.ts:39-42` `CONSOLE_OAUTH_SCOPES`.
+pub const CONSOLE_OAUTH_SCOPES: [&str; 2] = [CONSOLE_SCOPE, CLAUDE_AI_PROFILE_SCOPE];
+/// Maps to: CC `constants/oauth.ts:56-58` `ALL_OAUTH_SCOPES`: the console
+/// scopes then the Claude.ai ones, each once, in `Set` insertion order.
+pub const ALL_OAUTH_SCOPES: [&str; 6] = [
+    CONSOLE_SCOPE,
+    CLAUDE_AI_PROFILE_SCOPE,
+    CLAUDE_AI_INFERENCE_SCOPE,
+    "user:sessions:claude_code",
+    "user:mcp_servers",
+    "user:file_upload",
+];
 /// Maps to: CC `constants/oauth.ts:36` `OAUTH_BETA_HEADER`.
 pub const OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 /// Maps to: CC `constants/oauth.ts:113-114` `MCP_CLIENT_METADATA_URL`.
