@@ -293,17 +293,29 @@ pub(crate) fn build_headless_initial_app_state(
     settings_errors: &[ValidationError],
     workspace_trusted: bool,
     cli: &crate::cli::CliConfig,
+    effective_model: Option<&str>,
 ) -> anyhow::Result<AppState> {
     let thinking = resolve_thinking_launch(settings, cli);
     let agents = resolve_agent_launch(settings, cli);
-    build_initial_app_state_with_thinking(
+    let mut initial = build_initial_app_state_with_thinking(
         settings,
         settings_errors,
         workspace_trusted,
         cli,
         thinking.enabled,
         &agents,
-    )
+    )?;
+    // Maps to: CC `main.tsx:3713-3715`: headless takes fast mode from the
+    // launch `effectiveModel`, not from the override, which a resumed agent
+    // may have moved since (`restoreAgentFromSession`). CC also leaves
+    // `mainLoopModel` at its default (null, `AppStateStore.ts:473`), where
+    // the shared builder sets the user-specified setting — kept, registered.
+    initial.fast_mode = crate::utils::fast_mode::get_initial_fast_mode_setting(
+        effective_model,
+        settings.fast_mode,
+        settings.fast_mode_per_session_opt_in,
+    );
+    Ok(initial)
 }
 
 /// Maps to: CC `main.tsx:2941,3052-3071`: only an explicit CLI model or a
@@ -3073,14 +3085,40 @@ mod tests {
         let original = crate::bootstrap::state::get_main_loop_model_override();
         let cli = crate::cli::parse_cli_config(&argv(&["--model", "sonnet"]));
         crate::bootstrap::state::set_main_loop_model_override(Some(Some("moved".into())));
+        let settings = SettingsJson::default();
         let state =
-            build_headless_initial_app_state(&SettingsJson::default(), &[], true, &cli).unwrap();
+            build_headless_initial_app_state(&settings, &[], true, &cli, Some("sonnet")).unwrap();
         assert_eq!(
             crate::bootstrap::state::get_main_loop_model_override(),
             Some(Some("moved".to_string()))
         );
         assert_eq!(state.main_loop_model.as_deref(), Some("moved"));
         crate::bootstrap::state::set_main_loop_model_override(original);
+    }
+
+    /// CC `main.tsx:3713-3715`: headless fast mode follows the launch
+    /// `effectiveModel`, not an override a resumed agent moved since.
+    #[test]
+    fn headless_initial_fast_mode_follows_the_launch_model_not_the_override() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original = crate::bootstrap::state::get_main_loop_model_override();
+        let cli = crate::cli::parse_cli_config(&argv(&["-p", "hi"]));
+        let settings = SettingsJson {
+            fast_mode: Some(true),
+            ..SettingsJson::default()
+        };
+        let (opus, sonnet) = ("claude-opus-4-6", "claude-sonnet-4-5");
+        crate::bootstrap::state::set_main_loop_model_override(Some(Some(opus.into())));
+        let resumed_agent_moved_it =
+            build_headless_initial_app_state(&settings, &[], true, &cli, Some(sonnet)).unwrap();
+        let launched_on_it =
+            build_headless_initial_app_state(&settings, &[], true, &cli, Some(opus)).unwrap();
+        crate::bootstrap::state::set_main_loop_model_override(original);
+
+        assert!(!resumed_agent_moved_it.fast_mode);
+        assert!(launched_on_it.fast_mode);
     }
 
     #[test]

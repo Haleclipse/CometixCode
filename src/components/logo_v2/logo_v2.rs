@@ -128,7 +128,7 @@ impl LogoDisplayData {
         force_full || self.show_project_onboarding || self.has_release_notes
     }
 
-    fn current() -> Self {
+    fn current(main_loop_model: &str) -> Self {
         #[cfg(test)]
         LOGO_DISPLAY_DATA_CURRENT_CALLS.with(|calls| calls.set(calls.get() + 1));
 
@@ -230,10 +230,10 @@ impl LogoDisplayData {
         );
         // Maps to CC LogoV2 / CondensedLogo:
         // `renderModelSetting(useMainLoopModel())` — resolved model marketing name,
-        // not the settings picker label "Default (recommended)".
-        let model_display_name = crate::utils::model::model::render_model_name(
-            &crate::utils::model::model::get_main_loop_model(),
-        );
+        // not the settings picker label "Default (recommended)". The model is
+        // the caller's `useMainLoopModel()`, AppState's, which a resumed
+        // agent's model override does not reach.
+        let model_display_name = crate::utils::model::model::render_model_name(main_loop_model);
 
         Self {
             version: product::VERSION.to_string(),
@@ -335,7 +335,19 @@ struct LogoRuntimeNoticesProps {
 pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (columns, _rows) = hooks.use_terminal_size();
     let columns = columns.max(1) as usize;
-    let data = LogoDisplayData::current();
+    // CC `LogoV2.tsx:162` / `CondensedLogo.tsx:35` `useMainLoopModel()`.
+    let (main_loop_model, main_loop_model_for_session) =
+        crate::state::app_state::use_app_state(&mut hooks, |state| {
+            (
+                state.main_loop_model.clone(),
+                state.main_loop_model_for_session.clone(),
+            )
+        });
+    let main_loop_model = crate::hooks::use_main_loop_model::use_main_loop_model(
+        main_loop_model.as_deref(),
+        main_loop_model_for_session.as_deref(),
+    );
+    let data = LogoDisplayData::current(&main_loop_model);
     let show_full_logo = data.should_show_full_logo(crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_FORCE_FULL_LOGO").as_deref(),
     ));
@@ -1205,5 +1217,50 @@ mod tests {
             logo_billing_type_label(true, Some("max")),
             "stripe_subscription"
         );
+    }
+
+    /// CC `LogoV2.tsx:162` / `CondensedLogo.tsx:35`: the header shows
+    /// `useMainLoopModel()`, AppState's model — the one the REPL queries
+    /// with — not the main loop override a resumed agent may have set.
+    #[test]
+    fn the_logo_shows_app_states_model_not_the_override() {
+        use crate::utils::test_render::play_keys;
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original = crate::bootstrap::state::get_main_loop_model_override();
+        let (app_states, overrides) = ("claude-sonnet-4-5", "claude-opus-4-6");
+        crate::bootstrap::state::set_main_loop_model_override(Some(Some(overrides.into())));
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState {
+                main_loop_model: Some(app_states.to_string()),
+                ..Default::default()
+            },
+            None,
+        );
+        let current_theme = *theme::current();
+        let played = play_keys(
+            element! {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(|| {
+                            element!(Logo).into_any()
+                        }),
+                    )
+                }
+            }
+            .into_any(),
+            (100, 30),
+            Vec::new(),
+        );
+        crate::bootstrap::state::set_main_loop_model_override(original);
+
+        let last = played.frames.last().unwrap().to_string();
+        let shown = crate::utils::model::model::render_model_name(app_states);
+        let overridden = crate::utils::model::model::render_model_name(overrides);
+        assert_ne!(shown, overridden);
+        assert!(last.contains(&shown), "{last}");
+        assert!(!last.contains(&overridden), "{last}");
     }
 }

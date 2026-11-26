@@ -521,6 +521,7 @@ impl QueryEngine {
             &self.config,
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
+            self.overrides.model.as_deref(),
         )
         .await
         .expect("the headless store")
@@ -568,6 +569,7 @@ impl QueryEngine {
             &self.config,
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
+            self.overrides.model.as_deref(),
         )
         .await?;
         store.set_state(|prev| {
@@ -610,6 +612,7 @@ impl QueryEngine {
             &self.config,
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
+            self.overrides.model.as_deref(),
         )
         .await
         {
@@ -694,6 +697,7 @@ impl QueryEngine {
             &self.config,
             self.resume.as_ref(),
             self.overrides.mcp_state.as_ref(),
+            self.overrides.model.as_deref(),
         )
         .await?;
         let app_state = store.get();
@@ -952,11 +956,16 @@ fn apply_read_state_seed(
 /// onChangeAppState)`), and every later read and write goes through it; the
 /// store shares the canonical onChange choke point (mode externalization,
 /// model/verbose/expandedView persistence, settings-driven auth-cache reset).
+/// `effective_model` is the launch `effectiveModel` CC's headless initial
+/// state reads (`main.tsx:3714`): the engine's `userSpecifiedModel`, unless a
+/// `set_model` arrived before anything made the store, where CC's store was
+/// made first.
 async fn ensure_engine_app_store(
     app_store: &mut Option<crate::state::store::AppStore>,
     config: &CliConfig,
     resume: Option<&crate::utils::session_restore::ProcessedResume>,
     mcp_state: Option<&crate::state::app_state_store::McpState>,
+    effective_model: Option<&str>,
 ) -> Result<crate::state::store::AppStore, String> {
     if let Some(store) = app_store.as_ref() {
         return Ok(store.clone());
@@ -966,12 +975,14 @@ async fn ensure_engine_app_store(
     let startup_settings = settings.settings.clone();
     let startup_errors = settings.errors.clone();
     let startup_config = config.clone();
+    let effective_model = effective_model.map(str::to_owned);
     let mut initial_state = tokio::task::spawn_blocking(move || {
         crate::main::build_headless_initial_app_state(
             &startup_settings,
             &startup_errors,
             workspace_trusted,
             &startup_config,
+            effective_model.as_deref(),
         )
     })
     .await
@@ -1093,6 +1104,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         config,
         resume_slot.as_ref(),
         overrides.mcp_state.as_ref(),
+        overrides.model.as_deref(),
     )
     .await?;
     // CC `print.ts:1988`: the ask's one `appState` read. Its `mcp` is the

@@ -133,13 +133,15 @@ pub struct ProcessedResume {
     /// session. Rust's typed `Message` has no stamp fields, so it rides here
     /// from the first transcript entry.
     pub first_message_team_info: crate::utils::session_storage::TeamInfo,
-    restored_agent_type: Option<String>,
     restored_file_history: Option<Arc<crate::utils::file_history::FileHistoryState>>,
 }
 
 impl ProcessedResume {
-    /// Maps to: CC `processResumedConversation` constructing `initialState`
-    /// before `launchRepl` (`utils/sessionRestore.ts:509-544`).
+    /// Maps to: CC `processResumedConversation`'s `initialState`
+    /// (`utils/sessionRestore.ts:543-549`, in the result `:534-550`) before
+    /// `launchRepl`. It writes
+    /// AppState only, so it can run inside an updater; the bootstrap writes
+    /// were made when the resume was processed (`restore_agent_from_session`).
     pub fn apply_to_app_state(&self, state: &mut crate::state::app_state_store::AppState) {
         state.agent_definitions = self.agent_definitions.clone();
         state.agent = self
@@ -151,35 +153,17 @@ impl ProcessedResume {
         if let Some(file_history) = self.restored_file_history.as_ref() {
             state.file_history = file_history.clone();
         }
-
-        // Maps to `restoreAgentFromSession`: a resumed agent supplies its model
-        // when the bootstrap override is falsey (undefined, null, or the empty
-        // string). A model inherited from env/settings may already be present in AppState, but
-        // unlike an explicit CLI/session override it must not block the agent.
-        if self.restored_agent_type.is_some()
-            && match crate::bootstrap::state::get_main_loop_model_override() {
-                None | Some(None) => true,
-                Some(Some(model)) => model.is_empty(),
-            }
-        {
-            if let Some(model) = self
-                .restored_agent_def
-                .as_ref()
-                .and_then(|agent| agent.model.as_deref())
-                .filter(|model| *model != "inherit")
-            {
-                let resolved = crate::utils::model::model::parse_user_specified_model(model);
-                crate::bootstrap::state::set_main_loop_model_override(Some(Some(resolved)));
-                state.main_loop_model = Some(model.to_string());
-            }
-        }
     }
 }
 
-/// Maps to: CC `utils/sessionRestore.ts:200-241` `restoreAgentFromSession`,
-/// including its `setMainThreadAgentType` writes. The resumed agent's model
-/// override is applied with the rest of the restore in
-/// `ProcessedResume::apply_to_app_state`.
+/// Maps to: CC `utils/sessionRestore.ts:200-242` `restoreAgentFromSession`,
+/// including its `setMainThreadAgentType` writes and the resumed agent's
+/// model override (`:232-239`). The override is bootstrap state, not
+/// AppState: the REPL's model is `useMainLoopModel()` (`REPL.tsx:1036`),
+/// which reads AppState only, so in CC a resumed agent's model reaches
+/// `getMainLoopModel()`'s readers (the headless engine, teammate spawns) but
+/// not the REPL's queries — none of CC's three resume paths write
+/// `mainLoopModel`.
 pub fn restore_agent_from_session(
     agent_setting: Option<&str>,
     current_agent_definition: Option<
@@ -198,20 +182,41 @@ pub fn restore_agent_from_session(
         crate::bootstrap::state::set_main_thread_agent_type(None);
         return (None, None);
     };
-    let restored = agent_definitions
+    let Some(resumed_agent) = agent_definitions
         .active_agents
         .iter()
         .find(|agent| agent.agent_type == agent_setting)
         .cloned()
-        .map(Arc::new);
-    if restored.is_none() {
+        .map(Arc::new)
+    else {
         crate::utils::debug::log_for_debugging(&format!(
             "Resumed session had agent \"{agent_setting}\" but it is no longer available. Using default behavior."
         ));
+        crate::bootstrap::state::set_main_thread_agent_type(None);
+        return (None, None);
+    };
+    crate::bootstrap::state::set_main_thread_agent_type(Some(resumed_agent.agent_type.clone()));
+
+    // `:232-239`: the agent's model, unless one was specified; both
+    // truthiness tests are JS's, so an empty string counts as none.
+    let override_set = matches!(
+        crate::bootstrap::state::get_main_loop_model_override(),
+        Some(Some(model)) if !model.is_empty()
+    );
+    if !override_set {
+        if let Some(model) = resumed_agent
+            .model
+            .as_deref()
+            .filter(|model| !model.is_empty() && *model != "inherit")
+        {
+            crate::bootstrap::state::set_main_loop_model_override(Some(Some(
+                crate::utils::model::model::parse_user_specified_model(model),
+            )));
+        }
     }
-    let restored_type = restored.as_ref().map(|agent| agent.agent_type.clone());
-    crate::bootstrap::state::set_main_thread_agent_type(restored_type.clone());
-    (restored, restored_type)
+
+    let agent_type = resumed_agent.agent_type.clone();
+    (Some(resumed_agent), Some(agent_type))
 }
 
 fn append_resume_system_warning(
@@ -419,7 +424,7 @@ impl ProcessedResume {
             crate::utils::tool_result_storage::content_replacement_records_from_values(
                 &result.content_replacements,
             );
-        let (restored_agent_def, restored_agent_type) = restore_agent_from_session(
+        let (restored_agent_def, _) = restore_agent_from_session(
             result.agent_setting.as_deref(),
             current_agent_definition,
             &agent_definitions,
@@ -493,7 +498,6 @@ impl ProcessedResume {
             agent_definitions,
             resume_restore_stores,
             first_message_team_info,
-            restored_agent_type,
             restored_file_history,
         }
     }
@@ -1380,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn processed_resume_restores_agent_object_and_model_before_mount() {
+    fn processed_resume_sets_the_agent_model_override_and_applies_app_state_only() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::services::hooks::test_support::capture_no_settings_hooks();
         let previous_override = crate::bootstrap::state::get_main_loop_model_override();
@@ -1415,9 +1419,20 @@ mod tests {
         .unwrap();
         let processed =
             process_resumed_conversation(loaded, None, definitions).expect("resume should process");
+        // `restoreAgentFromSession` ran while the resume was processed.
+        let agent_model = Some(Some(
+            crate::utils::model::model::parse_user_specified_model("sonnet"),
+        ));
+        assert_eq!(
+            crate::bootstrap::state::get_main_loop_model_override(),
+            agent_model
+        );
+
+        // Applying it writes AppState only: `mainLoopModel` stays what it
+        // was (CC's resume paths never write it), and the override is not
+        // touched.
+        crate::bootstrap::state::set_main_loop_model_override(Some(Some("marker".to_string())));
         let mut state = crate::state::app_state_store::AppState {
-            // Saved/env state does not have bootstrap-override identity and
-            // therefore must not suppress the resumed agent model.
             main_loop_model: Some("saved-model".to_string()),
             ..crate::state::app_state_store::AppState::default()
         };
@@ -1431,12 +1446,10 @@ mod tests {
             Some("resume-agent")
         );
         assert_eq!(state.agent.as_deref(), Some("resume-agent"));
-        assert_eq!(state.main_loop_model.as_deref(), Some("sonnet"));
+        assert_eq!(state.main_loop_model.as_deref(), Some("saved-model"));
         assert_eq!(
             crate::bootstrap::state::get_main_loop_model_override(),
-            Some(Some(
-                crate::utils::model::model::parse_user_specified_model("sonnet")
-            ))
+            Some(Some("marker".to_string()))
         );
         assert_eq!(
             state
@@ -1446,31 +1459,59 @@ mod tests {
             Some(("Restored Name", None))
         );
 
-        crate::bootstrap::state::set_main_loop_model_override(Some(Some(String::new())));
-        let mut empty_override_state = crate::state::app_state_store::AppState {
-            main_loop_model: Some("saved-model".to_string()),
-            ..crate::state::app_state_store::AppState::default()
-        };
-        processed.apply_to_app_state(&mut empty_override_state);
-        assert_eq!(
-            empty_override_state.main_loop_model.as_deref(),
-            Some("sonnet"),
-            "CC's falsey empty-string override must not suppress resume metadata"
-        );
+        crate::bootstrap::state::set_main_loop_model_override(previous_override);
+    }
 
-        crate::bootstrap::state::set_main_loop_model_override(Some(Some(
-            "explicit-cli-model".to_string(),
-        )));
-        let mut explicit_state = crate::state::app_state_store::AppState {
-            main_loop_model: Some("explicit-cli-model".to_string()),
-            ..crate::state::app_state_store::AppState::default()
+    /// CC `sessionRestore.ts:232-239`: a resumed agent's model becomes the
+    /// main loop override unless one is set — an empty string is none, as
+    /// JS's `!` reads it — and only when the agent has a model other than
+    /// `inherit`. The CLI agent and an agent no longer defined set none.
+    #[test]
+    fn restore_agent_from_session_sets_the_agent_model_override_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let previous_override = crate::bootstrap::state::get_main_loop_model_override();
+        let restore = |agent_model: Option<&str>,
+                       setting: &str,
+                       current: Option<&str>,
+                       before: Option<Option<&str>>| {
+            let definitions = crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult {
+                active_agents: vec![test_agent("resume-agent", agent_model)],
+                all_agents: vec![test_agent("resume-agent", agent_model)],
+                failed_files: Vec::new(),
+                allowed_agent_types: None,
+            };
+            crate::bootstrap::state::set_main_loop_model_override(
+                before.map(|model| model.map(str::to_string)),
+            );
+            let current = current.map(|agent_type| Arc::new(test_agent(agent_type, Some("opus"))));
+            restore_agent_from_session(Some(setting), current, &definitions);
+            crate::bootstrap::state::get_main_loop_model_override()
         };
-        processed.apply_to_app_state(&mut explicit_state);
+        let sonnet = Some(Some(
+            crate::utils::model::model::parse_user_specified_model("sonnet"),
+        ));
+
+        assert_eq!(restore(Some("sonnet"), "resume-agent", None, None), sonnet);
         assert_eq!(
-            explicit_state.main_loop_model.as_deref(),
-            Some("explicit-cli-model"),
-            "an explicit bootstrap model must retain precedence over resume metadata"
+            restore(Some("sonnet"), "resume-agent", None, Some(None)),
+            sonnet
         );
+        assert_eq!(
+            restore(Some("sonnet"), "resume-agent", None, Some(Some(""))),
+            sonnet
+        );
+        assert_eq!(
+            restore(Some("sonnet"), "resume-agent", None, Some(Some("explicit"))),
+            Some(Some("explicit".to_string()))
+        );
+        assert_eq!(restore(None, "resume-agent", None, None), None);
+        assert_eq!(restore(Some(""), "resume-agent", None, None), None);
+        assert_eq!(restore(Some("inherit"), "resume-agent", None, None), None);
+        assert_eq!(
+            restore(Some("sonnet"), "resume-agent", Some("cli-agent"), None),
+            None
+        );
+        assert_eq!(restore(Some("sonnet"), "gone-agent", None, None), None);
 
         crate::bootstrap::state::set_main_loop_model_override(previous_override);
     }
