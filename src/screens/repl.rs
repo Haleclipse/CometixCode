@@ -24643,18 +24643,25 @@ mod tests {
         // The effect runs after the very update that saw the guard go idle,
         // before that frame is drawn: the queue is already empty when the
         // first idle frame arrives (a polling drain would still hold it).
-        eprintln!("queue: waiting for the guard to go idle");
+        // The render loop settles before drawing, so when the dequeued query
+        // has started by then, no idle frame is drawn at all; the next frame
+        // already shows it.
+        eprintln!("queue: waiting for the guard to go idle or the dequeued query");
         loop {
             frames.next().await.expect("the REPL ended");
-            if !state().0 {
+            let (active, query_id) = state();
+            if !active {
+                assert_eq!(
+                    crate::utils::message_queue_manager::get_command_queue_length(),
+                    0,
+                    "dequeued in the update that saw the guard go idle"
+                );
+                break;
+            }
+            if query_id.as_deref() == Some("dequeued-query") {
                 break;
             }
         }
-        assert_eq!(
-            crate::utils::message_queue_manager::get_command_queue_length(),
-            0,
-            "dequeued in the update that saw the guard go idle"
-        );
         eprintln!("queue: waiting for the dequeued query");
         loop {
             frames.next().await.expect("the REPL ended");
