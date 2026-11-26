@@ -3400,12 +3400,14 @@ struct LocalSandboxPermissionAsk {
 
 /// Maps to: CC REPL `sandboxAskCallback` body (REPL.tsx:2934-3056): swarm
 /// worker mailbox forward first, otherwise the local dialog queue. `app_store`
-/// is used only by the worker branch (CC :2967-2973 sets
+/// is used only by the worker branch (CC :2966-2973 sets
 /// `pendingSandboxRequest` via `setAppState`); local asks travel to the REPL
 /// over `local_ask_tx` (CC: the callback closes over
 /// `setSandboxPermissionRequestQueue`). Bridge fan-out (CC :2999-3052,
 /// `BRIDGE_MODE`) is not ported; the entry keeps the multi-resolver shape so
-/// it can land without reshaping the queue.
+/// it can land without reshaping the queue. A worker's unsent ask shares the
+/// local path here, where CC pushes it with the bare resolver and no fan-out
+/// (`:2949-2955`): fan-out landing in that path must skip it.
 fn create_repl_sandbox_ask_callback(
     app_store: crate::state::store::AppStore,
     local_ask_tx: async_channel::Sender<LocalSandboxPermissionAsk>,
@@ -3415,10 +3417,51 @@ fn create_repl_sandbox_ask_callback(
             let app_store = app_store.clone();
             let local_ask_tx = local_ask_tx.clone();
             Box::pin(async move {
-                let worker_forward = crate::hooks::tool_permission::handlers::swarm_worker_handler::begin_pending_sandbox_request(
-                    &app_store,
-                    &host_pattern.host,
-                );
+                // CC `:2937-2975`: a swarm worker forwards the ask to the
+                // leader through the mailbox. The port's send is synchronous
+                // where CC's is awaited (`permissionSync.ts:805`).
+                let swarm_worker = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
+                    && crate::utils::swarm::permission_sync::is_swarm_worker();
+                let worker_forward = if swarm_worker {
+                    let request_id =
+                        crate::utils::swarm::permission_sync::generate_sandbox_request_id();
+                    let sent =
+                        crate::utils::swarm::permission_sync::send_sandbox_permission_request_via_mailbox(
+                            &host_pattern.host,
+                            &request_id,
+                            None,
+                        );
+                    // Unsent, the ask falls back to the local queue
+                    // (`:2947-2957`).
+                    sent.then(|| {
+                        let (tx, rx) = async_channel::bounded(1);
+                        // `:2960-2964`. Should the registry be cleared first
+                        // (`/clear`'s `clearAllPendingCallbacks`,
+                        // `commands/clear/caches.ts:92`), CC's promise never
+                        // settles; here the sender drops with the entry and
+                        // the ask is denied, which is safer than hanging.
+                        crate::hooks::use_swarm_permission_poller::register_sandbox_permission_callback(
+                            crate::hooks::use_swarm_permission_poller::SandboxPermissionResponseCallback {
+                                request_id: request_id.clone(),
+                                host: host_pattern.host.clone(),
+                                resolve: Arc::new(move |allow| {
+                                    let _ = tx.try_send(allow);
+                                }),
+                            },
+                        );
+                        // `:2966-2973`: the pending indicator.
+                        let pending = crate::hooks::use_inbox_poller::PendingSandboxRequest {
+                            request_id,
+                            host: host_pattern.host.clone(),
+                        };
+                        app_store.replace_with(|state| {
+                            state.pending_sandbox_request = Some(Arc::new(pending));
+                        });
+                        rx
+                    })
+                } else {
+                    None
+                };
                 repl_sandbox_ask_flow(&local_ask_tx, host_pattern, worker_forward).await
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         },
@@ -12900,6 +12943,141 @@ mod tests {
         drop(ask);
         drop(local_rx);
         assert!(!flow.await.unwrap());
+    }
+
+    /// CC `REPL.tsx:2937-2975`: a swarm worker's ask goes to the leader
+    /// through the mailbox. Unsent, it falls back to the local queue
+    /// (`:2947-2957`); sent, the response callback is registered and the
+    /// REPL sets the pending indicator (`:2960-2973`), the leader's answer
+    /// resolves the ask, and the local queue never sees it.
+    #[test]
+    fn a_workers_sandbox_ask_waits_on_the_leader_like_official() {
+        use std::future::Future;
+        let _permission_lock = crate::utils::swarm::permission_sync::TEST_PERMISSION_SYNC_LOCK
+            .lock()
+            .unwrap();
+        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
+            .lock()
+            .unwrap();
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::swarm::permission_sync::clear_permission_sync_for_test();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        let _callback_lock = crate::hooks::use_swarm_permission_poller::TEST_PENDING_CALLBACKS_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::hooks::use_swarm_permission_poller::clear_sandbox_permission_callbacks_for_test();
+        let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        struct TeamContextRestore;
+        impl Drop for TeamContextRestore {
+            fn drop(&mut self) {
+                crate::utils::teammate::set_dynamic_team_context(None);
+            }
+        }
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "worker-1".into(),
+                agent_name: "worker".into(),
+                team_name: "alpha".into(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: None,
+            },
+        ));
+        let _team_context = TeamContextRestore;
+        // The send reads the leader's name from the team file on disk
+        // (`permissionSync.ts:818`), so the team-file and mailbox disk paths
+        // run under a scratch config root, removed on drop.
+        struct ScratchRoot(PathBuf);
+        impl Drop for ScratchRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch_root = ScratchRoot(
+            std::env::temp_dir().join(format!("cometix-repl-worker-sandbox-{}", Uuid::new_v4())),
+        );
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &scratch_root.0);
+        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (local_tx, local_rx) = async_channel::unbounded::<LocalSandboxPermissionAsk>();
+        let callback = create_repl_sandbox_ask_callback(store.clone(), local_tx);
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        // No team file: no leader to send to.
+        let mut unsent = callback(
+            crate::utils::sandbox::sandbox_adapter::NetworkHostPattern::new("unsent.example.com"),
+        );
+        assert!(Future::poll(unsent.as_mut(), &mut cx).is_pending());
+        let local = local_rx
+            .try_recv()
+            .expect("the unsent ask is queued locally");
+        assert_eq!(local.host_pattern.host, "unsent.example.com");
+        assert!(store.get().pending_sandbox_request.is_none());
+        (local.resolve)(false);
+        assert!(!futures::executor::block_on(unsent));
+
+        crate::utils::swarm::team_helpers::write_team_record_result(
+            crate::utils::swarm::team_helpers::create_team_record(
+                "alpha".into(),
+                None,
+                Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
+                None,
+                "/tmp".into(),
+            ),
+        )
+        .expect("the team file is written");
+        let mut sent = callback(
+            crate::utils::sandbox::sandbox_adapter::NetworkHostPattern::new("api.example.com"),
+        );
+        assert!(Future::poll(sent.as_mut(), &mut cx).is_pending());
+        let pending = store
+            .get()
+            .pending_sandbox_request
+            .clone()
+            .expect("the pending indicator");
+        assert_eq!(pending.host, "api.example.com");
+        // The leader's mailbox holds the request under the same id the
+        // callback and the indicator carry — the id the leader answers with.
+        let request = crate::utils::teammate_mailbox::read_mailbox(
+            crate::utils::swarm::constants::TEAM_LEAD_NAME,
+            Some("alpha"),
+        )
+        .iter()
+        .find_map(|message| {
+            crate::utils::teammate_mailbox::is_sandbox_permission_request(&message.text)
+        })
+        .expect("the request reached the leader's mailbox");
+        assert_eq!(request["requestId"], pending.request_id.as_str());
+        assert_eq!(request["hostPattern"]["host"], "api.example.com");
+        assert_eq!(request["workerId"], "worker-1");
+        assert!(
+            crate::hooks::use_swarm_permission_poller::has_sandbox_permission_callback(
+                &pending.request_id
+            )
+        );
+        assert!(
+            crate::hooks::use_swarm_permission_poller::process_sandbox_permission_response(
+                &pending.request_id,
+                "api.example.com",
+                true,
+            )
+        );
+        assert!(futures::executor::block_on(sent));
+        assert!(
+            local_rx.try_recv().is_err(),
+            "a sent ask never enters the local queue"
+        );
     }
 
     #[test]

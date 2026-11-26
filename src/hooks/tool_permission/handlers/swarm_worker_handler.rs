@@ -9,7 +9,6 @@
 
 use super::coordinator_handler::AutomatedPermissionCheck;
 use crate::hooks::use_inbox_poller::PendingWorkerRequest;
-use crate::state::store::AppStore;
 use crate::types::permissions::{PermissionUpdate, PromptDecision};
 use crate::utils::swarm::permission_sync::{
     CreatePermissionRequestParams, SwarmPermissionRequest, create_permission_request,
@@ -327,58 +326,14 @@ pub fn try_resolve_swarm_worker_ask(
     }
 }
 
-/// Maps to: CC REPL worker sandbox path setting `pendingSandboxRequest` after
-/// `sendSandboxPermissionRequestViaMailbox`, plus
-/// `registerSandboxPermissionCallback`.
-///
-/// Returns a receiver that resolves when the leader's mailbox response is
-/// processed (`process_sandbox_permission_response`). `None` means fall through
-/// to local sandbox UI (send failed / not a swarm worker).
-pub fn begin_pending_sandbox_request(
-    store: &AppStore,
-    host: &str,
-) -> Option<async_channel::Receiver<bool>> {
-    if !crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
-        || !crate::utils::swarm::permission_sync::is_swarm_worker()
-    {
-        return None;
-    }
-    let request_id = crate::utils::swarm::permission_sync::generate_sandbox_request_id();
-    if !crate::utils::swarm::permission_sync::send_sandbox_permission_request_via_mailbox(
-        host,
-        &request_id,
-        None,
-    ) {
-        return None;
-    }
-    let (tx, rx) = async_channel::bounded(1);
-    crate::hooks::use_swarm_permission_poller::register_sandbox_permission_callback(
-        crate::hooks::use_swarm_permission_poller::SandboxPermissionResponseCallback {
-            request_id: request_id.clone(),
-            host: host.to_string(),
-            resolve: std::sync::Arc::new(move |allow| {
-                let _ = tx.try_send(allow);
-            }),
-        },
-    );
-    crate::hooks::use_inbox_poller::set_pending_sandbox_request(
-        store,
-        Some(crate::hooks::use_inbox_poller::PendingSandboxRequest {
-            request_id,
-            host: host.to_string(),
-        }),
-    );
-    Some(rx)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::store::AppStore;
     use crate::types::permissions::{
         PermissionBehavior, PermissionPromptChoice, PermissionRuleValue,
         PermissionUpdateDestination,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn decision() -> PromptDecision {
         PromptDecision {
@@ -481,81 +436,5 @@ mod tests {
         handles.writable = false;
         apply_pending_worker_request_from_outcome(&handles, &outcome);
         assert!(store.get().pending_worker_request.is_none());
-    }
-
-    #[test]
-    fn begin_pending_sandbox_request_registers_callback_and_sets_app_state() {
-        let _permission_lock = crate::utils::swarm::permission_sync::TEST_PERMISSION_SYNC_LOCK
-            .lock()
-            .unwrap();
-        let _team_state_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
-            .lock()
-            .unwrap();
-        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
-            .lock()
-            .unwrap();
-        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::swarm::permission_sync::clear_permission_sync_for_test();
-        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
-        let _callback_lock = crate::hooks::use_swarm_permission_poller::TEST_PENDING_CALLBACKS_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::hooks::use_swarm_permission_poller::clear_sandbox_permission_callbacks_for_test();
-        crate::utils::process_env::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "worker-1".into(),
-                agent_name: "worker".into(),
-                team_name: "alpha".into(),
-                color: None,
-                plan_mode_required: false,
-                parent_session_id: None,
-            },
-        ));
-        // The sandbox request routes through `permission_sync::get_leader_name`,
-        // which reads the team file from disk (CC `permissionSync.ts:657`
-        // `readTeamFileAsync`). A memory-only seed would be a no-op fixture, so
-        // pin a scratch config root and enable the team-file/mailbox disk paths.
-        let scratch_root = std::env::temp_dir().join(format!(
-            "cometix-swarm-worker-handler-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &scratch_root);
-        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
-        let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let record = crate::utils::swarm::team_helpers::create_team_record(
-            "alpha".into(),
-            None,
-            Some(crate::utils::swarm::constants::TEAM_LEAD_NAME.to_string()),
-            None,
-            "/tmp".into(),
-        );
-        crate::utils::swarm::team_helpers::write_team_record(record);
-
-        let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
-        let rx = begin_pending_sandbox_request(&store, "api.example.com").expect("worker path");
-        let pending = store.get().pending_sandbox_request.clone().unwrap();
-        assert_eq!(pending.host, "api.example.com");
-        assert!(
-            crate::hooks::use_swarm_permission_poller::has_sandbox_permission_callback(
-                &pending.request_id
-            )
-        );
-        assert!(
-            crate::hooks::use_swarm_permission_poller::process_sandbox_permission_response(
-                &pending.request_id,
-                "api.example.com",
-                true,
-            )
-        );
-        assert!(rx.try_recv().ok() == Some(true));
-        crate::hooks::use_inbox_poller::clear_pending_sandbox_request(&store);
-        assert!(store.get().pending_sandbox_request.is_none());
-
-        crate::utils::teammate::set_dynamic_team_context(None);
-        crate::utils::process_env::remove("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
     }
 }

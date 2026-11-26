@@ -125,29 +125,13 @@ pub struct PendingWorkerRequest {
     pub description: String,
 }
 
-/// Maps to: CC `AppState.pendingSandboxRequest`.
+/// Maps to: CC `AppState.pendingSandboxRequest`. The REPL's sandbox ask
+/// callback sets it (`REPL.tsx:2966-2973`); this poller clears it
+/// (`useInboxPoller.ts:489-492`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSandboxRequest {
     pub request_id: String,
     pub host: String,
-}
-
-/// Maps to: CC REPL `setAppState` → `pendingSandboxRequest` while worker waits
-/// for leader network approval.
-/// P4 identity: fresh `Arc::new` per write mirrors CC's whole-object write
-/// (REPL.tsx:2966-2973); the poll core stays by-value ([`InboxPollMutable`]).
-pub fn set_pending_sandbox_request(
-    store: &crate::state::store::AppStore,
-    pending: Option<PendingSandboxRequest>,
-) {
-    store.replace_with(|state| {
-        state.pending_sandbox_request = pending.map(std::sync::Arc::new);
-    });
-}
-
-/// Maps to: CC clearing `pendingSandboxRequest` after leader response / abort.
-pub fn clear_pending_sandbox_request(store: &crate::state::store::AppStore) {
-    set_pending_sandbox_request(store, None);
 }
 
 /// Poller-local fields that are not AppState (permission confirm queue drains
