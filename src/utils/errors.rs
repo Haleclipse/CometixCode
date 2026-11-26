@@ -150,6 +150,7 @@ pub(crate) fn io_errno_code(error: &std::io::Error) -> Option<&'static str> {
             libc::EPERM => "EPERM",
             libc::EEXIST => "EEXIST",
             libc::ENOTDIR => "ENOTDIR",
+            libc::ENOTEMPTY => "ENOTEMPTY",
             libc::EISDIR => "EISDIR",
             libc::ELOOP => "ELOOP",
             libc::ENAMETOOLONG => "ENAMETOOLONG",
@@ -174,6 +175,7 @@ fn errno_code_for_kind(kind: std::io::ErrorKind) -> Option<&'static str> {
         std::io::ErrorKind::PermissionDenied => "EACCES",
         std::io::ErrorKind::AlreadyExists => "EEXIST",
         std::io::ErrorKind::NotADirectory => "ENOTDIR",
+        std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
         std::io::ErrorKind::IsADirectory => "EISDIR",
         _ => return None,
     })
@@ -204,6 +206,7 @@ pub(crate) fn format_native_file_error(
         "EINTR" => "interrupted system call",
         "EIO" if error.raw_os_error() == Some(libc::EIO) => "i/o error",
         "ELOOP" => "too many symbolic links encountered",
+        "ENOTEMPTY" => "directory not empty",
         _ => match error.kind() {
             std::io::ErrorKind::NotFound => "no such file or directory",
             std::io::ErrorKind::PermissionDenied => "permission denied",

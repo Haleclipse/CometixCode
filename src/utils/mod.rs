@@ -111,6 +111,7 @@ pub mod js_sort;
 pub mod json;
 pub mod kill_ring;
 pub mod local_installer;
+pub mod lockfile;
 pub mod lodash;
 pub mod log;
 pub mod logo_v2_utils;
