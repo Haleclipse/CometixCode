@@ -909,6 +909,7 @@ pub use runtime::{acquire_idp_id_token, discover_oidc};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -962,7 +963,7 @@ mod tests {
         with_temp_config_home(|home| {
             let future_exp = chrono::Utc::now().timestamp() + 3600;
             let jwt = fake_jwt_with_exp(future_exp);
-            let credentials_path = home.join(".credentials.json");
+            let credentials_path = home.join(get_storage_file_name());
             let original = br#"{"other":"preserved"}"#;
             std::fs::write(&credentials_path, original).unwrap();
             let error = save_idp_id_token_from_jwt("https://IDP.example.com/tenant/", &jwt)

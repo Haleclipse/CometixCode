@@ -61,6 +61,50 @@ impl std::fmt::Display for OAuthCredentialSideEffectsUnavailable {
 
 impl std::error::Error for OAuthCredentialSideEffectsUnavailable {}
 
+/// Cometix-specific deviation, no CC counterpart: a user-authorized product
+/// switch choosing whose credential stores this build uses, compile-time only.
+///
+/// Off (the default), the port keeps its own secure stores, so it never reads
+/// or changes Claude Code's keychain items or plaintext credentials file:
+/// keychain services named `Cometix Code…` where CC's are `Claude Code…`
+/// (`macOsKeychainHelpers.ts:29-41`), and `.cometix-credentials.json` where
+/// CC's plaintext store is `.credentials.json` (`plainTextStorage.ts:10-14`).
+/// On, it reads Claude Code's stores and changes none of them: every write and
+/// delete returns [`ClaudeCodeCredentialStoresReadOnly`] before any effect,
+/// and so does an OAuth token refresh, which rotates the refresh token on the
+/// server. Credential fields in the shared `~/.claude.json` (`oauthAccount`,
+/// `primaryApiKey`) are not covered yet.
+pub const USE_CLAUDE_CODE_CREDENTIAL_STORES: bool = false;
+
+/// Stable message for a write refused by [`USE_CLAUDE_CODE_CREDENTIAL_STORES`].
+pub const CLAUDE_CODE_CREDENTIAL_STORES_READ_ONLY_MESSAGE: &str =
+    "Claude Code's credential stores are read-only in this product build";
+
+/// The typed failure of a credential write or delete refused because the build
+/// reads Claude Code's stores ([`USE_CLAUDE_CODE_CREDENTIAL_STORES`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeCodeCredentialStoresReadOnly;
+
+impl std::fmt::Display for ClaudeCodeCredentialStoresReadOnly {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(CLAUDE_CODE_CREDENTIAL_STORES_READ_ONLY_MESSAGE)
+    }
+}
+
+impl std::error::Error for ClaudeCodeCredentialStoresReadOnly {}
+
+/// Refuses a credential write or delete when the build reads Claude Code's
+/// stores; a store calls it before its first effect. The switch is an
+/// argument so both values can be tested.
+pub fn refuse_write_to_claude_code_credential_stores(
+    use_claude_code_stores: bool,
+) -> Result<(), ClaudeCodeCredentialStoresReadOnly> {
+    if use_claude_code_stores {
+        return Err(ClaudeCodeCredentialStoresReadOnly);
+    }
+    Ok(())
+}
+
 /// Maps to: CC `constants/oauth.ts:84-108` `PROD_OAUTH_CONFIG`.
 static PROD_OAUTH_CONFIG: std::sync::LazyLock<OauthConfig> = std::sync::LazyLock::new(|| {
     OauthConfig {
@@ -246,6 +290,25 @@ mod tests {
 
     fn env(map: HashMap<&'static str, &'static str>) -> impl Fn(&str) -> Option<String> {
         move |key| map.get(key).map(|value| value.to_string())
+    }
+
+    /// The build keeps its own credential stores by default; reading Claude
+    /// Code's refuses every write with the typed error.
+    #[test]
+    fn claude_code_credential_stores_are_unused_by_default_and_read_only_when_used() {
+        assert!(!USE_CLAUDE_CODE_CREDENTIAL_STORES);
+        assert_eq!(refuse_write_to_claude_code_credential_stores(false), Ok(()));
+        let refused = refuse_write_to_claude_code_credential_stores(true).unwrap_err();
+        let error = anyhow::Error::new(refused);
+        assert_eq!(
+            error.root_cause().to_string(),
+            CLAUDE_CODE_CREDENTIAL_STORES_READ_ONLY_MESSAGE
+        );
+        assert!(
+            error
+                .downcast_ref::<ClaudeCodeCredentialStoresReadOnly>()
+                .is_some()
+        );
     }
 
     #[test]

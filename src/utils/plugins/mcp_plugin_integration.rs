@@ -627,6 +627,7 @@ mod tests {
     use super::*;
     use crate::types::plugin::get_plugin_error_message;
     use crate::utils::plugins::plugin_loader::create_plugin_from_path_for_test as create_plugin_from_path;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::fs;
     use std::io::Write;
@@ -819,7 +820,7 @@ mod tests {
         );
         let server_secret_key = format!("{plugin_source}/configured");
         write_file(
-            &config_home.join(".credentials.json"),
+            &config_home.join(get_storage_file_name()),
             &serde_json::json!({
                 "pluginSecrets": {
                     server_secret_key: {

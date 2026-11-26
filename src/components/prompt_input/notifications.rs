@@ -584,6 +584,7 @@ mod tests {
     use super::*;
     use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
     use crate::utils::auto_updater::{AutoUpdaterResult, InstallStatus};
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvGuard};
     use std::path::PathBuf;
 
@@ -664,7 +665,7 @@ mod tests {
                 .expect("write notifications settings fixture");
             if let Some(subscription_type) = subscription_type {
                 std::fs::write(
-                    root.join(".credentials.json"),
+                    root.join(get_storage_file_name()),
                     serde_json::to_vec(&serde_json::json!({
                         "claudeAiOauth": {
                             "accessToken": "notifications-test-token",

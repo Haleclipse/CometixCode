@@ -103,6 +103,12 @@ pub async fn refresh_oauth_token(
         .post(&config.token_url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&body);
+    // Deviation (user-authorized): refreshing rotates the refresh token on the
+    // server, so with Claude Code's stores read-only it would spend Claude
+    // Code's token without being able to save the new one.
+    crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+        crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+    )?;
     // Deviation (L2, user-authorized OAuth safety gate): CC
     // `services/oauth/client.ts:169-174` sends the prepared refresh request;
     // Cometix fails closed at the final HTTP outlet with no runtime bypass.

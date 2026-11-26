@@ -1335,6 +1335,12 @@ mod runtime {
             granted_scopes.clone(),
             Some(now_ms() / 1000),
         );
+        // Deviation (user-authorized): refreshing rotates the refresh token on
+        // the server, so with Claude Code's stores read-only it would spend
+        // Claude Code's token without being able to save the new one.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+        )?;
         // Deviation (L2, user-authorized OAuth safety gate): seeding rmcp's
         // mutable credential store is a credential-cache outlet. Metadata and
         // the complete source-shaped stored value are prepared first.
@@ -2500,6 +2506,7 @@ pub use runtime::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
@@ -2596,7 +2603,7 @@ mod tests {
                 plugin_source: None,
             };
             let key = get_server_key("docs", "http", "https://example.test/mcp", &BTreeMap::new());
-            let credentials_path = dir.join(".credentials.json");
+            let credentials_path = dir.join(get_storage_file_name());
             let write_oauth_entry = |entry: serde_json::Value| {
                 let mut entries = serde_json::Map::new();
                 entries.insert(key.clone(), entry);
@@ -2900,7 +2907,7 @@ mod tests {
     #[test]
     fn mcp_client_secret_helpers_are_default_closed_without_changing_bytes() {
         with_temp_config_home(|home| {
-            let credentials_path = home.join(".credentials.json");
+            let credentials_path = home.join(get_storage_file_name());
             let original = br#"{"mcpOAuthClientConfig":{},"other":"preserved"}"#;
             std::fs::write(&credentials_path, original).unwrap();
             let error = save_mcp_client_secret("docs", &test_http_config(), "secret-value")
@@ -2931,7 +2938,7 @@ mod tests {
             let server_key =
                 get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
             std::fs::write(
-                home.join(".credentials.json"),
+                home.join(get_storage_file_name()),
                 serde_json::json!({
                     "mcpOAuthClientConfig": {
                         server_key.clone(): {"clientSecret": "secret-value"}
@@ -2979,7 +2986,7 @@ mod tests {
             let server_key =
                 get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
             std::fs::write(
-                home.join(".credentials.json"),
+                home.join(get_storage_file_name()),
                 serde_json::json!({
                     "mcpOAuth": {
                         server_key: {
@@ -3009,7 +3016,7 @@ mod tests {
             let server_key =
                 get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
             std::fs::write(
-                home.join(".credentials.json"),
+                home.join(get_storage_file_name()),
                 serde_json::json!({
                     "mcpOAuth": {
                         server_key: {
@@ -3036,7 +3043,7 @@ mod tests {
     #[test]
     fn blocked_www_authenticate_cache_write_returns_unavailable_and_preserves_bytes() {
         with_temp_config_home(|home| {
-            let credentials_path = home.join(".credentials.json");
+            let credentials_path = home.join(get_storage_file_name());
             let original = br#"{"other":"preserved"}"#;
             std::fs::write(&credentials_path, original).unwrap();
             let error = record_mcp_www_authenticate_challenge(
@@ -3063,7 +3070,7 @@ mod tests {
         with_temp_config_home(|home| {
             let server_key =
                 get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
-            let credentials_path = home.join(".credentials.json");
+            let credentials_path = home.join(get_storage_file_name());
             let original = serde_json::json!({
                 "mcpOAuth": {
                     server_key.clone(): {

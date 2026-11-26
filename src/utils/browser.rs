@@ -7,11 +7,12 @@ use std::process::{Command, Stdio};
 
 /// Maps to: CC `utils/browser.ts:39-70` `openBrowser`.
 ///
-/// Deviation (L2, user-authorized OAuth safety gate): the only currently
-/// ported `openBrowser` call sites launch OAuth authorization URLs. URL,
-/// environment, platform, executable, arguments, and stdio are fully prepared
-/// before the canonical product gate rejects the final process spawn. `openPath`
-/// remains available for unrelated local-path launches.
+/// Deviation (L2, user-authorized OAuth safety gate): URL, environment,
+/// platform, executable, arguments, and stdio are fully prepared before the
+/// canonical product gate rejects the final process spawn. The gate closes
+/// every caller, the OAuth authorization URLs and the plugin homepages
+/// (`browse_marketplace.rs`, `discover_plugins.rs`, `manage_plugins.rs`)
+/// alike. `openPath` remains available for unrelated local-path launches.
 pub async fn open_browser(url: &str) -> anyhow::Result<bool> {
     // `validateUrl` (`:3-18`): `new URL(url)`, then `http:` or `https:` only.
     let Ok(parsed_url) = ada_url::Url::parse(url, None) else {
@@ -56,7 +57,39 @@ pub async fn open_browser(url: &str) -> anyhow::Result<bool> {
     if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
+    #[cfg(test)]
+    {
+        record_launch_for_test(&command);
+        Ok(true)
+    }
+    #[cfg(not(test))]
     Ok(command.spawn().is_ok())
+}
+
+/// What test builds would have launched: they never start a host
+/// application (a browser, Finder), as the keychain's `security` calls are not
+/// compiled into them either.
+#[cfg(test)]
+static LAUNCHED_FOR_TEST: std::sync::Mutex<Vec<Vec<std::ffi::OsString>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_launch_for_test(command: &Command) {
+    let mut launched = vec![command.get_program().to_os_string()];
+    launched.extend(command.get_args().map(std::ffi::OsStr::to_os_string));
+    LAUNCHED_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(launched);
+}
+
+/// The programs and arguments test builds would have launched, in order.
+#[cfg(test)]
+pub(crate) fn launched_for_test() -> Vec<Vec<std::ffi::OsString>> {
+    LAUNCHED_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Maps to: CC `utils/browser.ts:24-37` `openPath`.
@@ -82,8 +115,11 @@ pub fn open_path(path: &Path) -> std::io::Result<()> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    #[cfg(test)]
+    record_launch_for_test(&command);
+    #[cfg(not(test))]
+    command.spawn()?;
     Ok(())
 }
 
@@ -91,12 +127,23 @@ pub fn open_path(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// `openPath` passes the path as a direct argument, with no shell; a test
+    /// build records the launch instead of starting a host application.
     #[test]
     fn open_path_uses_direct_process_arguments_without_a_shell() {
-        // Compile-time/API-shape guard: callers provide a Path, and the
-        // implementation never formats a shell command. Do not launch a GUI
-        // application from tests.
-        let _signature: fn(&Path) -> std::io::Result<()> = open_path;
+        let path = Path::new("/tmp/cometix open path test");
+        open_path(path).unwrap();
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(target_os = "windows") {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        assert_eq!(
+            launched_for_test().last(),
+            Some(&vec![program.into(), path.as_os_str().to_os_string()])
+        );
     }
 
     #[tokio::test]

@@ -5609,6 +5609,8 @@ fn single_shot_query_options(
 
 #[cfg(test)]
 mod tests {
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
+
     #[test]
     fn api_stream_and_fallback_normalize_plan_before_typed_messages_like_official() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
@@ -11038,7 +11040,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
-            config_dir.join(".credentials.json"),
+            config_dir.join(get_storage_file_name()),
             serde_json::json!({
                 "claudeAiOauth": {
                     "accessToken": "expired-access-token",

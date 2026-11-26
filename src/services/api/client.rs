@@ -1438,6 +1438,7 @@ pub(crate) async fn send_bedrock_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     /// A transport without proxy or TLS options, for handles built by hand.
@@ -2823,7 +2824,7 @@ mod tests {
         let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
         std::fs::write(
-            config_home.join(".credentials.json"),
+            config_home.join(get_storage_file_name()),
             serde_json::json!({
                 "claudeAiOauth": {
                     "accessToken": "live-access",
@@ -2881,7 +2882,7 @@ mod tests {
         let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
         std::fs::write(
-            config_home.join(".credentials.json"),
+            config_home.join(get_storage_file_name()),
             serde_json::json!({
                 "claudeAiOauth": {
                     "accessToken": "expired-access",

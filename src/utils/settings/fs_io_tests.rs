@@ -1,6 +1,7 @@
 //! Filesystem boundary regressions using independently scripted activeFs reads.
 use super::*;
 use crate::utils::fs_operations::*;
+use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
 use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 use futures::future::BoxFuture;
 use std::{
@@ -476,5 +477,5 @@ fn plaintext_update_keeps_authorized_oauth_gate_before_fs_effects() {
         .unwrap_err();
     assert!(error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>());
     assert!(fs.calls().is_empty());
-    assert!(!root.path().join(".credentials.json").exists());
+    assert!(!root.path().join(get_storage_file_name()).exists());
 }

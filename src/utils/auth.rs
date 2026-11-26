@@ -1182,6 +1182,7 @@ pub fn is_pro_subscriber() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// CC `auth.ts:435-450`: `parseInt(envTtl, 10)`, kept when not NaN and
@@ -1509,7 +1510,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::utils::config::set_test_global_config(Some(GlobalConfig::default()));
         // This case asserts the NOT-a-subscriber outcome, so it has to own that
-        // premise: `is_claude_ai_subscriber` falls back to `.credentials.json`
+        // premise: `is_claude_ai_subscriber` falls back to the plaintext credentials file
         // under `get_claude_config_home_dir()`, and the test harness seeds a logged-in
         // identity there. Point the config home at an empty scratch dir for the
         // duration instead of relying on the developer being logged out.
@@ -1563,7 +1564,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let credentials_path = dir.join(".credentials.json");
+        let credentials_path = dir.join(get_storage_file_name());
         std::fs::write(
             &credentials_path,
             serde_json::json!({
@@ -1661,7 +1662,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
         std::fs::write(
-            dir.join(".credentials.json"),
+            dir.join(get_storage_file_name()),
             serde_json::json!({
                 "claudeAiOauth": {
                     "accessToken": "old-access",
@@ -1721,7 +1722,7 @@ mod tests {
         let dir = unique_temp_dir("skip-oauth-save");
         std::fs::create_dir_all(&dir).unwrap();
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
-        let credentials_path = dir.join(".credentials.json");
+        let credentials_path = dir.join(get_storage_file_name());
         let original = serde_json::json!({
             "claudeAiOauth": {
                 "accessToken": "old-access",
@@ -1777,7 +1778,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
         let _betas_guard = EnvVarGuard::set("ANTHROPIC_BETAS", "oauth-gate-cache-sentinel");
-        let credentials_path = dir.join(".credentials.json");
+        let credentials_path = dir.join(get_storage_file_name());
         let original = br#"{"claudeAiOauth":{"accessToken":"old-access","refreshToken":"old-refresh","expiresAt":1,"scopes":["user:inference"]}}"#;
         std::fs::write(&credentials_path, original).unwrap();
 
@@ -1836,7 +1837,7 @@ mod tests {
         let dir = unique_temp_dir("oauth-check-gates");
         std::fs::create_dir_all(&dir).unwrap();
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
-        let credentials_path = dir.join(".credentials.json");
+        let credentials_path = dir.join(get_storage_file_name());
         std::fs::write(
             &credentials_path,
             serde_json::json!({
@@ -1890,7 +1891,7 @@ mod tests {
         let dir = unique_temp_dir("oauth-401-compare");
         std::fs::create_dir_all(&dir).unwrap();
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
-        let credentials_path = dir.join(".credentials.json");
+        let credentials_path = dir.join(get_storage_file_name());
         std::fs::write(
             &credentials_path,
             serde_json::json!({

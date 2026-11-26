@@ -4477,6 +4477,7 @@ pub(crate) mod counting_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use image::GenericImageView;
     use std::collections::BTreeMap;
@@ -9423,7 +9424,7 @@ rl.on('line', line => {
                     )
                 );
                 server.await.expect("fixture server task");
-                assert!(!config_home.join(".credentials.json").exists());
+                assert!(!config_home.join(get_storage_file_name()).exists());
                 assert!(!config_home.join("mcp-needs-auth-cache.json").exists());
             });
 

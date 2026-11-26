@@ -105,7 +105,9 @@ project := trim_start_match(canonicalize(tmpdir), '\\?\') / "cometix-test-projec
 scratch := trim_end_match(tmpdir, "/") / "cometix-test-run-" + replace_regex(uuid(), "-.*", "")
 
 # A fixed mock identity in the scratch home. Credentials are a FILE
-# (`.credentials.json` under get_config_home, i.e. under CLAUDE_CONFIG_DIR), and
+# (`.cometix-credentials.json` under get_config_home, i.e. under
+# CLAUDE_CONFIG_DIR — the build's own plaintext store; CC's `.credentials.json`
+# only with USE_CLAUDE_CODE_CREDENTIAL_STORES, see `constants/oauth.rs`), and
 # on macOS the keychain backend is `#[cfg(all(target_os = "macos", not(test)))]`
 # — it does not even compile into the test binary, so `fallback_storage` always
 # lands on the plain-text file. One mock file therefore gives every test a
@@ -336,7 +338,7 @@ _prep $home $project $scratch:
         root / "tests/fixtures/isolated-project/.claude/settings.json",
         project / ".claude/settings.json",
     )
-    shutil.copyfile(root / "tests/fixtures/credentials.mock.json", home / ".credentials.json")
+    shutil.copyfile(root / "tests/fixtures/credentials.mock.json", home / ".cometix-credentials.json")
     # The pin reaches the original cwd NFC-normalized (`bootstrap::state`), and
     # config keys use forward slashes on every platform (CC
     # `normalizePathForConfigKey`, `utils/path.ts:149-155`).

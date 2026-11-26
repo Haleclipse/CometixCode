@@ -10,10 +10,28 @@ use std::time::{Duration, Instant};
 pub(crate) const CREDENTIALS_SERVICE_SUFFIX: &str = "-credentials";
 
 /// Maps to: CC `utils/secureStorage/macOsKeychainHelpers.ts:29-41`
-/// `getMacOsKeychainStorageServiceName`.
+/// `getMacOsKeychainStorageServiceName`, under the user-authorized
+/// [`crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES`]: CC's
+/// `Claude Code` prefix only when the build reads Claude Code's stores,
+/// `Cometix Code` otherwise.
 pub(crate) fn get_mac_os_keychain_storage_service_name(
     service_suffix: &str,
 ) -> anyhow::Result<String> {
+    mac_os_keychain_storage_service_name(
+        crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+        service_suffix,
+    )
+}
+
+fn mac_os_keychain_storage_service_name(
+    use_claude_code_stores: bool,
+    service_suffix: &str,
+) -> anyhow::Result<String> {
+    let product = if use_claude_code_stores {
+        "Claude Code"
+    } else {
+        "Cometix Code"
+    };
     let config_dir = crate::utils::env_utils::get_claude_config_home_dir();
     let dir_hash = if crate::utils::process_env::var_os("CLAUDE_CONFIG_DIR")
         .as_deref()
@@ -31,9 +49,7 @@ pub(crate) fn get_mac_os_keychain_storage_service_name(
         format!("-{hash}")
     };
     let oauth_suffix = crate::constants::oauth::get_oauth_config()?.oauth_file_suffix;
-    Ok(format!(
-        "Claude Code{oauth_suffix}{service_suffix}{dir_hash}"
-    ))
+    Ok(format!("{product}{oauth_suffix}{service_suffix}{dir_hash}"))
 }
 
 /// Maps to: CC `utils/secureStorage/macOsKeychainHelpers.ts:43-49`
@@ -158,20 +174,34 @@ mod tests {
         let _custom_oauth = EnvVarGuard::unset("CLAUDE_CODE_CUSTOM_OAUTH_URL");
         let _local = EnvVarGuard::unset("USE_LOCAL_OAUTH");
         let _staging = EnvVarGuard::unset("USE_STAGING_OAUTH");
+        // CC's names, when the build reads Claude Code's stores.
         assert_eq!(
-            get_mac_os_keychain_storage_service_name("").unwrap(),
+            mac_os_keychain_storage_service_name(true, "").unwrap(),
             "Claude Code"
         );
         assert_eq!(
-            get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX).unwrap(),
+            mac_os_keychain_storage_service_name(true, CREDENTIALS_SERVICE_SUFFIX).unwrap(),
             "Claude Code-credentials"
+        );
+        // The build's own, by default.
+        assert_eq!(
+            get_mac_os_keychain_storage_service_name("").unwrap(),
+            "Cometix Code"
+        );
+        assert_eq!(
+            get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX).unwrap(),
+            "Cometix Code-credentials"
         );
         drop(_config);
         let custom_dir = std::path::Path::new("/tmp/cometix-claude-config");
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", custom_dir);
         assert_eq!(
-            get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX).unwrap(),
+            mac_os_keychain_storage_service_name(true, CREDENTIALS_SERVICE_SUFFIX).unwrap(),
             "Claude Code-credentials-4f825471"
+        );
+        assert_eq!(
+            get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX).unwrap(),
+            "Cometix Code-credentials-4f825471"
         );
 
         let _user = EnvVarGuard::set("USER", "alice");

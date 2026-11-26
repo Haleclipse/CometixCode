@@ -976,6 +976,7 @@ async fn generate_mcp_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::io::Write;
 
@@ -1011,7 +1012,7 @@ mod tests {
         )
         .expect("settings");
         let mut credentials =
-            std::fs::File::create(config_home.join(".credentials.json")).expect("credentials");
+            std::fs::File::create(config_home.join(get_storage_file_name())).expect("credentials");
         write!(
             credentials,
             "{}",

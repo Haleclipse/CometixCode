@@ -5,11 +5,34 @@ use std::path::PathBuf;
 
 pub(crate) struct PlainTextStorage;
 
-/// Maps to: CC `utils/secureStorage/plainTextStorage.ts:10-14` `getStoragePath`.
+/// Maps to: CC `utils/secureStorage/plainTextStorage.ts:10-14` `getStoragePath`,
+/// under the user-authorized
+/// [`crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES`]: CC's
+/// `.credentials.json` only when the build reads Claude Code's stores,
+/// `.cometix-credentials.json` otherwise.
 fn get_storage_path() -> (PathBuf, PathBuf) {
+    storage_path(crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES)
+}
+
+fn storage_path(use_claude_code_stores: bool) -> (PathBuf, PathBuf) {
     let storage_dir = crate::utils::env_utils::get_claude_config_home_dir();
-    let storage_path = storage_dir.join(".credentials.json");
+    let storage_path = storage_dir.join(storage_file_name(use_claude_code_stores));
     (storage_dir, storage_path)
+}
+
+/// The file name [`get_storage_path`] uses in this build. Tests that seed
+/// stored credentials in a config home of their own join it.
+#[cfg(test)]
+pub(crate) fn get_storage_file_name() -> &'static str {
+    storage_file_name(crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES)
+}
+
+fn storage_file_name(use_claude_code_stores: bool) -> &'static str {
+    if use_claude_code_stores {
+        ".credentials.json"
+    } else {
+        ".cometix-credentials.json"
+    }
 }
 
 impl SecureStorageBackend for PlainTextStorage {
@@ -32,13 +55,37 @@ impl SecureStorageBackend for PlainTextStorage {
             .and_then(|data| serde_json::from_str(&data).ok())
     }
 
-    /// Maps to: CC `utils/secureStorage/plainTextStorage.ts:44-68` `update`.
     fn update(&self, data: &SecureStorageData) -> anyhow::Result<SecureStorageUpdate> {
-        let (storage_dir, storage_path) = get_storage_path();
+        self.update_with(
+            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+            data,
+        )
+    }
+
+    fn delete(&self) -> anyhow::Result<bool> {
+        self.delete_with(crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES)
+    }
+}
+
+impl PlainTextStorage {
+    /// Maps to: CC `utils/secureStorage/plainTextStorage.ts:44-68` `update`,
+    /// under the build's credential-store switch, an argument so both values
+    /// can be tested.
+    fn update_with(
+        &self,
+        use_claude_code_stores: bool,
+        data: &SecureStorageData,
+    ) -> anyhow::Result<SecureStorageUpdate> {
+        let (storage_dir, storage_path) = storage_path(use_claude_code_stores);
         let serialized = match serde_json::to_string(data) {
             Ok(serialized) => serialized,
             Err(_) => return Ok(SecureStorageUpdate::default()),
         };
+        // Deviation (user-authorized): Claude Code's plaintext store is
+        // read-only.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            use_claude_code_stores,
+        )?;
         // Deviation (L2, user-authorized OAuth safety gate): CC writes the
         // prepared plaintext credential object here. Directory creation,
         // bytes, and permissions remain untouched while the sole switch is off.
@@ -68,9 +115,15 @@ impl SecureStorageBackend for PlainTextStorage {
         })
     }
 
-    /// Maps to: CC `utils/secureStorage/plainTextStorage.ts:70-84` `delete`.
-    fn delete(&self) -> anyhow::Result<bool> {
-        let (_, storage_path) = get_storage_path();
+    /// Maps to: CC `utils/secureStorage/plainTextStorage.ts:70-84` `delete`,
+    /// under the build's credential-store switch.
+    fn delete_with(&self, use_claude_code_stores: bool) -> anyhow::Result<bool> {
+        let (_, storage_path) = storage_path(use_claude_code_stores);
+        // Deviation (user-authorized): Claude Code's plaintext store is
+        // read-only.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            use_claude_code_stores,
+        )?;
         if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
@@ -79,5 +132,65 @@ impl SecureStorageBackend for PlainTextStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(_) => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CC's `.credentials.json` only when the build reads Claude Code's
+    /// stores; its own file in the same directory otherwise.
+    #[test]
+    fn the_plaintext_store_is_claude_codes_only_when_the_build_reads_it() {
+        assert_eq!(storage_file_name(true), ".credentials.json");
+        let config_home = crate::utils::env_utils::get_claude_config_home_dir();
+        assert_eq!(
+            get_storage_path(),
+            (
+                config_home.clone(),
+                config_home.join(".cometix-credentials.json")
+            )
+        );
+    }
+
+    /// Reading Claude Code's store, a write and a delete are refused with the
+    /// typed error before any effect: its file keeps its bytes, and a missing
+    /// config directory is not created.
+    #[test]
+    fn claude_codes_plaintext_store_is_read_only() {
+        use crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly;
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("cometix-cc-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cc_file = root.join(".credentials.json");
+        std::fs::write(&cc_file, b"{\"claudeAiOauth\":{}}").unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+
+        let read_only = |error: anyhow::Error| error.is::<ClaudeCodeCredentialStoresReadOnly>();
+        let data = serde_json::json!({"claudeAiOauth": {"accessToken": "x"}});
+        let update = PlainTextStorage.update_with(true, &data).unwrap_err();
+        assert!(read_only(update));
+        assert!(read_only(PlainTextStorage.delete_with(true).unwrap_err()));
+        assert_eq!(std::fs::read(&cc_file).unwrap(), b"{\"claudeAiOauth\":{}}");
+
+        let missing = root.join("missing");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &missing);
+        PlainTextStorage
+            .update_with(true, &serde_json::json!({}))
+            .unwrap_err();
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The harness seeds its mock identity (`justfile` `_prep`) under the
+    /// file name this build reads, so tests run logged in.
+    #[test]
+    fn the_harness_mock_identity_is_under_the_builds_file_name() {
+        let (_, path) = get_storage_path();
+        assert!(path.exists(), "{}", path.display());
     }
 }

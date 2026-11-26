@@ -73,8 +73,27 @@ impl SecureStorageBackend for MacOsKeychainStorage {
         data
     }
 
-    /// Maps to: CC `utils/secureStorage/macOsKeychainStorage.ts:97-157` `update`.
     fn update(&self, data: &SecureStorageData) -> anyhow::Result<SecureStorageUpdate> {
+        self.update_with(
+            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+            data,
+        )
+    }
+
+    fn delete(&self) -> anyhow::Result<bool> {
+        self.delete_with(crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES)
+    }
+}
+
+impl MacOsKeychainStorage {
+    /// Maps to: CC `utils/secureStorage/macOsKeychainStorage.ts:97-157` `update`,
+    /// under the build's credential-store switch, an argument so both values
+    /// can be tested.
+    fn update_with(
+        &self,
+        use_claude_code_stores: bool,
+        data: &SecureStorageData,
+    ) -> anyhow::Result<SecureStorageUpdate> {
         const SECURITY_STDIN_LINE_LIMIT: usize = 4096 - 64;
         let json_string = match serde_json::to_string(data) {
             Ok(value) => value,
@@ -93,6 +112,10 @@ impl SecureStorageBackend for MacOsKeychainStorage {
             "add-generic-password -U -a \"{quoted_username}\" -s \"{quoted_service_name}\" -X \"{hex_value}\"\n"
         );
 
+        // Deviation (user-authorized): Claude Code's keychain is read-only.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            use_claude_code_stores,
+        )?;
         // Deviation (L2, user-authorized OAuth safety gate): all source
         // serialization and key selection above remain live; reject immediately
         // before cache invalidation or the `security` process outlet.
@@ -165,10 +188,15 @@ impl SecureStorageBackend for MacOsKeychainStorage {
         })
     }
 
-    /// Maps to: CC `utils/secureStorage/macOsKeychainStorage.ts:159-177` `delete`.
-    fn delete(&self) -> anyhow::Result<bool> {
+    /// Maps to: CC `utils/secureStorage/macOsKeychainStorage.ts:159-177` `delete`,
+    /// under the build's credential-store switch.
+    fn delete_with(&self, use_claude_code_stores: bool) -> anyhow::Result<bool> {
         let username = get_username();
         let service_name = get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX)?;
+        // Deviation (user-authorized): Claude Code's keychain is read-only.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            use_claude_code_stores,
+        )?;
         if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
@@ -281,6 +309,42 @@ mod tests {
                 .data,
             Some(sentinel)
         );
+        super::super::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// Reading Claude Code's keychain, a write and a delete are refused with
+    /// the read-only error before the cache is invalidated.
+    #[test]
+    fn claude_codes_keychain_is_read_only() {
+        use crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sentinel = serde_json::json!({"sentinel": true});
+        let cached = super::super::mac_os_keychain_helpers::KeychainCacheRecord {
+            data: Some(sentinel.clone()),
+            cached_at: Some(std::time::Instant::now()),
+        };
+        let cache = || {
+            super::super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cache
+                .clone()
+        };
+        super::super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cache = cached.clone();
+
+        let read_only = |error: anyhow::Error| error.is::<ClaudeCodeCredentialStoresReadOnly>();
+        let data = serde_json::json!({"claudeAiOauth": {"accessToken": "x"}});
+        let update = MacOsKeychainStorage.update_with(true, &data).unwrap_err();
+        assert!(read_only(update));
+        let delete = MacOsKeychainStorage.delete_with(true).unwrap_err();
+        assert!(read_only(delete));
+        assert_eq!(cache().data, cached.data);
+        assert_eq!(cache().cached_at, cached.cached_at);
         super::super::mac_os_keychain_helpers::clear_keychain_cache();
     }
 }

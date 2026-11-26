@@ -15,7 +15,7 @@
 //!   the read-only slice cannot reach for process state on its own. That
 //!   parameter is genuinely used; a `get_env` parameter that was NOT used has
 //!   been removed, because it made callers look like they could steer a result
-//!   that actually comes from `.credentials.json`.
+//!   that actually comes from the plaintext credentials file.
 //! - `get_cached_referrer_reward_text` returns the formatted string where CC's
 //!   `getCachedReferrerReward` returns `ReferrerRewardInfo | null`; the `_text`
 //!   in the name marks that, and `format_credit_amount` is the shared formatter
@@ -170,7 +170,8 @@ pub fn guest_passes_snapshot_from_readonly_config(
 ///
 /// It used to take a `get_env` the body never read: `is_claude_ai_subscriber`
 /// and `get_subscription_type` resolve from process state (ultimately
-/// `.credentials.json` under `get_claude_config_home_dir()`), exactly as at the source.
+/// the plaintext credentials file under `get_claude_config_home_dir()`),
+/// exactly as at the source.
 /// The parameter made callers look like they could steer the result, which is
 /// how a test came to assert the no-subscription outcome while silently
 /// depending on whichever account the developer was logged into. Removed rather
@@ -209,6 +210,7 @@ fn formatted_minor_units(amount_minor_units: i64) -> String {
 mod tests {
     use super::*;
     use crate::utils::config::{AccountInfo, GlobalConfig};
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn config_with_cache(entry: serde_json::Value) -> GlobalConfig {
@@ -258,7 +260,7 @@ mod tests {
         }));
 
         // Asserting the NO-subscription outcome means owning that premise: the
-        // subscription lookup falls back to `.credentials.json` under
+        // subscription lookup falls back to the plaintext credentials file under
         // `get_claude_config_home_dir()`, where the harness seeds a logged-in identity.
         // The sibling test below does the same thing in reverse (it writes a
         // max-subscriber file); this one needs the directory empty.
@@ -288,7 +290,7 @@ mod tests {
             std::env::temp_dir().join(format!("cometix-referral-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join(".credentials.json"),
+            dir.join(get_storage_file_name()),
             serde_json::json!({
                 "claudeAiOauth": {
                     "accessToken": "token",

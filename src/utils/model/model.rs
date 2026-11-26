@@ -549,6 +549,7 @@ pub fn get_marketing_name_for_model(model_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
 
     /// CC `model.ts:349-384` `getPublicModelDisplayName` matches the current
@@ -617,7 +618,7 @@ mod tests {
             // Logged out, then a Pro subscriber (`:288-296`).
             assert_eq!(model_display_string(None), "Default (claude-sonnet-4-6)");
             std::fs::write(
-                isolated.config_dir().join(".credentials.json"),
+                isolated.config_dir().join(get_storage_file_name()),
                 serde_json::json!({
                     "claudeAiOauth": {
                         "accessToken": "model-display-test-token",
@@ -675,7 +676,7 @@ mod tests {
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_dir);
         let write_credentials = |oauth: serde_json::Value| {
             std::fs::write(
-                config_dir.join(".credentials.json"),
+                config_dir.join(get_storage_file_name()),
                 serde_json::json!({ "claudeAiOauth": oauth }).to_string(),
             )
             .unwrap();
