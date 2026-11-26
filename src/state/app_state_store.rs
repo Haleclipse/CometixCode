@@ -453,8 +453,8 @@ pub struct AppState {
     /// messages are shown in the main view (`None` = no foreground override).
     pub foregrounded_task_id: Option<String>,
     /// Maps to: CC `AppState.inbox`.
-    /// P4 identity: Arc — the poll core (`InboxPollMutable`) stays by-value and
-    /// the REPL wraps it in a fresh Arc only at the write-back boundary.
+    /// P4 identity: Arc — the inbox poller's updaters `Arc::make_mut` it on
+    /// `prev`, as CC's spreads replace only the fields they write.
     pub inbox: Arc<crate::hooks::use_inbox_poller::InboxState>,
     /// Maps to: CC `AppState.workerSandboxPermissions`.
     /// P4 identity: single-layer Arc — the nested-spread write points are

@@ -9013,7 +9013,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             let reset_loading_state = Arc::clone(&reset_loading_state);
             let reset_timing_refs = Arc::clone(&reset_timing_refs);
             let mut running_queries = running_queries;
-            let mut permission_queue = permission_queue;
             let permission_store = permission_store.clone();
             let content_replacement_state = content_replacement_state;
             let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
@@ -9058,41 +9057,22 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     .get()
                     .map(|dialog| dialog.as_str().to_string());
 
-                let poller_local = inbox_poller_state.read().clone();
-                let app_snapshot = app_store_for_inbox.get();
-                // What the tick read, so the write-back applies only the
-                // tick's own inbox changes (`merge_inbox_update`).
-                let base_inbox = Arc::clone(&app_snapshot.inbox);
-                // P4 identity: the poll core is by-value (InboxPollMutable), so
-                // unwrap the AppState Arcs into owned copies here; fresh Arcs
-                // are minted only at the write-back boundary below.
-                let mut state =
-                    crate::hooks::use_inbox_poller::InboxPollMutable::from_app_and_poller(
-                        (*app_snapshot.inbox).clone(),
-                        (*app_snapshot.worker_sandbox_permissions).clone(),
-                        app_snapshot.pending_sandbox_request.as_deref().cloned(),
-                        poller_local,
-                    );
-                // CC reads `getAppState().teamContext` once per poll
-                // (`useInboxPoller.ts:143`); the tick's own `teamContext` write
-                // is the shutdown-approval updater the write-back below runs on
-                // `prev` (`apply_teammate_termination`), so this copy is read-only.
-                let mut team_context = app_snapshot.team_context.as_deref().cloned();
-                let mut permission_context =
-                    (*permission_store.get().tool_permission_context).clone();
-
+                // The delivery and the poll write `AppState` themselves,
+                // through updaters on `prev` where CC calls `setAppState`
+                // (`useInboxPoller.ts`), and the leader's dialog queue through
+                // its bridge; a quiet tick writes nothing.
+                let mut poller = inbox_poller_state.read().clone();
                 let delivered = crate::hooks::use_inbox_poller::deliver_pending_messages_when_idle(
-                    &mut state,
-                    team_context.as_ref(),
+                    &app_store_for_inbox,
+                    &poller,
                     enabled,
                     is_loading_now,
                     focused_input_dialog.as_deref(),
                     idle_submit_accepted,
                 );
                 let outcome = crate::hooks::use_inbox_poller::poll_inbox_once(
-                    &mut state,
-                    &mut team_context,
-                    &mut permission_context,
+                    &app_store_for_inbox,
+                    &mut poller,
                     &crate::hooks::use_inbox_poller::InboxPollerConfig {
                         enabled,
                         is_loading: is_loading_now || delivered.is_some(),
@@ -9100,103 +9080,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         idle_submit_accepted,
                     },
                 );
-
-                // CC writes these with bare `setAppState` (`useInboxPoller.ts:171`,
-                // `:531`, `:578`): no queued-permission recheck.
-                if permission_context != *permission_store.get().tool_permission_context {
-                    permission_store
-                        .replace_with(|state| state.set_tool_permission_context(permission_context));
-                }
-                if !state.poller.permission_queue.is_empty() {
-                    let mut queue = permission_queue.read().clone();
-                    for confirm in state.poller.permission_queue.drain(..) {
-                        if !queue
-                            .iter()
-                            .any(|queued| queued.tool_use_id() == confirm.tool_use_id())
-                        {
-                            queue.push(confirm);
-                        }
-                    }
-                    permission_queue.set(queue);
-                }
-                for kill in std::mem::take(&mut state.poller.pending_pane_kills) {
+                for kill in std::mem::take(&mut poller.pending_pane_kills) {
                     crate::utils::swarm::backends::registry::spawn_kill_pane_for_shutdown(
                         kill.backend_type.as_deref(),
                         kill.pane_id,
                         kill.agent_id,
                     );
                 }
-
                 let submitted = delivered.or(outcome.submitted);
-                let terminations = std::mem::take(&mut state.poller.pending_terminations);
-                // Single source: AppState bags (CC inbox / workerSandbox /
-                // pendingSandbox / teamContext).
-                // P3 §3a: the poller ticks continuously — an unchanged tick
-                // must return `prev` untouched or every poll schedules a
-                // render pass after the B3 flip (render storm).
-                app_store_for_inbox.set_state(|prev| {
-                    // The inbox has another writer — the mailbox attachment
-                    // marks what it delivers `processed` from the query
-                    // thread — so a whole-inbox write of this tick's copy
-                    // would undo it; CC's updaters apply to `prev`.
-                    let inbox = crate::hooks::use_inbox_poller::merge_inbox_update(
-                        &base_inbox,
-                        &state.inbox,
-                        &prev.inbox,
-                    );
-                    // CC `useInboxPoller.ts:744-745`: an updater whose teammate
-                    // `prev` no longer has returns `prev`.
-                    let terminating = terminations.iter().any(|termination| {
-                        prev.team_context.as_ref().is_some_and(|team_context| {
-                            team_context
-                                .teammates
-                                .contains_key(&termination.teammate_id)
-                        })
-                    });
-                    // P4 identity: this loop rebuilds the bags every tick, so
-                    // the unchanged-tick guard MUST compare by value — after
-                    // the Arc migration `Arc::ptr_eq` against a rebuilt value
-                    // would always be false and re-trigger the render storm.
-                    if !terminating
-                        && *prev.inbox == inbox
-                        && *prev.worker_sandbox_permissions == state.worker_sandbox_permissions
-                        && prev.pending_sandbox_request.as_deref()
-                            == state.pending_sandbox_request.as_ref()
-                    {
-                        return crate::state::store::UpdateDecision::Same(());
-                    }
-                    // P4 review fix (2026-08-02): per-field identity — CC's
-                    // per-field spread only replaces the fields it writes, so
-                    // an unchanged field keeps its previous reference. Mint a
-                    // fresh Arc only for fields whose value changed; the
-                    // `(**prev).clone()` baseline already carries prev's Arcs
-                    // for the rest.
-                    let mut next = (**prev).clone();
-                    if *prev.inbox != inbox {
-                        next.inbox = Arc::new(inbox);
-                    }
-                    if *prev.worker_sandbox_permissions != state.worker_sandbox_permissions {
-                        next.worker_sandbox_permissions =
-                            Arc::new(state.worker_sandbox_permissions.clone());
-                    }
-                    if prev.pending_sandbox_request.as_deref()
-                        != state.pending_sandbox_request.as_ref()
-                    {
-                        next.pending_sandbox_request =
-                            state.pending_sandbox_request.clone().map(Arc::new);
-                    }
-                    for termination in &terminations {
-                        crate::hooks::use_inbox_poller::apply_teammate_termination(
-                            &mut next,
-                            termination,
-                        );
-                    }
-                    crate::state::store::UpdateDecision::Replace {
-                        next: Arc::new(next),
-                        result: (),
-                    }
-                });
-                inbox_poller_state.set(state.poller);
+                inbox_poller_state.set(poller);
                 // Only an accepted message comes back as `submitted` (see
                 // `idle_submit_accepted` above); a refused one is already in
                 // the inbox queue. A second check here, after the message was

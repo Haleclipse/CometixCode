@@ -103,6 +103,7 @@ pub mod image_paste;
 pub mod image_resizer;
 pub mod image_store;
 pub mod immediate_command;
+pub mod in_process_teammate_helpers;
 pub mod intl;
 pub mod iocraft_color;
 pub mod js_sort;

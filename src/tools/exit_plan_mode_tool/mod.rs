@@ -240,7 +240,7 @@ pub(crate) fn exit_plan_mode_call(
         crate::utils::teammate_mailbox::write_to_mailbox(
             "team-lead",
             crate::utils::teammate_mailbox::TeammateMessageInput {
-                from: agent_name,
+                from: agent_name.clone(),
                 text: approval_request.to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 color: None,
@@ -249,11 +249,28 @@ pub(crate) fn exit_plan_mode_call(
             team_name.as_deref(),
         )
         .map_err(|error| format!("Failed to submit plan approval request: {error}"))?;
-        // SEAM: CC :297-302 then finds the in-process teammate task
-        // (`findInProcessTeammateTaskId`) and flips `awaitingPlanApproval` via
-        // `setAwaitingPlanApproval`. `utils/inProcessTeammateHelpers.ts` has
-        // no Rust port yet (the `awaiting_plan_approval` field exists on the
-        // task state); wire this when that file lands.
+        // CC :297-302: mark the in-process teammate's task as awaiting the
+        // leader's approval (the inbox poller resets it once the lead
+        // approves, `useInboxPoller.ts:638-652`). In CC this write lands on
+        // nothing for an in-process teammate: its agent runs `isAsync: true`
+        // (`inProcessRunner.ts:1193`), so `shareSetAppState` is false
+        // (`runAgent.ts:709`) and its `setAppState` is a no-op
+        // (`forkedAgent.ts:410-412`) — `awaitingPlanApproval` never becomes
+        // true in 2.1.88. Here `store_for_set_app_state()` gives a fenced
+        // context a store nobody reads, the same no-op.
+        let app_state = context.get_app_state();
+        if let Some(agent_task_id) =
+            crate::utils::in_process_teammate_helpers::find_in_process_teammate_task_id(
+                &agent_name,
+                &app_state,
+            )
+        {
+            crate::utils::in_process_teammate_helpers::set_awaiting_plan_approval(
+                &agent_task_id,
+                &context.app_store.store_for_set_app_state(),
+                true,
+            );
+        }
         return Ok(Output {
             plan: Some(plan),
             is_agent: true,
@@ -625,6 +642,95 @@ mod tests {
             super::exit_plan_mode_model_content(&out),
             "User has approved exiting plan mode. You can now proceed."
         );
+    }
+
+    /// CC `ExitPlanModeV2Tool.ts:263-302`: a teammate whose plan must be
+    /// approved sends it to the lead and marks its in-process task as
+    /// awaiting approval through the context's `setAppState`. An in-process
+    /// teammate's context is fenced (`isAsync` → `shareSetAppState: false`),
+    /// so there the mark is lost, as in CC; only a writable context lands it.
+    #[test]
+    fn a_teammate_sending_its_plan_marks_its_task_only_through_a_writable_context_like_official() {
+        let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+            .lock()
+            .unwrap();
+        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+            .lock()
+            .unwrap();
+        crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+        struct TeamContextRestore;
+        impl Drop for TeamContextRestore {
+            fn drop(&mut self) {
+                crate::utils::teammate::clear_dynamic_team_context();
+            }
+        }
+        crate::utils::teammate::set_dynamic_team_context(Some(
+            crate::utils::teammate::DynamicTeamContext {
+                agent_id: "reviewer@alpha".to_string(),
+                agent_name: "reviewer".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: true,
+                parent_session_id: None,
+            },
+        ));
+        let _team_context = TeamContextRestore;
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let task_id = "task-reviewer".to_string();
+        crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
+            crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
+                task_id: task_id.clone(),
+                identity: crate::tasks::in_process_teammate_task::TeammateIdentity {
+                    agent_id: "reviewer@alpha".to_string(),
+                    agent_name: "reviewer".to_string(),
+                    team_name: "alpha".to_string(),
+                    color: None,
+                    plan_mode_required: true,
+                    parent_session_id: "session-parent".to_string(),
+                },
+                description: "reviewer teammate".to_string(),
+                prompt: "review".to_string(),
+                selected_agent: None,
+                model: None,
+                permission_mode: crate::types::permissions::PermissionMode::Plan,
+                tool_use_id: None,
+                abort_controller: crate::tool::AbortController::default(),
+                unregister_cleanup: None,
+                spinner_verb: None,
+                past_tense_verb: None,
+            },
+            &store,
+        );
+        let awaiting = || {
+            crate::tasks::in_process_teammate_task::is_in_process_teammate_task(
+                store.get().tasks.get(&task_id).unwrap(),
+            )
+            .unwrap()
+            .awaiting_plan_approval
+        };
+        let mut context = crate::tool::ToolUseContext::default();
+        context.app_store = crate::tool::AppStoreRef::new(store.clone());
+
+        // The in-process teammate's own, fenced context: the plan goes out,
+        // the mark is lost.
+        context.app_store.writable = false;
+        let out = exit_plan_mode_call(&serde_json::json!({"plan": "## Plan"}), &context)
+            .expect("the plan goes to the lead");
+        assert_eq!(out.awaiting_leader_approval, Some(true));
+        assert!(
+            crate::utils::teammate_mailbox::read_mailbox("team-lead", Some("alpha"))
+                .iter()
+                .any(|message| message.text.contains("plan_approval_request"))
+        );
+        assert!(!awaiting());
+
+        context.app_store.writable = true;
+        exit_plan_mode_call(&serde_json::json!({"plan": "## Plan"}), &context)
+            .expect("the plan goes to the lead");
+        assert!(awaiting());
     }
 
     #[test]
