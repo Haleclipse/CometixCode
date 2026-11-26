@@ -1,21 +1,15 @@
-//! Maps to: CC `services/tips/tipScheduler.ts`.
+//! Maps to: CC `services/tips/tipScheduler.ts`. Its caller,
+//! `pickNewSpinnerTip`, is the REPL's (`screens/repl.rs`).
 
 use super::tip_history::{get_sessions_since_last_shown, record_tip_shown};
 use super::tip_registry::get_relevant_tips;
 use super::types::{Tip, TipContext};
-use crate::utils::config::load_global_config;
 use crate::utils::settings::get_initial_settings;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Maps to: CC REPL `tipPickedThisTurnRef` — prevents double-pick in one turn.
-static TIP_PICKED_THIS_TURN: AtomicBool = AtomicBool::new(false);
-
-/// Maps to: CC clearing `tipPickedThisTurnRef` on user submit.
-pub fn reset_tip_picked_this_turn() {
-    TIP_PICKED_THIS_TURN.store(false, Ordering::Relaxed);
-}
-
-/// Maps to: CC `selectTipWithLongestTimeSinceShown`.
+/// Maps to: CC `selectTipWithLongestTimeSinceShown` (`:10-29`): sorted by
+/// sessions since last shown, descending, and the first taken. The sort is
+/// stable, so among equals — every never-shown tip is `Infinity` — the one
+/// first in the registry wins.
 pub fn select_tip_with_longest_time_since_shown(available_tips: &[Tip]) -> Option<&Tip> {
     if available_tips.is_empty() {
         return None;
@@ -23,97 +17,95 @@ pub fn select_tip_with_longest_time_since_shown(available_tips: &[Tip]) -> Optio
     if available_tips.len() == 1 {
         return available_tips.first();
     }
-    available_tips.iter().max_by_key(|tip| {
-        let sessions = get_sessions_since_last_shown(&tip.id);
-        // Prefer never-shown (MAX) then largest gap.
-        sessions
-    })
+    let mut tips_with_sessions = available_tips
+        .iter()
+        .map(|tip| (tip, get_sessions_since_last_shown(&tip.id)))
+        .collect::<Vec<_>>();
+    tips_with_sessions.sort_by(|a, b| b.1.cmp(&a.1));
+    tips_with_sessions.first().map(|(tip, _)| *tip)
 }
 
-/// Maps to: CC `getTipToShowOnSpinner`.
+/// Maps to: CC `getTipToShowOnSpinner` (`:32-46`). CC's is async because the
+/// registry's `isRelevant` checks are; the port's registry has none, so this
+/// returns at once.
 pub fn get_tip_to_show_on_spinner(context: Option<&TipContext>) -> Option<Tip> {
-    let settings = get_initial_settings();
-    if settings.spinner_tips_enabled == Some(false) {
+    // CC `getSettings_DEPRECATED()`, the `getInitialSettings` alias
+    // (`settings.ts:820`).
+    if get_initial_settings().spinner_tips_enabled == Some(false) {
         return None;
     }
-    let owned = context.cloned().unwrap_or_else(|| TipContext {
-        num_startups: load_global_config().num_startups,
-    });
-    let tips = get_relevant_tips(&owned);
+    let tips = get_relevant_tips(context);
+    if tips.is_empty() {
+        return None;
+    }
     select_tip_with_longest_time_since_shown(&tips).cloned()
 }
 
-/// Maps to: CC `recordShownTip`.
+/// Maps to: CC `recordShownTip` (`:48-57`). The `tengu_tip_shown` event is
+/// analytics, not ported.
 pub fn record_shown_tip(tip: &Tip) {
     record_tip_shown(&tip.id);
-}
-
-/// Maps to: CC REPL `pickNewSpinnerTip` — write `AppState.spinnerTip`.
-pub fn pick_new_spinner_tip(app_store: &crate::state::store::AppStore) {
-    if TIP_PICKED_THIS_TURN.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    match get_tip_to_show_on_spinner(None) {
-        Some(tip) => {
-            let content = tip.content.clone();
-            record_shown_tip(&tip);
-            app_store.replace_with(|state| {
-                state.spinner_tip = Some(content);
-            });
-        }
-        None => {
-            // P3 §3a (F-A1): CC clears behind an explicit guard — `if
-            // (prev.spinnerTip === undefined) return prev` (REPL.tsx:2099-2100);
-            // an already-cleared tip returns `prev` untouched.
-            app_store.set_state(|prev| {
-                if prev.spinner_tip.is_none() {
-                    return crate::state::store::UpdateDecision::Same(());
-                }
-                let mut next = (**prev).clone();
-                next.spinner_tip = None;
-                crate::state::store::UpdateDecision::Replace {
-                    next: std::sync::Arc::new(next),
-                    result: (),
-                }
-            });
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn select_tip_prefers_never_shown_then_oldest() {
-        let tips = vec![
-            Tip {
-                id: "a".to_string(),
-                content: "A".to_string(),
-                cooldown_sessions: 0,
-            },
-            Tip {
-                id: "b".to_string(),
-                content: "B".to_string(),
-                cooldown_sessions: 0,
-            },
-        ];
-        // With empty history both are MAX; max_by_key is stable on ties for
-        // the last max — either is fine, just ensure Some.
-        assert!(select_tip_with_longest_time_since_shown(&tips).is_some());
+    struct ConfigRestore;
+    impl Drop for ConfigRestore {
+        fn drop(&mut self) {
+            crate::utils::config::set_test_global_config(None);
+        }
+    }
+
+    fn tip(id: &str) -> Tip {
+        Tip {
+            id: id.to_string(),
+            content: id.to_uppercase(),
+            cooldown_sessions: 0,
+        }
+    }
+
+    fn with_history(num_startups: u64, history: &[(&str, u64)]) -> ConfigRestore {
+        let mut config = crate::utils::config::GlobalConfig::default();
+        config.num_startups = num_startups;
+        config.tips_history = Some(
+            history
+                .iter()
+                .map(|(id, shown)| (id.to_string(), *shown))
+                .collect(),
+        );
+        crate::utils::config::set_test_global_config(Some(config));
+        ConfigRestore
     }
 
     #[test]
-    fn pick_new_spinner_tip_writes_app_state_once_per_turn() {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
+    fn select_takes_the_first_of_equals_like_official() {
+        // Never shown, and shown at 0 (`!lastShown`), are both `Infinity`.
+        let _config = with_history(10, &[("b", 0)]);
+        let tips = vec![tip("a"), tip("b"), tip("c")];
+        assert_eq!(
+            select_tip_with_longest_time_since_shown(&tips).map(|tip| tip.id.as_str()),
+            Some("a")
         );
-        reset_tip_picked_this_turn();
-        pick_new_spinner_tip(&store);
-        let first = store.get().spinner_tip.clone();
-        pick_new_spinner_tip(&store);
-        assert_eq!(store.get().spinner_tip, first);
-        reset_tip_picked_this_turn();
+    }
+
+    #[test]
+    fn select_takes_the_longest_since_shown_like_official() {
+        let _config = with_history(10, &[("a", 9), ("b", 2), ("c", 2)]);
+        let tips = vec![tip("a"), tip("b"), tip("c")];
+        assert_eq!(
+            select_tip_with_longest_time_since_shown(&tips).map(|tip| tip.id.as_str()),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn sessions_since_last_shown_follow_official_arithmetic() {
+        let _config = with_history(3, &[("zero", 0), ("past", 1), ("ahead", 7)]);
+        assert_eq!(get_sessions_since_last_shown("never"), i64::MAX);
+        assert_eq!(get_sessions_since_last_shown("zero"), i64::MAX);
+        assert_eq!(get_sessions_since_last_shown("past"), 2);
+        assert_eq!(get_sessions_since_last_shown("ahead"), -4);
     }
 }

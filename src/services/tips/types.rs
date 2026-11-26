@@ -8,9 +8,13 @@ pub struct Tip {
     pub cooldown_sessions: u64,
 }
 
-/// Optional context for tip relevance. Cometix passes what the REPL already
-/// knows; full CC TipContext (theme / readFileState / bashTools) can grow here.
-#[derive(Clone, Debug, Default)]
+/// Maps to: CC `TipContext`. CC 2.1.88's `types.ts` is a generated stub, so
+/// the shape is the one the REPL passes (`REPL.tsx:2085-2089`) and the
+/// registry reads (`tipRegistry.ts:80-91`): `{ theme, readFileState,
+/// bashTools }`. `theme` only colors `tip.content({ theme })`, which the
+/// port's uncolored tips do not have, so it is not carried.
+#[derive(Clone)]
 pub struct TipContext {
-    pub num_startups: u64,
+    pub read_file_state: crate::tool::SharedFileStateCache,
+    pub bash_tools: indexmap::IndexSet<String>,
 }

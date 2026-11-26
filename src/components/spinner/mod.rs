@@ -21,7 +21,6 @@ pub use teammate_spinner_tree::TeammateSpinnerTree;
 
 use crate::components::message_response::MessageResponse;
 use crate::constants::figures::{DOWN_ARROW, TEARDROP_ASTERISK, UP_ARROW};
-use crate::utils::config::GlobalConfig;
 use crate::utils::format::format_number;
 use crate::utils::settings::SettingsJson;
 use crate::utils::theme::{Theme, ThemeColorKey};
@@ -113,8 +112,8 @@ pub struct SpinnerWithVerbProps {
     pub pause_start_time_ref: Option<Ref<Option<u64>>>,
     pub has_active_tools: bool,
     pub spinner_suffix: Option<String>,
-    /// Explicit tip override (tests / message rows). Production Spinner reads
-    /// `AppState.spinner_tip` when this is `None` (CC REPL `useAppState`).
+    /// Maps to: CC `spinnerTip` prop — the REPL reads `AppState.spinnerTip`
+    /// (`REPL.tsx:983`) and passes it (`:6221`).
     pub spinner_tip: Option<String>,
     /// Maps to: CC Spinner `leaderIsIdle` prop — leader row idle while
     /// teammates still run (passed from REPL, not AppState).
@@ -526,80 +525,6 @@ fn SpinnerStatusByline(
     .into_any()
 }
 
-fn tip_sessions_since_last_shown(tip_id: &str, global_config: Option<&GlobalConfig>) -> u64 {
-    let Some(global_config) = global_config else {
-        return u64::MAX;
-    };
-    let Some(last_shown) = global_config
-        .tips_history
-        .as_ref()
-        .and_then(|history| history.get(tip_id))
-    else {
-        return u64::MAX;
-    };
-    if *last_shown == 0 {
-        return u64::MAX;
-    }
-    global_config.num_startups.saturating_sub(*last_shown)
-}
-
-fn spinner_tips_override_tip(
-    settings: &SettingsJson,
-    global_config: Option<&GlobalConfig>,
-) -> Option<String> {
-    let override_settings = settings.spinner_tips_override.as_ref()?;
-    let mut best: Option<(u64, String)> = None;
-    for (index, tip) in override_settings.tips.iter().enumerate() {
-        let tip = tip.trim();
-        if tip.is_empty() {
-            continue;
-        }
-        let sessions = tip_sessions_since_last_shown(&format!("custom-tip-{index}"), global_config);
-        if best
-            .as_ref()
-            .is_none_or(|(best_sessions, _)| sessions > *best_sessions)
-        {
-            best = Some((sessions, tip.to_string()));
-        }
-    }
-    best.map(|(_, tip)| tip)
-}
-
-fn spinner_tips_override_excludes_default(settings: &SettingsJson) -> bool {
-    settings
-        .spinner_tips_override
-        .as_ref()
-        .and_then(|override_settings| override_settings.exclude_default)
-        .unwrap_or(false)
-}
-
-fn spinner_tip_fallback_from_settings(
-    settings: Option<&SettingsJson>,
-    global_config: Option<&GlobalConfig>,
-    explicit_tip: Option<&str>,
-    live_tips_enabled: bool,
-) -> Option<String> {
-    let explicit_tip = explicit_tip
-        .map(str::trim)
-        .filter(|tip| !tip.is_empty())
-        .map(str::to_string);
-    if !live_tips_enabled {
-        return explicit_tip;
-    }
-
-    let Some(settings) = settings else {
-        return explicit_tip;
-    };
-    let custom_tip = spinner_tips_override_tip(settings, global_config);
-    if custom_tip.is_some()
-        && (explicit_tip.is_none() || spinner_tips_override_excludes_default(settings))
-    {
-        custom_tip
-    } else {
-        explicit_tip
-    }
-}
-
 fn effective_spinner_tip(
     elapsed_ms: u64,
     spinner_tip: Option<&str>,
@@ -740,10 +665,6 @@ pub fn SpinnerWithVerb(
     });
     let expanded_view =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.expanded_view);
-    // Maps to: CC Spinner `spinnerTip` from AppState, with prop override for
-    // tests / static message rows.
-    let app_spinner_tip =
-        crate::state::app_state::use_app_state(&mut hooks, |state| state.spinner_tip.clone());
     // CC `Spinner.tsx:149`. Every hook runs above the idle early returns
     // below: like React, iocraft requires the same hook sequence on every
     // render, and a hook after a return panics once the branch flips.
@@ -1008,16 +929,9 @@ pub fn SpinnerWithVerb(
     let message = format!("{bare_message}…");
     let live_tip_scheduler_enabled =
         time_based_tips_enabled && !props.disable_animation && props.time_ms_override.is_none();
-    let tip_from_app_or_prop = props.spinner_tip.clone().or(app_spinner_tip);
-    let spinner_tip = spinner_tip_fallback_from_settings(
-        Some(&runtime_settings_snapshot),
-        runtime_global_config_snapshot.as_ref(),
-        tip_from_app_or_prop.as_deref(),
-        live_tip_scheduler_enabled,
-    );
     let effective_tip = effective_spinner_tip(
         elapsed_ms,
-        spinner_tip.as_deref(),
+        props.spinner_tip.as_deref(),
         effective_next_task.is_some(),
         live_tip_scheduler_enabled,
         props.btw_use_count.unwrap_or(runtime_btw_use_count),
@@ -1227,7 +1141,12 @@ pub fn SpinnerWithVerb(
         let next_or_tip = if let Some(next) = &effective_next_task {
             Some(format!("Next: {next}"))
         } else {
-            effective_tip.as_ref().map(|tip| format!("Tip: {tip}"))
+            // `(nextTask || effectiveTip) &&` (`Spinner.tsx:424`): an empty
+            // tip is falsy.
+            effective_tip
+                .as_ref()
+                .filter(|tip| !tip.is_empty())
+                .map(|tip| format!("Tip: {tip}"))
         }
         .map(|content| {
             element! { MessageResponse(content: content, color: Some(theme.inactive)) }.into_any()
@@ -2309,80 +2228,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spinner_tip_fallback_reads_readonly_spinner_tips_override() {
-        let mut settings = SettingsJson::default();
-        settings.spinner_tips_override = Some(crate::utils::settings::types::SpinnerTipsOverride {
-            exclude_default: None,
-            tips: vec!["Custom operator tip".to_string()],
-        });
-        assert_eq!(
-            spinner_tip_fallback_from_settings(Some(&settings), None, None, true).as_deref(),
-            Some("Custom operator tip")
-        );
-        assert_eq!(
-            spinner_tip_fallback_from_settings(Some(&settings), None, Some("Built-in tip"), true)
-                .as_deref(),
-            Some("Built-in tip")
-        );
-        assert_eq!(
-            spinner_tip_fallback_from_settings(Some(&settings), None, None, false),
-            None
-        );
-
-        settings
-            .spinner_tips_override
-            .as_mut()
-            .expect("override")
-            .exclude_default = Some(true);
-        assert_eq!(
-            spinner_tip_fallback_from_settings(Some(&settings), None, Some("Built-in tip"), true)
-                .as_deref(),
-            Some("Custom operator tip")
-        );
-
-        settings.spinner_tips_override = Some(crate::utils::settings::types::SpinnerTipsOverride {
-            exclude_default: Some(true),
-            tips: vec![
-                "Recently shown".to_string(),
-                "Oldest custom tip".to_string(),
-            ],
-        });
-        let mut global_config = GlobalConfig::default();
-        global_config.num_startups = 10;
-        global_config.tips_history = Some(std::collections::HashMap::from([
-            ("custom-tip-0".to_string(), 9),
-            ("custom-tip-1".to_string(), 2),
-        ]));
-        assert_eq!(
-            spinner_tip_fallback_from_settings(
-                Some(&settings),
-                Some(&global_config),
-                Some("Built-in tip"),
-                true,
-            )
-            .as_deref(),
-            Some("Oldest custom tip")
-        );
-
-        global_config.tips_history = Some(std::collections::HashMap::from([
-            ("custom-tip-0".to_string(), 0),
-            ("custom-tip-1".to_string(), 9),
-        ]));
-        assert_eq!(
-            spinner_tip_fallback_from_settings(
-                Some(&settings),
-                Some(&global_config),
-                Some("Built-in tip"),
-                true,
-            )
-            .as_deref(),
-            Some("Recently shown")
-        );
+    #[derive(Default, Props)]
+    struct ConfigSpinnerTipHarnessProps {
+        spinner_tip: Option<String>,
     }
 
+    /// Settings carrying `spinnerTipsOverride` custom tips, which only reach
+    /// the spinner through the REPL's pick (`getRelevantTips`), and an
+    /// `AppState.spinnerTip`, which only reaches it through the REPL's prop.
     #[component]
-    fn ConfigSpinnerTipHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    fn ConfigSpinnerTipHarness(
+        mut hooks: Hooks,
+        props: &ConfigSpinnerTipHarnessProps,
+    ) -> impl Into<AnyElement<'static>> {
         let mut settings = SettingsJson::default();
         settings.spinner_tips_override = Some(crate::utils::settings::types::SpinnerTipsOverride {
             exclude_default: Some(true),
@@ -2391,27 +2249,49 @@ mod tests {
         let test_store = hooks.use_const(move || {
             let mut initial = crate::state::app_state_store::AppState::default();
             initial.settings = std::sync::Arc::new(settings);
+            initial.spinner_tip = Some("Tip held in app state".to_string());
             crate::state::store::AppStore::new(initial, None)
         });
+        let spinner_tip = props.spinner_tip.clone();
 
         element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                 crate::state::app_state::AppStateProvider(
                     prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(message: "Working".to_string(), reduced_motion: true)
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        SpinnerWithVerb(
+                            message: "Working".to_string(),
+                            reduced_motion: true,
+                            spinner_tip: spinner_tip.clone(),
+                        )
                     }.into_any()),
                 )
             }
         }
     }
 
+    /// CC `Spinner.tsx:343-349`, `:424-430`: the tip row is the `spinnerTip`
+    /// prop, shown when truthy; the spinner neither picks a tip nor reads
+    /// `AppState.spinnerTip` itself (the REPL does, `REPL.tsx:983`).
     #[test]
-    fn spinner_with_verb_reads_readonly_runtime_spinner_tips_override() {
+    fn spinner_with_verb_shows_only_the_tip_it_is_given_like_official() {
         let text = render_text(element!(ConfigSpinnerTipHarness));
-
         assert!(text.contains("Working…"), "canvas=\n{text}");
-        assert!(text.contains("Tip: Custom operator tip"), "canvas=\n{text}");
+        assert!(!text.contains("Tip:"), "canvas=\n{text}");
+
+        let text = render_text(element!(ConfigSpinnerTipHarness(
+            spinner_tip: Some("Use /theme to change the color theme".to_string()),
+        )));
+        assert!(
+            text.contains("Tip: Use /theme to change the color theme"),
+            "canvas=\n{text}"
+        );
+        assert!(!text.contains("Custom operator tip"), "canvas=\n{text}");
+
+        let text = render_text(element!(
+            ConfigSpinnerTipHarness(spinner_tip: Some(String::new()))
+        ));
+        assert!(!text.contains("Tip:"), "canvas=\n{text}");
     }
 
     #[test]

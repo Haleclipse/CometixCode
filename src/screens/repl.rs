@@ -4202,25 +4202,27 @@ fn seed_history_entries(
     entries
 }
 
-/// Maps to: CC `screens/REPL.tsx#resume` post-load state commit
-/// (`setMessages`, restore stores, agent state, and input/session reset).
+/// Maps to: CC `screens/REPL.tsx#resume` post-load state commit (restore
+/// stores, agent state). The conversation itself is replaced by the caller
+/// after `resetLoadingState`, as CC's `setMessages(() => messages)` (`:2560`)
+/// comes after it (`:2455`): the spinner tip pick there reads the old
+/// conversation.
 fn apply_resume_restore_result(
-    history_state: &mut State<Arc<Vec<HistoryEntry>>>,
     pending_responses: &mut State<Vec<PendingRuntimeMessage>>,
     content_replacement_state: &mut iocraft::hooks::Ref<
         Option<crate::utils::tool_result_storage::SharedContentReplacementState>,
     >,
     resume_restore_stores: &mut State<ResumeRestoreStores>,
     read_file_state: &mut iocraft::hooks::Ref<crate::tool::SharedFileStateCache>,
+    bash_tools: &mut iocraft::hooks::Ref<indexmap::IndexSet<String>>,
     main_thread_agent_definition: &mut State<
         Option<Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinition>>,
     >,
     app_store: &crate::state::store::AppStore,
     result: crate::utils::session_restore::ProcessedResume,
 ) {
-    // Maps to: CC `REPL.tsx:2390-2584` in-session resume replacement. Both
-    // query and render projections switch atomically; startup resume uses the
-    // same ProcessedResume before mount.
+    // Maps to: CC `REPL.tsx:2390-2584` in-session resume replacement; startup
+    // resume uses the same ProcessedResume before mount.
     app_store.replace_with(|state| result.apply_to_app_state(state));
     // CC REPL.tsx:2546-2556: with the feature on, the ref points at a state
     // rebuilt from the resumed messages and records; a hot fork keeps the
@@ -4250,7 +4252,6 @@ fn apply_resume_restore_result(
     // new cache, the live one merged with the resumed read-file state (newer
     // timestamps win), and adds the bash tools. `resume` leaves
     // `loadedNestedMemoryPathsRef` alone (only `/clear` and compact clear it).
-    let mut bash_tools = resume_restore_stores.read().bash_tools.clone();
     let mut stores = result.resume_restore_stores.as_ref().clone();
     let live_read_file_state = read_file_state.read().snapshot();
     read_file_state.set(crate::tool::SharedFileStateCache::from_entries(
@@ -4262,19 +4263,13 @@ fn apply_resume_restore_result(
         )
         .entries_lru_to_mru(),
     ));
-    for tool in std::mem::take(&mut stores.bash_tools) {
-        if !bash_tools.contains(&tool) {
-            bash_tools.push(tool);
-        }
-    }
-    stores.bash_tools = bash_tools;
+    // `:2620-2622`: added to the REPL's `bashTools` Set in place.
+    bash_tools
+        .write()
+        .extend(std::mem::take(&mut stores.bash_tools));
     resume_restore_stores.set(stores);
     main_thread_agent_definition.set(result.restored_agent_def.clone());
     pending_responses.set(Vec::new());
-    history_state.set(Arc::new(seed_history_entries(
-        &result.messages,
-        &result.renderable_messages,
-    )));
 }
 
 /// Maps to: CC REPL building `systemPrompt` via `buildEffectiveSystemPrompt` +
@@ -4349,6 +4344,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // and it folds the expanded task view away once the list hides. Its value
     // feeds the standalone task list (`:6279-6287`).
     let tasks_v2 = crate::hooks::use_tasks_v2::use_tasks_v2_with_collapse_effect(&mut hooks);
+    // Maps to: CC `REPL.tsx:983`, passed to the spinner (`:6221`).
+    let spinner_tip =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.spinner_tip.clone());
     // Maps to: CC `REPL.tsx:984`.
     let show_expanded_todos = crate::state::app_state::use_app_state(&mut hooks, |state| {
         state.expanded_view == crate::state::app_state_store::ExpandedView::Tasks
@@ -5126,6 +5124,118 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // Alias kept for call-site clarity: permission reads/writes go through
     // AppStore (CC useAppState + useSetAppState), not a transitional lens.
     let permission_store = app_store.clone();
+    let initial_resume_restore_stores = props.initial_resume_restore_stores.clone();
+    // Maps to CC `REPL.tsx:2590-2593` `readFileState = useRef(...)`: one cache
+    // every turn's context is handed, which tools and compact change in
+    // place. Resume reassigns it to a merged cache (`:2616`); `/clear` clears
+    // it in place (`conversation.ts:130`). Declared here, ahead of
+    // `pickNewSpinnerTip`, which reads it.
+    let mut read_file_state = hooks.use_ref({
+        let initial_resume_restore_stores = initial_resume_restore_stores.clone();
+        move || {
+            crate::tool::SharedFileStateCache::from_entries(
+                initial_resume_restore_stores.read_file_state.clone(),
+            )
+        }
+    });
+    // Maps to CC `REPL.tsx:2594-2595` `bashTools` and `bashToolsProcessedIdx`:
+    // the CLI names of the conversation's Bash calls, for the tips, and how
+    // many messages have been scanned into it. Seeded with what the resume
+    // loader extracted from the initial messages (`restoreReadFileState` on
+    // mount, `:2620-2622`, `:2630-2638`). CC empties both only on
+    // `processInitialMessage`'s context clear and the idle-return dialog's
+    // clear (`:4121-4122`, `:6552-6553`), neither of which the port has;
+    // `/clear` leaves them.
+    let mut bash_tools = hooks.use_ref({
+        let initial_resume_restore_stores = initial_resume_restore_stores.clone();
+        move || {
+            initial_resume_restore_stores
+                .bash_tools
+                .iter()
+                .cloned()
+                .collect::<indexmap::IndexSet<String>>()
+        }
+    });
+    let bash_tools_processed_idx = hooks.use_ref(|| 0usize);
+    // Maps to CC `REPL.tsx:2073-2076` `tipPickedThisTurnRef`: `resetLoadingState`
+    // runs twice a turn and only the first call picks a tip. Cleared when a
+    // submit processes now (`:4528`).
+    let tip_picked_this_turn_ref = hooks.use_ref(|| false);
+    // Maps to CC `REPL.tsx:2077-2104` `pickNewSpinnerTip`. CC `void`s
+    // `getTipToShowOnSpinner(...)` because the registry's `isRelevant` checks
+    // are async; the port's registry has none, so the pick runs to its end
+    // here and its writes land before `resetLoadingState` returns rather than
+    // a few microtasks after — nothing reads them in between, the next turn's
+    // spinner shows the tip. A registry with async checks would detach it
+    // (PORTING A3). `theme` is not passed: it only colors
+    // `tip.content({ theme })`, which the port's tips do not have.
+    let pick_new_spinner_tip: Arc<dyn Fn() + Send + Sync> = {
+        let app_store = app_store.clone();
+        Arc::new(move || {
+            let mut tip_picked_this_turn_ref = tip_picked_this_turn_ref;
+            if tip_picked_this_turn_ref.get() {
+                return;
+            }
+            tip_picked_this_turn_ref.set(true);
+            // `messagesRef.current.slice(bashToolsProcessedIdx.current)`. CC's
+            // `messages` are the model messages here; `Row` entries are the
+            // port's render-only rows. Only assistant messages are converted:
+            // `extractBashToolsFromMessages` reads nothing else
+            // (`queryHelpers.ts:507-534`).
+            let entries = Arc::clone(&*history_state.read());
+            let mut bash_tools_processed_idx = bash_tools_processed_idx;
+            let new_messages = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    HistoryEntry::Message(message) | HistoryEntry::ModelOnly(message) => {
+                        Some(message)
+                    }
+                    HistoryEntry::Row(_) => None,
+                })
+                .skip(bash_tools_processed_idx.get())
+                .filter(|message| matches!(message, Message::Assistant(_)))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut bash_tools = bash_tools;
+            bash_tools.write().extend(
+                crate::utils::query_helpers::extract_bash_tools_from_messages(
+                    &crate::utils::session_storage::typed_messages_as_transcript_values(
+                        &new_messages,
+                    ),
+                ),
+            );
+            bash_tools_processed_idx.set(crate::utils::messages::history_model_message_count(
+                &entries,
+            ));
+            let context = crate::services::tips::TipContext {
+                read_file_state: read_file_state.read().clone(),
+                bash_tools: bash_tools.read().clone(),
+            };
+            match crate::services::tips::get_tip_to_show_on_spinner(Some(&context)) {
+                Some(tip) => {
+                    let content = tip.content.clone();
+                    app_store.replace_with(|state| {
+                        state.spinner_tip = Some(content);
+                    });
+                    crate::services::tips::record_shown_tip(&tip);
+                }
+                None => {
+                    // `:2098-2101`: an already-cleared tip returns `prev`.
+                    app_store.set_state(|prev| {
+                        if prev.spinner_tip.is_none() {
+                            return crate::state::store::UpdateDecision::Same(());
+                        }
+                        let mut next = (**prev).clone();
+                        next.spinner_tip = None;
+                        crate::state::store::UpdateDecision::Replace {
+                            next: Arc::new(next),
+                            result: (),
+                        }
+                    });
+                }
+            }
+        })
+    };
     // Maps to: CC `REPL.tsx:2108-2128` `resetLoadingState`. Not mapped:
     // `apiMetricsRef` and `endInteractionSpan`, unported
     // (`docs/QUERY_GUARD_CENSUS.md`). The test runtime's loading queue
@@ -5133,7 +5243,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // in CC's: CC derives `stopHookSpinnerSuffix` from the messages
     // (`:5490`), the port keeps it as state and clears it with the turn.
     let reset_loading_state: Arc<dyn Fn() + Send + Sync> = {
-        let permission_store = permission_store.clone();
+        let pick_new_spinner_tip = Arc::clone(&pick_new_spinner_tip);
         let set_is_external_loading = Arc::clone(&set_is_external_loading);
         Arc::new(move || {
             // CC `:2113`.
@@ -5166,7 +5276,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
             let mut stop_hook_spinner_state = stop_hook_spinner_state;
             stop_hook_spinner_state.set(StopHookSpinnerState::default());
-            crate::services::tips::pick_new_spinner_tip(&permission_store);
+            // CC `:2122`.
+            pick_new_spinner_tip();
             // Speculative bash classifier checks are only valid for the
             // current turn's commands.
             crate::tools::bash_tool::bash_permissions::clear_speculative_checks();
@@ -5208,22 +5319,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let inbox_poller_state =
         hooks.use_state(crate::hooks::use_inbox_poller::InboxPollerState::default);
     let mut classifier_approvals = hooks.use_state(ClassifierApprovalsState::default);
-    let initial_resume_restore_stores = props.initial_resume_restore_stores.clone();
-    // Maps to CC `REPL.tsx:2590-2593` `readFileState = useRef(...)`: one cache
-    // every turn's context is handed, which tools and compact change in
-    // place. Resume reassigns it to a merged cache (`:2616`); `/clear` clears
-    // it in place (`conversation.ts:130`).
-    let mut read_file_state = hooks.use_ref({
-        let initial_resume_restore_stores = initial_resume_restore_stores.clone();
-        move || {
-            crate::tool::SharedFileStateCache::from_entries(
-                initial_resume_restore_stores.read_file_state.clone(),
-            )
-        }
-    });
-    // The read-file entries live in the cache above, not here.
+    // The read-file entries and the Bash tools live in the refs above, not
+    // here.
     let mut resume_restore_stores = hooks.use_state(move || ResumeRestoreStores {
         read_file_state: Vec::new(),
+        bash_tools: Vec::new(),
         ..initial_resume_restore_stores.as_ref().clone()
     });
     // Maps to CC REPL's session-scoped `loadedNestedMemoryPathsRef`
@@ -5779,12 +5879,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 let resume_succeeded = result.is_ok();
                 match result {
                     Ok(result) => {
+                        let resumed_messages = Arc::clone(&result.messages);
+                        let resumed_renderable_messages =
+                            Arc::clone(&result.renderable_messages);
                         apply_resume_restore_result(
-                            &mut history_state,
                             &mut pending_responses,
                             &mut content_replacement_state,
                             &mut resume_restore_stores,
                             &mut read_file_state,
+                            &mut bash_tools,
                             &mut main_thread_agent_definition,
                             &app_store,
                             result,
@@ -5808,6 +5911,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         in_progress_tool_use_ids.set(Arc::new(std::collections::HashSet::new()));
                         let next_id = conversation_id.read().wrapping_add(1);
                         conversation_id.set(next_id);
+                        // CC `:2560` `setMessages(() => messages)`, after the
+                        // reset above: both query and render projections
+                        // switch at once.
+                        history_state.set(Arc::new(seed_history_entries(
+                            &resumed_messages,
+                            &resumed_renderable_messages,
+                        )));
                         set_input_value(String::new());
                         restored_input.set(None);
                         let next_generation = prompt_input_generation.read().wrapping_add(1);
@@ -8561,6 +8671,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let commands_for_submit = commands.clone();
     let mut user_input_on_processing_for_submit = user_input_on_processing;
     let ide_selection_for_submit = ide_selection;
+    let mut tip_picked_this_turn_ref_for_submit = tip_picked_this_turn_ref;
     let has_interruptible_tool_in_progress_for_submit =
         Arc::clone(&has_interruptible_tool_in_progress);
     let pending_responses_for_submit = pending_responses;
@@ -8584,7 +8695,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             restored_input_for_submit.set(None);
             prompt_input_generation_for_submit
                 .set(prompt_input_generation_for_submit.get().wrapping_add(1));
-            crate::services::tips::reset_tip_picked_this_turn();
+            tip_picked_this_turn_ref_for_submit.set(false);
             classifier_approvals.set(ClassifierApprovalsState::default());
             streaming_text_preview.set(None);
             let input = submission.text.clone();
@@ -8738,6 +8849,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             // after the SessionStart hooks and with the guard reserved
             // (`processBashCommand.tsx:58`).
             clear_ide_selection_for_submit();
+            // `:4528`.
+            tip_picked_this_turn_ref_for_submit.set(false);
             let command = command.to_string();
             // CC `handlePromptSubmit.ts:359-366`: the typed input as one
             // queued-command shape for `executeUserInput`.
@@ -8758,14 +8871,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             || !pending_responses.read().is_empty();
         // Everything but the immediate local-jsx path (`REPL.tsx:4302-4430`)
         // processes now and clears here, before the SessionStart wait and
-        // whatever the submit then does (`:4525`).
+        // whatever the submit then does (`:4525`, `:4528`).
         if !immediate_local_ui {
             clear_ide_selection_for_submit();
+            tip_picked_this_turn_ref_for_submit.set(false);
         }
         classifier_approvals.set(ClassifierApprovalsState::default());
         streaming_text_preview.set(None);
-        // Maps to: CC clearing `tipPickedThisTurnRef` on user submit.
-        crate::services::tips::reset_tip_picked_this_turn();
         // CC `REPL.tsx:4529-4544`: a prompt that is not a slash command shows
         // as the input being processed from this render on, as typed
         // (`processUserInput` later shows the expanded input). Prompt mode is
@@ -9733,6 +9845,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             prompt_shell_command: active_prompt_shell_command.read().clone(),
             query_guard: Arc::clone(&query_guard),
             conversation_id: conversation_id.get(),
+            bash_tools: bash_tools.read().iter().cloned().collect(),
         });
     }
     // Maps to: CC `REPL.tsx:5100-5101` "Register cost summary tracker":
@@ -11107,6 +11220,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 Some(element! {
                     SpinnerWithVerb(
                         mode: stream_mode.get(),
+                        spinner_tip: spinner_tip.clone(),
                         response_length_ref: Some(response_length_ref),
                         // `REPL.tsx:6227-6229`.
                         loading_start_time_ref: Some(loading_start_time_ref),
@@ -11708,6 +11822,8 @@ mod tests {
         pub(super) query_guard: Arc<crate::utils::query_guard::QueryGuard>,
         /// CC `conversationId`: the row-key generation.
         pub(super) conversation_id: u64,
+        /// CC `bashTools`: the CLI names collected for the spinner tips.
+        pub(super) bash_tools: Vec<String>,
     }
 
     fn append_resume_hook_marker_command(path: &std::path::Path, marker: &str) -> String {
@@ -13076,7 +13192,6 @@ mod tests {
     #[component]
     fn ForkRestoreCommitHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let probe = hooks.use_context::<ForkRestoreCommitProbe>().clone();
-        let mut history = hooks.use_state(|| Arc::new(Vec::new()));
         let mut pending = hooks.use_state(Vec::new);
         let mut replacement = hooks.use_ref(|| {
             Some(crate::utils::tool_result_storage::SharedContentReplacementState::new(
@@ -13089,16 +13204,14 @@ mod tests {
                 },
             ))
         });
-        let mut stores = hooks.use_state(|| ResumeRestoreStores {
-            bash_tools: vec!["git".to_string()],
-            ..ResumeRestoreStores::default()
-        });
+        let mut stores = hooks.use_state(ResumeRestoreStores::default);
         let mut read_file_state = hooks.use_ref(|| {
             crate::tool::SharedFileStateCache::from_entries(vec![
                 read_state_entry("/live.txt", "live", 5),
                 read_state_entry("/shared.txt", "live shared", 10),
             ])
         });
+        let mut bash_tools = hooks.use_ref(|| indexmap::IndexSet::from(["git".to_string()]));
         let mut agent = hooks.use_state(|| None);
         let live_history = probe.store.get().file_history.clone();
         hooks.use_effect(
@@ -13106,11 +13219,11 @@ mod tests {
                 let live_read_file_state = read_file_state.read().clone();
                 let live_replacement = replacement.read().clone().unwrap();
                 apply_resume_restore_result(
-                    &mut history,
                     &mut pending,
                     &mut replacement,
                     &mut stores,
                     &mut read_file_state,
+                    &mut bash_tools,
                     &mut agent,
                     &probe.store,
                     probe.result,
@@ -13146,12 +13259,13 @@ mod tests {
                         ("/shared.txt".to_string(), "live shared".to_string()),
                     ]
                 );
-                let merged = stores.read();
+                // `:2620-2622`: the resumed Bash tools are added to the
+                // REPL's Set; the stores only carried them here.
                 assert_eq!(
-                    merged.bash_tools,
+                    bash_tools.read().iter().cloned().collect::<Vec<_>>(),
                     vec!["git".to_string(), "npm".to_string()]
                 );
-                drop(merged);
+                assert!(stores.read().bash_tools.is_empty());
                 probe
                     .committed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -13229,7 +13343,6 @@ mod tests {
     #[component]
     fn ResumeReplacementHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let probe = hooks.use_context::<ResumeReplacementProbe>().clone();
-        let mut history = hooks.use_state(|| Arc::new(Vec::new()));
         let mut pending = hooks.use_state(Vec::new);
         let live = probe.live;
         let mut replacement = hooks.use_ref(move || {
@@ -13242,16 +13355,17 @@ mod tests {
         let mut stores = hooks.use_state(ResumeRestoreStores::default);
         let mut read_file_state =
             hooks.use_ref(|| crate::tool::SharedFileStateCache::from_entries(Vec::new()));
+        let mut bash_tools = hooks.use_ref(indexmap::IndexSet::<String>::new);
         let mut agent = hooks.use_state(|| None);
         hooks.use_effect(
             move || {
                 let before = replacement.read().clone();
                 apply_resume_restore_result(
-                    &mut history,
                     &mut pending,
                     &mut replacement,
                     &mut stores,
                     &mut read_file_state,
+                    &mut bash_tools,
                     &mut agent,
                     &probe.store,
                     probe.result,
@@ -22180,6 +22294,213 @@ mod tests {
         }
         assert!(third.read_file_state.snapshot().is_empty());
         assert!(third.loaded_nested_memory_paths.is_empty());
+    }
+
+    /// An assistant message calling Bash with `command`.
+    fn bash_tool_use_message(id: &str, command: &str) -> Message {
+        let mut raw = crate::utils::messages::create_assistant_message_value(String::new());
+        raw["message"]["content"] = json!([{
+            "type": "tool_use",
+            "id": id,
+            "name": "Bash",
+            "input": {"command": command},
+        }]);
+        crate::utils::conversation::into_typed_messages(vec![raw])
+            .pop()
+            .expect("one message")
+    }
+
+    /// CC `REPL.tsx:2073-2104`, `:2122`, `:4528`: the end of a turn picks one
+    /// spinner tip — `resetLoadingState` runs twice and only the first call
+    /// picks — which the next turn's spinner shows (`:983`, `:6221`), and a
+    /// submit that processes now lets the next end pick again, a `!` command
+    /// included (bash mode `submitsNow`, its non-querying turn ending through
+    /// `resetLoadingState`); each pick adds the CLI names of the turn's Bash
+    /// calls to `bashTools`. The first turn has no tip. Never-shown tips tie
+    /// and the registry's first wins (`tipScheduler.ts:24-28`); once shown, a
+    /// tip waits out its cooldown.
+    #[test]
+    fn each_turn_end_picks_one_spinner_tip_for_the_next_turn_like_official() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _title = EnvVarGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+        let _settings = IsolatedProjectSettings::pin();
+        crate::utils::message_queue_manager::clear_command_queue();
+        // The shown tips are recorded in the global config, keyed by the
+        // startup count; an entry of 0 would count as never shown. The
+        // directory goes on drop, a failed assertion included.
+        struct ConfigHome(PathBuf);
+        impl Drop for ConfigHome {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let config_home = ConfigHome(
+            std::env::temp_dir().join(format!("cometix-repl-spinner-tip-{}", Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&config_home.0).unwrap();
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home.0);
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        std::fs::write(
+            crate::utils::env::get_global_claude_file(),
+            r#"{"numStartups": 3}"#,
+        )
+        .unwrap();
+        let (first, first_events, _first_commands) = held_query_handle("first-query");
+        let (second, second_events, _second_commands) = held_query_handle("second-query");
+        let (third, _third_events, _third_commands) = held_query_handle("third-query");
+        let (unused, _unused_events, _unused_commands) = held_query_handle("unused-query");
+        let probe = ReplActiveQueryProbe {
+            start_active: false,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle: unused,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                first, second, third,
+            ]))),
+        };
+        let end_query = |events: &async_channel::Sender<QueryEvent>| {
+            events
+                .try_send(QueryEvent::Terminal(
+                    crate::query::transitions::Terminal::new("completed"),
+                ))
+                .unwrap();
+        };
+        let theme = *theme::current();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        let read_snapshot = |read: &dyn Fn(&ReplActiveQuerySnapshot) -> bool| {
+            probe.snapshot.lock().unwrap().as_ref().is_some_and(read)
+        };
+        let bash_tools = || {
+            probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|snapshot| snapshot.bash_tools.clone())
+                .unwrap_or_default()
+        };
+        let tip_line = |text: &str| {
+            text.lines().find_map(|line| {
+                line.find("Tip:")
+                    .map(|at| line[at..].trim_end().to_string())
+            })
+        };
+        let bash_output_landed = || {
+            read_snapshot(&|snapshot| {
+                snapshot
+                    .model_messages
+                    .iter()
+                    .any(|message| user_text_of(message).contains("<bash-stdout>tip-bash"))
+            })
+        };
+        let mut turn_tips = Vec::new();
+        let mut bash_tools_after = Vec::new();
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(100, 32),
+                ));
+                let mut stage = 0;
+                while let Some(canvas) = frames.next().await {
+                    let text = canvas_lines(&canvas).join("\n");
+                    let count = probe.started_queries.lock().unwrap().len();
+                    let spinner_shown = read_snapshot(&|snapshot| snapshot.show_spinner);
+                    let idle = read_snapshot(&|snapshot| !snapshot.query_active);
+                    match stage {
+                        0 => {
+                            for event in text_input_events("first prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 1;
+                        }
+                        1 if count == 1 && spinner_shown => {
+                            turn_tips.push(tip_line(&text));
+                            first_events
+                                .try_send(QueryEvent::Message(bash_tool_use_message(
+                                    "toolu_first",
+                                    "FOO=1 sudo git status",
+                                )))
+                                .unwrap();
+                            end_query(&first_events);
+                            stage = 2;
+                        }
+                        2 if idle => {
+                            bash_tools_after.push(bash_tools());
+                            for event in text_input_events("!echo tip-bash") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 3;
+                        }
+                        // The command's output lands before its turn
+                        // releases the guard.
+                        3 if idle && bash_output_landed() => {
+                            for event in text_input_events("second prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 4;
+                        }
+                        4 if count == 2 && spinner_shown => {
+                            turn_tips.push(tip_line(&text));
+                            second_events
+                                .try_send(QueryEvent::Message(bash_tool_use_message(
+                                    "toolu_second",
+                                    "npm test",
+                                )))
+                                .unwrap();
+                            end_query(&second_events);
+                            stage = 5;
+                        }
+                        5 if idle => {
+                            bash_tools_after.push(bash_tools());
+                            for event in text_input_events("third prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            stage = 6;
+                        }
+                        6 if count == 3 && spinner_shown => {
+                            turn_tips.push(tip_line(&text));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+        // The first turn picked the memory tip, the `!` command the theme tip,
+        // which the second prompt's spinner shows; the second turn picked
+        // the status line tip. These are the port's tip pool, not CC's: most
+        // of its copy and `isRelevant` conditions are not ported yet
+        // (`docs/research/w4-census-2026-11-23.md` §13.4), and the strings
+        // change with the registry; the selection is what this checks.
+        assert_eq!(
+            turn_tips,
+            vec![
+                None,
+                Some("Tip: Use /theme to change the color theme".to_string()),
+                Some("Tip: Customize your status line with /statusline".to_string()),
+            ]
+        );
+        assert_eq!(
+            bash_tools_after,
+            vec![
+                vec!["git".to_string()],
+                vec!["git".to_string(), "npm".to_string()],
+            ]
+        );
     }
 
     fn held_query_handle(
