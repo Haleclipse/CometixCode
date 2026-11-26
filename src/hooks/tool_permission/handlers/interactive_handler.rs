@@ -795,8 +795,9 @@ pub fn start_channel_permission_relay(
     // CC `useCanUseTool.tsx:318-320`: `feature('KAIROS') ||
     // feature('KAIROS_CHANNELS') ? appState.channelPermissionCallbacks :
     // undefined`, off the asking context's `getAppState()` (`:137`) — for a
-    // subagent, the session's through its wrapper. The relay gate decided at
-    // seeding whether the state holds callbacks at all.
+    // subagent, the session's through its wrapper. The relay gate decided, in
+    // `useManageMCPConnections`' mount effect (`useManageMCPConnections.ts:
+    // 188`), whether the state holds callbacks at all.
     if !(feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels)) {
         return None;
     }

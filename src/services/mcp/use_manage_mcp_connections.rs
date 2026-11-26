@@ -91,20 +91,98 @@ pub const INITIAL_BACKOFF_MS: u64 = 1_000;
 /// Maps to: CC `services/mcp/useManageMCPConnections.ts#MAX_BACKOFF_MS`.
 pub const MAX_BACKOFF_MS: u64 = 30_000;
 
-/// Maps to: CC `useManageMCPConnections.ts:168-200`: the channel permission
-/// callbacks exist in a build with `KAIROS` or `KAIROS_CHANNELS`, and go into
-/// `AppState.channelPermissionCallbacks` only while
-/// `isChannelPermissionRelayEnabled()`. The callbacks live in
-/// `AppState.channel_permission_callbacks`; this is the startup seed.
-pub fn channel_permission_callbacks_from_official_gates()
--> Option<crate::services::mcp::channel_permissions::ChannelPermissionCallbacks> {
-    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
-    let channels_built =
-        feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels);
-    let relay_enabled =
-        crate::services::mcp::channel_permissions::is_channel_permission_relay_enabled();
-    (channels_built && relay_enabled)
-        .then(crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default)
+/// Maps to: CC `useManageMCPConnections.ts:180-192`, the body of the effect
+/// that puts the hook's channel permission callbacks into AppState, with its
+/// gates as arguments: `callbacks` is `channelPermCallbacksRef.current`
+/// (present only in a build with `KAIROS` or `KAIROS_CHANNELS`) and
+/// `relay_enabled` is `isChannelPermissionRelayEnabled()`, read at mount. The
+/// feature table is frozen with both off, so the open branch is reachable
+/// only through this function. Returns whether the effect got as far as the
+/// write, i.e. whether CC's effect returns its cleanup (`:193-198`).
+fn set_channel_permission_callbacks(
+    store: &AppStore,
+    callbacks: Option<&ChannelPermissionCallbacks>,
+    relay_enabled: bool,
+) -> bool {
+    let Some(callbacks) = callbacks else {
+        return false;
+    };
+    if !relay_enabled {
+        return false;
+    }
+    // `:189-192`; `ChannelPermissionCallbacks`' `PartialEq` is `Arc::ptr_eq`,
+    // CC's `===`.
+    store.set_state(|prev| {
+        if prev.channel_permission_callbacks.as_ref() == Some(callbacks) {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut next = (**prev).clone();
+        next.channel_permission_callbacks = Some(callbacks.clone());
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: (),
+        }
+    });
+    true
+}
+
+/// Maps to: CC `useManageMCPConnections.ts:193-198`, the cleanup
+/// [`set_channel_permission_callbacks`]'s effect returns: whatever is there
+/// is cleared, unless nothing is.
+fn clear_channel_permission_callbacks(store: &AppStore) {
+    store.set_state(|prev| {
+        if prev.channel_permission_callbacks.is_none() {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut next = (**prev).clone();
+        next.channel_permission_callbacks = None;
+        crate::state::store::UpdateDecision::Replace {
+            next: std::sync::Arc::new(next),
+            result: (),
+        }
+    });
+}
+
+/// Maps to: CC `useManageMCPConnections.ts:179-200`, the effect keyed on
+/// `[setAppState]`, which is stable: it runs once, after the first render,
+/// and its cleanup at unmount when it returned one.
+///
+/// Two differences from React, both unreachable today:
+/// - It does not re-run when the hook's store changes, where CC's
+///   `setAppState` changing would clean up and re-run; the provider adopts
+///   one store.
+/// - On a remount iocraft updates the new component, effects included,
+///   before it drops the old one (`update_children`), the reverse of
+///   React's destroy-then-create, so the old `Drop` would clear what the new
+///   effect wrote. CC remounts the manager on SIGCONT (`key={remountKey}`,
+///   `REPL.tsx:6135`, `:5466-5479`); porting that needs this cleanup to
+///   clear only the object it wrote.
+#[derive(Default)]
+struct ChannelPermissionCallbacksEffect {
+    /// Set on the first render, taken by the first `post_component_update`.
+    mount: Option<(AppStore, Option<ChannelPermissionCallbacks>)>,
+    mounted: bool,
+    /// The store the effect wrote to, which its cleanup clears.
+    cleanup: Option<AppStore>,
+}
+
+impl iocraft::prelude::Hook for ChannelPermissionCallbacksEffect {
+    fn post_component_update(&mut self, _updater: &mut iocraft::prelude::ComponentUpdater) {
+        if let Some((store, callbacks)) = self.mount.take() {
+            let relay_enabled = super::channel_permissions::is_channel_permission_relay_enabled();
+            if set_channel_permission_callbacks(&store, callbacks.as_ref(), relay_enabled) {
+                self.cleanup = Some(store);
+            }
+        }
+    }
+}
+
+impl Drop for ChannelPermissionCallbacksEffect {
+    fn drop(&mut self) {
+        if let Some(store) = self.cleanup.take() {
+            clear_channel_permission_callbacks(&store);
+        }
+    }
 }
 
 /// Maps to: CC `services/mcp/useManageMCPConnections.ts#getTransportDisplayName`.
@@ -487,9 +565,10 @@ pub(crate) fn install_channel_handlers(
 // Claude Code registers `onclose` / `setNotificationHandler` closures inside
 // `onConnectionAttempt` that call `updateServer` / `setAppState` directly.
 // The elicitation, `onclose`, channel and list_changed handlers are assigned
-// on the client itself here too ([`install_connection_handlers`]). App still
-// mounts [`OnConnectionAttemptHandlers`] for what CC reaches through the
-// session rather than a connection: the channel relay callbacks.
+// on the client itself here too ([`install_connection_handlers`]). What CC
+// reaches through the session rather than a connection — the channel relay
+// callbacks, `channelPermCallbacksRef` — is registered by the hook when it
+// builds them ([`OnConnectionAttemptHandlers`]).
 // IDE `selection_changed` is REPL-owned (CC `useIdeSelection`): the REPL
 // registers its handler on the IDE client itself
 // (`hooks::use_ide_selection::use_ide_selection`).
@@ -639,9 +718,11 @@ impl OnConnectionAttemptHandlers {
 }
 
 /// Maps to: CC `channelPermCallbacksRef` (`useManageMCPConnections.ts:168-176`), the
-/// session-level callbacks `onConnectionAttempt` reaches; published once at
-/// startup (`main::register_mcp_connection_handlers`).
-pub fn register_on_connection_attempt_handlers(hooks: OnConnectionAttemptHandlers) {
+/// session-level callbacks `onConnectionAttempt` reaches; registered by
+/// [`use_manage_mcp_connections`] when it builds them. A later mount's
+/// registration replaces it; handlers already installed keep what they
+/// captured, as CC's closures keep their hook's ref.
+fn register_on_connection_attempt_handlers(hooks: OnConnectionAttemptHandlers) {
     connection_attempt_handlers_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1410,7 +1491,9 @@ struct McpPendingStoreIdentity {
 }
 impl iocraft::prelude::Hook for McpPendingStoreIdentity {}
 
-/// Maps to: CC useManageMCPConnections.ts:772–1026 independent effects.
+/// Maps to: CC useManageMCPConnections.ts: the channel permission callbacks
+/// ref and its mount effect (`:168-200`), then the independent discovery
+/// effects (`:772-1026`).
 pub fn use_manage_mcp_connections(
     hooks: &mut iocraft::prelude::Hooks,
     app_store: Option<crate::state::store::AppStore>,
@@ -1440,6 +1523,33 @@ pub fn use_manage_mcp_connections(
             })
             .unwrap_or_default()
     });
+    // `:168-176`: built on the first render of a build with `KAIROS` or
+    // `KAIROS_CHANNELS`, whatever the relay gate says, and kept. The
+    // connection handlers `onConnectionAttempt` installs reach it (`:549`);
+    // here they read it from the slot it is registered in, and capture it
+    // when installed, as CC's closures capture the ref.
+    use iocraft::prelude::UseRef as _;
+    let channel_perm_callbacks = hooks.use_ref(|| {
+        use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+        let channels_built =
+            feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels);
+        channels_built.then(|| {
+            let callbacks = ChannelPermissionCallbacks::default();
+            register_on_connection_attempt_handlers(OnConnectionAttemptHandlers::new(Some(
+                callbacks.clone(),
+            )));
+            callbacks
+        })
+    });
+    // `:179-200`, registered before the discovery effects, as CC's runs
+    // before them.
+    let channel_effect = hooks.use_hook(ChannelPermissionCallbacksEffect::default);
+    if !channel_effect.mounted {
+        channel_effect.mounted = true;
+        channel_effect.mount = app_store
+            .clone()
+            .map(|store| (store, channel_perm_callbacks.read().clone()));
+    }
     let dependencies =
         app_store
             .clone()
@@ -3171,6 +3281,147 @@ mod tests {
             let _ = changed.try_send(());
         }));
         (store, changes, listener)
+    }
+
+    /// CC `useManageMCPConnections.ts:179-200`: with no callbacks (a build
+    /// without channels) or the relay gate off, the effect writes nothing and
+    /// returns no cleanup; past both it puts the hook's own object in
+    /// AppState — the same one, unchanged when already there — and its cleanup
+    /// clears whatever is there.
+    #[test]
+    fn the_channel_callbacks_effect_writes_past_both_gates_and_its_cleanup_clears() {
+        let (store, changes, _listener) = observed_store(McpState::default());
+        let callbacks = ChannelPermissionCallbacks::default();
+
+        assert!(!set_channel_permission_callbacks(&store, None, true));
+        assert!(!set_channel_permission_callbacks(
+            &store,
+            Some(&callbacks),
+            false
+        ));
+        assert!(store.get().channel_permission_callbacks.is_none());
+        assert!(changes.try_recv().is_err());
+
+        assert!(set_channel_permission_callbacks(
+            &store,
+            Some(&callbacks),
+            true
+        ));
+        assert_eq!(
+            store.get().channel_permission_callbacks.as_ref(),
+            Some(&callbacks)
+        );
+        assert!(changes.try_recv().is_ok());
+        // `:190`: the same object is `return prev`, and the cleanup is
+        // returned all the same.
+        assert!(set_channel_permission_callbacks(
+            &store,
+            Some(&callbacks),
+            true
+        ));
+        assert!(changes.try_recv().is_err());
+
+        clear_channel_permission_callbacks(&store);
+        assert!(store.get().channel_permission_callbacks.is_none());
+        assert!(changes.try_recv().is_ok());
+        clear_channel_permission_callbacks(&store);
+        assert!(changes.try_recv().is_err());
+    }
+
+    /// The effect's `Drop` runs CC's cleanup (`:193-198`) on the store it
+    /// wrote to. Whether it wrote is `post_component_update`'s to decide,
+    /// which the mounted test below covers.
+    #[test]
+    fn the_channel_callbacks_effect_cleanup_clears_the_store_it_wrote_to() {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState {
+                channel_permission_callbacks: Some(ChannelPermissionCallbacks::default()),
+                ..Default::default()
+            },
+            None,
+        );
+        let mut wrote = ChannelPermissionCallbacksEffect::default();
+        wrote.cleanup = Some(store.clone());
+        drop(wrote);
+        assert!(store.get().channel_permission_callbacks.is_none());
+    }
+
+    /// Mounted in this build (no channels, relay off), the hook leaves
+    /// AppState's callbacks alone at mount and at unmount: CC's effect
+    /// returns before writing and returns no cleanup, so what another writer
+    /// put there stays.
+    #[test]
+    fn the_mounted_hook_without_channels_neither_writes_nor_clears_the_callbacks() {
+        use crate::utils::test_render::play_keys;
+        use iocraft::prelude::*;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let elsewhere = ChannelPermissionCallbacks::default();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState {
+                channel_permission_callbacks: Some(elsewhere.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let played = play_keys(
+            element! {
+                super::super::mcp_connection_manager::McpConnectionManager(
+                    app_store: Some(store.clone()),
+                ) {
+                    Text(content: "mounted")
+                }
+            }
+            .into_any(),
+            (30, 3),
+            Vec::new(),
+        );
+        let last = played.frames.last().unwrap().to_string();
+        assert!(last.contains("mounted"), "{last}");
+        // The render loop has ended and dropped the tree.
+        assert_eq!(
+            store.get().channel_permission_callbacks.as_ref(),
+            Some(&elsewhere)
+        );
+    }
+
+    /// CC `:772-854` under `--strict-mcp-config`: no configs are loaded, and
+    /// the dynamic ones go into AppState as pending, with no tools, commands
+    /// or resources yet.
+    #[test]
+    fn strict_startup_initializes_the_dynamic_servers_as_pending() {
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        let startup = std::sync::Arc::new(crate::main::McpStartupConfig {
+            dynamic: indexmap::IndexMap::from([(
+                "docs".to_string(),
+                ScopedMcpServerConfig {
+                    scope: ConfigScope::Dynamic,
+                    ..stdio_config("docs-server")
+                },
+            )]),
+            strict: true,
+            bare: false,
+        });
+        futures::executor::block_on(initialize_discovered_servers_as_pending(
+            McpDiscoveryDependencies {
+                store: store.clone(),
+                startup,
+                session_id: crate::bootstrap::state::get_session_id(),
+                plugin_reconnect_key: 0,
+                auth_version: None,
+            },
+        ))
+        .unwrap();
+
+        let state = store.get();
+        assert_eq!(state.mcp.clients.len(), 1);
+        assert_eq!(state.mcp.clients[0].name(), "docs");
+        assert_eq!(
+            state.mcp.clients[0].connection_type(),
+            McpServerConnectionType::Pending
+        );
+        assert!(state.mcp.tools.is_empty());
+        assert!(state.mcp.commands.is_empty());
+        assert!(state.mcp.resources.is_empty());
     }
 
     /// Holds `pending`'s flush: an armed timer that never fires, so

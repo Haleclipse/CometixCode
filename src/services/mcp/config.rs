@@ -1137,21 +1137,6 @@ pub async fn get_all_mcp_configs(
     })
 }
 
-/// Maps to: CC `getClaudeCodeMcpConfigs(...)` callers that need all configured
-/// server names grouped by official display scope.
-pub fn all_configured_mcp_servers_readonly(
-    global_config: &GlobalConfig,
-    project_config: &ProjectConfig,
-) -> indexmap::IndexMap<String, ScopedMcpServerConfig> {
-    get_claude_code_mcp_configs_readonly(
-        global_config,
-        project_config,
-        &indexmap::IndexMap::new(),
-        &indexmap::IndexMap::new(),
-    )
-    .servers
-}
-
 /// Maps to: CC `services/mcp/config.ts#getMcpConfigByName`.
 ///
 /// This lookup intentionally follows the official direct source precedence
@@ -2166,8 +2151,9 @@ mod tests {
 
         let global = GlobalConfig::default();
         let project = ProjectConfig::default();
-        let unapproved = all_configured_mcp_servers_readonly(&global, &project);
-        assert!(!unapproved.contains_key("docs"));
+        let none = indexmap::IndexMap::new();
+        let unapproved = get_claude_code_mcp_configs_readonly(&global, &project, &none, &none);
+        assert!(!unapproved.servers.contains_key("docs"));
 
         std::fs::write(
             project_dir.join(".claude/settings.local.json"),
@@ -2178,8 +2164,8 @@ mod tests {
         // which is what normally invalidates the merged-settings cache
         // (settings.ts:505-506). The read above already populated it.
         crate::utils::settings::settings_cache::reset_settings_cache();
-        let approved = all_configured_mcp_servers_readonly(&global, &project);
-        assert_eq!(approved["docs"].scope, ConfigScope::Project);
+        let approved = get_claude_code_mcp_configs_readonly(&global, &project, &none, &none);
+        assert_eq!(approved.servers["docs"].scope, ConfigScope::Project);
 
         crate::bootstrap::state::set_is_interactive(previous_interactive);
         let _ = std::fs::remove_dir_all(&temp_dir);

@@ -20,14 +20,8 @@ use crate::interactive_helpers::{
 use crate::plugins;
 use crate::repl_launcher::launch_repl;
 use crate::screens::repl::ReplProps;
-use crate::services::mcp::config::{
-    all_configured_mcp_servers_readonly, get_mcp_configs_by_scope_readonly,
-};
+use crate::services::mcp::config::get_mcp_configs_by_scope_readonly;
 use crate::services::mcp::types::ConfigScope;
-#[cfg(not(test))]
-use crate::services::mcp::use_manage_mcp_connections::{
-    OnConnectionAttemptHandlers, register_on_connection_attempt_handlers,
-};
 use crate::state::app_state_store::AppState;
 use crate::state::store::AppStore;
 use crate::utils;
@@ -44,8 +38,6 @@ use crate::utils::status::StartupDiagnosticsSnapshot;
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use crate::utils::thinking::{ThinkingConfig, should_enable_thinking_by_default};
 use iocraft::prelude::*;
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
 
@@ -624,49 +616,6 @@ fn resolve_mcp_startup_config_with_enterprise(
     ))
 }
 
-fn local_mcp_configs_for_startup(
-    config: &McpStartupConfig,
-) -> indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig> {
-    if config.strict || config.bare {
-        return config.dynamic.clone();
-    }
-    let global_config = load_global_config();
-    // CC reads `getCurrentProjectConfig()`: keyed by the project path, not cwd.
-    let current_project_config = crate::utils::config::get_current_project_config();
-    let mut configs = all_configured_mcp_servers_readonly(&global_config, &current_project_config);
-    // CLI entries have the highest settings precedence.
-    configs.extend(config.dynamic.clone());
-    configs
-}
-
-/// Seed MCP pending state + channel permission callbacks at mount (sync).
-pub fn seed_mcp_and_channel_permissions(store: &AppStore, startup: &McpStartupConfig) {
-    let configs = local_mcp_configs_for_startup(startup);
-    // CC `useManageMCPConnections.ts:782-838` — merge-with-guard, not a
-    // whole-state write. Stale clients need no cleanup here: the store starts
-    // empty at launch, so this call can only add.
-    let _stale =
-        crate::services::mcp::use_manage_mcp_connections::set_servers_as_pending(store, &configs);
-    // B3 flip-audit: CC useManageMCPConnections.ts:188-198 — gate closed ⇒
-    // no setAppState at all (:188 early return), and identity-unchanged ⇒
-    // `return prev` (:190/:195, `===`). ChannelPermissionCallbacks'
-    // PartialEq is Arc::ptr_eq, the exact `===` projection; None == None
-    // covers the closed-gate case.
-    store.set_state(|prev| {
-        let seed =
-            crate::services::mcp::use_manage_mcp_connections::channel_permission_callbacks_from_official_gates();
-        if prev.channel_permission_callbacks == seed {
-            return crate::state::store::UpdateDecision::Same(());
-        }
-        let mut next = (**prev).clone();
-        next.channel_permission_callbacks = seed;
-        crate::state::store::UpdateDecision::Replace {
-            next: std::sync::Arc::new(next),
-            result: (),
-        }
-    });
-}
-
 pub fn build_startup_diagnostics_snapshot(
     settings: &SettingsWithErrors,
 ) -> Arc<StartupDiagnosticsSnapshot> {
@@ -736,36 +685,6 @@ pub fn initialize_lsp_if_trusted(workspace_trusted: bool) {
     if workspace_trusted {
         crate::services::lsp::manager::initialize_lsp_server_manager();
     }
-}
-
-/// Register MCP connection handlers (non-test). IDE `selection_changed`
-/// delivery is REPL-owned (CC `useIdeSelection`): the REPL registers its
-/// handler on the IDE client itself (`hooks::use_ide_selection`).
-/// Ownership ruling, P5 G10 (2026-08-04). Kept pre-mount, deliberately.
-///
-/// The connection handlers `onConnectionAttempt` installs
-/// (`useManageMCPConnections.ts:310-763`) are installed on each connection
-/// (`install_connection_handlers`). What stays in this process-wide set is
-/// what CC reaches through the session rather than a connection: the channel
-/// relay callbacks (`channelPermCallbacksRef`, hook-scoped at the source).
-/// It holds no store; every write goes through the hook's queue or the
-/// caller's own `setAppState`.
-///
-/// The connect effect lives at the REPL mount (`use_manage_mcp_connections`),
-/// so no connection is initiated, and no `onConnectionAttempt` fires, before
-/// the REPL is up; registering early installs callbacks nothing reaches until
-/// then. The set outlives any single mount, so a REPL remount does not
-/// re-register. Moving registration into the hook would match CC's scoping,
-/// but requires the global slot to become per-registration first; that
-/// belongs with the MCP producer parity batch, not here.
-pub fn register_mcp_connection_handlers(store: &AppStore) {
-    #[cfg(not(test))]
-    {
-        register_on_connection_attempt_handlers(OnConnectionAttemptHandlers::new(
-            store.get().channel_permission_callbacks.clone(),
-        ));
-    }
-    let _ = store;
 }
 
 /// Start the process-wide settings change detector.
@@ -1858,12 +1777,10 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // the provider adopts — CC reaches the same first paint by running the
     // equivalent mount effects before its first commit.
     //
-    //   * `seed_mcp_and_channel_permissions` / `register_mcp_connection_handlers`
-    //     — CC `useManageMCPConnections.ts:178-198` is a REPL-mounted effect
-    //     WITH unmount cleanup (:194-197 clears the callbacks). Kept
-    //     pre-mount: the Rust connection manager is process-scoped and has no
-    //     remount cycle to clean up for. SEAM: a future remount would not
-    //     re-seed.
+    //   * MCP pending clients and channel permission callbacks — no longer
+    //     written here: `use_manage_mcp_connections` writes them from its
+    //     mount effects, as CC's (`useManageMCPConnections.ts:179-200`,
+    //     `:772-854`), after adoption.
     //   * `claude_ai_limits::bind_app_store` — permanently exempt (approved
     //     L1 `Compile-time distribution capability projection`).
     //   * keybinding warnings — no longer written here: REPL's
@@ -1872,22 +1789,9 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     //   * settings watch — DELETED at G5; ownership moved to the provider
     //     subscription (`AppState.tsx:104-110`) with the detector as the
     //     process-wide notifier (`main.tsx:689`).
-    //   * startup effects (MCP connect / LSP notification /
-    //     statusline) — OPEN RACE, corrected 2026-08-03 (P5 re-review). This
-    //     comment previously claimed the writes "land AFTER adoption and
-    //     therefore DO notify". Nothing enforces that: the tasks are spawned
-    //     before `render_loop()` onto a MULTI-THREADED runtime
-    //     (`Runtime::new()`, :1361), so they can genuinely run on another
-    //     worker before the Provider's `use_state` initializer binds the
-    //     pipeline. A write that lands first is silent where CC's would
-    //     notify. `bind_on_change` entering the store turn removes the
-    //     torn-adoption half of the hazard (a bind can no longer land in the
-    //     middle of an in-flight write) but not the ordering half.
-    //     Correct fix, deferred to P5 G10: these are MOUNTED effects at the
-    //     source — `useManageMCPConnections.ts` is a REPL effect (`REPL.tsx`)
-    //     — so they belong inside the component tree, where "after mount" is
-    //     structural rather than asserted. Adding a synchronization primitive
-    //     here would encode the wrong shape.
+    //   * startup effects (MCP connect / LSP notification / statusline) — no
+    //     longer spawned here: they are mounted effects at the source and run
+    //     from their mounts since P5 G10 (see `start_settings_change_detector`).
     //   * resume restore, synchronous path — applied to
     //     `launch.initial_state` before this construction (CC merges into
     //     `initialState` the same way, `sessionRestore.ts:534-550`), so it is
@@ -1901,8 +1805,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     let repl_props = launch.repl_props;
     let resolved_initial_model = launch.resolved_initial_model;
     initialize_lsp_if_trusted(workspace_trusted);
-    seed_mcp_and_channel_permissions(&store, &mcp_startup);
-    register_mcp_connection_handlers(&store);
     // L1 equivalent of `useClaudeAiLimits()` + the warning notification hook:
     // one launch-owned listener projects the service snapshot into AppState and
     // is dropped after the retained tree unmounts.
@@ -2448,46 +2350,6 @@ mod tests {
             resolved.dynamic["sdk"].transport,
             crate::services::mcp::types::Transport::Sdk
         );
-    }
-
-    #[test]
-    fn strict_dynamic_mcp_startup_seeds_pending_clients_with_empty_flat_capabilities() {
-        let config = crate::services::mcp::types::ScopedMcpServerConfig {
-            name: None,
-            scope: ConfigScope::Dynamic,
-            transport: crate::services::mcp::types::Transport::Stdio,
-            command: Some("docs-server".to_string()),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            url: None,
-            headers: BTreeMap::new(),
-            headers_helper: None,
-            oauth: None,
-            ide_running_in_windows: None,
-            ide_name: None,
-            auth_token: None,
-            id: None,
-            plugin_source: None,
-        };
-        let startup = McpStartupConfig {
-            dynamic: indexmap::IndexMap::from([("docs".to_string(), config)]),
-            strict: true,
-            bare: false,
-        };
-        let store = AppStore::new(AppState::default(), None);
-
-        seed_mcp_and_channel_permissions(&store, &startup);
-
-        let state = store.get();
-        assert_eq!(state.mcp.clients.len(), 1);
-        assert_eq!(state.mcp.clients[0].name(), "docs");
-        assert_eq!(
-            state.mcp.clients[0].connection_type(),
-            crate::services::mcp::types::McpServerConnectionType::Pending
-        );
-        assert!(state.mcp.tools.is_empty());
-        assert!(state.mcp.commands.is_empty());
-        assert!(state.mcp.resources.is_empty());
     }
 
     #[test]
