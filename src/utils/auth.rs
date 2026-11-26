@@ -1139,6 +1139,16 @@ pub fn is_claude_ai_subscriber() -> bool {
     })
 }
 
+/// Maps to: CC `utils/auth.ts:1580-1584` `hasProfileScope`.
+pub fn has_profile_scope() -> bool {
+    get_claude_ai_oauth_tokens().is_some_and(|tokens| {
+        tokens
+            .scopes
+            .iter()
+            .any(|scope| scope == crate::constants::oauth::CLAUDE_AI_PROFILE_SCOPE)
+    })
+}
+
 /// Maps to: CC `utils/auth.ts:1662-1678` `getSubscriptionType`.
 pub fn get_subscription_type() -> Option<String> {
     if crate::services::mock_rate_limits::should_use_mock_subscription() {
