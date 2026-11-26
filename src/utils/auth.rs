@@ -13,7 +13,8 @@ use crate::constants::oauth::CLAUDE_AI_INFERENCE_SCOPE;
 use crate::utils::auth_file_descriptor::{
     get_api_key_from_file_descriptor, get_oauth_token_from_file_descriptor,
 };
-use crate::utils::config::{GlobalConfig, normalize_api_key_for_config};
+use crate::utils::auth_portable::normalize_api_key_for_config;
+use crate::utils::config::GlobalConfig;
 use crate::utils::env_utils::is_running_on_homespace;
 use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::constants::SettingSource;
@@ -551,6 +552,219 @@ pub fn get_api_key_from_config_or_macos_keychain() -> Option<AnthropicApiKeyWith
             key: Some(primary_api_key.to_string()),
             source: ApiKeySource::LoginManagedKey,
         })
+}
+
+/// The error of `saveApiKey` for a key [`is_valid_api_key`] rejects
+/// (`:1095-1099`).
+pub(crate) const INVALID_API_KEY_FORMAT_MESSAGE: &str = "Invalid API key format. API key must contain only alphanumeric characters, dashes, and underscores.";
+
+/// Maps to: CC `utils/auth.ts:1089-1092` `isValidApiKey`:
+/// `/^[a-zA-Z0-9-_]+$/`, the hyphen after the range a literal.
+fn is_valid_api_key(api_key: &str) -> bool {
+    // Only allow alphanumeric characters, dashes, and underscores
+    !api_key.is_empty()
+        && api_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Maps to: CC `utils/auth.ts:1094-1160` `saveApiKey`.
+///
+/// On macOS the key goes to the legacy API-key keychain item, and CC runs
+/// `security -i` with `reject: false`, so the key counts as saved there
+/// whatever its exit: only a throw falls back to `primaryApiKey`, as off
+/// macOS — one before the process (the service name reads the OAuth config)
+/// or a spawn failure Node throws synchronously. The key's
+/// last twenty characters are then approved. CC also clears
+/// `getApiKeyFromConfigOrMacOSKeychain`'s memo, which has no counterpart here:
+/// [`get_api_key_from_config_or_macos_keychain`] reads every time.
+///
+/// Deviations: the keychain delete and write refuse Claude Code's keychain
+/// (L2 `Claude Code credential stores read-only`) and are closed by the L2
+/// OAuth gate, and so is the config write, `primaryApiKey` being a plaintext
+/// credential; these refusals propagate rather than fall back to the config.
+pub async fn save_api_key(api_key: &str) -> anyhow::Result<()> {
+    if !is_valid_api_key(api_key) {
+        anyhow::bail!(INVALID_API_KEY_FORMAT_MESSAGE);
+    }
+
+    // Store as primary API key
+    maybe_remove_api_key_from_macos_keychain().await?;
+    let mut saved_to_keychain = false;
+    if cfg!(target_os = "macos") {
+        match save_api_key_to_macos_keychain(
+            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+            api_key,
+        )
+        .await
+        {
+            Ok(()) => {
+                crate::services::analytics::log_event(
+                    "tengu_api_key_saved_to_keychain",
+                    serde_json::json!({}),
+                );
+                saved_to_keychain = true;
+            }
+            Err(error) if is_credential_store_refusal(&error) => return Err(error),
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                crate::services::analytics::log_event(
+                    "tengu_api_key_keychain_error",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                crate::services::analytics::log_event(
+                    "tengu_api_key_saved_to_config",
+                    serde_json::json!({}),
+                );
+            }
+        }
+    } else {
+        crate::services::analytics::log_event(
+            "tengu_api_key_saved_to_config",
+            serde_json::json!({}),
+        );
+    }
+
+    let normalized_key = normalize_api_key_for_config(api_key);
+
+    // Deviation (L2, user-authorized OAuth safety gate): the config can hold
+    // the key itself.
+    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+    }
+    // Save config with all updates
+    crate::utils::config::save_global_config(|current| {
+        record_saved_api_key(current, api_key, &normalized_key, saved_to_keychain)
+    })?;
+
+    crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+    Ok(())
+}
+
+/// The keychain write of `saveApiKey` (`:1104-1124`), its switch an argument
+/// so both values can be tested: the key as hex through `security -i`, so it
+/// never appears in a process's arguments, the exit status not looked at
+/// (`reject: false`) and a spawn failure only an error when Node would throw
+/// it. The username and service name are quoted unescaped, as CC does.
+async fn save_api_key_to_macos_keychain(
+    use_claude_code_stores: bool,
+    api_key: &str,
+) -> anyhow::Result<()> {
+    let storage_service_name =
+        crate::utils::secure_storage::mac_os_keychain_helpers::get_mac_os_keychain_storage_service_name("")?;
+    let username = crate::utils::secure_storage::mac_os_keychain_helpers::get_username();
+
+    // Convert to hexadecimal to avoid any escaping issues
+    let hex_value = api_key
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let command = format!(
+        "add-generic-password -U -a \"{username}\" -s \"{storage_service_name}\" -X \"{hex_value}\"\n"
+    );
+
+    // Deviation (user-authorized): Claude Code's keychain is read-only.
+    crate::constants::oauth::refuse_write_to_claude_code_credential_stores(use_claude_code_stores)?;
+    // Deviation (L2, user-authorized OAuth safety gate): closed immediately
+    // before the `security` process outlet.
+    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut security = tokio::process::Command::new("security");
+        // CC execa inherits process.env; the carrier is its counterpart.
+        crate::utils::subprocess_env::apply_process_env(&mut security);
+        match security
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(command.as_bytes()).await;
+                }
+                let _ = child.wait().await;
+            }
+            // Node reports these spawn failures asynchronously
+            // (`ChildProcess.spawn`), which `reject: false` turns into a
+            // result; any other is thrown synchronously, and execa rejects
+            // with it whatever `reject` says.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EACCES | libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ENOENT)
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    #[cfg(any(not(target_os = "macos"), test))]
+    let _ = command;
+    Ok(())
+}
+
+/// The `saveGlobalConfig` updater of `saveApiKey` (`:1141-1155`).
+fn record_saved_api_key(
+    current: &mut GlobalConfig,
+    api_key: &str,
+    normalized_key: &str,
+    saved_to_keychain: bool,
+) {
+    // Only save to config if keychain save failed or not on darwin
+    if !saved_to_keychain {
+        current.primary_api_key = Some(api_key.to_string());
+    }
+    let responses = current
+        .custom_api_key_responses
+        .get_or_insert_with(Default::default);
+    let approved = responses.approved.get_or_insert_with(Vec::new);
+    if !approved.iter().any(|key| key == normalized_key) {
+        approved.push(normalized_key.to_string());
+    }
+    responses.rejected.get_or_insert_with(Vec::new);
+}
+
+/// Maps to: CC `utils/auth.ts:1170-1183` `removeApiKey`: the keychain item,
+/// then the config's `primaryApiKey`. Deviation: the config write is closed by
+/// the L2 OAuth gate, as in [`save_api_key`].
+pub async fn remove_api_key() -> anyhow::Result<()> {
+    maybe_remove_api_key_from_macos_keychain().await?;
+
+    // Also remove from config instead of returning early, for older clients
+    // that set keys before we supported keychain.
+    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+    }
+    crate::utils::config::save_global_config(|current| current.primary_api_key = None)?;
+
+    crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+    Ok(())
+}
+
+/// Maps to: CC `utils/auth.ts:1185-1191`: a failed delete is logged and
+/// swallowed. Deviation: the credential-store refusals propagate, as a closed
+/// outlet must not pass for one that ran.
+async fn maybe_remove_api_key_from_macos_keychain() -> anyhow::Result<()> {
+    match crate::utils::auth_portable::maybe_remove_api_key_from_macos_keychain_throws().await {
+        Ok(()) => Ok(()),
+        Err(error) if is_credential_store_refusal(&error) => Err(error),
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            Ok(())
+        }
+    }
+}
+
+/// The two refusals of a credential outlet: the L2 OAuth gate and Claude
+/// Code's read-only stores. It reads neither switch; the outlets do, before
+/// their first effect.
+fn is_credential_store_refusal(error: &anyhow::Error) -> bool {
+    error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
+        || error.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>()
 }
 
 fn credentials_json_tokens(value: &serde_json::Value) -> Option<ClaudeAiOAuthTokensSnapshot> {
@@ -2054,5 +2268,209 @@ mod tests {
         assert_eq!(get_subscription_name(), "Claude API");
         crate::utils::config::set_test_global_config(None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Whether the legacy API-key prefetch still holds what
+    /// [`with_stored_api_key`] seeded, as a refused save or remove leaves it.
+    fn prefetch_is_seeded() -> bool {
+        crate::utils::secure_storage::keychain_prefetch::get_legacy_api_key_prefetch_result()
+            == Some(Some("legacy-key".to_string()))
+    }
+
+    /// An isolated, writable config home whose `.claude.json` holds a stored
+    /// API key and one approved suffix, with the legacy API-key prefetch
+    /// seeded; the test gets the file's path.
+    fn with_stored_api_key(test: impl FnOnce(&std::path::Path)) {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = unique_temp_dir("api-key");
+        std::fs::create_dir_all(&root).unwrap();
+        let _remove = RemoveOnDrop(root.clone());
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let file = root.join(".claude.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "primaryApiKey": "stored-key",
+                "customApiKeyResponses": { "approved": ["stored"], "rejected": [] },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::utils::secure_storage::keychain_prefetch::set_legacy_api_key_prefetch_for_test(
+            Some(Some("legacy-key".to_string())),
+        );
+        test(&file);
+        crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn is_gate(error: &anyhow::Error) -> bool {
+        error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
+    }
+
+    /// CC `isValidApiKey` (`auth.ts:1089-1092`) on the values
+    /// `/^[a-zA-Z0-9-_]+$/.test` gives under Node and Bun alike.
+    #[test]
+    fn is_valid_api_key_matches_the_official_pattern() {
+        for (key, valid) in [
+            ("sk-ant-api03-AbC_123", true),
+            ("", false),
+            ("a b", false),
+            ("abc\n", false),
+            ("\nabc", false),
+            ("ключ", false),
+            ("a.b", false),
+            ("-_-", true),
+            ("a+b", false),
+            ("A-Z", true),
+            ("é", false),
+            ("a\u{0}", false),
+        ] {
+            assert_eq!(is_valid_api_key(key), valid, "{key:?}");
+        }
+    }
+
+    /// CC `saveApiKey` (`:1095-1099`): an invalid key fails before anything
+    /// is touched.
+    #[test]
+    fn save_api_key_rejects_an_invalid_key_first() {
+        with_stored_api_key(|file| {
+            let before = std::fs::read(file).unwrap();
+            let error = block_on(save_api_key("not valid")).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Invalid API key format. API key must contain only alphanumeric characters, dashes, and underscores."
+            );
+            assert_eq!(std::fs::read(file).unwrap(), before);
+        });
+    }
+
+    /// With the OAuth gate closed, saving and removing the key fail with the
+    /// gate's error and leave the config's bytes and the legacy prefetch as
+    /// they were.
+    #[test]
+    fn save_and_remove_api_key_are_closed_by_the_oauth_gate() {
+        assert!(!crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
+        with_stored_api_key(|file| {
+            let before = std::fs::read(file).unwrap();
+            assert!(is_gate(&block_on(save_api_key("sk-ant-new")).unwrap_err()));
+            assert!(prefetch_is_seeded());
+            assert!(is_gate(&block_on(remove_api_key()).unwrap_err()));
+            assert!(prefetch_is_seeded());
+            assert_eq!(std::fs::read(file).unwrap(), before);
+        });
+    }
+
+    /// CC `maybeRemoveApiKeyFromMacOSKeychain` (`:1185-1191`) swallows a
+    /// failed delete and `saveApiKey` falls back to the config when the
+    /// keychain write throws (here: the service name, which reads an
+    /// unapproved OAuth URL). Both go on to the config write, where the
+    /// closed gate stops them before the file changes.
+    #[test]
+    fn a_failing_keychain_falls_through_to_the_gated_config_write() {
+        with_stored_api_key(|file| {
+            let _custom = EnvVarGuard::set("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://evil.example");
+            let before = std::fs::read(file).unwrap();
+            assert!(is_gate(&block_on(save_api_key("sk-ant-new")).unwrap_err()));
+            assert!(prefetch_is_seeded());
+            assert!(is_gate(&block_on(remove_api_key()).unwrap_err()));
+            assert!(prefetch_is_seeded());
+            assert_eq!(std::fs::read(file).unwrap(), before);
+            let events = crate::services::analytics::queued_events_for_test();
+            let logged = |name: &str| events.iter().any(|(event, _)| event == name);
+            assert!(logged("tengu_api_key_saved_to_config"));
+            #[cfg(target_os = "macos")]
+            assert!(events.iter().any(|(event, metadata)| {
+                event == "tengu_api_key_keychain_error"
+                    && metadata["error"]
+                        == "CLAUDE_CODE_CUSTOM_OAUTH_URL is not an approved endpoint."
+            }));
+            assert!(!logged("tengu_api_key_saved_to_keychain"));
+        });
+    }
+
+    /// The wrapper lets the credential-store refusals through, so a closed
+    /// keychain delete does not pass for one that ran.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_keychain_delete_wrapper_propagates_the_refusals() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(is_gate(
+            &block_on(maybe_remove_api_key_from_macos_keychain()).unwrap_err()
+        ));
+    }
+
+    /// Reading Claude Code's keychain, the write is refused with the read-only
+    /// error; on the build's own, the closed OAuth gate refuses it. Both come
+    /// before the `security` process.
+    #[test]
+    fn the_keychain_write_is_refused_before_the_process() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_only = block_on(save_api_key_to_macos_keychain(true, "sk-ant-new")).unwrap_err();
+        assert!(read_only.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>());
+        let gated = block_on(save_api_key_to_macos_keychain(false, "sk-ant-new")).unwrap_err();
+        assert!(is_gate(&gated));
+    }
+
+    /// Both refusals propagate through the wrappers; any other error is
+    /// CC's ordinary failure.
+    #[test]
+    fn both_credential_store_refusals_are_recognized() {
+        use crate::constants::oauth::{
+            ClaudeCodeCredentialStoresReadOnly, OAuthCredentialSideEffectsUnavailable,
+        };
+        assert!(is_credential_store_refusal(
+            &OAuthCredentialSideEffectsUnavailable.into()
+        ));
+        assert!(is_credential_store_refusal(
+            &ClaudeCodeCredentialStoresReadOnly.into()
+        ));
+        assert!(!is_credential_store_refusal(&anyhow::anyhow!(
+            "Failed to delete keychain entry"
+        )));
+    }
+
+    /// CC's updater (`:1141-1155`): `primaryApiKey` only when the keychain did
+    /// not take the key, its suffix approved once, `rejected` defaulted.
+    #[test]
+    fn the_saved_key_is_recorded_like_official() {
+        let mut config = GlobalConfig {
+            primary_api_key: Some("old".to_string()),
+            ..Default::default()
+        };
+        record_saved_api_key(&mut config, "sk-ant-new", "new-suffix", true);
+        assert_eq!(config.primary_api_key.as_deref(), Some("old"));
+        let responses = config.custom_api_key_responses.clone().unwrap();
+        assert_eq!(responses.approved, Some(vec!["new-suffix".to_string()]));
+        assert_eq!(responses.rejected, Some(Vec::new()));
+
+        config.custom_api_key_responses.as_mut().unwrap().rejected = Some(vec!["r".to_string()]);
+        record_saved_api_key(&mut config, "sk-ant-new", "new-suffix", false);
+        assert_eq!(config.primary_api_key.as_deref(), Some("sk-ant-new"));
+        let responses = config.custom_api_key_responses.unwrap();
+        assert_eq!(responses.approved, Some(vec!["new-suffix".to_string()]));
+        assert_eq!(responses.rejected, Some(vec!["r".to_string()]));
     }
 }

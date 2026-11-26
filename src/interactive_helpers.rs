@@ -25,6 +25,7 @@ use crate::utils::auth::{
     get_api_key_from_config_or_macos_keychain, get_auth_token_source, is_anthropic_auth_enabled,
     is_claude_ai_subscriber,
 };
+use crate::utils::auth_portable::normalize_api_key_for_config;
 use crate::utils::claude_in_chrome::setup::should_enable_claude_in_chrome_from_readonly_runtime;
 use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
 use crate::utils::claudemd::{
@@ -33,7 +34,6 @@ use crate::utils::claudemd::{
 };
 use crate::utils::config::{
     CustomApiKeyStatus, GlobalConfig, get_custom_api_key_status, load_global_config,
-    normalize_api_key_for_config,
 };
 use crate::utils::config::{
     check_has_trust_dialog_accepted, get_current_project_config,

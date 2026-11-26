@@ -1,10 +1,10 @@
 //! Claude OAuth client transport.
 //! Maps to: CC `services/oauth/client.ts`.
 //!
-//! The authorize URL, the code exchange, the profile, the roles and the stored
-//! account are ported, each send behind the L2 OAuth gate; the token refresh
-//! serves the MCP proxy. API-key creation and the refresh's profile
-//! enrichment remain explicit partial seams.
+//! The authorize URL, the code exchange, the profile, the roles, the stored
+//! account and API-key creation are ported, each send behind the L2 OAuth
+//! gate; the token refresh serves the MCP proxy. The refresh's profile
+//! enrichment remains an explicit partial seam.
 
 use crate::constants::oauth::{
     ALL_OAUTH_SCOPES, CLAUDE_AI_INFERENCE_SCOPE, CLAUDE_AI_OAUTH_SCOPES, get_oauth_config,
@@ -451,6 +451,93 @@ fn store_user_roles(data: &UserRolesResponse) -> anyhow::Result<()> {
         serde_json::json!({ "org_role": data.organization_role }),
     );
     Ok(())
+}
+
+/// Maps to: CC `services/oauth/client.ts:311-342` `createAndStoreApiKey`: an
+/// API key minted with the access token and saved with
+/// [`crate::utils::auth::save_api_key`]; a response without one is `None`.
+/// Every failure, the save's included, is logged and returned. The send is a
+/// closed outlet of the L2 OAuth gate.
+pub async fn create_and_store_api_key(access_token: &str) -> anyhow::Result<Option<String>> {
+    let result: anyhow::Result<Option<String>> = async {
+        let config = get_oauth_config()?;
+        let client = crate::utils::proxy::create_axios_instance()?.build()?;
+        let request = api_key_request(&client, &config, access_token)?;
+        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+        }
+        let response = client.execute(request).await?;
+        let status = response.status();
+        if let Some(error) = axios_status_error(status) {
+            return Err(error);
+        }
+        let Some(api_key) = raw_key(&response.text().await?)? else {
+            return Ok(None);
+        };
+        crate::utils::auth::save_api_key(&api_key).await?;
+        crate::services::analytics::log_event(
+            "tengu_oauth_api_key",
+            serde_json::json!({ "status": "success", "statusCode": status.as_u16() }),
+        );
+        Ok(Some(api_key))
+    }
+    .await;
+    if let Err(error) = &result {
+        crate::services::analytics::log_event(
+            "tengu_oauth_api_key",
+            serde_json::json!({ "status": "failure", "error": error.to_string() }),
+        );
+    }
+    result
+}
+
+/// The `POST` of `createAndStoreApiKey` (`:315-317`): `API_KEY_URL` with the
+/// bearer token, no body, no timeout. Axios gives a POST without a
+/// `Content-Type` the form one even when its data is `null`
+/// (`lib/core/dispatchRequest.js:42-44` in 1.13.6), and Node's `req.end()`
+/// with no body sends `Content-Length: 0`; both are sent here.
+fn api_key_request(
+    client: &reqwest::Client,
+    config: &crate::constants::oauth::OauthConfig,
+    access_token: &str,
+) -> anyhow::Result<reqwest::Request> {
+    Ok(client
+        .post(&config.api_key_url)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {access_token}"),
+        )
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .header(reqwest::header::CONTENT_LENGTH, "0")
+        .build()?)
+}
+
+/// CC `response.data?.raw_key` taken when truthy (`:319-320`). Axios hands
+/// back a body that is not JSON as a string, which has no `raw_key`.
+///
+/// Deviation: a truthy `raw_key` that is not a string (CC's type is one)
+/// fails as an invalid key here, before any effect. CC hands it to
+/// `saveApiKey`, where the pattern tests its string form (Node and Bun
+/// alike): an object, an empty array or one of several items fails it; a
+/// number or `true` passes it and fails at `slice`, after the keychain steps;
+/// a one-item array of key characters passes everything and is stored as an
+/// array.
+fn raw_key(body: &str) -> anyhow::Result<Option<String>> {
+    let Some(raw_key) = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|data| data.get("raw_key").cloned())
+    else {
+        return Ok(None);
+    };
+    match raw_key {
+        Value::String(key) => Ok((!key.is_empty()).then_some(key)),
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Number(number) if number.as_f64() == Some(0.0) => Ok(None),
+        _ => anyhow::bail!(crate::utils::auth::INVALID_API_KEY_FORMAT_MESSAGE),
+    }
 }
 
 /// What CC `fetchProfileInfo` returns (`:355-364`).
@@ -1113,6 +1200,91 @@ mod tests {
         assert_eq!(
             request.headers().get("authorization").unwrap(),
             "Bearer at-1"
+        );
+    }
+
+    /// The `POST` of `createAndStoreApiKey` (`:315-317`): no body, no
+    /// timeout, and the headers axios and Node add to a POST of `null`.
+    #[test]
+    fn the_api_key_request_matches_official() {
+        let config = get_oauth_config().unwrap();
+        let client = crate::utils::proxy::create_axios_instance()
+            .unwrap()
+            .build()
+            .unwrap();
+        let request = api_key_request(&client, &config, "at-1").unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), config.api_key_url);
+        let headers = request
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            headers,
+            [
+                ("authorization", "Bearer at-1"),
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("content-length", "0"),
+            ]
+        );
+        assert!(request.body().is_none());
+        assert_eq!(request.timeout(), None);
+    }
+
+    /// CC `response.data?.raw_key` when truthy (`:319-320`).
+    #[test]
+    fn the_raw_key_is_taken_when_truthy() {
+        assert_eq!(
+            raw_key(r#"{"raw_key":"sk-ant-new"}"#).unwrap().as_deref(),
+            Some("sk-ant-new")
+        );
+        for body in [
+            r#"{"raw_key":""}"#,
+            r#"{"raw_key":null}"#,
+            r#"{"raw_key":false}"#,
+            r#"{"raw_key":0}"#,
+            r#"{}"#,
+            "null",
+            "raw_key",
+        ] {
+            assert_eq!(raw_key(body).unwrap(), None, "{body}");
+        }
+        for body in [
+            r#"{"raw_key":7}"#,
+            r#"{"raw_key":true}"#,
+            r#"{"raw_key":{}}"#,
+            r#"{"raw_key":[]}"#,
+            r#"{"raw_key":["abc"]}"#,
+        ] {
+            assert_eq!(
+                raw_key(body).unwrap_err().to_string(),
+                crate::utils::auth::INVALID_API_KEY_FORMAT_MESSAGE,
+                "{body}"
+            );
+        }
+    }
+
+    /// With the OAuth gate closed the request is not sent, and the failure is
+    /// logged as CC's catch logs it (`:330-340`).
+    #[test]
+    fn create_and_store_api_key_is_closed_by_the_oauth_gate() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let error = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(create_and_store_api_key("at-1"))
+            .unwrap_err();
+        assert!(error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>());
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(event, metadata)| event == "tengu_oauth_api_key"
+                    && *metadata
+                        == serde_json::json!({ "status": "failure", "error": error.to_string() }))
         );
     }
 

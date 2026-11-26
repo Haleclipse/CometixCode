@@ -494,18 +494,6 @@ pub enum CustomApiKeyStatus {
     New,
 }
 
-/// Maps to: CC `utils/authPortable.ts` `normalizeApiKeyForConfig`.
-pub fn normalize_api_key_for_config(api_key: &str) -> String {
-    api_key
-        .chars()
-        .rev()
-        .take(20)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
-}
-
 /// Maps to: CC `utils/config.ts` `getCustomApiKeyStatus`.
 pub fn get_custom_api_key_status(
     config: &GlobalConfig,
@@ -2227,7 +2215,9 @@ mod tests {
     #[test]
     fn custom_api_key_status_matches_official_truncated_response_lists() {
         let mut config = GlobalConfig::default();
-        let truncated = normalize_api_key_for_config("sk-ant-abcdefghijklmnopqrstuvwxyz");
+        let truncated = crate::utils::auth_portable::normalize_api_key_for_config(
+            "sk-ant-abcdefghijklmnopqrstuvwxyz",
+        );
         assert_eq!(truncated, "ghijklmnopqrstuvwxyz");
         assert_eq!(
             get_custom_api_key_status(&config, &truncated),

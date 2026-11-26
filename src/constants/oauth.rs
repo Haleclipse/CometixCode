@@ -86,8 +86,9 @@ impl std::error::Error for OAuthCredentialSideEffectsUnavailable {}
 /// On, it reads Claude Code's stores and changes none of them: every write and
 /// delete returns [`ClaudeCodeCredentialStoresReadOnly`] before any effect,
 /// and so does an OAuth token refresh, which rotates the refresh token on the
-/// server. Credential fields in the shared `~/.claude.json` (`oauthAccount`,
-/// `primaryApiKey`) are not covered yet.
+/// server. The account and credential fields of `~/.claude.json`
+/// (`oauthAccount`, `primaryApiKey`) are not covered: as in CC, they follow
+/// `CLAUDE_CONFIG_DIR`, which keeps them apart from Claude Code's when set.
 pub const USE_CLAUDE_CODE_CREDENTIAL_STORES: bool = false;
 
 /// Stable message for a write refused by [`USE_CLAUDE_CODE_CREDENTIAL_STORES`].

@@ -981,7 +981,7 @@ fn apply_bool_setting_change(handles: &ConfigHandles, id: &str, enabled: bool) {
                 let approved = responses.approved.get_or_insert_with(Vec::new);
                 let rejected = responses.rejected.get_or_insert_with(Vec::new);
                 if let Some(key) = crate::utils::process_env::var("ANTHROPIC_API_KEY").truthy() {
-                    let truncated = crate::utils::config::normalize_api_key_for_config(&key);
+                    let truncated = crate::utils::auth_portable::normalize_api_key_for_config(&key);
                     approved.retain(|existing| *existing != truncated);
                     rejected.retain(|existing| *existing != truncated);
                     if enabled {
@@ -5943,7 +5943,7 @@ mod tests {
         let _homespace = EnvVarGuard::unset("COO_RUNNING_ON_HOMESPACE");
         let key = "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyz";
         let _key = EnvVarGuard::set("ANTHROPIC_API_KEY", key);
-        let normalized = crate::utils::config::normalize_api_key_for_config(key);
+        let normalized = crate::utils::auth_portable::normalize_api_key_for_config(key);
 
         let settled = fixture.play_settled(text_events("custom api"), false);
         let last = settled.last().unwrap();

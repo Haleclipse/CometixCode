@@ -133,6 +133,15 @@ pub(crate) fn get_legacy_api_key_prefetch_result() -> Option<Option<String>> {
         .clone()
 }
 
+/// Test-only seed of the legacy API-key prefetch result, for callers that
+/// must leave it alone.
+#[cfg(test)]
+pub(crate) fn set_legacy_api_key_prefetch_for_test(result: Option<Option<String>>) {
+    *LEGACY_API_KEY_PREFETCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = result;
+}
+
 /// Maps to: CC `utils/secureStorage/keychainPrefetch.ts:115-117`
 /// `clearLegacyApiKeyPrefetch`.
 pub(crate) fn clear_legacy_api_key_prefetch() {

@@ -143,7 +143,7 @@ pub fn custom_api_key_approved(config: &GlobalConfig) -> bool {
     let Some(key) = custom_api_key() else {
         return false;
     };
-    let normalized = crate::utils::config::normalize_api_key_for_config(&key);
+    let normalized = crate::utils::auth_portable::normalize_api_key_for_config(&key);
     config
         .custom_api_key_responses
         .as_ref()
@@ -714,7 +714,7 @@ pub fn build_items(sources: &RowSources<'_>) -> Vec<SettingItem> {
                 Some(key) => SettingLabel::Node {
                     segments: vec![
                         ("Use custom API key: ".to_string(), false),
-                        (crate::utils::config::normalize_api_key_for_config(key), true),
+                        (crate::utils::auth_portable::normalize_api_key_for_config(key), true),
                     ],
                     search_text: "Use custom API key",
                 },
@@ -1054,7 +1054,7 @@ mod tests {
         }
         let item = row();
         assert!(item.visible);
-        let normalized = crate::utils::config::normalize_api_key_for_config(key);
+        let normalized = crate::utils::auth_portable::normalize_api_key_for_config(key);
         assert_eq!(
             item.label,
             SettingLabel::Node {
