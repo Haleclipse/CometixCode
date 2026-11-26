@@ -5359,8 +5359,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
         })
     };
-    let inbox_poller_state =
-        hooks.use_state(crate::hooks::use_inbox_poller::InboxPollerState::default);
     let mut classifier_approvals = hooks.use_state(ClassifierApprovalsState::default);
     // The read-file entries and the Bash tools live in the refs above, not
     // here.
@@ -8986,215 +8984,145 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         });
     }
 
-    // Transport for the value CC hands `useInboxPoller` (REPL.tsx:5390-5395
-    // `focusedInputDialog,`), which its poll callback closes over through its
-    // dependencies (useInboxPoller.ts:867-873). This interval callback is
-    // built before this render computes the value, so the value crosses in a
-    // ref written where `get_focused_input_dialog` runs below — the same
-    // shape as CC's own `focusedInputDialogRef` (:1397-1399, :2778), whose
-    // one reader, the idle-notification timer (:5229-5262), is not ported.
-    let mut focused_input_dialog_ref = hooks.use_ref(|| None::<FocusedInputDialog>);
-
-    // Maps to: CC `REPL.tsx` `useInboxPoller({ enabled, isLoading,
-    // focusedInputDialog, onSubmitMessage: handleIncomingPrompt })`.
-    let inbox_poll_interval = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled()
-        .then_some(Duration::from_millis(
-            crate::hooks::use_inbox_poller::INBOX_POLL_INTERVAL_MS,
-        ));
-    hooks.use_interval(
-        {
-            let prompt_submit_for_inbox = prompt_submit.clone();
-            let mock_pump_tx_for_inbox = mock_pump_tx.clone();
-            let mut inbox_poller_state = inbox_poller_state;
+    // Maps to: CC `REPL.tsx:5345-5376` `handleIncomingPrompt`, the inbox
+    // poller's `onSubmitMessage`: it refuses while the query guard is active
+    // or a typed prompt/bash command is queued (read at call time), and
+    // otherwise starts a turn with the message, returning true. The test
+    // runtime's loading queue (`pending_responses`) counts as the guard here.
+    // CC does not look at external loading: the poller's `isLoading` keeps
+    // it from being called then.
+    let handle_incoming_prompt: Arc<dyn Fn(String) -> bool + Send + Sync> = {
+        let prompt_submit_for_inbox = prompt_submit.clone();
+        let mock_pump_tx_for_inbox = mock_pump_tx.clone();
+        let query_guard_for_inbox = Arc::clone(&query_guard);
+        let reset_loading_state = Arc::clone(&reset_loading_state);
+        let reset_timing_refs = Arc::clone(&reset_timing_refs);
+        let permission_store = permission_store.clone();
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+        let system_prompt_overrides = system_prompt_overrides.clone();
+        let can_use_tool_for_inbox = can_use_tool.clone();
+        let app_store_for_inbox = app_store.clone();
+        let thinking_config_for_inbox = thinking_config.clone();
+        let initial_tools_for_inbox = initial_tools.clone();
+        let commands_for_inbox = commands.clone();
+        let response_length_ref_for_inbox = response_length_ref;
+        let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
+        let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        Arc::new(move |content: String| {
+            if query_guard_for_inbox.is_active() || !pending_responses.read().is_empty() {
+                return false;
+            }
+            if crate::utils::message_queue_manager::get_command_queue()
+                .iter()
+                .any(|command| command.mode == "prompt" || command.mode == "bash")
+            {
+                return false;
+            }
             let mut history_state = history_state;
             let mut pending_responses = pending_responses;
             let mut active_query = active_query;
-            let query_guard_for_inbox = Arc::clone(&query_guard);
-            let reset_loading_state = Arc::clone(&reset_loading_state);
-            let reset_timing_refs = Arc::clone(&reset_timing_refs);
             let mut running_queries = running_queries;
-            let permission_store = permission_store.clone();
-            let content_replacement_state = content_replacement_state;
-            let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
-            let main_thread_agent_definition = main_thread_agent_definition;
-            let system_prompt_overrides = system_prompt_overrides.clone();
-            let focused_input_dialog_ref = focused_input_dialog_ref;
-            let can_use_tool_for_inbox = can_use_tool.clone();
-            let app_store_for_inbox = app_store.clone();
-            let thinking_config_for_inbox = thinking_config.clone();
-            let initial_tools_for_inbox = initial_tools.clone();
-            let commands_for_inbox = commands.clone();
-            let response_length_ref_for_inbox = response_length_ref;
-            let has_interruptible_tool_in_progress =
-                Arc::clone(&has_interruptible_tool_in_progress);
-            let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
-            move || {
-                let enabled = crate::utils::agent_swarms_enabled::is_agent_swarms_enabled();
-                if !enabled {
-                    return;
-                }
+            let mut stream_mode = stream_mode;
+            let mut response_length_ref = response_length_ref;
 
-                // CC REPL.tsx:1336 `isLoading = isQueryActive ||
-                // isExternalLoading`: the query guard, reservation included.
-                // A queued permission request is not loading — CC's poll
-                // pushes worker requests into `toolUseConfirmQueue` while the
-                // leader stays idle.
-                let is_loading_now = query_guard_for_inbox.is_active()
-                    || is_external_loading_state.get()
-                    || !pending_responses.read().is_empty();
-                // CC `handleIncomingPrompt` (REPL.tsx:5347-5365) is the
-                // poll's `onSubmitMessage`: it refuses while the query guard is
-                // active or a typed prompt/bash command is queued, and a
-                // refused message stays queued in the inbox
-                // (useInboxPoller.ts). The poll core takes that answer up
-                // front as `idle_submit_accepted`.
-                let idle_submit_accepted = !is_loading_now
-                    && !crate::utils::message_queue_manager::get_command_queue()
-                        .iter()
-                        .any(|command| command.mode == "prompt" || command.mode == "bash");
-                // CC hands the hook `getFocusedInputDialog()`'s value itself.
-                let focused_input_dialog = focused_input_dialog_ref
-                    .get()
-                    .map(|dialog| dialog.as_str().to_string());
-
-                // The delivery and the poll write `AppState` themselves,
-                // through updaters on `prev` where CC calls `setAppState`
-                // (`useInboxPoller.ts`), and the leader's dialog queue through
-                // its bridge; a quiet tick writes nothing.
-                let mut poller = inbox_poller_state.read().clone();
-                let delivered = crate::hooks::use_inbox_poller::deliver_pending_messages_when_idle(
-                    &app_store_for_inbox,
-                    &poller,
-                    enabled,
-                    is_loading_now,
-                    focused_input_dialog.as_deref(),
-                    idle_submit_accepted,
+            let main_thread_agent_for_input = main_thread_agent_definition.read().clone();
+            let input_context = build_repl_process_user_input_context(
+                (*permission_store.get().tool_permission_context).clone(),
+                &app_store_for_inbox,
+                history_model_messages(&history_state.read()),
+                read_file_state.read().clone(),
+                loaded_nested_memory_paths.clone(),
+                content_replacement_state.read().clone(),
+                initial_tools_for_inbox.as_slice(),
+                commands_for_inbox.clone(),
+                debug,
+                &system_prompt_overrides,
+                main_thread_agent_for_input.as_deref(),
+                &can_use_tool_for_inbox,
+                thinking_config_for_inbox.as_ref(),
+                repl_response_length_sink(response_length_ref_for_inbox),
+                repl_stream_mode_sink(stream_mode),
+                repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                repl_set_local_ui(active_local_command_ui),
+            );
+            // Skipping-hooks seam (TaskList #45): this fires from a
+            // synchronous poller callback, so it cannot await the outer
+            // `processUserInput`.
+            let result = prompt_submit_for_inbox
+                // Inbox-delivered prompts carry no pasted images.
+                .submit_prompt_deferred_query_with_context_skipping_hooks(
+                    content,
+                    input_context,
+                    Vec::new(),
+                    Vec::new(),
                 );
-                let outcome = crate::hooks::use_inbox_poller::poll_inbox_once(
-                    &app_store_for_inbox,
-                    &mut poller,
-                    &crate::hooks::use_inbox_poller::InboxPollerConfig {
-                        enabled,
-                        is_loading: is_loading_now || delivered.is_some(),
-                        focused_input_dialog: focused_input_dialog.clone(),
-                        idle_submit_accepted,
-                    },
-                );
-                for kill in std::mem::take(&mut poller.pending_pane_kills) {
-                    crate::utils::swarm::backends::registry::spawn_kill_pane_for_shutdown(
-                        kill.backend_type.as_deref(),
-                        kill.pane_id,
-                        kill.agent_id,
-                    );
-                }
-                let submitted = delivered.or(outcome.submitted);
-                inbox_poller_state.set(poller);
-                // Only an accepted message comes back as `submitted` (see
-                // `idle_submit_accepted` above); a refused one is already in
-                // the inbox queue. A second check here, after the message was
-                // marked read, would drop it.
-                let Some(content) = submitted else {
-                    return;
-                };
-
-                let main_thread_agent_for_input = main_thread_agent_definition.read().clone();
-                let input_context = build_repl_process_user_input_context(
-                    (*permission_store.get().tool_permission_context).clone(),
-                    &app_store_for_inbox,
-                    history_model_messages(&history_state.read()),
-                    read_file_state.read().clone(),
-                    loaded_nested_memory_paths.clone(),
-                    content_replacement_state.read().clone(),
-                    initial_tools_for_inbox.as_slice(),
-                    commands_for_inbox.clone(),
-                    debug,
-                    &system_prompt_overrides,
-                    main_thread_agent_for_input.as_deref(),
-                    &can_use_tool_for_inbox,
-                    thinking_config_for_inbox.as_ref(),
-                    repl_response_length_sink(response_length_ref_for_inbox),
-                    repl_stream_mode_sink(stream_mode),
-                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
-                    repl_set_local_ui(active_local_command_ui),
-                );
-                // Skipping-hooks seam (TaskList #45): this fires from a
-                // synchronous poller callback, so it cannot await the outer
-                // `processUserInput`.
-                let result = prompt_submit_for_inbox
-                    // Inbox-delivered prompts carry no pasted images.
-                    .submit_prompt_deferred_query_with_context_skipping_hooks(
-                        content,
-                        input_context,
-                        Vec::new(),
-                        Vec::new(),
-                    );
-                // CC `handleIncomingPrompt` → `onQuery([userMessage])`
-                // (`REPL.tsx:5373`): the message is written once the guard
-                // admits the turn, and queued as a prompt otherwise.
-                let Some(generation) = try_start_query(
+            // CC `handleIncomingPrompt` → `onQuery([userMessage])`
+            // (`REPL.tsx:5373`): the message is written once the guard admits
+            // the turn, and queued as a prompt otherwise. Either way the
+            // message was taken: CC returns true after `void onQuery(...)`.
+            let Some(generation) = try_start_query(
+                &query_guard_for_inbox,
+                &*reset_timing_refs,
+                &result.messages,
+            ) else {
+                return true;
+            };
+            let query_params = result.query_params.clone();
+            let allowed_tools = result.allowed_tools.clone();
+            // C3c-4: see the prompt-submit site — the one history feeds both
+            // query views by projection.
+            append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
+            apply_repl_command_allowed_tools(&app_store_for_inbox, &allowed_tools);
+            // CC's incoming prompt always queries; the port's dispatch can
+            // answer without one.
+            let Some(mut params) = query_params else {
+                end_query_without_querying(
                     &query_guard_for_inbox,
-                    &*reset_timing_refs,
-                    &result.messages,
-                ) else {
-                    return;
-                };
-                let query_params = result.query_params.clone();
-                let allowed_tools = result.allowed_tools.clone();
-                // C3c-4: see the prompt-submit site — the one history feeds
-                // both query views by projection.
-                append_prompt_submit_result(&mut history_state, &mut pending_responses, result);
-                apply_repl_command_allowed_tools(&app_store_for_inbox, &allowed_tools);
-                // CC's incoming prompt always queries; the port's dispatch
-                // can answer without one.
-                let Some(mut params) = query_params else {
-                    end_query_without_querying(
-                        &query_guard_for_inbox,
-                        &*reset_loading_state,
-                        generation,
-                    );
-                    let _ = mock_pump_tx_for_inbox.try_send(());
-                    return;
-                };
-                let entries_snapshot = Arc::clone(&*history_state.read());
-                let main_thread_agent_definition = main_thread_agent_definition.read().clone();
-                apply_repl_query_turn_context(
-                    &mut params,
-                    &app_store_for_inbox,
-                    &entries_snapshot,
-                    content_replacement_state.read().clone(),
-                    main_thread_agent_definition.as_deref(),
-                    initial_tools_for_inbox.as_slice(),
-                    // CC `REPL.tsx:5373` `onQuery([userMessage], …,
-                    // mainLoopModel)`: an inbox message's turn has the
-                    // session's model and no effort of its own.
-                    None,
-                    None,
-                    &system_prompt_overrides,
-                    &can_use_tool_for_inbox,
-                    &has_interruptible_tool_in_progress,
-                    &set_in_progress_tool_use_ids,
-                    thinking_config_for_inbox.as_ref(),
-                    // Context came from `build_repl_process_user_input_context`
-                    // above, which already applied the builder-owned fields.
-                    None,
-                    repl_response_length_sink(response_length_ref_for_inbox),
-                    repl_stream_mode_sink(stream_mode),
-                    repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
-                    repl_set_local_ui(active_local_command_ui),
-                );
-                stream_mode.set(SpinnerMode::Responding);
-                response_length_ref.set(0);
-                run_query(
-                    &mut active_query,
-                    &mut running_queries,
-                    spawn_query(params, production_deps()),
+                    &*reset_loading_state,
                     generation,
                 );
                 let _ = mock_pump_tx_for_inbox.try_send(());
-            }
-        },
-        inbox_poll_interval,
-    );
+                return true;
+            };
+            let entries_snapshot = Arc::clone(&*history_state.read());
+            let main_thread_agent_definition = main_thread_agent_definition.read().clone();
+            apply_repl_query_turn_context(
+                &mut params,
+                &app_store_for_inbox,
+                &entries_snapshot,
+                content_replacement_state.read().clone(),
+                main_thread_agent_definition.as_deref(),
+                initial_tools_for_inbox.as_slice(),
+                // CC `REPL.tsx:5373` `onQuery([userMessage], …, mainLoopModel)`:
+                // an inbox message's turn has the session's model and no effort
+                // of its own.
+                None,
+                None,
+                &system_prompt_overrides,
+                &can_use_tool_for_inbox,
+                &has_interruptible_tool_in_progress,
+                &set_in_progress_tool_use_ids,
+                thinking_config_for_inbox.as_ref(),
+                // Context came from `build_repl_process_user_input_context`
+                // above, which already applied the builder-owned fields.
+                None,
+                repl_response_length_sink(response_length_ref_for_inbox),
+                repl_stream_mode_sink(stream_mode),
+                repl_on_compact_progress(spinner_message, spinner_color, spinner_shimmer_color),
+                repl_set_local_ui(active_local_command_ui),
+            );
+            stream_mode.set(SpinnerMode::Responding);
+            response_length_ref.set(0);
+            run_query(
+                &mut active_query,
+                &mut running_queries,
+                spawn_query(params, production_deps()),
+                generation,
+            );
+            let _ = mock_pump_tx_for_inbox.try_send(());
+            true
+        })
+    };
 
     // Maps to: CC `useScheduledTasks` 1s tick.
     hooks.use_interval(
@@ -10170,14 +10098,15 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let inbox_team_context =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.team_context.clone());
     let app_agent = crate::state::app_state::use_app_state(&mut hooks, |state| state.agent.clone());
-    let is_in_process_teammate = inbox_poller_state.read().is_in_process_teammate;
     let teammate_team_name = crate::utils::teammate::get_team_name(
         inbox_team_context
             .as_ref()
             .map(|context| context.team_name.as_str()),
     );
     let swarm_banner_input = crate::components::prompt_input::use_swarm_banner::SwarmBannerInput {
-        is_external_teammate: crate::utils::teammate::is_teammate() && !is_in_process_teammate,
+        // CC `useSwarmBanner.ts:62` `isTeammate() && !isInProcessTeammate()`.
+        is_external_teammate: crate::utils::teammate::is_teammate()
+            && !crate::utils::teammate_context::is_in_process_teammate(),
         teammate_name: crate::utils::teammate::get_agent_name(),
         teammate_team_name,
         teammate_color: inbox_team_context
@@ -10296,7 +10225,11 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         .is_none_or(|active| active.should_continue_animation)
         && active_prompt_shell_command_snapshot.is_none();
     // Maps to: CC REPL.tsx:2765 `const focusedInputDialog =
-    // getFocusedInputDialog()` and :2778 `focusedInputDialogRef.current = ...`.
+    // getFocusedInputDialog()`. CC's `focusedInputDialogRef` (:2778) is not
+    // ported: its one reader, the idle-notification effect (:5213-5266), is
+    // not wired in the REPL (only its gate,
+    // `repl_idle_prompt_notification_request`, exists); the inbox poller takes
+    // this render's value.
     let focused_input_dialog = get_focused_input_dialog(&FocusedInputDialogInput {
         is_exiting: should_exit.get(),
         exit_flow: exit_flow_active_snapshot,
@@ -10311,7 +10244,18 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         has_hint_recommendation: hint_recommendation_snapshot.is_some(),
         show_desktop_upsell_startup: show_desktop_upsell_startup.get(),
     });
-    focused_input_dialog_ref.set(focused_input_dialog);
+    // Maps to: CC `REPL.tsx:5390-5395` `useInboxPoller({ enabled:
+    // isAgentSwarmsEnabled(), isLoading, focusedInputDialog, onSubmitMessage:
+    // handleIncomingPrompt })`, given this render's values.
+    crate::hooks::use_inbox_poller::use_inbox_poller(
+        &mut hooks,
+        crate::hooks::use_inbox_poller::UseInboxPollerProps {
+            enabled: crate::utils::agent_swarms_enabled::is_agent_swarms_enabled(),
+            is_loading,
+            focused_input_dialog: focused_input_dialog.map(|dialog| dialog.as_str().to_string()),
+            on_submit_message: Arc::clone(&handle_incoming_prompt),
+        },
+    );
     // Maps to CC `REPL.tsx:2780-2797`: while loading, the turn clock stands
     // still for as long as a tool permission dialog has focus, recorded the
     // moment the focus changes.

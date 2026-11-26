@@ -4,13 +4,13 @@
 //!
 //! The TypeScript implementation is a React hook with three responsibilities:
 //! polling unread mailbox messages, routing structured swarm protocol messages,
-//! and delivering/queuing regular teammate messages.  This Rust slice keeps the
-//! same boundary in `hooks/` and exposes `poll_inbox_once`/`deliver_*`, which
-//! read `AppState` once and write it through updaters on `prev` at the points
-//! CC calls `setAppState`, so a write another writer makes in between — a
-//! mode change, the mailbox attachment marking a message processed, the
-//! sandbox ask's pending indicator — survives. The REPL still drives them
-//! from its own interval.
+//! and delivering/queuing regular teammate messages. [`use_inbox_poller`] is
+//! that hook (its interval, mount poll and delivery effect); the REPL calls it
+//! with `handleIncomingPrompt`. Its `poll_inbox_once`/`deliver_*` read
+//! `AppState` once and write it through updaters on `prev` at the points CC
+//! calls `setAppState`, so a write another writer makes in between — a mode
+//! change, the mailbox attachment marking a message processed, the sandbox
+//! ask's pending indicator — survives.
 
 use crate::constants::xml::TEAMMATE_MESSAGE_TAG;
 use crate::state::app_state_store::AppState;
@@ -138,18 +138,6 @@ pub struct PendingSandboxRequest {
     pub host: String,
 }
 
-/// Poller-local fields that are not AppState. Pane kills are fire-and-forget
-/// side effects the REPL spawns after the poll (CC `void`s them inline,
-/// `useInboxPoller.ts:689-713`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InboxPollerState {
-    pub pending_pane_kills: Vec<PaneKillRequest>,
-    /// Maps to `isInProcessTeammate()` guard.  In-process teammates use
-    /// `waitForNextPromptOrShutdown` in `utils/swarm/inProcessRunner.ts`, not
-    /// this file-backed inbox poller.
-    pub is_in_process_teammate: bool,
-}
-
 /// Maps to: CC `useInboxPoller.ts:743-790` — what the shutdown-approval
 /// `setAppState(prev => …)` closes over: the teammate found in the poll's
 /// `teamContext` snapshot and the notice `unassignTeammateTasks` built for it.
@@ -204,16 +192,19 @@ pub fn apply_teammate_termination(
     true
 }
 
-/// Maps to: CC `useInboxPoller.ts#getAgentNameToPoll`.
-pub fn get_agent_name_to_poll(
-    poller: &InboxPollerState,
-    team_context: Option<&InboxPollerTeamContext>,
-) -> Option<String> {
-    if poller.is_in_process_teammate {
+/// Maps to: CC `useInboxPoller.ts#getAgentNameToPoll` (`:81-105`). An
+/// in-process teammate has its own polling (`waitForNextPromptOrShutdown`,
+/// `utils/swarm/inProcessRunner.ts`) and never uses this one.
+///
+/// CC's callers test the name for truthiness (`:145`, `:887`, `:953`,
+/// `:962`), so an empty one counts as none here; the lead's empty name falls
+/// back to `team-lead` (`leadName || 'team-lead'`, `:102`).
+pub fn get_agent_name_to_poll(team_context: Option<&InboxPollerTeamContext>) -> Option<String> {
+    if crate::utils::teammate_context::is_in_process_teammate() {
         return None;
     }
     if crate::utils::teammate::is_teammate() {
-        return crate::utils::teammate::get_agent_name();
+        return crate::utils::teammate::get_agent_name().filter(|name| !name.is_empty());
     }
     if let Some(team_context) = team_context {
         if crate::utils::teammate::is_team_lead(Some(&team_context.lead_agent_id)) {
@@ -221,6 +212,7 @@ pub fn get_agent_name_to_poll(
                 .teammates
                 .get(&team_context.lead_agent_id)
                 .map(|teammate| teammate.name.clone())
+                .filter(|name| !name.is_empty())
                 .or_else(|| Some(TEAM_LEAD_NAME.to_string()));
         }
     }
@@ -325,9 +317,6 @@ pub struct InboxPollerConfig {
     pub enabled: bool,
     pub is_loading: bool,
     pub focused_input_dialog: Option<String>,
-    /// Result returned by official `onSubmitMessage(formatted)`.  When false,
-    /// the Rust core queues the messages exactly like the TS hook.
-    pub idle_submit_accepted: bool,
 }
 
 impl Default for InboxPollerConfig {
@@ -336,7 +325,6 @@ impl Default for InboxPollerConfig {
             enabled: true,
             is_loading: false,
             focused_input_dialog: None,
-            idle_submit_accepted: true,
         }
     }
 }
@@ -348,7 +336,10 @@ pub struct InboxPollOutcome {
     pub unread_count: usize,
     pub marked_read: bool,
     pub queued_count: usize,
-    pub submitted: Option<String>,
+    /// The shutdown approvals' pane kills, for the caller to spawn (CC
+    /// `void`s them inline, `:689-713`): spawning them here would run tmux in
+    /// unit tests.
+    pub pane_kills: Vec<PaneKillRequest>,
     pub permission_request_count: usize,
     pub permission_response_count: usize,
     pub sandbox_permission_request_count: usize,
@@ -363,12 +354,14 @@ pub struct InboxPollOutcome {
 /// Maps to: CC `useInboxPoller.ts#poll` (`:139-874`). `AppState` is read once
 /// (`store.getState()`, `:143`) and written through updaters on `prev` where
 /// CC calls `setAppState`; worker permission requests go to the leader's
-/// dialog queue through its bridge (`:259`, `:338-345`). Pane kills are left
-/// on `poller` for the caller to spawn.
+/// dialog queue through its bridge (`:259`, `:338-345`). Regular messages go
+/// to `on_submit_message` when the session is idle, and are queued when it
+/// refuses or the session is busy (`:843-858`). Pane kills come back in the
+/// outcome for the caller to spawn.
 pub fn poll_inbox_once(
     store: &AppStore,
-    poller: &mut InboxPollerState,
     config: &InboxPollerConfig,
+    on_submit_message: &dyn Fn(String) -> bool,
 ) -> InboxPollOutcome {
     if !config.enabled {
         return InboxPollOutcome::default();
@@ -376,7 +369,7 @@ pub fn poll_inbox_once(
 
     let current_app_state = store.get();
     let team_context = current_app_state.team_context.as_deref();
-    let Some(agent_name) = get_agent_name_to_poll(poller, team_context) else {
+    let Some(agent_name) = get_agent_name_to_poll(team_context) else {
         return InboxPollOutcome::default();
     };
     let team_name = team_context.map(|context| context.team_name.as_str());
@@ -414,9 +407,10 @@ pub fn poll_inbox_once(
         is_teammate,
         &mut groups.regular_messages,
     );
+    let mut pane_kills = Vec::new();
     handle_shutdown_approvals(
         store,
-        poller,
+        &mut pane_kills,
         &current_app_state,
         &groups.shutdown_approvals,
         is_team_lead,
@@ -424,6 +418,7 @@ pub fn poll_inbox_once(
     );
 
     let mut outcome = InboxPollOutcome {
+        pane_kills,
         unread_count: unread.len(),
         permission_request_count: groups.permission_requests.len(),
         permission_response_count: groups.permission_responses.len(),
@@ -456,9 +451,9 @@ pub fn poll_inbox_once(
                 .extend(messages);
         });
     };
-    if !config.is_loading && config.focused_input_dialog.is_none() && config.idle_submit_accepted {
-        outcome.submitted = Some(formatted);
-    } else {
+    // `:843-858`: idle, the message is submitted as a new turn, and queued
+    // if that is refused (a query already running); busy, it is queued.
+    if config.is_loading || config.focused_input_dialog.is_some() || !on_submit_message(formatted) {
         outcome.queued_count = queued_messages.len();
         queue_messages(queued_messages);
     }
@@ -474,17 +469,18 @@ pub fn poll_inbox_once(
 /// marks in between keeps its state.
 pub fn deliver_pending_messages_when_idle(
     store: &AppStore,
-    poller: &InboxPollerState,
     enabled: bool,
     is_loading: bool,
     focused_input_dialog: Option<&str>,
-    idle_submit_accepted: bool,
-) -> Option<String> {
+    on_submit_message: &dyn Fn(String) -> bool,
+) {
     if !enabled || is_loading || focused_input_dialog.is_some() {
-        return None;
+        return;
     }
     let current_app_state = store.get();
-    get_agent_name_to_poll(poller, current_app_state.team_context.as_deref())?;
+    if get_agent_name_to_poll(current_app_state.team_context.as_deref()).is_none() {
+        return;
+    }
 
     let pending = current_app_state
         .inbox
@@ -511,14 +507,121 @@ pub fn deliver_pending_messages_when_idle(
         drop_ids(processed_ids);
     }
     if pending.is_empty() {
-        return None;
+        return;
     }
     let formatted = format_teammate_messages(&pending);
-    if !idle_submit_accepted {
-        return None;
+    // `:926-941`: only the submitted messages are dropped, and only once
+    // the submit is accepted.
+    if on_submit_message(formatted) {
+        drop_ids(pending.iter().map(|message| message.id.clone()).collect());
     }
-    drop_ids(pending.iter().map(|message| message.id.clone()).collect());
-    Some(formatted)
+}
+
+/// Maps to: CC `useInboxPoller` `Props` (`:109-116`).
+#[derive(Clone)]
+pub struct UseInboxPollerProps {
+    pub enabled: bool,
+    pub is_loading: bool,
+    pub focused_input_dialog: Option<String>,
+    /// CC `onSubmitMessage`: submits a message as a new turn, false when it
+    /// is refused (a query already running).
+    pub on_submit_message: std::sync::Arc<dyn Fn(String) -> bool + Send + Sync>,
+}
+
+/// Maps to: CC `useInboxPoller` (`:126-969`): polls the mailbox on an
+/// interval while there is an agent to poll for (`:952-954`) and once at
+/// mount (`:956-968`), and delivers queued messages when the session turns
+/// idle (`:876-950`).
+pub fn use_inbox_poller(hooks: &mut iocraft::Hooks, props: UseInboxPollerProps) {
+    use iocraft::prelude::*;
+    let store = crate::state::app_state::use_app_state_store(hooks);
+    // `:136`.
+    let inbox_message_count =
+        crate::state::app_state::use_app_state(hooks, |state| state.inbox.messages.len());
+    let poll: std::sync::Arc<dyn Fn() + Send + Sync> = {
+        let store = store.clone();
+        let props = props.clone();
+        std::sync::Arc::new(move || {
+            let outcome = poll_inbox_once(
+                &store,
+                &InboxPollerConfig {
+                    enabled: props.enabled,
+                    is_loading: props.is_loading,
+                    focused_input_dialog: props.focused_input_dialog.clone(),
+                },
+                &*props.on_submit_message,
+            );
+            for kill in outcome.pane_kills {
+                crate::utils::swarm::backends::registry::spawn_kill_pane_for_shutdown(
+                    kill.backend_type.as_deref(),
+                    kill.pane_id,
+                    kill.agent_id,
+                );
+            }
+        })
+    };
+    // `:876-950`, keyed as CC's `:942-950`. CC's keys include
+    // `onSubmitMessage`, whose identity changes on every REPL render in
+    // 2.1.88: the external `useMoreRight` returns new closures each call
+    // (`moreright/useMoreRight.tsx:21-25`), which `onQuery` depends on
+    // (`REPL.tsx:4076-4083`) and `handleIncomingPrompt` on `onQuery`
+    // (`:5376`) — so the delivery re-runs after every render and picks up a
+    // pending message once whatever refused it clears. The callback's
+    // address stands for that identity: the REPL builds a new `Arc` each
+    // render while the previous one is still held, so consecutive renders
+    // never share it.
+    hooks.use_effect(
+        {
+            let store = store.clone();
+            let props = props.clone();
+            move || {
+                deliver_pending_messages_when_idle(
+                    &store,
+                    props.enabled,
+                    props.is_loading,
+                    props.focused_input_dialog.as_deref(),
+                    &*props.on_submit_message,
+                );
+            }
+        },
+        (
+            props.enabled,
+            props.is_loading,
+            props.focused_input_dialog.clone(),
+            std::sync::Arc::as_ptr(&props.on_submit_message) as *const () as usize,
+            inbox_message_count,
+        ),
+    );
+    // `:952-954`.
+    let should_poll =
+        props.enabled && get_agent_name_to_poll(store.get().team_context.as_deref()).is_some();
+    hooks.use_interval(
+        {
+            let poll = std::sync::Arc::clone(&poll);
+            move || poll()
+        },
+        should_poll.then_some(std::time::Duration::from_millis(INBOX_POLL_INTERVAL_MS)),
+    );
+    // `:956-968`: once, the first time there is an agent to poll for. CC's
+    // effect re-runs on every new `poll` behind its ref; re-running when
+    // `should_poll` turns true is the same first poll.
+    let has_done_initial_poll = hooks.use_ref(|| false);
+    hooks.use_effect(
+        {
+            let enabled = props.enabled;
+            move || {
+                let mut has_done_initial_poll = has_done_initial_poll;
+                if !enabled || has_done_initial_poll.get() {
+                    return;
+                }
+                if get_agent_name_to_poll(store.get().team_context.as_deref()).is_some() {
+                    has_done_initial_poll.set(true);
+                    poll();
+                }
+            }
+        },
+        (props.enabled, should_poll),
+    );
 }
 
 /// CC's `setAppState(prev => ({ ...prev, toolPermissionContext:
@@ -965,7 +1068,7 @@ fn handle_shutdown_requests(
 /// `teamContext` snapshot (`:718-721`), as CC reads `currentAppState`.
 fn handle_shutdown_approvals(
     store: &AppStore,
-    poller: &mut InboxPollerState,
+    pane_kills: &mut Vec<PaneKillRequest>,
     current_app_state: &AppState,
     messages: &[TeammateMessage],
     is_team_lead: bool,
@@ -1004,7 +1107,7 @@ fn handle_shutdown_approvals(
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
         if let (Some(pane_id), Some(backend_type)) = (pane_id, backend_type) {
-            poller.pending_pane_kills.push(PaneKillRequest {
+            pane_kills.push(PaneKillRequest {
                 agent_id: teammate_id
                     .clone()
                     .or_else(|| teammate_name.map(ToOwned::to_owned))
@@ -1243,27 +1346,51 @@ mod tests {
         }
     }
 
+    /// CC `useInboxPoller.ts:81-105`: an in-process teammate (its async
+    /// context, `isInProcessTeammate()`) polls nothing; a teammate polls as
+    /// itself; the lead polls as its name, or `team-lead` when that is empty.
     #[test]
     fn get_agent_name_to_poll_matches_official_teammate_and_leader_priority() {
         let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
             .lock()
             .unwrap();
         clear_dynamic_team_context();
+        assert_eq!(get_agent_name_to_poll(None), None);
+
+        let team_context = Some(base_team_context());
         assert_eq!(
-            get_agent_name_to_poll(&InboxPollerState::default(), None),
+            get_agent_name_to_poll(team_context.as_ref()),
+            Some(TEAM_LEAD_NAME.to_string())
+        );
+        let mut unnamed_lead = base_team_context();
+        unnamed_lead
+            .teammates
+            .get_mut("team-lead@alpha")
+            .unwrap()
+            .name = String::new();
+        assert_eq!(
+            get_agent_name_to_poll(Some(&unnamed_lead)),
+            Some(TEAM_LEAD_NAME.to_string())
+        );
+        let in_process = crate::utils::teammate_context::create_teammate_context(
+            crate::utils::teammate_context::CreateTeammateContextConfig {
+                agent_id: "writer@alpha".to_string(),
+                agent_name: "writer".to_string(),
+                team_name: "alpha".to_string(),
+                color: None,
+                plan_mode_required: false,
+                parent_session_id: "parent".to_string(),
+                abort_controller: crate::tool::AbortController::default(),
+            },
+        );
+        assert_eq!(
+            futures::executor::block_on(crate::utils::teammate_context::run_with_teammate_context(
+                in_process,
+                async { get_agent_name_to_poll(team_context.as_ref()) }
+            )),
             None
         );
 
-        let mut poller = InboxPollerState::default();
-        let team_context = Some(base_team_context());
-        assert_eq!(
-            get_agent_name_to_poll(&poller, team_context.as_ref()),
-            Some(TEAM_LEAD_NAME.to_string())
-        );
-        poller.is_in_process_teammate = true;
-        assert_eq!(get_agent_name_to_poll(&poller, team_context.as_ref()), None);
-
-        poller.is_in_process_teammate = false;
         set_dynamic_team_context(Some(DynamicTeamContext {
             agent_id: "reviewer@alpha".to_string(),
             agent_name: "reviewer".to_string(),
@@ -1273,10 +1400,26 @@ mod tests {
             parent_session_id: Some("parent".to_string()),
         }));
         assert_eq!(
-            get_agent_name_to_poll(&poller, team_context.as_ref()),
+            get_agent_name_to_poll(team_context.as_ref()),
             Some("reviewer".to_string())
         );
         clear_dynamic_team_context();
+    }
+
+    /// An `onSubmitMessage` that records what it is given and answers
+    /// `accept`.
+    fn submit_recorder(
+        accept: bool,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        impl Fn(String) -> bool,
+    ) {
+        let submitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = std::sync::Arc::clone(&submitted);
+        (submitted, move |formatted| {
+            recorder.lock().unwrap().push(formatted);
+            accept
+        })
     }
 
     #[test]
@@ -1291,43 +1434,44 @@ mod tests {
         clear_dynamic_team_context();
 
         let store = team_store(|_| {});
-        let mut poller = InboxPollerState::default();
         write_message(TEAM_LEAD_NAME, "reviewer", "please inspect src/lib.rs");
+        let (submitted, on_submit) = submit_recorder(true);
 
         let outcome = poll_inbox_once(
             &store,
-            &mut poller,
             &InboxPollerConfig {
                 is_loading: true,
                 ..InboxPollerConfig::default()
             },
+            &on_submit,
         );
         assert_eq!(outcome.unread_count, 1);
         assert_eq!(outcome.queued_count, 1);
         assert!(outcome.marked_read);
+        // Busy: no submit, the message queued.
+        assert!(submitted.lock().unwrap().is_empty());
         assert_eq!(store.get().inbox.messages.len(), 1);
         assert!(
             crate::utils::teammate_mailbox::read_unread_messages(TEAM_LEAD_NAME, Some("alpha"))
                 .is_empty()
         );
 
-        let delivered =
-            deliver_pending_messages_when_idle(&store, &poller, true, false, None, true)
-                .expect("pending teammate message should submit");
-        assert!(delivered.contains("<teammate-message teammate_id=\"reviewer\""));
-        assert!(delivered.contains(" color=\"green\""));
-        assert!(delivered.contains(" summary=\"summary\""));
-        assert!(delivered.contains("please inspect src/lib.rs"));
+        deliver_pending_messages_when_idle(&store, true, false, None, &on_submit);
+        let delivered = submitted.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].contains("<teammate-message teammate_id=\"reviewer\""));
+        assert!(delivered[0].contains(" color=\"green\""));
+        assert!(delivered[0].contains(" summary=\"summary\""));
+        assert!(delivered[0].contains("please inspect src/lib.rs"));
         assert!(store.get().inbox.messages.is_empty());
     }
 
-    /// CC `useInboxPoller.ts:897-907`, `:927-941`: the idle delivery drops
+    /// CC `useInboxPoller.ts:897-907`, `:926-941`: the idle delivery drops
     /// the processed messages and, once its submit is accepted, the submitted
-    /// ones, by id; a refused submit keeps the pending ones. (That it filters
-    /// `prev` rather than its snapshot has no interleaving here: nothing runs
-    /// between its read and its writes until the submit is called inline.)
+    /// ones, by id from `prev` — a message another writer adds while the
+    /// submit runs stays; a refused submit keeps the pending ones.
     #[test]
-    fn idle_delivery_drops_processed_and_submitted_messages_by_id() {
+    fn idle_delivery_drops_processed_and_submitted_messages_by_id_from_prev() {
         let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
             .lock()
             .unwrap();
@@ -1340,28 +1484,36 @@ mod tests {
                 ],
             });
         });
-        let poller = InboxPollerState::default();
-        assert_eq!(
-            deliver_pending_messages_when_idle(&store, &poller, true, false, None, false),
-            None
-        );
+        deliver_pending_messages_when_idle(&store, true, false, None, &|_| false);
         assert_eq!(
             store.get().inbox.messages,
             vec![queued("pending", InboxMessageStatus::Pending)]
         );
-        assert!(
-            deliver_pending_messages_when_idle(&store, &poller, true, false, None, true)
-                .is_some_and(|formatted| formatted.contains("pending"))
+
+        // The submit itself starts a turn that queues another message.
+        let other_writer = store.clone();
+        let on_submit = move |formatted: String| {
+            assert!(formatted.contains("pending"));
+            other_writer.replace_with(|state| {
+                std::sync::Arc::make_mut(&mut state.inbox)
+                    .messages
+                    .push(queued("arrived", InboxMessageStatus::Pending));
+            });
+            true
+        };
+        deliver_pending_messages_when_idle(&store, true, false, None, &on_submit);
+        assert_eq!(
+            store.get().inbox.messages,
+            vec![queued("arrived", InboxMessageStatus::Pending)]
         );
-        assert!(store.get().inbox.messages.is_empty());
     }
 
     #[test]
     fn refused_idle_submit_keeps_a_regular_message_queued_beside_a_permission_request() {
-        // CC: when `onSubmitMessage` (REPL `handleIncomingPrompt`) refuses —
-        // a typed prompt/bash command is queued — the teammate message stays
-        // in the inbox for the idle delivery; it is never marked read and
-        // dropped. The REPL answers that question before the poll.
+        // CC `:843-858`: when `onSubmitMessage` (REPL `handleIncomingPrompt`)
+        // refuses — a typed prompt/bash command is queued — the teammate
+        // message stays in the inbox for the idle delivery; it is never
+        // marked read and dropped.
         let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
             .lock()
             .unwrap();
@@ -1372,7 +1524,6 @@ mod tests {
         clear_dynamic_team_context();
 
         let store = team_store(|_| {});
-        let mut poller = InboxPollerState::default();
         let request = crate::utils::teammate_mailbox::create_permission_request_message(
             "perm-1",
             "reviewer@alpha",
@@ -1384,17 +1535,12 @@ mod tests {
         );
         write_message(TEAM_LEAD_NAME, "reviewer", request.to_string());
         write_message(TEAM_LEAD_NAME, "reviewer", "please inspect src/lib.rs");
+        let (submitted, refuse) = submit_recorder(false);
 
-        let outcome = poll_inbox_once(
-            &store,
-            &mut poller,
-            &InboxPollerConfig {
-                idle_submit_accepted: false,
-                ..InboxPollerConfig::default()
-            },
-        );
+        let outcome = poll_inbox_once(&store, &InboxPollerConfig::default(), &refuse);
         assert_eq!(outcome.permission_request_count, 1);
-        assert!(outcome.submitted.is_none());
+        // Asked once, refused.
+        assert_eq!(submitted.lock().unwrap().len(), 1);
         assert_eq!(outcome.queued_count, 1);
         let inbox = store.get().inbox.clone();
         assert!(
@@ -1430,7 +1576,6 @@ mod tests {
         );
 
         let store = team_store(|_| {});
-        let mut poller = InboxPollerState::default();
         let request = crate::utils::teammate_mailbox::create_permission_request_message(
             "perm-1",
             "reviewer@alpha",
@@ -1443,7 +1588,7 @@ mod tests {
         write_message(TEAM_LEAD_NAME, "reviewer", request.to_string());
         write_message(TEAM_LEAD_NAME, "reviewer", request.to_string());
 
-        let outcome = poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        let outcome = poll_inbox_once(&store, &InboxPollerConfig::default(), &|_| true);
         crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
         assert_eq!(outcome.permission_request_count, 2);
         assert!(outcome.marked_read);
@@ -1560,7 +1705,6 @@ mod tests {
             );
             state.team_context = Some(std::sync::Arc::new(context));
         });
-        let mut poller = InboxPollerState::default();
         let approval = crate::utils::teammate_mailbox::create_shutdown_approved_message(
             "shutdown-1",
             "reviewer",
@@ -1569,7 +1713,7 @@ mod tests {
         );
         write_message(TEAM_LEAD_NAME, "reviewer", approval.to_string());
 
-        let outcome = poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        let outcome = poll_inbox_once(&store, &InboxPollerConfig::default(), &|_| true);
         assert_eq!(outcome.shutdown_approval_count, 1);
         assert!(
             !store
@@ -1580,13 +1724,10 @@ mod tests {
                 .teammates
                 .contains_key("reviewer@alpha")
         );
-        assert_eq!(poller.pending_pane_kills.len(), 1);
-        assert_eq!(poller.pending_pane_kills[0].agent_id, "reviewer@alpha");
-        assert_eq!(poller.pending_pane_kills[0].pane_id, "%99");
-        assert_eq!(
-            poller.pending_pane_kills[0].backend_type.as_deref(),
-            Some("tmux")
-        );
+        assert_eq!(outcome.pane_kills.len(), 1);
+        assert_eq!(outcome.pane_kills[0].agent_id, "reviewer@alpha");
+        assert_eq!(outcome.pane_kills[0].pane_id, "%99");
+        assert_eq!(outcome.pane_kills[0].backend_type.as_deref(), Some("tmux"));
         let members = crate::utils::swarm::team_helpers::read_team_file("alpha")
             .unwrap()
             .members
@@ -1651,7 +1792,6 @@ mod tests {
             .awaiting_plan_approval
         };
         assert!(awaiting());
-        let mut poller = InboxPollerState::default();
         let request = crate::utils::teammate_mailbox::create_plan_approval_request_message(
             "reviewer",
             "plan-1",
@@ -1659,11 +1799,12 @@ mod tests {
             "## Plan",
         );
         write_message(TEAM_LEAD_NAME, "reviewer", request.to_string());
+        let (submitted, on_submit) = submit_recorder(true);
 
-        let outcome = poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        let outcome = poll_inbox_once(&store, &InboxPollerConfig::default(), &on_submit);
         assert_eq!(outcome.plan_approval_request_count, 1);
         assert!(!awaiting());
-        assert!(outcome.submitted.as_deref().is_some_and(|formatted| {
+        assert!(submitted.lock().unwrap().iter().any(|formatted| {
             formatted.contains("plan_approval_request")
                 && formatted.contains("teammate_id=\"reviewer\"")
         }));
@@ -1701,7 +1842,6 @@ mod tests {
         }));
 
         let store = team_store(|_| {});
-        let mut poller = InboxPollerState::default();
         let mode_set = crate::utils::teammate_mailbox::create_mode_set_request_message(
             "acceptEdits",
             TEAM_LEAD_NAME,
@@ -1724,8 +1864,9 @@ mod tests {
         let plan_response =
             create_plan_approval_response_message("plan-2", true, None, Some("dontAsk"));
         write_message("reviewer", TEAM_LEAD_NAME, plan_response.to_string());
+        let (submitted, on_submit) = submit_recorder(true);
 
-        let outcome = poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        let outcome = poll_inbox_once(&store, &InboxPollerConfig::default(), &on_submit);
         assert_eq!(outcome.mode_set_request_count, 1);
         assert_eq!(outcome.team_permission_update_count, 1);
         // CC handles plan approval responses before mode-set requests in the
@@ -1740,13 +1881,12 @@ mod tests {
         assert!(allow_rules.contains(&PermissionRuleValue::new("Edit", Some("/tmp".to_string()))));
         // The plan approval response is no protocol bucket: it goes on as a
         // regular message (`:158-195`, `:205-248`).
+        let submitted = submitted.lock().unwrap().clone();
         assert!(
-            outcome
-                .submitted
-                .as_deref()
-                .is_some_and(|formatted| formatted.contains("plan_approval_response")),
-            "{:?}",
-            outcome.submitted
+            submitted
+                .iter()
+                .any(|formatted| formatted.contains("plan_approval_response")),
+            "{submitted:?}"
         );
         clear_dynamic_team_context();
     }
@@ -1777,11 +1917,7 @@ mod tests {
             }));
             let store = team_store(|_| {});
             write_message("reviewer", from, response.clone());
-            poll_inbox_once(
-                &store,
-                &mut InboxPollerState::default(),
-                &InboxPollerConfig::default(),
-            );
+            poll_inbox_once(&store, &InboxPollerConfig::default(), &|_| true);
             store.get().tool_permission_context.mode
         };
         assert_eq!(
@@ -1892,15 +2028,14 @@ mod tests {
         );
         write_message(TEAM_LEAD_NAME, "reviewer", request.to_string());
         write_message(TEAM_LEAD_NAME, "reviewer", "please inspect src/lib.rs");
-        let mut poller = InboxPollerState::default();
 
         let outcome = poll_inbox_once(
             &store,
-            &mut poller,
             &InboxPollerConfig {
                 is_loading: true,
                 ..InboxPollerConfig::default()
             },
+            &|_| true,
         );
         crate::utils::swarm::leader_permission_bridge::unregister_leader_tool_use_confirm_queue();
         assert_eq!(outcome.queued_count, 1);
@@ -1959,9 +2094,8 @@ mod tests {
             "api.example.com",
         );
         write_message(TEAM_LEAD_NAME, "reviewer", request.to_string());
-        let mut poller = InboxPollerState::default();
 
-        poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        poll_inbox_once(&store, &InboxPollerConfig::default(), &|_| true);
         let queue = store.get().worker_sandbox_permissions.queue.clone();
         assert_eq!(queue.len(), 2);
         assert_eq!(queue[0], earlier);
@@ -2002,7 +2136,6 @@ mod tests {
             }))
         };
         let store = team_store(|state| state.pending_sandbox_request = pending());
-        let mut poller = InboxPollerState::default();
         let answer = |request_id: &str| {
             crate::utils::teammate_mailbox::create_sandbox_permission_response_message(
                 request_id,
@@ -2014,7 +2147,7 @@ mod tests {
 
         // No callback for this answer: the indicator stays.
         write_message("reviewer", TEAM_LEAD_NAME, answer("sandbox-stray"));
-        poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        poll_inbox_once(&store, &InboxPollerConfig::default(), &|_| true);
         assert_eq!(store.get().pending_sandbox_request, pending());
 
         let (tx, rx) = async_channel::bounded(1);
@@ -2028,9 +2161,186 @@ mod tests {
             },
         );
         write_message("reviewer", TEAM_LEAD_NAME, answer("sandbox-1"));
-        poll_inbox_once(&store, &mut poller, &InboxPollerConfig::default());
+        poll_inbox_once(&store, &InboxPollerConfig::default(), &|_| true);
         assert_eq!(rx.try_recv().ok(), Some(true));
         assert_eq!(store.get().pending_sandbox_request, None);
         clear_dynamic_team_context();
+    }
+
+    mod hook {
+        use super::*;
+        use crate::utils::test_render::{KeyBatch, play_keys};
+        use iocraft::prelude::*;
+
+        #[derive(Default, Props)]
+        struct InboxPollerProbeProps {
+            loading: bool,
+            refusing: bool,
+        }
+
+        /// The lead of the alpha team running `use_inbox_poller`: `i` ends
+        /// the loading, `n` queues another pending message in the inbox, `r`
+        /// makes the submit stop refusing. It draws how many messages were
+        /// submitted.
+        #[component]
+        fn InboxPollerProbe(
+            mut hooks: Hooks,
+            props: &InboxPollerProbeProps,
+        ) -> impl Into<AnyElement<'static>> {
+            let store = crate::state::app_state::use_app_state_store(&mut hooks);
+            let initial_loading = props.loading;
+            let mut is_loading = hooks.use_state(move || initial_loading);
+            let initial_refusing = props.refusing;
+            let mut refusing = hooks.use_state(move || initial_refusing);
+            let submitted = hooks.use_state(|| 0usize);
+            hooks.use_terminal_events(move |event| {
+                let TerminalEvent::Key(key) = event else {
+                    return;
+                };
+                if key.kind != KeyEventKind::Press {
+                    return;
+                }
+                match key.code {
+                    KeyCode::Char('i') => is_loading.set(false),
+                    KeyCode::Char('r') => refusing.set(false),
+                    KeyCode::Char('n') => store.replace_with(|state| {
+                        std::sync::Arc::make_mut(&mut state.inbox)
+                            .messages
+                            .push(queued("queued-later", InboxMessageStatus::Pending));
+                    }),
+                    _ => {}
+                }
+            });
+            use_inbox_poller(
+                &mut hooks,
+                UseInboxPollerProps {
+                    enabled: true,
+                    is_loading: is_loading.get(),
+                    focused_input_dialog: None,
+                    on_submit_message: std::sync::Arc::new(move |_formatted| {
+                        if refusing.get() {
+                            return false;
+                        }
+                        let mut submitted = submitted;
+                        submitted.set(submitted.get() + 1);
+                        true
+                    }),
+                },
+            );
+            element!(Text(content: format!("submitted={}", submitted.get())))
+        }
+
+        fn probe(store: &AppStore, loading: bool, refusing: bool) -> AnyElement<'static> {
+            element! {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(store.clone()),
+                    children: crate::state::app_state::ProviderChildren::new(move || {
+                        element!(InboxPollerProbe(loading, refusing)).into_any()
+                    }),
+                )
+            }
+            .into_any()
+        }
+
+        fn press(code: char) -> Vec<TerminalEvent> {
+            vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Char(code),
+            ))]
+        }
+
+        /// CC `useInboxPoller.ts:956-968`: the hook polls once at mount,
+        /// without waiting for its interval. The run ends right after the
+        /// mount settles, so only the mount poll can have submitted the
+        /// unread message — as long as the run ends inside the 1s interval;
+        /// on a machine stalled past that, the first tick would submit it
+        /// and a missing mount poll would go unnoticed.
+        #[test]
+        fn the_hook_polls_once_at_mount_like_official() {
+            let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+                .lock()
+                .unwrap();
+            let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+                .lock()
+                .unwrap();
+            crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+            clear_dynamic_team_context();
+            write_message(TEAM_LEAD_NAME, "reviewer", "please inspect src/lib.rs");
+            let store = team_store(|_| {});
+
+            let played = play_keys(probe(&store, false, false), (80, 4), Vec::new());
+            let last = played.frames.last().unwrap().to_string();
+            assert!(last.contains("submitted=1"), "{last}");
+        }
+
+        /// CC `useInboxPoller.ts:876-950`: the delivery effect submits the
+        /// queued messages when the session turns idle, and again when the
+        /// inbox grows while idle; while busy it submits nothing.
+        #[test]
+        fn the_hook_delivers_when_the_session_turns_idle_and_when_the_inbox_grows() {
+            let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+                .lock()
+                .unwrap();
+            let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+                .lock()
+                .unwrap();
+            crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+            clear_dynamic_team_context();
+            let store = team_store(|state| {
+                state.inbox = std::sync::Arc::new(InboxState {
+                    messages: vec![queued("queued-first", InboxMessageStatus::Pending)],
+                });
+            });
+
+            let played = play_keys(
+                probe(&store, true, false),
+                (80, 4),
+                vec![
+                    KeyBatch::new(press('i')),
+                    KeyBatch::after("submitted=1", press('n')),
+                    KeyBatch::after("submitted=2", Vec::new()),
+                ],
+            );
+            // The counter only grows, so `submitted=0` once the mount has
+            // settled means the busy mount delivered nothing.
+            let busy = played.settled[0].to_string();
+            assert!(busy.contains("submitted=0"), "{busy}");
+            let last = played.frames.last().unwrap().to_string();
+            assert!(last.contains("submitted=2"), "{last}");
+            assert!(store.get().inbox.messages.is_empty());
+        }
+
+        /// CC `useInboxPoller.ts:942-950` keys the delivery on
+        /// `onSubmitMessage`, whose identity changes on every REPL render, so
+        /// a message the submit refused is delivered on the next render after
+        /// the refusal clears, though idleness, the dialog and the inbox
+        /// length are unchanged.
+        #[test]
+        fn the_hook_delivers_a_refused_message_once_the_refusal_clears() {
+            let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+                .lock()
+                .unwrap();
+            let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+                .lock()
+                .unwrap();
+            crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+            clear_dynamic_team_context();
+            let store = team_store(|state| {
+                state.inbox = std::sync::Arc::new(InboxState {
+                    messages: vec![queued("queued-first", InboxMessageStatus::Pending)],
+                });
+            });
+
+            let played = play_keys(
+                probe(&store, false, true),
+                (80, 4),
+                vec![KeyBatch::new(press('r'))],
+            );
+            let refused = played.settled[0].to_string();
+            assert!(refused.contains("submitted=0"), "{refused}");
+            let last = played.frames.last().unwrap().to_string();
+            assert!(last.contains("submitted=1"), "{last}");
+            assert!(store.get().inbox.messages.is_empty());
+        }
     }
 }
