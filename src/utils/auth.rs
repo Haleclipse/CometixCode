@@ -483,6 +483,20 @@ pub struct ClaudeAiOAuthTokensSnapshot {
     pub scopes: Vec<String>,
     pub subscription_type: Option<String>,
     pub rate_limit_tier: Option<String>,
+    /// The profile a refresh fetched (CC `profile`), which login reuses
+    /// rather than fetching it again; never stored.
+    pub profile: Option<crate::services::oauth::get_oauth_profile::OAuthProfileResponse>,
+    /// The account the token response names (CC `tokenAccount`), login's
+    /// fallback when the profile cannot be fetched; never stored.
+    pub token_account: Option<TokenAccount>,
+}
+
+/// CC `OAuthTokens.tokenAccount` (`services/oauth/client.ts:251-257`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenAccount {
+    pub uuid: Option<String>,
+    pub email_address: Option<String>,
+    pub organization_uuid: Option<String>,
 }
 
 /// Maps to CC `getApiKeyFromConfigOrMacOSKeychain()`.
@@ -812,6 +826,8 @@ fn credentials_json_tokens(value: &serde_json::Value) -> Option<ClaudeAiOAuthTok
         scopes,
         subscription_type,
         rate_limit_tier,
+        profile: None,
+        token_account: None,
     })
 }
 
@@ -931,6 +947,8 @@ pub fn get_claude_ai_oauth_tokens() -> Option<ClaudeAiOAuthTokensSnapshot> {
             scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_string()],
             subscription_type: None,
             rate_limit_tier: None,
+            profile: None,
+            token_account: None,
         });
     }
     if let Some(access_token) = get_oauth_token_from_file_descriptor() {
@@ -941,6 +959,8 @@ pub fn get_claude_ai_oauth_tokens() -> Option<ClaudeAiOAuthTokensSnapshot> {
             scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_string()],
             subscription_type: None,
             rate_limit_tier: None,
+            profile: None,
+            token_account: None,
         });
     }
     crate::utils::secure_storage::get_secure_storage()
@@ -1037,8 +1057,16 @@ async fn check_and_refresh_oauth_token_if_needed_impl(force: bool) -> anyhow::Re
         return Ok(false);
     }
 
+    let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+        return Ok(false);
+    };
+    // For Claude.ai subscribers, omit scopes so the default
+    // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
+    // (e.g. adding user:file_upload) on refresh without re-login.
+    let scopes = (!crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes)))
+        .then_some(tokens.scopes.as_slice());
     let refreshed_tokens =
-        crate::services::oauth::client::refresh_oauth_token(&tokens, None).await?;
+        crate::services::oauth::client::refresh_oauth_token(refresh_token, scopes).await?;
     save_oauth_tokens_if_needed(&refreshed_tokens)?;
     Ok(true)
 }
@@ -1946,6 +1974,8 @@ mod tests {
             scopes: vec!["user:inference".to_string(), "user:profile".to_string()],
             subscription_type: None,
             rate_limit_tier: None,
+            profile: None,
+            token_account: None,
         })
         .expect_err("the final credential update outlet is default-closed");
         let prepared = LAST_PREPARED_OAUTH_CREDENTIALS
@@ -1998,6 +2028,8 @@ mod tests {
             scopes: vec!["user:profile".to_string()],
             subscription_type: None,
             rate_limit_tier: None,
+            profile: None,
+            token_account: None,
         })
         .unwrap();
         assert_eq!(
@@ -2015,6 +2047,8 @@ mod tests {
             scopes: vec!["user:inference".to_string()],
             subscription_type: None,
             rate_limit_tier: None,
+            profile: None,
+            token_account: None,
         })
         .unwrap();
         assert_eq!(
@@ -2067,6 +2101,8 @@ mod tests {
             scopes: vec!["user:inference".to_string()],
             subscription_type: None,
             rate_limit_tier: None,
+            profile: None,
+            token_account: None,
         })
         .expect_err("OAuth credential persistence must be default-closed");
         assert!(

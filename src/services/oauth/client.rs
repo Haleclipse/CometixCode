@@ -1,10 +1,9 @@
 //! Claude OAuth client transport.
 //! Maps to: CC `services/oauth/client.ts`.
 //!
-//! The authorize URL, the code exchange, the profile, the roles, the stored
-//! account and API-key creation are ported, each send behind the L2 OAuth
-//! gate; the token refresh serves the MCP proxy. The refresh's profile
-//! enrichment remains an explicit partial seam.
+//! The authorize URL, the code exchange, the token refresh with its profile
+//! enrichment, the profile, the roles, the stored account and API-key
+//! creation are ported, each send behind the L2 OAuth gate.
 
 use crate::constants::oauth::{
     ALL_OAUTH_SCOPES, CLAUDE_AI_INFERENCE_SCOPE, CLAUDE_AI_OAUTH_SCOPES, get_oauth_config,
@@ -127,41 +126,27 @@ pub fn is_oauth_token_expired(expires_at: Option<u64>) -> bool {
 static LAST_PREPARED_REFRESH_REQUEST: std::sync::Mutex<Option<(String, Value)>> =
     std::sync::Mutex::new(None);
 
-/// Maps to: CC `services/oauth/client.ts:146-274` `refreshOAuthToken`.
-///
-/// The existing Rust token snapshot is the typed transport used by the live MCP
-/// proxy caller. Requested scopes model the source `options.scopes`; an absent
-/// or empty list delegates to canonical `CLAUDE_AI_OAUTH_SCOPES`.
-///
-/// Partial seam: the source profile request, global-account update, raw profile,
-/// and token-account projection are not available in the current Rust auth
-/// lifecycle. Existing subscription/rate-limit values are therefore carried
-/// through unchanged. The current transport also preserves its prior scope and
-/// one-hour expiry fallbacks for incomplete refresh responses.
+/// Maps to: CC `services/oauth/client.ts:146-274` `refreshOAuthToken`: the
+/// refresh-token grant for the requested scopes (all Claude.ai scopes when
+/// none are), then, unless the stored account and tokens already have it,
+/// the profile, whose fields present are stored on the account; the tokens
+/// take the profile's subscription and rate-limit tier, else the stored ones.
+/// A failure inside CC's `try` — everything after the body is built — is
+/// logged with the response body axios carries, and returned.
 pub async fn refresh_oauth_token(
-    tokens: &ClaudeAiOAuthTokensSnapshot,
+    refresh_token: &str,
     requested_scopes: Option<&[String]>,
 ) -> anyhow::Result<ClaudeAiOAuthTokensSnapshot> {
-    let refresh_token = tokens
-        .refresh_token
-        .as_deref()
-        .filter(|refresh_token| !refresh_token.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("OAuth refresh token is unavailable"))?;
     let config = get_oauth_config()?;
-    let requested_scopes = requested_scopes
+    let scope = requested_scopes
         .filter(|scopes| !scopes.is_empty())
-        .map(|scopes| scopes.to_vec())
-        .unwrap_or_else(|| {
-            CLAUDE_AI_OAUTH_SCOPES
-                .iter()
-                .map(|scope| (*scope).to_string())
-                .collect()
-        });
+        .map(|scopes| scopes.join(" "))
+        .unwrap_or_else(|| CLAUDE_AI_OAUTH_SCOPES.join(" "));
     let body = serde_json::json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         "client_id": config.client_id,
-        "scope": requested_scopes.join(" "),
+        "scope": scope,
     });
     #[cfg(test)]
     {
@@ -171,15 +156,35 @@ pub async fn refresh_oauth_token(
             Some((config.token_url.clone(), body.clone()));
     }
 
+    let result = refresh(&config, &body, refresh_token).await;
+    if let Err(error) = &result {
+        crate::services::analytics::log_event(
+            "tengu_oauth_token_refresh_failure",
+            refresh_failure_metadata(error),
+        );
+    }
+    result
+}
+
+/// The failure event's metadata (`:258-272`): the message, and the response
+/// body when axios rejected the response.
+fn refresh_failure_metadata(error: &anyhow::Error) -> Value {
+    let response_body = error
+        .downcast_ref::<AxiosStatusError>()
+        .and_then(|status| status.response_body.clone());
+    serde_json::json!({ "error": error.to_string(), "responseBody": response_body })
+}
+
+/// The `try` of `refreshOAuthToken` (`:165-258`).
+async fn refresh(
+    config: &crate::constants::oauth::OauthConfig,
+    body: &Value,
+    refresh_token: &str,
+) -> anyhow::Result<ClaudeAiOAuthTokensSnapshot> {
     // CC `axios.post` (`client.ts:166-169`), through the global interceptor;
     // `create_axios_instance` resolves the same proxy, NO_PROXY, mTLS and CA.
-    let client = crate::utils::proxy::create_axios_instance()?
-        .timeout(Duration::from_millis(15_000))
-        .build()?;
-    let request = client
-        .post(&config.token_url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(&body);
+    let client = crate::utils::proxy::create_axios_instance()?.build()?;
+    let request = refresh_request(&client, config, body)?;
     // Deviation (user-authorized): refreshing rotates the refresh token on the
     // server, so with Claude Code's stores read-only it would spend Claude
     // Code's token without being able to save the new one.
@@ -192,51 +197,245 @@ pub async fn refresh_oauth_token(
     if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
-    let response = request.send().await?;
-    if response.status() != reqwest::StatusCode::OK {
-        anyhow::bail!("Token refresh failed: {}", response.status());
+    let response = client
+        .execute(request)
+        .await
+        .map_err(|error| axios_send_error(error, 15_000))?;
+    let status = response.status();
+    if !status.is_success() {
+        // Axios hands the rejected response's body on the error.
+        let error_body = response.text().await.unwrap_or_default();
+        return Err(
+            refresh_status_error(status, &error_body).unwrap_or_else(|| {
+                AxiosStatusError {
+                    status: status.as_u16(),
+                    response_body: None,
+                }
+                .into()
+            }),
+        );
+    }
+    if let Some(error) = refresh_status_error(status, "") {
+        return Err(error);
     }
 
     let data = response.json::<Value>().await?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default();
+    let refreshed = refreshed_tokens(&data, refresh_token, now_ms());
+    crate::services::analytics::log_event(
+        "tengu_oauth_token_refresh_success",
+        serde_json::json!({}),
+    );
 
-    // CC: success/failure logEvent calls join with the intentionally omitted
-    // analytics subsystem; this source owner keeps the live transport result.
+    // Skip the extra /api/oauth/profile round-trip when we already have both
+    // the global-config profile fields AND the secure-storage subscription data.
+    let global_config = crate::utils::config::load_global_config();
+    let existing = crate::utils::auth::get_claude_ai_oauth_tokens();
+    let profile_info =
+        if have_profile_already(global_config.oauth_account.as_ref(), existing.as_ref()) {
+            None
+        } else {
+            Some(fetch_profile_info(&refreshed.access_token).await)
+        };
+
+    // Update the stored properties if they have changed
+    if let Some(info) = profile_info.as_ref()
+        && global_config.oauth_account.is_some()
+        && has_profile_updates(info)
+    {
+        crate::utils::config::save_global_config(|current| {
+            if let Some(account) = current.oauth_account.as_mut() {
+                apply_profile_updates(account, info);
+            }
+        })?;
+    }
+
+    Ok(refreshed_with_profile(refreshed, profile_info, existing))
+}
+
+/// The status rejection of a refresh response (`:166-174`): axios's for one
+/// outside 2xx, carrying the body; CC's own for another 2xx.
+fn refresh_status_error(status: reqwest::StatusCode, error_body: &str) -> Option<anyhow::Error> {
+    if !status.is_success() {
+        return Some(
+            AxiosStatusError {
+                status: status.as_u16(),
+                response_body: axios_response_body(error_body),
+            }
+            .into(),
+        );
+    }
+    (status != reqwest::StatusCode::OK)
+        .then(|| anyhow::anyhow!("Token refresh failed: {}", status_text(status)))
+}
+
+/// The returned tokens (`:241-257`): the profile's subscription type and
+/// rate-limit tier, else the stored tokens' — which keeps a paying user's
+/// subscription when the profile fetch fails — and the raw profile.
+fn refreshed_with_profile(
+    refreshed: ClaudeAiOAuthTokensSnapshot,
+    profile_info: Option<ProfileInfo>,
+    existing: Option<ClaudeAiOAuthTokensSnapshot>,
+) -> ClaudeAiOAuthTokensSnapshot {
+    let (stored_subscription_type, stored_rate_limit_tier) = existing
+        .map(|tokens| (tokens.subscription_type, tokens.rate_limit_tier))
+        .unwrap_or_default();
+    ClaudeAiOAuthTokensSnapshot {
+        subscription_type: profile_info
+            .as_ref()
+            .and_then(|info| info.subscription_type.clone())
+            .or(stored_subscription_type),
+        rate_limit_tier: profile_info
+            .as_ref()
+            .and_then(|info| info.rate_limit_tier.clone())
+            .or(stored_rate_limit_tier),
+        profile: profile_info.and_then(|info| info.raw_profile),
+        ..refreshed
+    }
+}
+
+/// The JSON `POST` of `refreshOAuthToken` (`:166-169`), 15 s.
+fn refresh_request(
+    client: &reqwest::Client,
+    config: &crate::constants::oauth::OauthConfig,
+    body: &Value,
+) -> anyhow::Result<reqwest::Request> {
+    Ok(client
+        .post(&config.token_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(body)
+        .timeout(Duration::from_millis(15_000))
+        .build()?)
+}
+
+/// Axios's rejection of a status outside 2xx, carrying the response's data
+/// as `JSON.stringify` gives it when the data is truthy (`:260-263`).
+#[derive(Debug)]
+struct AxiosStatusError {
+    status: u16,
+    response_body: Option<String>,
+}
+
+impl std::fmt::Display for AxiosStatusError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Request failed with status code {}", self.status)
+    }
+}
+
+impl std::error::Error for AxiosStatusError {}
+
+/// `JSON.stringify(error.response.data)` when the data is truthy: axios
+/// parses a JSON body and hands back any other as the string it is. Parsing
+/// and stringifying go through the JS-faithful `slow_operations` pair, so
+/// numbers and key order come out as `JSON.stringify` writes them.
+fn axios_response_body(body: &str) -> Option<String> {
+    match crate::utils::slow_operations::json_parse(body) {
+        Ok(data) => crate::utils::zod::js_to_boolean(&data.to_json())
+            .then(|| crate::utils::slow_operations::json_stringify(&data, 0)),
+        Err(_) => (!body.is_empty()).then(|| {
+            crate::utils::slow_operations::json_stringify(&Value::String(body.to_string()), 0)
+        }),
+    }
+}
+
+/// `Date.now()`.
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+}
+
+/// The tokens a refresh response gives (`:175-182`, `:241-257`) before the
+/// profile is consulted.
+/// - An access token that is missing or not a string is the empty string,
+///   which the token read treats as none, as it does CC's `undefined`.
+/// - `refresh_token` keeps the old one only when the response has none (a
+///   destructuring default applies to `undefined`, not `null`).
+/// - `expires_in` goes through JS number coercion (`null` is 0, `"3600"` is
+///   3600); a missing or unreadable one gives no expiry, CC's `NaN`, so the
+///   tokens are not saved (`!tokens.expiresAt`). A negative expiry, which CC
+///   saves as already expired, has no unsigned form here and is not saved
+///   either.
+/// - A missing `scope` gives none.
+fn refreshed_tokens(data: &Value, refresh_token: &str, now: f64) -> ClaudeAiOAuthTokensSnapshot {
     let access_token = data
         .get("access_token")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Token refresh did not return access_token"))?
+        .unwrap_or_default()
         .to_string();
-    let refresh_token = data
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| tokens.refresh_token.clone());
-    let expires_in_secs = data
-        .get("expires_in")
-        .and_then(Value::as_u64)
-        .unwrap_or(3600);
-    let parsed_scopes = parse_scopes(data.get("scope").and_then(Value::as_str));
-    let scopes = if parsed_scopes.is_empty() {
-        tokens.scopes.clone()
-    } else {
-        parsed_scopes
+    let refresh_token = match data.get("refresh_token") {
+        None => Some(refresh_token.to_string()),
+        Some(token) => token.as_str().map(str::to_string),
     };
-    Ok(ClaudeAiOAuthTokensSnapshot {
+    let expires_at = data
+        .get("expires_in")
+        .map(crate::utils::zod::js_to_number)
+        .map(|expires_in| now + expires_in * 1000.0)
+        .filter(|expires_at| expires_at.is_finite() && *expires_at >= 0.0)
+        .map(|expires_at| expires_at as u64);
+    let token_account = data
+        .get("account")
+        .filter(|account| crate::utils::zod::js_to_boolean(account))
+        .map(|account| {
+            let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+            crate::utils::auth::TokenAccount {
+                uuid: text(account.get("uuid")),
+                email_address: text(account.get("email_address")),
+                organization_uuid: text(data.get("organization").and_then(|org| org.get("uuid"))),
+            }
+        });
+    ClaudeAiOAuthTokensSnapshot {
         access_token,
         refresh_token,
-        expires_at: Some(now.saturating_add(expires_in_secs.saturating_mul(1000))),
-        scopes,
-        subscription_type: tokens.subscription_type.clone(),
-        rate_limit_tier: tokens.rate_limit_tier.clone(),
+        expires_at,
+        scopes: parse_scopes(data.get("scope").and_then(Value::as_str)),
+        subscription_type: None,
+        rate_limit_tier: None,
+        profile: None,
+        token_account,
+    }
+}
+
+/// `haveProfileAlready` (`:202-207`): the stored account's billing type and
+/// both dates, and the stored tokens' subscription and rate-limit tier.
+fn have_profile_already(
+    account: Option<&crate::utils::config::AccountInfo>,
+    existing: Option<&ClaudeAiOAuthTokensSnapshot>,
+) -> bool {
+    account.is_some_and(|account| {
+        account.billing_type.is_some()
+            && account.account_created_at.is_some()
+            && account.subscription_created_at.is_some()
+    }) && existing.is_some_and(|tokens| {
+        tokens.subscription_type.is_some() && tokens.rate_limit_tier.is_some()
     })
+}
+
+/// Whether the profile has a field `refreshOAuthToken` stores (`:214-231`).
+fn has_profile_updates(info: &ProfileInfo) -> bool {
+    info.display_name.is_some()
+        || info.has_extra_usage_enabled.is_some()
+        || info.billing_type.is_some()
+        || info.account_created_at.is_some()
+        || info.subscription_created_at.is_some()
+}
+
+/// The profile's fields merged into the stored account (`:214-238`).
+fn apply_profile_updates(account: &mut crate::utils::config::AccountInfo, info: &ProfileInfo) {
+    if let Some(display_name) = &info.display_name {
+        account.display_name = Some(display_name.clone());
+    }
+    if let Some(has_extra_usage_enabled) = info.has_extra_usage_enabled {
+        account.has_extra_usage_enabled = Some(has_extra_usage_enabled);
+    }
+    if let Some(billing_type) = &info.billing_type {
+        account.billing_type = Some(billing_type.clone());
+    }
+    if let Some(account_created_at) = &info.account_created_at {
+        account.account_created_at = Some(account_created_at.clone());
+    }
+    if let Some(subscription_created_at) = &info.subscription_created_at {
+        account.subscription_created_at = Some(subscription_created_at.clone());
+    }
 }
 
 /// The token response's `account` (CC `OAuthTokenExchangeResponse`, whose
@@ -769,17 +968,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    fn tokens() -> ClaudeAiOAuthTokensSnapshot {
-        ClaudeAiOAuthTokensSnapshot {
-            access_token: "old-access".to_string(),
-            refresh_token: Some("old-refresh".to_string()),
-            expires_at: Some(1),
-            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_string()],
-            subscription_type: Some("pro".to_string()),
-            rate_limit_tier: Some("default_claude_pro".to_string()),
-        }
-    }
-
     #[test]
     fn should_use_claude_ai_auth_matches_official_scope_check() {
         assert!(!should_use_claude_ai_auth(None));
@@ -818,12 +1006,313 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(refresh_oauth_token(&tokens(), None))
+            .block_on(refresh_oauth_token("old-refresh", None))
             .expect_err("unapproved endpoint must fail before transport");
         assert_eq!(
             error.to_string(),
             "CLAUDE_CODE_CUSTOM_OAUTH_URL is not an approved endpoint."
         );
+        // CC reads the config while building the body, before its `try`, so
+        // this failure is not logged as a refresh failure.
+        assert!(
+            !crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(
+                    |(event, metadata)| event == "tengu_oauth_token_refresh_failure"
+                        && metadata["error"] == error.to_string()
+                )
+        );
+    }
+
+    /// The refresh request (`:166-169`): a JSON `POST` of the body to the
+    /// token URL, 15 s.
+    #[test]
+    fn the_refresh_request_matches_official() {
+        let config = get_oauth_config().unwrap();
+        let client = crate::utils::proxy::create_axios_instance()
+            .unwrap()
+            .build()
+            .unwrap();
+        let body = serde_json::json!({"grant_type": "refresh_token"});
+        let request = refresh_request(&client, &config, &body).unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), config.token_url);
+        assert_eq!(
+            request.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+        assert_eq!(request.timeout(), Some(&Duration::from_millis(15_000)));
+        let sent = request.body().and_then(reqwest::Body::as_bytes).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(sent).unwrap(), body);
+    }
+
+    /// The tokens a response gives (`:175-182`, `:241-257`).
+    #[test]
+    fn refreshed_tokens_follow_the_official_destructuring() {
+        let full = serde_json::json!({
+            "access_token": "a",
+            "refresh_token": "r2",
+            "expires_in": 3600,
+            "scope": "user:inference user:profile",
+            "account": {"uuid": "u", "email_address": "e@x"},
+            "organization": {"uuid": "o"},
+        });
+        let tokens = refreshed_tokens(&full, "r1", 1_000.0);
+        assert_eq!(tokens.access_token, "a");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("r2"));
+        assert_eq!(tokens.expires_at, Some(3_601_000));
+        assert_eq!(tokens.scopes, ["user:inference", "user:profile"]);
+        assert_eq!(
+            tokens.token_account,
+            Some(crate::utils::auth::TokenAccount {
+                uuid: Some("u".to_string()),
+                email_address: Some("e@x".to_string()),
+                organization_uuid: Some("o".to_string()),
+            })
+        );
+
+        // A destructuring default applies to a missing value, not to null.
+        let bare = serde_json::json!({"access_token": "a"});
+        let tokens = refreshed_tokens(&bare, "r1", 1_000.0);
+        assert_eq!(tokens.refresh_token.as_deref(), Some("r1"));
+        assert_eq!(tokens.expires_at, None);
+        assert!(tokens.scopes.is_empty());
+        assert_eq!(tokens.token_account, None);
+        let null = serde_json::json!({"access_token": "a", "refresh_token": null, "account": null});
+        let tokens = refreshed_tokens(&null, "r1", 1_000.0);
+        assert_eq!(tokens.refresh_token, None);
+        assert_eq!(tokens.token_account, None);
+
+        // A truthy account that is not an object still gives one, empty.
+        let odd = serde_json::json!({"access_token": "a", "account": "x"});
+        assert_eq!(
+            refreshed_tokens(&odd, "r1", 0.0).token_account,
+            Some(crate::utils::auth::TokenAccount::default())
+        );
+
+        // No access token, or one that is not a string, gives the empty one,
+        // which the token read treats as none.
+        for missing in [
+            serde_json::json!({}),
+            serde_json::json!({"access_token": null}),
+            serde_json::json!({"access_token": 7}),
+        ] {
+            assert_eq!(refreshed_tokens(&missing, "r1", 0.0).access_token, "");
+        }
+
+        // `Date.now() + expiresIn * 1000` with JS coercion, against Node and
+        // Bun with `now` 1000.
+        for (expires_in, expected) in [
+            (serde_json::json!(null), Some(1_000)),
+            (serde_json::json!("3600"), Some(3_601_000)),
+            (serde_json::json!(true), Some(2_000)),
+            (serde_json::json!([5]), Some(6_000)),
+            (serde_json::json!("x"), None),
+            (serde_json::json!({}), None),
+            (serde_json::json!(-1), Some(0)),
+        ] {
+            let data = serde_json::json!({"access_token": "a", "expires_in": expires_in});
+            assert_eq!(
+                refreshed_tokens(&data, "r1", 1_000.0).expires_at,
+                expected,
+                "{expires_in}"
+            );
+        }
+    }
+
+    fn profile_account() -> crate::utils::config::AccountInfo {
+        crate::utils::config::AccountInfo {
+            billing_type: Some("stripe".to_string()),
+            account_created_at: Some("2024".to_string()),
+            subscription_created_at: Some("2025".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn stored_tokens() -> ClaudeAiOAuthTokensSnapshot {
+        ClaudeAiOAuthTokensSnapshot {
+            access_token: "a".to_string(),
+            refresh_token: None,
+            expires_at: None,
+            scopes: Vec::new(),
+            subscription_type: Some("pro".to_string()),
+            rate_limit_tier: Some("tier".to_string()),
+            profile: None,
+            token_account: None,
+        }
+    }
+
+    /// `haveProfileAlready` (`:202-207`) needs all five fields.
+    #[test]
+    fn the_profile_is_skipped_only_with_all_five_fields() {
+        let account = profile_account();
+        let tokens = stored_tokens();
+        assert!(have_profile_already(Some(&account), Some(&tokens)));
+        assert!(!have_profile_already(None, Some(&tokens)));
+        assert!(!have_profile_already(Some(&account), None));
+        let without = |change: fn(&mut crate::utils::config::AccountInfo)| {
+            let mut account = profile_account();
+            change(&mut account);
+            have_profile_already(Some(&account), Some(&stored_tokens()))
+        };
+        assert!(!without(|account| account.billing_type = None));
+        assert!(!without(|account| account.account_created_at = None));
+        assert!(!without(|account| account.subscription_created_at = None));
+        let without_token = |change: fn(&mut ClaudeAiOAuthTokensSnapshot)| {
+            let mut tokens = stored_tokens();
+            change(&mut tokens);
+            have_profile_already(Some(&profile_account()), Some(&tokens))
+        };
+        assert!(!without_token(|tokens| tokens.subscription_type = None));
+        assert!(!without_token(|tokens| tokens.rate_limit_tier = None));
+    }
+
+    /// The profile's fields stored on the account (`:213-239`): each one
+    /// present replaces the stored one, an absent one leaves it.
+    #[test]
+    fn the_profile_updates_the_stored_account_field_by_field() {
+        assert!(!has_profile_updates(&ProfileInfo::default()));
+        let info = ProfileInfo {
+            display_name: Some("Ann".to_string()),
+            has_extra_usage_enabled: Some(false),
+            billing_type: Some("apple".to_string()),
+            account_created_at: Some("2023".to_string()),
+            subscription_created_at: Some("2026".to_string()),
+            ..ProfileInfo::default()
+        };
+        assert!(has_profile_updates(&info));
+        let mut account = profile_account();
+        account.display_name = Some("old".to_string());
+        apply_profile_updates(&mut account, &info);
+        assert_eq!(account.display_name.as_deref(), Some("Ann"));
+        assert_eq!(account.has_extra_usage_enabled, Some(false));
+        assert_eq!(account.billing_type.as_deref(), Some("apple"));
+        assert_eq!(account.account_created_at.as_deref(), Some("2023"));
+        assert_eq!(account.subscription_created_at.as_deref(), Some("2026"));
+
+        for single in [
+            ProfileInfo {
+                display_name: Some("x".into()),
+                ..ProfileInfo::default()
+            },
+            ProfileInfo {
+                has_extra_usage_enabled: Some(true),
+                ..ProfileInfo::default()
+            },
+            ProfileInfo {
+                billing_type: Some("x".into()),
+                ..ProfileInfo::default()
+            },
+            ProfileInfo {
+                account_created_at: Some("x".into()),
+                ..ProfileInfo::default()
+            },
+            ProfileInfo {
+                subscription_created_at: Some("x".into()),
+                ..ProfileInfo::default()
+            },
+        ] {
+            assert!(has_profile_updates(&single));
+        }
+        let mut untouched = profile_account();
+        untouched.display_name = Some("kept".to_string());
+        untouched.has_extra_usage_enabled = Some(true);
+        apply_profile_updates(&mut untouched, &ProfileInfo::default());
+        assert_eq!(untouched.display_name.as_deref(), Some("kept"));
+        assert_eq!(untouched.has_extra_usage_enabled, Some(true));
+        assert_eq!(untouched.billing_type.as_deref(), Some("stripe"));
+        assert_eq!(untouched.account_created_at.as_deref(), Some("2024"));
+        assert_eq!(untouched.subscription_created_at.as_deref(), Some("2025"));
+    }
+
+    /// `JSON.stringify(error.response.data)` when the data is truthy, axios
+    /// handing back a body that is not JSON as a string.
+    #[test]
+    fn the_failure_carries_the_response_body_like_axios() {
+        assert_eq!(
+            axios_response_body(r#"{"error":"invalid_grant"}"#).as_deref(),
+            Some(r#"{"error":"invalid_grant"}"#)
+        );
+        assert_eq!(axios_response_body("[]").as_deref(), Some("[]"));
+        assert_eq!(axios_response_body("oops").as_deref(), Some(r#""oops""#));
+        for falsy in ["", "null", "0", "false", r#""""#] {
+            assert_eq!(axios_response_body(falsy), None, "{falsy}");
+        }
+        // As `JSON.stringify(JSON.parse(…))` writes it under Node and Bun:
+        // integer keys first, `1.0` as `1`, `1e2` as `100`.
+        assert_eq!(
+            axios_response_body(r#"{"error":"x","retry":1.0,"n":1e2,"2":0}"#).as_deref(),
+            Some(r#"{"2":0,"error":"x","retry":1,"n":100}"#)
+        );
+        let error = AxiosStatusError {
+            status: 400,
+            response_body: None,
+        };
+        assert_eq!(error.to_string(), "Request failed with status code 400");
+    }
+
+    /// A status outside 2xx is axios's rejection, with the body, before CC's
+    /// own check of another 2xx (`:166-174`); the failure event carries the
+    /// body only for axios's (`:258-272`).
+    #[test]
+    fn a_refresh_status_is_rejected_as_axios_then_cc_do() {
+        let rejected = refresh_status_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant"}"#,
+        )
+        .unwrap();
+        assert_eq!(rejected.to_string(), "Request failed with status code 400");
+        assert_eq!(
+            refresh_failure_metadata(&rejected),
+            serde_json::json!({
+                "error": "Request failed with status code 400",
+                "responseBody": r#"{"error":"invalid_grant"}"#,
+            })
+        );
+
+        let created = refresh_status_error(reqwest::StatusCode::CREATED, "").unwrap();
+        assert_eq!(created.to_string(), "Token refresh failed: Created");
+        assert_eq!(
+            refresh_failure_metadata(&created),
+            serde_json::json!({ "error": "Token refresh failed: Created", "responseBody": null })
+        );
+        assert!(refresh_status_error(reqwest::StatusCode::OK, "").is_none());
+    }
+
+    /// The returned tokens (`:241-257`): the profile's subscription and tier
+    /// first, the stored ones when the profile has none or was not fetched,
+    /// and the raw profile.
+    #[test]
+    fn the_returned_tokens_prefer_the_profile_then_the_stored_ones() {
+        let refreshed = refreshed_tokens(&serde_json::json!({"access_token": "a"}), "r", 0.0);
+        let profile = crate::services::oauth::get_oauth_profile::OAuthProfileResponse::default();
+        let fetched = ProfileInfo {
+            subscription_type: Some("max".to_string()),
+            rate_limit_tier: Some("max_tier".to_string()),
+            raw_profile: Some(profile.clone()),
+            ..ProfileInfo::default()
+        };
+        let tokens =
+            refreshed_with_profile(refreshed.clone(), Some(fetched), Some(stored_tokens()));
+        assert_eq!(tokens.subscription_type.as_deref(), Some("max"));
+        assert_eq!(tokens.rate_limit_tier.as_deref(), Some("max_tier"));
+        assert_eq!(tokens.profile, Some(profile));
+        assert_eq!(tokens.access_token, "a");
+
+        let empty = refreshed_with_profile(
+            refreshed.clone(),
+            Some(ProfileInfo::default()),
+            Some(stored_tokens()),
+        );
+        assert_eq!(empty.subscription_type.as_deref(), Some("pro"));
+        assert_eq!(empty.rate_limit_tier.as_deref(), Some("tier"));
+        assert_eq!(empty.profile, None);
+
+        let skipped = refreshed_with_profile(refreshed.clone(), None, Some(stored_tokens()));
+        assert_eq!(skipped.subscription_type.as_deref(), Some("pro"));
+        let nothing = refreshed_with_profile(refreshed, None, None);
+        assert_eq!(nothing.subscription_type, None);
+        assert_eq!(nothing.rate_limit_tier, None);
     }
 
     #[test]
@@ -841,7 +1330,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(refresh_oauth_token(&tokens(), None))
+            .block_on(refresh_oauth_token("old-refresh", None))
             .expect_err("credential HTTP send must be default-closed");
         assert!(
             error
@@ -858,6 +1347,34 @@ mod tests {
         assert_eq!(body["refresh_token"], "old-refresh");
         assert_eq!(body["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
         assert_eq!(body["scope"], CLAUDE_AI_OAUTH_SCOPES.join(" "));
+        // Inside CC's `try`, the gate's refusal is logged as a failure.
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(
+                    |(event, metadata)| event == "tengu_oauth_token_refresh_failure"
+                        && *metadata == serde_json::json!({ "error": error.to_string() })
+                )
+        );
+
+        // Requested scopes replace the default; an empty list does not.
+        let scopes = ["user:inference".to_string(), "user:profile".to_string()];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (requested, expected) in [
+            (Some(&scopes[..]), "user:inference user:profile".to_string()),
+            (Some(&[][..]), CLAUDE_AI_OAUTH_SCOPES.join(" ")),
+        ] {
+            let _ = runtime.block_on(refresh_oauth_token("r", requested));
+            let (_, body) = LAST_PREPARED_REFRESH_REQUEST
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            assert_eq!(body["scope"], expected);
+        }
     }
 
     /// CC `buildAuthUrl` (`client.ts:46-105`) on the Node and Bun values of

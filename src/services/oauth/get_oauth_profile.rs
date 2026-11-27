@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// The profile response's `account`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct OAuthProfileAccount {
     pub uuid: Option<String>,
@@ -28,7 +28,7 @@ pub struct OAuthProfileAccount {
 }
 
 /// The profile response's `organization`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct OAuthProfileOrganization {
     pub uuid: Option<String>,
@@ -40,7 +40,7 @@ pub struct OAuthProfileOrganization {
 }
 
 /// CC `OAuthProfileResponse`, by its 2.1.88 uses.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct OAuthProfileResponse {
     pub account: Option<OAuthProfileAccount>,
