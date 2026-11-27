@@ -776,7 +776,7 @@ async fn maybe_remove_api_key_from_macos_keychain() -> anyhow::Result<()> {
 /// The two refusals of a credential outlet: the L2 OAuth gate and Claude
 /// Code's read-only stores. It reads neither switch; the outlets do, before
 /// their first effect.
-fn is_credential_store_refusal(error: &anyhow::Error) -> bool {
+pub(crate) fn is_credential_store_refusal(error: &anyhow::Error) -> bool {
     error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
         || error.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>()
 }
@@ -846,30 +846,58 @@ fn credentials_json_snapshot(value: &serde_json::Value) -> Option<ClaudeAiCreden
 static LAST_PREPARED_OAUTH_CREDENTIALS: std::sync::Mutex<Option<serde_json::Value>> =
     std::sync::Mutex::new(None);
 
-/// Maps to: CC `utils/auth.ts:1194-1253` `saveOAuthTokensIfNeeded`.
+/// Maps to: CC `utils/auth.ts:1194-1253` `saveOAuthTokensIfNeeded`:
+/// - tokens without Claude.ai scopes, and inference-only tokens (no refresh
+///   token or expiry, from the environment), are not saved, each with its
+///   event, and count as saved;
+/// - otherwise the stored credentials get the tokens, the subscription type
+///   and tier falling back to the stored ones (a failed profile fetch must
+///   not clobber them), and are updated: `tengu_oauth_tokens_saved` or
+///   `_save_failed` by the update's status, then the betas and tool-schema
+///   caches cleared and the status returned;
+/// - an update that throws is logged with `tengu_oauth_tokens_save_exception`
+///   and gives `{ success: false, warning: 'Failed to save OAuth tokens' }`.
 ///
-/// The service refresh owner supplies the absolute expiry and refreshed token
-/// fields; this function owns Claude.ai eligibility, secure-storage fallback,
-/// stored plan metadata fallback, and request-shape cache invalidation. Rust's
-/// `Result` projects the source update status; as in CC, request-shape caches
-/// are invalidated after an enabled update attempt even when persistence reports
-/// a failure. There is no separate memoized OAuth-token cache in this reader.
-pub fn save_oauth_tokens_if_needed(tokens: &ClaudeAiOAuthTokensSnapshot) -> anyhow::Result<()> {
+/// CC never throws here. Deviation: the two credential refusals (the L2 OAuth
+/// gate, Claude Code's read-only stores) are returned as errors, before the
+/// update, so a closed outlet never passes for a save that ran. CC's clear of
+/// the `getClaudeAIOAuthTokens` memo has no counterpart, the port reading
+/// every time.
+pub(crate) fn save_oauth_tokens_if_needed(
+    tokens: &ClaudeAiOAuthTokensSnapshot,
+) -> anyhow::Result<crate::utils::secure_storage::SecureStorageUpdate> {
+    use crate::utils::secure_storage::SecureStorageUpdate;
     if !crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes)) {
-        return Ok(());
+        crate::services::analytics::log_event(
+            "tengu_oauth_tokens_not_claude_ai",
+            serde_json::json!({}),
+        );
+        return Ok(SecureStorageUpdate {
+            success: true,
+            warning: None,
+        });
     }
-    let Some(refresh_token) = tokens
-        .refresh_token
-        .as_deref()
-        .filter(|refresh_token| !refresh_token.is_empty())
-    else {
-        return Ok(());
-    };
-    let Some(expires_at) = tokens.expires_at.filter(|expires_at| *expires_at != 0) else {
-        return Ok(());
+
+    // Skip saving inference-only tokens (they come from env vars)
+    let (Some(refresh_token), Some(expires_at)) = (
+        tokens
+            .refresh_token
+            .as_deref()
+            .filter(|refresh_token| !refresh_token.is_empty()),
+        tokens.expires_at.filter(|expires_at| *expires_at != 0),
+    ) else {
+        crate::services::analytics::log_event(
+            "tengu_oauth_tokens_inference_only",
+            serde_json::json!({}),
+        );
+        return Ok(SecureStorageUpdate {
+            success: true,
+            warning: None,
+        });
     };
 
     let secure_storage = crate::utils::secure_storage::get_secure_storage();
+    let storage_backend = secure_storage.name().to_string();
     let mut credentials = secure_storage
         .read()
         .unwrap_or_else(|| serde_json::json!({}));
@@ -909,21 +937,53 @@ pub fn save_oauth_tokens_if_needed(tokens: &ClaudeAiOAuthTokensSnapshot) -> anyh
     }
 
     // Deviation (L2, user-authorized OAuth safety gate): CC
-    // `utils/auth.ts:1237` persists the prepared merge. A blocked write returns
+    // `utils/auth.ts:1231` persists the prepared merge. A blocked write returns
     // before credential bytes or beta/tool-schema caches are mutated.
     if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
-    let update_result = secure_storage.update(&credentials).and_then(|status| {
-        if status.success {
-            Ok(())
-        } else {
-            anyhow::bail!("Failed to save OAuth tokens")
+    saved_oauth_tokens(&storage_backend, secure_storage.update(&credentials))
+}
+
+/// `saveOAuthTokensIfNeeded` from the update on (`:1231-1252`): its events, the
+/// caches cleared after a status, the exception's warning; the refusals
+/// returned.
+fn saved_oauth_tokens(
+    storage_backend: &str,
+    update: anyhow::Result<crate::utils::secure_storage::SecureStorageUpdate>,
+) -> anyhow::Result<crate::utils::secure_storage::SecureStorageUpdate> {
+    use crate::utils::secure_storage::SecureStorageUpdate;
+    match update {
+        Ok(update_status) => {
+            let event = if update_status.success {
+                "tengu_oauth_tokens_saved"
+            } else {
+                "tengu_oauth_tokens_save_failed"
+            };
+            crate::services::analytics::log_event(
+                event,
+                serde_json::json!({ "storageBackend": storage_backend }),
+            );
+            crate::utils::betas::clear_betas_caches();
+            crate::utils::tool_schema_cache::clear_tool_schema_cache();
+            Ok(update_status)
         }
-    });
-    crate::utils::betas::clear_betas_caches();
-    crate::utils::tool_schema_cache::clear_tool_schema_cache();
-    update_result
+        Err(error) if is_credential_store_refusal(&error) => Err(error),
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            crate::services::analytics::log_event(
+                "tengu_oauth_tokens_save_exception",
+                serde_json::json!({
+                    "storageBackend": storage_backend,
+                    "error": error.to_string(),
+                }),
+            );
+            Ok(SecureStorageUpdate {
+                success: false,
+                warning: Some("Failed to save OAuth tokens".to_string()),
+            })
+        }
+    }
 }
 
 pub fn read_claude_ai_credentials_snapshot(
@@ -1486,11 +1546,7 @@ async fn refresh_under_lock() -> std::result::Result<bool, RefreshFailure> {
         // CC's saveOAuthTokensIfNeeded never throws and its result is not
         // read: a failed save still counts as a refresh. Only the two
         // credential refusals leave here.
-        if let Err(error) = save_oauth_tokens_if_needed(&refreshed_tokens)
-            && is_credential_store_refusal(&error)
-        {
-            return Err(error);
-        }
+        save_oauth_tokens_if_needed(&refreshed_tokens)?;
 
         // Clear the cache after refreshing token
         clear_oauth_token_cache();
@@ -1600,6 +1656,130 @@ pub fn get_account_information() -> Option<UserAccountInfo> {
     }
 
     Some(account_info)
+}
+
+/// Maps to: CC `utils/auth.ts:1911-1913` `OrgValidationResult`: success, or
+/// the error to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrgValidationResult {
+    Valid,
+    Invalid { message: String },
+}
+
+/// Maps to: CC `utils/auth.ts:1923-2000` `validateForceLoginOrg`: whether the
+/// active OAuth token belongs to the organization the policy settings'
+/// `forceLoginOrgUUID` requires. It fails closed: when that is set and the
+/// token's organization cannot be determined (network error, missing profile
+/// data), validation fails. Valid without the setting, without Anthropic
+/// auth, without tokens, and over `claude ssh` (`ANTHROPIC_UNIX_SOCKET`),
+/// where the local side already checked.
+///
+/// As CC's promise rejects when the refresh check does, an error from the
+/// refresh check is returned (with the L2 OAuth gate closed, its refusal).
+/// The profile fetch gives `None` for any failure, the gate's refusal
+/// included, so a closed gate there fails closed as "Unable to verify"; and
+/// an unapproved custom OAuth URL, which makes CC's profile fetch reject
+/// before its `try` (`getOauthProfile.ts:40`), fails closed the same way.
+/// Callers get either form; both block.
+pub async fn validate_force_login_org() -> anyhow::Result<OrgValidationResult> {
+    // `claude ssh` remote: real auth lives on the local machine and is injected
+    // by the proxy. The placeholder token can't be validated against the profile
+    // endpoint. The local side already ran this check before establishing the session.
+    if crate::utils::process_env::var("ANTHROPIC_UNIX_SOCKET")
+        .truthy()
+        .is_some()
+    {
+        return Ok(OrgValidationResult::Valid);
+    }
+
+    if !is_anthropic_auth_enabled() {
+        return Ok(OrgValidationResult::Valid);
+    }
+
+    let Some(required_org_uuid) = crate::utils::settings::get_settings_for_source(
+        crate::utils::settings::constants::SettingSource::Policy,
+    )
+    .and_then(|settings| settings.force_login_org_uuid)
+    .filter(|uuid| !uuid.is_empty()) else {
+        return Ok(OrgValidationResult::Valid);
+    };
+
+    // Ensure the access token is fresh before hitting the profile endpoint.
+    // No-op for env-var tokens (refreshToken is null).
+    check_and_refresh_oauth_token_if_needed(false).await?;
+
+    let Some(tokens) = get_claude_ai_oauth_tokens() else {
+        return Ok(OrgValidationResult::Valid);
+    };
+
+    // Always fetch the authoritative org UUID from the profile endpoint.
+    // Even keychain-sourced tokens verify server-side: the cached org UUID
+    // in ~/.claude.json is user-writable and cannot be trusted.
+    let source = get_auth_token_source().source;
+    let profile = crate::services::oauth::get_oauth_profile::get_oauth_profile_from_oauth_token(
+        &tokens.access_token,
+    )
+    .await;
+    Ok(org_validation(&required_org_uuid, profile, source))
+}
+
+/// `validateForceLoginOrg` from the profile on (`:1959-1999`). An absent
+/// organization or UUID compares as the empty string, where CC throws on the
+/// first and prints `undefined` for the second.
+fn org_validation(
+    required_org_uuid: &str,
+    profile: Option<crate::services::oauth::get_oauth_profile::OAuthProfileResponse>,
+    source: AuthTokenSource,
+) -> OrgValidationResult {
+    let is_env_var_token = matches!(
+        source,
+        AuthTokenSource::ClaudeCodeOauthToken | AuthTokenSource::ClaudeCodeOauthTokenFileDescriptor
+    );
+    let Some(profile) = profile else {
+        // Fail closed — we can't verify the org
+        return OrgValidationResult::Invalid {
+            message: format!(
+                "Unable to verify organization for the current authentication token.\n\
+                 This machine requires organization {required_org_uuid} but the profile could not be fetched.\n\
+                 This may be a network error, or the token may lack the user:profile scope required for\n\
+                 verification (tokens from 'claude setup-token' do not include this scope).\n\
+                 Try again, or obtain a full-scope token via 'claude auth login'."
+            ),
+        };
+    };
+
+    let token_org_uuid = profile
+        .organization
+        .and_then(|organization| organization.uuid)
+        .unwrap_or_default();
+    if token_org_uuid == required_org_uuid {
+        return OrgValidationResult::Valid;
+    }
+
+    if is_env_var_token {
+        let env_var_name = if source == AuthTokenSource::ClaudeCodeOauthToken {
+            "CLAUDE_CODE_OAUTH_TOKEN"
+        } else {
+            "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
+        };
+        return OrgValidationResult::Invalid {
+            message: format!(
+                "The {env_var_name} environment variable provides a token for a\n\
+                 different organization than required by this machine's managed settings.\n\n\
+                 Required organization: {required_org_uuid}\n\
+                 Token organization:   {token_org_uuid}\n\n\
+                 Remove the environment variable or obtain a token for the correct organization."
+            ),
+        };
+    }
+
+    OrgValidationResult::Invalid {
+        message: format!(
+            "Your authentication token belongs to organization {token_org_uuid},\n\
+             but this machine requires organization {required_org_uuid}.\n\n\
+             Please log in with the correct organization: claude auth login"
+        ),
+    }
 }
 
 /// Maps to: CC `utils/auth.ts:153-210` `getAuthTokenSource`.
@@ -2457,6 +2637,30 @@ mod tests {
             prepared["mcpOAuth"]["keep"]["accessToken"].as_str(),
             Some("mcp-token")
         );
+
+        // The tokens' own subscription and tier win over the stored ones
+        // (`tokens.subscriptionType ?? existing ?? null`).
+        save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+            access_token: "new-access".to_string(),
+            refresh_token: Some("new-refresh".to_string()),
+            expires_at: Some(1_900_000_000_000),
+            scopes: vec!["user:inference".to_string()],
+            subscription_type: Some("max".to_string()),
+            rate_limit_tier: Some("default_claude_max_20x".to_string()),
+            profile: None,
+            token_account: None,
+        })
+        .expect_err("the final credential update outlet is default-closed");
+        let prepared = LAST_PREPARED_OAUTH_CREDENTIALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap();
+        assert_eq!(prepared["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(
+            prepared["claudeAiOauth"]["rateLimitTier"],
+            "default_claude_max_20x"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2479,7 +2683,12 @@ mod tests {
         });
         std::fs::write(&credentials_path, original.to_string()).unwrap();
 
-        save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+        let saved = crate::utils::secure_storage::SecureStorageUpdate {
+            success: true,
+            warning: None,
+        };
+        let from = crate::services::analytics::queued_events_for_test().len();
+        let status = save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
             access_token: "api-only".to_string(),
             refresh_token: Some("refresh".to_string()),
             expires_at: Some(20),
@@ -2490,6 +2699,14 @@ mod tests {
             token_account: None,
         })
         .unwrap();
+        assert_eq!(status, saved);
+        assert_eq!(
+            crate::services::analytics::queued_events_for_test()[from..],
+            [(
+                "tengu_oauth_tokens_not_claude_ai".to_string(),
+                serde_json::json!({})
+            )]
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
                 &std::fs::read_to_string(&credentials_path).unwrap()
@@ -2498,17 +2715,34 @@ mod tests {
             original
         );
 
-        save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
-            access_token: "inference-only".to_string(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: vec!["user:inference".to_string()],
-            subscription_type: None,
-            rate_limit_tier: None,
-            profile: None,
-            token_account: None,
-        })
-        .unwrap();
+        // Either one missing or falsy is inference-only.
+        for (refresh_token, expires_at) in [
+            (None, Some(20)),
+            (Some("refresh"), None),
+            (Some(""), Some(20)),
+            (Some("refresh"), Some(0)),
+        ] {
+            let from = crate::services::analytics::queued_events_for_test().len();
+            let status = save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+                access_token: "inference-only".to_string(),
+                refresh_token: refresh_token.map(str::to_string),
+                expires_at,
+                scopes: vec!["user:inference".to_string()],
+                subscription_type: None,
+                rate_limit_tier: None,
+                profile: None,
+                token_account: None,
+            })
+            .unwrap();
+            assert_eq!(status, saved);
+            assert_eq!(
+                crate::services::analytics::queued_events_for_test()[from..],
+                [(
+                    "tengu_oauth_tokens_inference_only".to_string(),
+                    serde_json::json!({})
+                )]
+            );
+        }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
                 &std::fs::read_to_string(&credentials_path).unwrap()
@@ -2517,6 +2751,99 @@ mod tests {
             original
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The update's outcome (`auth.ts:1231-1252`): a status logs saved or
+    /// save_failed with the backend and clears the request-shape caches; a
+    /// throw logs the exception and gives the warning, the caches kept; a
+    /// refusal is returned.
+    #[test]
+    fn a_save_reports_the_updates_outcome_like_official() {
+        use crate::utils::secure_storage::SecureStorageUpdate;
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Seeds the tool-schema cache, and the betas cache with a sentinel
+        // that is no longer in the environment, so either cache shows whether
+        // it was cleared.
+        let _betas = EnvVarGuard::set("ANTHROPIC_BETAS", "");
+        let raw_model = format!("claude-sonnet-4-6-save-outcome-{}", std::process::id());
+        let betas_cached = || {
+            crate::utils::betas::get_all_model_betas(&raw_model)
+                .iter()
+                .any(|beta| beta == "save-outcome-sentinel")
+        };
+        let seed_caches = || {
+            crate::utils::tool_schema_cache::get_tool_schema_cache().insert(
+                "Read".to_string(),
+                crate::utils::tool_schema_cache::CachedSchema {
+                    name: "Read".to_string(),
+                    description: "Read a file".to_string(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    strict: None,
+                    eager_input_streaming: None,
+                },
+            );
+            crate::utils::betas::clear_betas_caches();
+            crate::utils::process_env::set("ANTHROPIC_BETAS", "save-outcome-sentinel");
+            assert!(betas_cached());
+            crate::utils::process_env::set("ANTHROPIC_BETAS", "");
+        };
+        let caches_seeded = || {
+            let tool_schema =
+                crate::utils::tool_schema_cache::get_tool_schema_cache().contains_key("Read");
+            assert_eq!(tool_schema, betas_cached(), "both caches go together");
+            tool_schema
+        };
+        for (success, event) in [
+            (true, "tengu_oauth_tokens_saved"),
+            (false, "tengu_oauth_tokens_save_failed"),
+        ] {
+            seed_caches();
+            let from = crate::services::analytics::queued_events_for_test().len();
+            let status = SecureStorageUpdate {
+                success,
+                warning: success.then(|| "plaintext".to_string()),
+            };
+            assert_eq!(
+                saved_oauth_tokens("keychain", Ok(status.clone())).unwrap(),
+                status
+            );
+            assert_eq!(
+                crate::services::analytics::queued_events_for_test()[from..],
+                [(
+                    event.to_string(),
+                    serde_json::json!({ "storageBackend": "keychain" })
+                )]
+            );
+            assert!(!caches_seeded());
+        }
+
+        seed_caches();
+        let from = crate::services::analytics::queued_events_for_test().len();
+        let status = saved_oauth_tokens("plaintext", Err(anyhow::anyhow!("disk full"))).unwrap();
+        assert_eq!(
+            status,
+            SecureStorageUpdate {
+                success: false,
+                warning: Some("Failed to save OAuth tokens".to_string()),
+            }
+        );
+        assert_eq!(
+            crate::services::analytics::queued_events_for_test()[from..],
+            [(
+                "tengu_oauth_tokens_save_exception".to_string(),
+                serde_json::json!({ "storageBackend": "plaintext", "error": "disk full" })
+            )]
+        );
+        assert!(caches_seeded());
+
+        let refused = saved_oauth_tokens(
+            "plaintext",
+            Err(crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly.into()),
+        )
+        .unwrap_err();
+        assert!(refused.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>());
     }
 
     #[test]
@@ -3682,5 +4009,137 @@ mod tests {
         );
         let other = RefreshFailure::from_error(&anyhow::anyhow!("disk full"));
         assert_eq!(other.into_error().to_string(), "disk full");
+    }
+
+    /// CC `validateForceLoginOrg`'s results from the profile on
+    /// (`auth.ts:1959-1999`); the expected messages are CC's templates run
+    /// under Node and Bun (identical).
+    #[test]
+    fn org_validation_matches_official_messages() {
+        use crate::services::oauth::get_oauth_profile::{
+            OAuthProfileOrganization, OAuthProfileResponse,
+        };
+        let profile = |uuid: &str| {
+            Some(OAuthProfileResponse {
+                organization: Some(OAuthProfileOrganization {
+                    uuid: Some(uuid.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let invalid = |message: &str| OrgValidationResult::Invalid {
+            message: message.to_string(),
+        };
+        assert_eq!(
+            org_validation("org-required", None, AuthTokenSource::ClaudeAi),
+            invalid(
+                "Unable to verify organization for the current authentication token.\nThis machine requires organization org-required but the profile could not be fetched.\nThis may be a network error, or the token may lack the user:profile scope required for\nverification (tokens from 'claude setup-token' do not include this scope).\nTry again, or obtain a full-scope token via 'claude auth login'."
+            )
+        );
+        assert_eq!(
+            org_validation(
+                "org-required",
+                profile("org-required"),
+                AuthTokenSource::ClaudeCodeOauthToken
+            ),
+            OrgValidationResult::Valid
+        );
+        assert_eq!(
+            org_validation(
+                "org-required",
+                profile("org-token"),
+                AuthTokenSource::ClaudeCodeOauthToken
+            ),
+            invalid(
+                "The CLAUDE_CODE_OAUTH_TOKEN environment variable provides a token for a\ndifferent organization than required by this machine's managed settings.\n\nRequired organization: org-required\nToken organization:   org-token\n\nRemove the environment variable or obtain a token for the correct organization."
+            )
+        );
+        assert_eq!(
+            org_validation(
+                "org-required",
+                profile("org-token"),
+                AuthTokenSource::ClaudeCodeOauthTokenFileDescriptor
+            ),
+            invalid(
+                "The CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR environment variable provides a token for a\ndifferent organization than required by this machine's managed settings.\n\nRequired organization: org-required\nToken organization:   org-token\n\nRemove the environment variable or obtain a token for the correct organization."
+            )
+        );
+        assert_eq!(
+            org_validation(
+                "org-required",
+                profile("org-token"),
+                AuthTokenSource::ClaudeAi
+            ),
+            invalid(
+                "Your authentication token belongs to organization org-token,\nbut this machine requires organization org-required.\n\nPlease log in with the correct organization: claude auth login"
+            )
+        );
+        // No organization compares as the empty string (documented).
+        assert_eq!(
+            org_validation(
+                "org-required",
+                Some(OAuthProfileResponse::default()),
+                AuthTokenSource::ClaudeAi
+            ),
+            invalid(
+                "Your authentication token belongs to organization ,\nbut this machine requires organization org-required.\n\nPlease log in with the correct organization: claude auth login"
+            )
+        );
+    }
+
+    /// The checks before the profile (`auth.ts:1923-1957`): valid over
+    /// `claude ssh`, without Anthropic auth, without the policy setting and
+    /// without tokens; with a token, the profile fetch (closed by the OAuth
+    /// gate here) fails closed.
+    #[test]
+    fn validate_force_login_org_checks_before_the_profile_like_official() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("org-validation");
+        let managed = home.root.join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
+        let _socket = EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET");
+        let validate = || block_on(validate_force_login_org()).unwrap();
+        let unable = |result: OrgValidationResult| {
+            matches!(result, OrgValidationResult::Invalid { message }
+                if message.starts_with("Unable to verify organization"))
+        };
+
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "env-token");
+        assert_eq!(validate(), OrgValidationResult::Valid, "no policy setting");
+
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"forceLoginOrgUUID":"org-required"}"#,
+        )
+        .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let refused = validate();
+        assert!(unable(refused.clone()), "{refused:?}");
+
+        {
+            let _socket = EnvVarGuard::set("ANTHROPIC_UNIX_SOCKET", "/tmp/socket");
+            assert_eq!(validate(), OrgValidationResult::Valid, "claude ssh");
+        }
+        {
+            let _bedrock = EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
+            assert_eq!(validate(), OrgValidationResult::Valid, "no Anthropic auth");
+        }
+        {
+            let _token = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+            assert_eq!(validate(), OrgValidationResult::Valid, "no tokens");
+
+            // The refresh check runs before the tokens are read, and its
+            // rejection — the gate's refusal for expired stored tokens — is
+            // returned.
+            home.write_tokens("expired", 0);
+            let error = block_on(validate_force_login_org()).unwrap_err();
+            assert!(is_gate(&error));
+        }
+        crate::utils::settings::settings_cache::reset_settings_cache();
     }
 }

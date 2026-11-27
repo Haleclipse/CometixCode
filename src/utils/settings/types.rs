@@ -158,6 +158,9 @@ pub struct SettingsJson {
     pub default_shell: Option<String>,
 
     pub force_login_method: Option<String>,
+    /// CC's key is `forceLoginOrgUUID`; `camelCase` would read
+    /// `forceLoginOrgUuid`.
+    #[serde(rename = "forceLoginOrgUUID")]
     pub force_login_org_uuid: Option<String>,
 
     // ── Plugins ──
@@ -1769,5 +1772,17 @@ mod zod_schema_tests {
         )
         .expect_err("unknown discriminator fails");
         assert_eq!(error.issues[0].path.len(), 2, "path is source.source");
+    }
+
+    /// `forceLoginOrgUUID` is read and written under CC's key, not the
+    /// `camelCase` spelling `forceLoginOrgUuid`.
+    #[test]
+    fn force_login_org_uuid_uses_the_official_key() {
+        let settings: SettingsJson =
+            serde_json::from_value(serde_json::json!({"forceLoginOrgUUID": "org-1"})).unwrap();
+        assert_eq!(settings.force_login_org_uuid.as_deref(), Some("org-1"));
+        let written = serde_json::to_value(&settings).unwrap();
+        assert_eq!(written["forceLoginOrgUUID"], "org-1");
+        assert!(written.get("forceLoginOrgUuid").is_none());
     }
 }

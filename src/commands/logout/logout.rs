@@ -2,7 +2,6 @@
 
 use crate::commands::Command;
 use crate::components::design_system::dialog::Dialog;
-use crate::constants::oauth::OAuthCredentialSideEffectsUnavailable;
 use crate::tool::ToolUseContext;
 use crate::utils::process_user_input::ProcessUserInputBaseResult;
 use crate::utils::process_user_input::process_slash_command::{
@@ -38,77 +37,140 @@ pub fn dispatch(
     }
 }
 
-/// Maps to CC `commands/logout/logout.tsx#performLogout`.
+/// Maps to CC `commands/logout/logout.tsx:20-52` `performLogout`:
+/// - telemetry flushed before the credentials go, so no organization data
+///   leaks (`flushTelemetry`; telemetry is not ported, MODULE_MAP n-a);
+/// - the API key removed;
+/// - all secure storage wiped, the result not read;
+/// - the auth-related caches cleared;
+/// - the config's OAuth account dropped, and with `clear_onboarding` the
+///   onboarding state reset (completed, the subscription notice count and
+///   availability, the approved custom API keys).
 ///
-/// Source cache invalidations that have a concrete Rust owner are kept here;
-/// secure-storage deletion is the final side-effect outlet and remains closed
-/// unless the existing product gate is explicitly enabled.
-pub fn perform_logout(clear_onboarding: bool) -> anyhow::Result<()> {
-    let storage = crate::utils::secure_storage::get_secure_storage();
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
-        return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+/// Deviation, as in the outlets it calls: the two credential refusals (the
+/// L2 OAuth gate, Claude Code's read-only stores) are returned, so a closed
+/// outlet never passes for a logout that ran, and both come before anything
+/// changes: the read-only refusal is checked first, as the API key's removal
+/// from the config, which that switch does not cover, would otherwise run
+/// before the store's delete refuses; the API key's removal then meets the
+/// gate before its first write.
+pub async fn perform_logout(clear_onboarding: bool) -> anyhow::Result<()> {
+    crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+        crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+    )?;
+    crate::utils::auth::remove_api_key().await?;
+
+    // Wipe all secure storage data on logout
+    let secure_storage = crate::utils::secure_storage::get_secure_storage();
+    if let Err(error) = secure_storage.delete()
+        && crate::utils::auth::is_credential_store_refusal(&error)
+    {
+        return Err(error);
     }
-    storage.delete()?;
-    clear_auth_related_caches();
-    crate::utils::config::save_global_config(|config| {
-        config.oauth_account = None;
-        if clear_onboarding {
-            config.has_completed_onboarding = Some(false);
-        }
+
+    clear_auth_related_caches().await;
+    crate::utils::config::save_global_config(|updated| {
+        logged_out_config(updated, clear_onboarding);
     })?;
     Ok(())
 }
 
-/// Maps to CC `commands/logout/logout.tsx#clearAuthRelatedCaches` for the
-/// cache families that have a source-owned Rust implementation. Unsupported
-/// Grove, remote-managed, policy-limit and trusted-device caches are left at
-/// their existing owners until those services expose the corresponding clear
-/// operation.
-pub fn clear_auth_related_caches() {
-    crate::utils::auth::clear_api_key_helper_cache();
+/// The `saveGlobalConfig` updater of `performLogout` (`:36-51`).
+fn logged_out_config(updated: &mut crate::utils::config::GlobalConfig, clear_onboarding: bool) {
+    if clear_onboarding {
+        updated.has_completed_onboarding = Some(false);
+        updated.subscription_notice_count = Some(0);
+        updated.has_available_subscription = Some(false);
+        if let Some(responses) = updated.custom_api_key_responses.as_mut()
+            && responses.approved.is_some()
+        {
+            responses.approved = Some(Vec::new());
+        }
+    }
+    updated.oauth_account = None;
+}
+
+/// Maps to CC `commands/logout/logout.tsx:54-75` `clearAuthRelatedCaches`:
+/// anything memoized that must be invalidated when the user, session or auth
+/// changes. The port clears what it has:
+/// - the betas and the tool-schema caches.
+///
+/// No counterpart, each with its owner: the `getClaudeAIOAuthTokens` memo
+/// (the port reads every time); the trusted-device token cache
+/// (`bridge/trustedDevice.ts`, MODULE_MAP n-a, which the bridge series
+/// brings into scope); `resetUserCache`
+/// (`utils/user.ts`, unported); the GrowthBook refresh (analytics are not
+/// implemented); the Grove notice and settings caches (`services/api/grove.ts`,
+/// unported); the remote managed settings cache (`services/remoteManagedSettings`,
+/// unported); the policy limits cache (`services/policy_limits` reads CC's
+/// cache file only, without CC's clear).
+pub async fn clear_auth_related_caches() {
     crate::utils::betas::clear_betas_caches();
     crate::utils::tool_schema_cache::clear_tool_schema_cache();
 }
 
 #[derive(Default, Props)]
 pub struct LogoutCommandProps<'a> {
+    /// The stores of the turn that opened this UI, which CC's awaited `call`
+    /// runs in (PORTING.md A5).
+    pub async_context: crate::utils::process_runtime::AsyncContextSnapshot,
     pub on_done: HandlerMut<'a, crate::types::command::LocalCommandUiDone>,
     /// A `performLogout` throw rejects CC's `call`; the local-jsx `.catch`
     /// logs it and resolves with no rows (`processSlashCommand.tsx:843-855`).
     pub on_error: HandlerMut<'a, ()>,
 }
 
-/// Maps to CC `commands/logout/logout.tsx:77-89` `call`. CC never calls
-/// onDone: it renders the success text and exits the process 200 ms later.
-/// Cometix-specific deviation: process shutdown is not ported, so the success
-/// text is reported as a system result instead and the panel does not stay
-/// mounted; while the OAuth side-effect gate is closed, its refusal is
-/// reported the same way. Either way the outcome is known on the first
-/// render, so the dialog never waits for a key.
+/// Maps to CC `commands/logout/logout.tsx:77-89` `call`, which awaits
+/// `performLogout` before it returns its node. CC never calls onDone: it
+/// renders the success text and exits the process 200 ms later.
+/// Cometix-specific deviation: process shutdown is not wired here, so the
+/// success text is reported as a system result instead and the panel does
+/// not stay mounted; a credential refusal (the closed OAuth side-effect gate,
+/// Claude Code's read-only stores) is reported the same way. The logout runs
+/// as CC's async `call` does, off the render, on the process runtime in the
+/// opening turn's stores; the dialog never waits for a key. A logout that
+/// ends without an outcome (a panic, no process runtime) is CC's rejected
+/// `call`: `on_error`.
 #[component]
 pub fn LogoutCommand<'a>(
     props: &mut LogoutCommandProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let mut started = hooks.use_state(|| false);
     let mut result = hooks.use_state(|| Option::<String>::None);
     let mut failed = hooks.use_state(|| false);
-    if !started.get() {
-        started.set(true);
-        match perform_logout(true) {
+    let async_context = props.async_context.clone();
+    let outcome = hooks.use_const(move || {
+        let (sender, receiver) = async_channel::bounded(1);
+        if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            runtime.spawn(async_context.scope(async move {
+                let outcome = perform_logout(true).await.map_err(|error| {
+                    (
+                        crate::utils::auth::is_credential_store_refusal(&error),
+                        error.to_string(),
+                    )
+                });
+                let _ = sender.send(outcome).await;
+            }));
+        }
+        std::sync::Arc::new(receiver)
+    });
+    hooks.use_future(async move {
+        let Ok(outcome) = outcome.recv().await else {
+            failed.set(true);
+            return;
+        };
+        match outcome {
             Ok(()) => result.set(Some(
                 "Successfully logged out from your Anthropic account.".to_string(),
             )),
-            Err(error) if error.is::<OAuthCredentialSideEffectsUnavailable>() => {
-                result.set(Some(format!("Logout unavailable: {error}")))
-            }
-            Err(error) => {
-                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            Err((true, message)) => result.set(Some(format!("Logout unavailable: {message}"))),
+            Err((false, message)) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(message));
                 failed.set(true);
             }
         }
-    }
+    });
     if failed.get() {
         failed.set(false);
         (props.on_error)(());
@@ -134,14 +196,140 @@ pub fn LogoutCommand<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// With the OAuth gate closed the API key's removal refuses first, so
+    /// nothing changes: the config keeps its account and onboarding state.
     #[test]
     fn perform_logout_stays_closed_before_any_credential_mutation() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
-        let error = super::perform_logout(true).expect_err("logout gate must be closed");
+        let dir = std::env::temp_dir().join(format!("cometix-logout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::config::save_global_config(|config| {
+            config.has_completed_onboarding = Some(true);
+            config.oauth_account = Some(crate::utils::config::AccountInfo {
+                account_uuid: Some("account".to_string()),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        let path = crate::utils::env::get_global_claude_file();
+        let before = std::fs::read(&path).unwrap();
+
+        let error = block_on(perform_logout(true)).expect_err("logout gate must be closed");
+        assert!(error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mounts the panel and runs its render loop until `on_done` or
+    /// `on_error` is called; returns the done result, `None` for an error.
+    async fn run_panel() -> Option<String> {
+        use futures::{FutureExt, StreamExt};
+        let (sender, outcomes) = async_channel::unbounded::<Option<String>>();
+        let on_error = sender.clone();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(crate::utils::theme::DARK)) {
+                LogoutCommand(
+                    on_done: move |done: crate::types::command::LocalCommandUiDone| {
+                        let _ = sender.try_send(Some(done.result.unwrap_or_default()));
+                    },
+                    on_error: move |_| {
+                        let _ = on_error.try_send(None);
+                    },
+                )
+            }
+        };
+        let mut frames = Box::pin(app.mock_terminal_render_loop(
+            MockTerminalConfig::with_events(futures::stream::pending()).with_size(80, 10),
+        ));
+        loop {
+            futures::select! {
+                outcome = outcomes.recv().fuse() => return outcome.unwrap(),
+                frame = frames.next().fuse() => {
+                    frame.expect("the panel ended");
+                }
+            }
+        }
+    }
+
+    /// The panel runs the logout on the process runtime and reports its
+    /// outcome; with the OAuth gate closed, the refusal as a result.
+    #[tokio::test]
+    async fn the_panel_reports_the_logouts_outcome() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let result = run_panel()
+            .await
+            .expect("a refusal is a result, not an error");
+        assert!(result.starts_with("Logout unavailable: "), "{result}");
+    }
+
+    /// A logout that ends without an outcome — here, no process runtime to
+    /// run it on — is CC's rejected `call`: `on_error`, so the panel is not
+    /// left showing "Signing out…".
+    #[tokio::test]
+    async fn a_logout_without_an_outcome_takes_the_error_path() {
         assert!(
-            error
-                .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
-                .is_some()
+            crate::utils::process_runtime::process_runtime_handle().is_none(),
+            "needs a test process without a process runtime"
         );
+        assert_eq!(run_panel().await, None);
+    }
+
+    /// CC's `saveGlobalConfig` updater (`logout.tsx:36-51`): the account goes;
+    /// with `clearOnboarding` the onboarding state is reset, the approved
+    /// keys emptied only when there is a list.
+    #[test]
+    fn the_logout_config_update_matches_official() {
+        let config_with = |approved: Option<Vec<String>>| crate::utils::config::GlobalConfig {
+            has_completed_onboarding: Some(true),
+            subscription_notice_count: Some(3),
+            has_available_subscription: Some(true),
+            custom_api_key_responses: Some(crate::utils::config::CustomApiKeyResponses {
+                approved,
+                rejected: Some(vec!["r".to_string()]),
+            }),
+            oauth_account: Some(Default::default()),
+            ..Default::default()
+        };
+
+        let mut config = config_with(Some(vec!["a".to_string()]));
+        logged_out_config(&mut config, true);
+        assert_eq!(config.has_completed_onboarding, Some(false));
+        assert_eq!(config.subscription_notice_count, Some(0));
+        assert_eq!(config.has_available_subscription, Some(false));
+        let responses = config.custom_api_key_responses.unwrap();
+        assert_eq!(responses.approved, Some(Vec::new()));
+        assert_eq!(responses.rejected, Some(vec!["r".to_string()]));
+        assert!(config.oauth_account.is_none());
+
+        let mut config = config_with(None);
+        logged_out_config(&mut config, true);
+        assert_eq!(config.custom_api_key_responses.unwrap().approved, None);
+
+        let mut config = config_with(Some(vec!["a".to_string()]));
+        logged_out_config(&mut config, false);
+        assert_eq!(config.has_completed_onboarding, Some(true));
+        assert_eq!(config.subscription_notice_count, Some(3));
+        assert_eq!(config.has_available_subscription, Some(true));
+        assert_eq!(
+            config.custom_api_key_responses.unwrap().approved,
+            Some(vec!["a".to_string()])
+        );
+        assert!(config.oauth_account.is_none());
     }
 }

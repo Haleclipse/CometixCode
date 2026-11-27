@@ -1384,6 +1384,11 @@ struct ActiveLocalCommandUi {
     show_spinner: bool,
     is_local_command_ui: bool,
     is_immediate: bool,
+    /// The stores of the caller that opened this UI (a turn's workload, for
+    /// one opened by a submitted slash command): CC's local-jsx `call` runs
+    /// in `processSlashCommand`'s async context, so work it awaits does too
+    /// (PORTING.md A5). Not compared.
+    async_context: crate::utils::process_runtime::AsyncContextSnapshot,
 }
 
 impl PartialEq for ActiveLocalCommandUi {
@@ -3191,6 +3196,7 @@ impl ActiveLocalCommandUi {
             show_spinner: false,
             is_local_command_ui: true,
             is_immediate,
+            async_context: crate::utils::process_runtime::AsyncContextSnapshot::capture(),
         }
     }
 
@@ -3211,6 +3217,7 @@ impl ActiveLocalCommandUi {
             show_spinner: args.show_spinner,
             is_local_command_ui: false,
             is_immediate: false,
+            async_context: crate::utils::process_runtime::AsyncContextSnapshot::capture(),
         }
     }
 
@@ -11049,6 +11056,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Logout { .. } => Some(element! {
                         crate::commands::logout::logout::LogoutCommand(
+                            async_context: active.async_context.clone(),
                             on_done: on_local_command_ui_done.clone(),
                             on_error: move |_| active_local_command_ui.set(None),
                         )
@@ -11298,6 +11306,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Logout { .. } => Some(element! {
                         crate::commands::logout::logout::LogoutCommand(
+                            async_context: active.async_context.clone(),
                             on_done: on_local_command_ui_done.clone(),
                             on_error: move |_| active_local_command_ui.set(None),
                         )
@@ -20444,6 +20453,29 @@ mod tests {
             !help_keybinding_during_query.should_hide_prompt_input,
             "fromKeybinding makes any local-jsx command immediate during an active query"
         );
+    }
+
+    /// A local command UI keeps the stores of the caller that opened it — a
+    /// turn's, for a submitted slash command — for the work its panel runs
+    /// (PORTING.md A5).
+    #[test]
+    fn a_local_command_ui_keeps_the_openers_stores() {
+        let ui =
+            crate::utils::cwd::CWD_OVERRIDE.sync_scope(std::path::PathBuf::from("/opener"), || {
+                ActiveLocalCommandUi::from_slash_command(
+                    LocalCommandUi::Logout {
+                        args: String::new(),
+                    },
+                    SlashCommandInvocation::new("logout", ""),
+                    false,
+                )
+            });
+        let seen = futures::executor::block_on(ui.async_context.scope(async {
+            crate::utils::cwd::CWD_OVERRIDE
+                .try_with(|cwd| cwd.clone())
+                .ok()
+        }));
+        assert_eq!(seen, Some(std::path::PathBuf::from("/opener")));
     }
 
     #[test]

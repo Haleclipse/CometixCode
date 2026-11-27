@@ -137,7 +137,12 @@ impl MacOsKeychainStorage {
             Err(_) => return Ok(SecureStorageUpdate::default()),
         };
         let username = get_username();
-        let service_name = get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX)?;
+        // CC looks the service name up inside its `try` (`:101-104`): a
+        // failure (an unapproved custom OAuth URL) is `{ success: false }`,
+        // after the cache is cleared, below the refusals.
+        let service_name_result =
+            get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX);
+        let service_name = service_name_result.as_deref().unwrap_or_default();
         let hex_value = json_string
             .as_bytes()
             .iter()
@@ -160,6 +165,9 @@ impl MacOsKeychainStorage {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         super::mac_os_keychain_helpers::clear_keychain_cache();
+        if service_name_result.is_err() {
+            return Ok(SecureStorageUpdate::default());
+        }
 
         #[cfg(all(target_os = "macos", not(test)))]
         let updated = if command.len() <= SECURITY_STDIN_LINE_LIMIT {
@@ -194,7 +202,7 @@ impl MacOsKeychainStorage {
                     "-a",
                     &username,
                     "-s",
-                    &service_name,
+                    service_name,
                     "-X",
                     &hex_value,
                 ])
@@ -229,7 +237,10 @@ impl MacOsKeychainStorage {
     /// under the build's credential-store switch.
     fn delete_with(&self, use_claude_code_stores: bool) -> anyhow::Result<bool> {
         let username = get_username();
-        let service_name = get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX)?;
+        // CC looks the service name up inside its `try` (`:164-166`): a
+        // failure is `false`, after the cache is cleared, below the refusals.
+        let service_name_result =
+            get_mac_os_keychain_storage_service_name(CREDENTIALS_SERVICE_SUFFIX);
         // Deviation (user-authorized): Claude Code's keychain is read-only.
         crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
             use_claude_code_stores,
@@ -238,6 +249,9 @@ impl MacOsKeychainStorage {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         super::mac_os_keychain_helpers::clear_keychain_cache();
+        let Ok(service_name) = service_name_result else {
+            return Ok(false);
+        };
 
         #[cfg(all(target_os = "macos", not(test)))]
         let deleted = {
@@ -582,6 +596,27 @@ mod tests {
         assert!(read_only(delete));
         assert_eq!(cache().data, cached.data);
         assert_eq!(cache().cached_at, cached.cached_at);
+
+        // A service name that cannot be built (an unapproved custom OAuth
+        // URL) is CC's caught failure, which comes after the refusals.
+        let _custom = crate::utils::test_env::EnvVarGuard::set(
+            "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+            "https://evil.example",
+        );
+        assert!(read_only(
+            MacOsKeychainStorage.update_with(true, &data).unwrap_err()
+        ));
+        assert!(read_only(
+            MacOsKeychainStorage.delete_with(true).unwrap_err()
+        ));
+        let gate = |error: anyhow::Error| {
+            error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
+        };
+        assert!(gate(
+            MacOsKeychainStorage.update_with(false, &data).unwrap_err()
+        ));
+        assert!(gate(MacOsKeychainStorage.delete_with(false).unwrap_err()));
+        assert_eq!(cache().data, cached.data);
         super::super::mac_os_keychain_helpers::clear_keychain_cache();
     }
 

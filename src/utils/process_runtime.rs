@@ -114,7 +114,9 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// prompt in `in_process_runner.rs`), the work a REPL turn
 /// (`screens/repl.rs#execute_user_input`, run in the turn's workload) hands
 /// off — its local commands' threads and async handlers, the session-title
-/// generation, the teammate-active mark — the AgentTool background launch /
+/// generation, the teammate-active mark, the work a local command UI's panel
+/// runs (captured when the UI opens, `ActiveLocalCommandUi.async_context`:
+/// `/logout`'s `perform_logout`) — the AgentTool background launch /
 /// backgrounded continuation / resume `Handle::spawn`s, the in-process
 /// teammate start, the background session
 /// (`tasks/local_main_session_task.rs#start_background_session`), the prompt

@@ -622,6 +622,10 @@ pub struct GlobalConfig {
     /// Maps to CC `utils/config.ts` `GlobalConfig.customApiKeyResponses`.
     pub custom_api_key_responses: Option<CustomApiKeyResponses>,
     pub has_completed_onboarding: Option<bool>,
+    /// Maps to CC `utils/config.ts:362` `GlobalConfig.subscriptionNoticeCount`.
+    pub subscription_notice_count: Option<u32>,
+    /// Maps to CC `utils/config.ts:363` `GlobalConfig.hasAvailableSubscription`.
+    pub has_available_subscription: Option<bool>,
     pub has_acknowledged_cost_threshold: Option<bool>,
     pub has_seen_undercover_auto_notice: Option<bool>,
     pub has_seen_ultraplan_terms: Option<bool>,
@@ -871,6 +875,8 @@ impl Default for GlobalConfig {
             custom_api_keys: None,
             custom_api_key_responses: None,
             has_completed_onboarding: None,
+            subscription_notice_count: None,
+            has_available_subscription: None,
             has_acknowledged_cost_threshold: None,
             has_seen_undercover_auto_notice: None,
             has_seen_ultraplan_terms: None,
