@@ -10,7 +10,7 @@ pub(crate) struct PlainTextStorage;
 /// [`crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES`]: CC's
 /// `.credentials.json` only when the build reads Claude Code's stores,
 /// `.cometix-credentials.json` otherwise.
-fn get_storage_path() -> (PathBuf, PathBuf) {
+pub(crate) fn get_storage_path() -> (PathBuf, PathBuf) {
     storage_path(crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES)
 }
 

@@ -235,11 +235,14 @@ pub async fn get_anthropic_client(
     // ----- OAuth refresh -----
     // Maps to: CC services/api/client.ts:131-133
     crate::utils::debug::log_for_debugging("[API:auth] OAuth token check starting");
-    // The source helper absorbs refresh errors and returns false. The current
-    // Rust partial seam exposes transport/storage errors, so this source caller
-    // deliberately keeps unrelated provider/API-key construction alive after
-    // logging. The L2 product-gate error remains explicit when OAuth is the
-    // selected first-party authentication path.
+    // The source helper absorbs refresh errors under its lock and returns
+    // false; the port's does too. What escapes it — the two credential
+    // refusals, a failed creation of the config home, a failed lock release,
+    // a shared check cancelled with its runtime — this caller logs so
+    // unrelated provider/API-key construction goes on, where CC's
+    // unguarded await rejects the client build on the last three. The L2
+    // product-gate error remains explicit when OAuth is the selected
+    // first-party authentication path.
     if let Err(error) = crate::utils::auth::check_and_refresh_oauth_token_if_needed(false).await {
         if oauth_auth_selected
             && error

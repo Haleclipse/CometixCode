@@ -999,76 +999,534 @@ pub async fn get_claude_ai_oauth_tokens_async() -> Option<ClaudeAiOAuthTokensSna
         .and_then(|value| credentials_json_tokens(&value))
 }
 
-/// Maps to: CC `utils/auth.ts:1360-1371` `handleOAuth401Error`.
-///
-/// The live Rust reader has no process-long memoized token snapshot, so each
-/// call re-reads the current secure-storage value before comparing it with the
-/// exact token rejected by the proxy. Partial seam: the source's per-token
-/// in-flight promise map, and the cache clear and async re-read it does
-/// first ([`clear_oauth_token_cache`], [`get_claude_ai_oauth_tokens_async`],
-/// ported but not yet used here), come with SL-2c-4.
-pub async fn handle_oauth_401_error(failed_access_token: &str) -> anyhow::Result<bool> {
-    handle_oauth_401_error_impl(failed_access_token).await
+/// CC's `lastCredentialsMtimeMs` (`utils/auth.ts:1313`).
+static LAST_CREDENTIALS_MTIME_MS: Mutex<f64> = Mutex::new(0.0);
+
+/// Maps to: CC `utils/auth.ts:1320-1336` `invalidateOAuthCacheIfDiskChanged`:
+/// another process may have written fresh tokens, so a credentials file whose
+/// mtime moved clears the token caches. When it cannot be read (the macOS
+/// keychain path), CC clears only the token memo, which the port does not
+/// have. Per the L2 `Claude Code credential stores read-only` obligation the
+/// file is the plaintext store's, not CC's hardcoded `.credentials.json`.
+async fn invalidate_oauth_cache_if_disk_changed() {
+    let (_, path) = crate::utils::secure_storage::plain_text_storage::get_storage_path();
+    let Ok(metadata) = tokio::fs::metadata(&path).await else {
+        return;
+    };
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |elapsed| elapsed.as_nanos() as f64 / 1e6);
+    let changed = {
+        let mut last = LAST_CREDENTIALS_MTIME_MS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = mtime_ms != *last;
+        *last = mtime_ms;
+        changed
+    };
+    if changed {
+        clear_oauth_token_cache();
+    }
 }
 
-/// Maps to: CC `utils/auth.ts:1373-1391` `handleOAuth401ErrorImpl`.
-async fn handle_oauth_401_error_impl(failed_access_token: &str) -> anyhow::Result<bool> {
-    let Some(current_tokens) = get_claude_ai_oauth_tokens() else {
+/// What a shared refresh check or 401 handling settles to. The two
+/// credential refusals keep their types through the sharing, as their
+/// callers recognize them; any other error that escapes keeps its message.
+#[derive(Clone, Debug)]
+enum RefreshFailure {
+    Gate,
+    ReadOnly,
+    Other(String),
+}
+
+impl RefreshFailure {
+    fn from_error(error: &anyhow::Error) -> Self {
+        if error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>() {
+            Self::Gate
+        } else if error.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>() {
+            Self::ReadOnly
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Gate => crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into(),
+            Self::ReadOnly => crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly.into(),
+            Self::Other(message) => anyhow::anyhow!(message),
+        }
+    }
+}
+
+type RefreshWork = futures::future::BoxFuture<'static, std::result::Result<bool, RefreshFailure>>;
+type SharedRefresh = futures::future::Shared<RefreshWork>;
+
+/// What a pending map keeps of a started check or 401 handling.
+enum KeptRefresh {
+    /// The spawned work's result; the work runs to its end whoever awaits it.
+    Spawned(SharedRefresh),
+    /// Without a process runtime the work runs on its awaiters, and the map
+    /// keeps a weak handle only, so the work — with a held refresh lock —
+    /// goes with its last awaiter rather than waiting parked in the map.
+    OnAwaiters(futures::future::WeakShared<RefreshWork>),
+}
+
+/// An entry of a pending map. Its `id` lets the work's `finally` forget its
+/// own entry, never a newer one under the same key.
+struct PendingRefresh {
+    id: u64,
+    kept: KeptRefresh,
+}
+
+impl PendingRefresh {
+    /// The work to join, unless it already went with its last awaiter.
+    fn join(&self) -> Option<SharedRefresh> {
+        match &self.kept {
+            KeptRefresh::Spawned(shared) => Some(shared.clone()),
+            KeptRefresh::OnAwaiters(weak) => weak.upgrade(),
+        }
+    }
+}
+
+static NEXT_PENDING_REFRESH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// CC's `pendingRefreshCheck` (`:1425`).
+static PENDING_REFRESH_CHECK: Mutex<Option<PendingRefresh>> = Mutex::new(None);
+
+/// CC's `pending401Handlers` (`:1345`), keyed by the rejected token.
+static PENDING_401_HANDLERS: LazyLock<Mutex<std::collections::HashMap<String, PendingRefresh>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Runs `finally` when dropped: on completion, on a panic, or when the work
+/// is dropped unfinished or unpolled.
+struct Finally<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for Finally<F> {
+    fn drop(&mut self) {
+        if let Some(finally) = self.0.take() {
+            finally();
+        }
+    }
+}
+
+/// The end of spawned work. Dropped unfinished, its fields go in order, so
+/// the pending entry is forgotten before an awaiter can see the work gone.
+struct SpawnedEnd<F: FnOnce()> {
+    finally: Finally<F>,
+    sender: futures::channel::oneshot::Sender<std::result::Result<bool, RefreshFailure>>,
+}
+
+/// Work a started check or 401 handling leaves to spawn once the pending
+/// map's lock is released: a runtime that has shut down drops the spawned
+/// work inside `spawn`, and the work's `finally` takes that lock.
+struct SpawnLater(
+    tokio::runtime::Handle,
+    futures::future::BoxFuture<'static, ()>,
+);
+
+impl SpawnLater {
+    fn spawn(self) {
+        drop(self.0.spawn(self.1));
+    }
+}
+
+/// Starts shared work the way a CC promise is:
+/// - it runs to its end whoever awaits it, on the process runtime (the
+///   refresh needs tokio), once [`SpawnLater::spawn`] is called;
+/// - it runs in the stores of the caller that starts it, as a CC promise
+///   created there inherits that caller's `AsyncLocalStorage` (PORTING.md A5);
+/// - `finally(id)` — CC's `.finally(...)` that forgets the pending promise —
+///   runs when it ends, before its awaiters see the result, and also when the
+///   work is dropped unpolled.
+///
+/// The work then depends on the process runtime making progress: no caller
+/// may block that runtime's thread while awaiting it (print's process runtime
+/// is the session's current-thread one, driven by `block_on`). Without a
+/// process runtime the work runs on its awaiters instead (SDK embedders and
+/// tests that publish none), see [`KeptRefresh::OnAwaiters`].
+fn start_shared(
+    work: RefreshWork,
+    finally: impl FnOnce(u64) + Send + 'static,
+) -> (SharedRefresh, PendingRefresh, Option<SpawnLater>) {
+    use futures::FutureExt;
+    let id = NEXT_PENDING_REFRESH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Built here, not at the first poll, so work dropped unpolled forgets its
+    // entry too.
+    let finally = Finally(Some(move || finally(id)));
+    match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+        Some(handle) => {
+            let (sender, receiver) = futures::channel::oneshot::channel();
+            let end = SpawnedEnd { finally, sender };
+            let run = crate::utils::process_runtime::AsyncContextSnapshot::capture()
+                .scope(async move {
+                    let result = work.await;
+                    let SpawnedEnd { finally, sender } = end;
+                    drop(finally);
+                    let _ = sender.send(result);
+                })
+                .boxed();
+            let shared = async move {
+                receiver.await.unwrap_or_else(|_| {
+                    Err(RefreshFailure::Other(
+                        "the token refresh check was cancelled".to_string(),
+                    ))
+                })
+            }
+            .boxed()
+            .shared();
+            let entry = PendingRefresh {
+                id,
+                kept: KeptRefresh::Spawned(shared.clone()),
+            };
+            (shared, entry, Some(SpawnLater(handle, run)))
+        }
+        None => {
+            let shared = async move {
+                let result = work.await;
+                drop(finally);
+                result
+            }
+            .boxed()
+            .shared();
+            let weak = shared
+                .downgrade()
+                .expect("a Shared that was never polled has its future");
+            let entry = PendingRefresh {
+                id,
+                kept: KeptRefresh::OnAwaiters(weak),
+            };
+            (shared, entry, None)
+        }
+    }
+}
+
+/// CC's `.finally(() => { pending401Handlers.delete(failedAccessToken) })`
+/// (`:1366-1368`), for the handling numbered `id` only.
+fn forget_pending_401_handler(failed_access_token: &str, id: u64) {
+    let mut handlers = PENDING_401_HANDLERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if handlers
+        .get(failed_access_token)
+        .is_some_and(|entry| entry.id == id)
+    {
+        handlers.remove(failed_access_token);
+    }
+}
+
+/// CC's `.finally(() => { pendingRefreshCheck = null })` (`:1438-1440`), for
+/// the check numbered `id` only.
+fn forget_pending_refresh_check(id: u64) {
+    let mut pending = PENDING_REFRESH_CHECK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if pending.as_ref().is_some_and(|entry| entry.id == id) {
+        *pending = None;
+    }
+}
+
+/// Maps to: CC `utils/auth.ts:1360-1371` `handleOAuth401Error`: concurrent
+/// calls with the same rejected token share one handling.
+pub async fn handle_oauth_401_error(failed_access_token: &str) -> anyhow::Result<bool> {
+    let (pending, spawn) = {
+        let mut handlers = PENDING_401_HANDLERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match handlers
+            .get(failed_access_token)
+            .and_then(PendingRefresh::join)
+        {
+            Some(pending) => (pending, None),
+            None => {
+                use futures::FutureExt;
+                let key = failed_access_token.to_string();
+                let (pending, entry, spawn) = start_shared(
+                    handle_oauth_401_error_impl(key.clone()).boxed(),
+                    move |id| forget_pending_401_handler(&key, id),
+                );
+                handlers.insert(failed_access_token.to_string(), entry);
+                (pending, spawn)
+            }
+        }
+    };
+    if let Some(spawn) = spawn {
+        spawn.spawn();
+    }
+    pending.await.map_err(RefreshFailure::into_error)
+}
+
+/// Maps to: CC `utils/auth.ts:1373-1391` `handleOAuth401ErrorImpl`: the
+/// caches cleared and the tokens re-read; another process's new token is
+/// used as it is, the same token is force-refreshed.
+async fn handle_oauth_401_error_impl(
+    failed_access_token: String,
+) -> std::result::Result<bool, RefreshFailure> {
+    // Clear caches and re-read from keychain (async — sync read blocks ~100ms/call)
+    clear_oauth_token_cache();
+    let Some(current_tokens) = get_claude_ai_oauth_tokens_async().await else {
         return Ok(false);
     };
     if current_tokens.refresh_token.is_none() {
         return Ok(false);
     }
+
+    // If keychain has a different token, another tab already refreshed - use it
     if current_tokens.access_token != failed_access_token {
+        crate::services::analytics::log_event(
+            "tengu_oauth_401_recovered_from_keychain",
+            serde_json::json!({}),
+        );
         return Ok(true);
     }
-    check_and_refresh_oauth_token_if_needed(true).await
+
+    // Same token that failed - force refresh, bypassing local expiration check
+    check_and_refresh_oauth_token_if_needed_impl(0, true).await
 }
 
-/// Maps to: CC `utils/auth.ts:1427-1445` `checkAndRefreshOAuthTokenIfNeeded`.
+/// Maps to: CC `utils/auth.ts:1427-1445` `checkAndRefreshOAuthTokenIfNeeded`
+/// with `retryCount` 0, the only value its callers pass: concurrent
+/// non-forced calls share one check.
 ///
-/// `force` is the Rust projection of the source's optional force argument. The
-/// current live path preserves expiry gating, Claude.ai-scope gating, canonical
-/// refresh transport, secure-storage save, and cache invalidation.
-///
-/// Partial seam: credentials-file mtime invalidation, the async keychain
-/// re-read ([`get_claude_ai_oauth_tokens_async`], ported but not yet used
-/// here), process lock acquisition/retry/race recovery ([`crate::utils::lockfile`])
-/// and in-flight refresh dedup come with SL-2c-4. This path performs one
-/// refresh attempt and propagates transport/storage errors to its consumer.
+/// Deviation: CC turns a failed refresh under the lock into `false` (only a
+/// failed config-home mkdir or lock release rejects); here the two credential
+/// refusals — the L2 OAuth gate and Claude Code's read-only stores — are
+/// returned, as their callers recognize them, so a closed outlet never passes
+/// for a refresh that merely failed.
 pub async fn check_and_refresh_oauth_token_if_needed(force: bool) -> anyhow::Result<bool> {
-    check_and_refresh_oauth_token_if_needed_impl(force).await
+    // Deduplicate concurrent non-retry, non-force calls
+    let result = if force {
+        check_and_refresh_oauth_token_if_needed_impl(0, force).await
+    } else {
+        let (pending, spawn) = {
+            let mut pending = PENDING_REFRESH_CHECK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match pending.as_ref().and_then(PendingRefresh::join) {
+                Some(check) => (check, None),
+                None => {
+                    use futures::FutureExt;
+                    let (check, entry, spawn) = start_shared(
+                        check_and_refresh_oauth_token_if_needed_impl(0, false).boxed(),
+                        forget_pending_refresh_check,
+                    );
+                    *pending = Some(entry);
+                    (check, spawn)
+                }
+            }
+        };
+        if let Some(spawn) = spawn {
+            spawn.spawn();
+        }
+        pending.await
+    };
+    result.map_err(RefreshFailure::into_error)
 }
 
-/// Maps to: CC `utils/auth.ts:1447-1564` `checkAndRefreshOAuthTokenIfNeededImpl`.
-async fn check_and_refresh_oauth_token_if_needed_impl(force: bool) -> anyhow::Result<bool> {
-    let Some(tokens) = get_claude_ai_oauth_tokens() else {
-        return Ok(false);
-    };
-    if !force
-        && (tokens.refresh_token.is_none()
-            || !crate::services::oauth::client::is_oauth_token_expired(tokens.expires_at))
-    {
-        return Ok(false);
-    }
-    if tokens.refresh_token.is_none()
-        || !crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes))
-    {
-        return Ok(false);
-    }
+/// CC's `MAX_RETRIES` of the refresh lock (`:1451`).
+const MAX_REFRESH_LOCK_RETRIES: u32 = 5;
 
-    let Some(refresh_token) = tokens.refresh_token.as_deref() else {
-        return Ok(false);
-    };
-    // For Claude.ai subscribers, omit scopes so the default
-    // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
-    // (e.g. adding user:file_upload) on refresh without re-login.
-    let scopes = (!crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes)))
-        .then_some(tokens.scopes.as_slice());
-    let refreshed_tokens =
-        crate::services::oauth::client::refresh_oauth_token(refresh_token, scopes).await?;
-    save_oauth_tokens_if_needed(&refreshed_tokens)?;
-    Ok(true)
+/// Maps to: CC `utils/auth.ts:1447-1564` `checkAndRefreshOAuthTokenIfNeededImpl`:
+/// - an expired token with a refresh token, Claude.ai scopes, still expired
+///   when re-read without the caches, is refreshed under the config home's
+///   lock;
+/// - a held lock is retried up to five times, 1–2 s apart;
+/// - under the lock the tokens are read once more (another process may have
+///   refreshed them), refreshed, saved and the caches cleared;
+/// - a failed refresh is logged and turns into `true` when the stored tokens
+///   are no longer expired (another process won the race), else `false`.
+///
+/// `force` (a 401) skips only the first expiry check: a token the re-read
+/// still finds unexpired is not refreshed, as in CC.
+fn check_and_refresh_oauth_token_if_needed_impl(
+    retry_count: u32,
+    force: bool,
+) -> futures::future::BoxFuture<'static, std::result::Result<bool, RefreshFailure>> {
+    Box::pin(async move {
+        invalidate_oauth_cache_if_disk_changed().await;
+
+        // First check if token is expired with cached value
+        // Skip this check if force=true (server already told us token is bad)
+        let tokens = get_claude_ai_oauth_tokens();
+        let expired = |tokens: &ClaudeAiOAuthTokensSnapshot| {
+            crate::services::oauth::client::is_oauth_token_expired(tokens.expires_at)
+        };
+        if !force
+            && !tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.refresh_token.is_some() && expired(tokens))
+        {
+            return Ok(false);
+        }
+        let Some(tokens) = tokens.filter(|tokens| tokens.refresh_token.is_some()) else {
+            return Ok(false);
+        };
+        if !crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes)) {
+            return Ok(false);
+        }
+
+        // Re-read tokens async to check if they're still expired
+        // Another process might have refreshed them
+        clear_oauth_token_cache();
+        let fresh_tokens = get_claude_ai_oauth_tokens_async().await;
+        if !fresh_tokens
+            .as_ref()
+            .is_some_and(|tokens| tokens.refresh_token.is_some() && expired(tokens))
+        {
+            return Ok(false);
+        }
+
+        // Tokens are still expired, try to acquire lock and refresh
+        let claude_dir = crate::utils::env_utils::get_claude_config_home_dir();
+        tokio::fs::create_dir_all(&claude_dir)
+            .await
+            .map_err(|error| RefreshFailure::Other(error.to_string()))?;
+
+        crate::services::analytics::log_event(
+            "tengu_oauth_token_refresh_lock_acquiring",
+            serde_json::json!({}),
+        );
+        let release = match crate::utils::lockfile::lock(
+            &claude_dir,
+            crate::utils::lockfile::LockOptions::default(),
+        )
+        .await
+        {
+            Ok(release) => release,
+            Err(error) if error.code() == Some("ELOCKED") => {
+                // Another process has the lock, let's retry if we haven't
+                // exceeded max retries
+                if retry_count < MAX_REFRESH_LOCK_RETRIES {
+                    crate::services::analytics::log_event(
+                        "tengu_oauth_token_refresh_lock_retry",
+                        serde_json::json!({ "retryCount": retry_count + 1 }),
+                    );
+                    // Wait a bit before retrying
+                    tokio::time::sleep(Duration::from_secs_f64(1.0 + math_random())).await;
+                    return check_and_refresh_oauth_token_if_needed_impl(retry_count + 1, force)
+                        .await;
+                }
+                crate::services::analytics::log_event(
+                    "tengu_oauth_token_refresh_lock_retry_limit_reached",
+                    serde_json::json!({ "maxRetries": MAX_REFRESH_LOCK_RETRIES }),
+                );
+                return Ok(false);
+            }
+            Err(error) => {
+                crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+                crate::services::analytics::log_event(
+                    "tengu_oauth_token_refresh_lock_error",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                return Ok(false);
+            }
+        };
+        crate::services::analytics::log_event(
+            "tengu_oauth_token_refresh_lock_acquired",
+            serde_json::json!({}),
+        );
+
+        let result = refresh_under_lock().await;
+
+        crate::services::analytics::log_event(
+            "tengu_oauth_token_refresh_lock_releasing",
+            serde_json::json!({}),
+        );
+        // CC awaits the release in its `finally`, so a failed release
+        // rejects the check.
+        release
+            .release()
+            .await
+            .map_err(|error| RefreshFailure::Other(error.to_string()))?;
+        crate::services::analytics::log_event(
+            "tengu_oauth_token_refresh_lock_released",
+            serde_json::json!({}),
+        );
+        result
+    })
+}
+
+/// The `try`/`catch` under the refresh lock (`:1508-1556`).
+async fn refresh_under_lock() -> std::result::Result<bool, RefreshFailure> {
+    let attempt: anyhow::Result<bool> = async {
+        // Check one more time after acquiring lock
+        clear_oauth_token_cache();
+        let locked_tokens = get_claude_ai_oauth_tokens_async().await;
+        let Some((locked_tokens, refresh_token)) = locked_tokens
+            .filter(|tokens| {
+                crate::services::oauth::client::is_oauth_token_expired(tokens.expires_at)
+            })
+            .and_then(|tokens| {
+                let refresh_token = tokens.refresh_token.clone()?;
+                Some((tokens, refresh_token))
+            })
+        else {
+            crate::services::analytics::log_event(
+                "tengu_oauth_token_refresh_race_resolved",
+                serde_json::json!({}),
+            );
+            return Ok(false);
+        };
+
+        crate::services::analytics::log_event(
+            "tengu_oauth_token_refresh_starting",
+            serde_json::json!({}),
+        );
+        // For Claude.ai subscribers, omit scopes so the default
+        // CLAUDE_AI_OAUTH_SCOPES applies — this allows scope expansion
+        // (e.g. adding user:file_upload) on refresh without re-login.
+        let scopes = (!crate::services::oauth::client::should_use_claude_ai_auth(Some(
+            &locked_tokens.scopes,
+        )))
+        .then_some(locked_tokens.scopes.as_slice());
+        let refreshed_tokens =
+            crate::services::oauth::client::refresh_oauth_token(&refresh_token, scopes).await?;
+        // CC's saveOAuthTokensIfNeeded never throws and its result is not
+        // read: a failed save still counts as a refresh. Only the two
+        // credential refusals leave here.
+        if let Err(error) = save_oauth_tokens_if_needed(&refreshed_tokens)
+            && is_credential_store_refusal(&error)
+        {
+            return Err(error);
+        }
+
+        // Clear the cache after refreshing token
+        clear_oauth_token_cache();
+        Ok(true)
+    }
+    .await;
+
+    match attempt {
+        Ok(refreshed) => Ok(refreshed),
+        Err(error) if is_credential_store_refusal(&error) => {
+            Err(RefreshFailure::from_error(&error))
+        }
+        Err(error) => {
+            crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+            clear_oauth_token_cache();
+            let current_tokens = get_claude_ai_oauth_tokens_async().await;
+            if current_tokens.is_some_and(|tokens| {
+                !crate::services::oauth::client::is_oauth_token_expired(tokens.expires_at)
+            }) {
+                crate::services::analytics::log_event(
+                    "tengu_oauth_token_refresh_race_recovered",
+                    serde_json::json!({}),
+                );
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// `Math.random()`: a uniform sample in `[0, 1)`; a failing OS generator
+/// gives 0, the shortest wait.
+fn math_random() -> f64 {
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes).ok();
+    (u64::from_le_bytes(bytes) >> 11) as f64 / (1_u64 << 53) as f64
 }
 
 pub fn claude_ai_subscription_name(subscription_type: Option<&str>) -> &'static str {
@@ -2620,5 +3078,609 @@ mod tests {
         let responses = config.custom_api_key_responses.unwrap();
         assert_eq!(responses.approved, Some(vec!["new-suffix".to_string()]));
         assert_eq!(responses.rejected, Some(vec!["r".to_string()]));
+    }
+
+    /// An isolated config home holding plaintext Claude.ai tokens.
+    struct RefreshHome {
+        root: std::path::PathBuf,
+        _remove: RemoveOnDrop,
+        _config: EnvVarGuard,
+        _oauth: EnvVarGuard,
+    }
+
+    impl RefreshHome {
+        fn new(label: &str) -> Self {
+            let root = unique_temp_dir(label);
+            std::fs::create_dir_all(&root).unwrap();
+            let root = std::fs::canonicalize(root).unwrap();
+            crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+            Self {
+                _remove: RemoveOnDrop(root.clone()),
+                _config: EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
+                _oauth: EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+                root,
+            }
+        }
+
+        fn write_tokens(&self, access_token: &str, expires_at: u64) {
+            std::fs::write(
+                self.root.join(get_storage_file_name()),
+                serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": access_token,
+                        "refreshToken": "refresh-token",
+                        "expiresAt": expires_at,
+                        "scopes": ["user:inference"],
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        /// The refresh lock's directory, `<config home>.lock`.
+        fn lock_dir(&self) -> std::path::PathBuf {
+            std::path::PathBuf::from(format!("{}.lock", self.root.display()))
+        }
+    }
+
+    /// The names of the refresh events logged from `from` on.
+    fn refresh_events(from: usize) -> Vec<String> {
+        crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .skip(from)
+            .map(|(event, _)| event)
+            .filter(|event| event.starts_with("tengu_oauth"))
+            .collect()
+    }
+
+    fn events_logged() -> usize {
+        crate::services::analytics::queued_events_for_test().len()
+    }
+
+    /// Under the lock the tokens are refreshed; with the gate closed the
+    /// refresh is refused, the refusal returned (not absorbed into `false`),
+    /// and the lock released (`auth.ts:1486-1562`).
+    #[test]
+    fn the_closed_gate_stops_the_refresh_under_the_lock() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-gate");
+        home.write_tokens("expired", 0);
+        let from = events_logged();
+        let error = block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap_err();
+        assert!(is_gate(&error));
+        assert_eq!(
+            refresh_events(from),
+            [
+                "tengu_oauth_token_refresh_lock_acquiring",
+                "tengu_oauth_token_refresh_lock_acquired",
+                "tengu_oauth_token_refresh_starting",
+                "tengu_oauth_token_refresh_failure",
+                "tengu_oauth_token_refresh_lock_releasing",
+                "tengu_oauth_token_refresh_lock_released",
+            ]
+        );
+        assert!(!home.lock_dir().exists());
+        assert!(
+            PENDING_REFRESH_CHECK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+    }
+
+    /// A held lock is retried, 1–2 s apart, up to five times; then the check
+    /// gives up with `false` (`:1493-1506`).
+    #[test]
+    fn a_held_lock_is_retried_then_given_up() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-lock");
+        home.write_tokens("expired", 0);
+        let held = block_on(crate::utils::lockfile::lock(
+            &home.root,
+            crate::utils::lockfile::LockOptions::default(),
+        ))
+        .unwrap();
+
+        let from = events_logged();
+        assert!(matches!(
+            block_on(check_and_refresh_oauth_token_if_needed_impl(5, false)),
+            Ok(false)
+        ));
+        assert_eq!(
+            refresh_events(from),
+            [
+                "tengu_oauth_token_refresh_lock_acquiring",
+                "tengu_oauth_token_refresh_lock_retry_limit_reached",
+            ]
+        );
+
+        let from = events_logged();
+        assert!(matches!(
+            block_on(check_and_refresh_oauth_token_if_needed_impl(4, false)),
+            Ok(false)
+        ));
+        let logged = crate::services::analytics::queued_events_for_test();
+        let retry = logged[from..]
+            .iter()
+            .find(|(event, _)| event == "tengu_oauth_token_refresh_lock_retry")
+            .unwrap();
+        assert_eq!(retry.1, serde_json::json!({ "retryCount": 5 }));
+        let limit = logged[from..]
+            .iter()
+            .find(|(event, _)| event == "tengu_oauth_token_refresh_lock_retry_limit_reached")
+            .unwrap();
+        assert_eq!(limit.1, serde_json::json!({ "maxRetries": 5 }));
+        held.release_sync().unwrap();
+    }
+
+    /// Concurrent checks share one, which settles and is forgotten even when
+    /// its awaiter is dropped midway, as CC's promise does (`:1427-1445`).
+    #[test]
+    fn concurrent_checks_share_one_that_settles_on_its_own() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let home = RefreshHome::new("refresh-shared");
+        home.write_tokens("expired", 0);
+        let from = events_logged();
+        let (first, second) = block_on(futures::future::join(
+            check_and_refresh_oauth_token_if_needed(false),
+            check_and_refresh_oauth_token_if_needed(false),
+        ));
+        assert!(is_gate(&first.unwrap_err()));
+        assert!(is_gate(&second.unwrap_err()));
+        let acquiring = refresh_events(from)
+            .iter()
+            .filter(|event| *event == "tengu_oauth_token_refresh_lock_acquiring")
+            .count();
+        assert_eq!(acquiring, 1);
+
+        // Polled once and dropped: the shared check still runs to its end.
+        use futures::FutureExt;
+        let from = events_logged();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _ = check_and_refresh_oauth_token_if_needed(false)
+                .boxed()
+                .now_or_never();
+        });
+        while PENDING_REFRESH_CHECK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            refresh_events(from).last().map(String::as_str),
+            Some("tengu_oauth_token_refresh_lock_released")
+        );
+        assert!(!home.lock_dir().exists());
+    }
+
+    /// A non-forced check joins the pending one; a forced one never does
+    /// (`:1427-1435`).
+    #[test]
+    fn a_forced_check_does_not_join_the_pending_one() {
+        use futures::FutureExt;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-forced-join");
+        home.write_tokens("current", u64::MAX);
+        let pending: RefreshWork = futures::future::ready(Ok(true)).boxed();
+        *PENDING_REFRESH_CHECK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingRefresh {
+            id: u64::MAX,
+            kept: KeptRefresh::Spawned(pending.shared()),
+        });
+        assert!(block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+        assert!(!block_on(check_and_refresh_oauth_token_if_needed(true)).unwrap());
+        *PENDING_REFRESH_CHECK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// A finished check or handling forgets its own entry, never a newer one
+    /// under the same key.
+    #[test]
+    fn finished_work_forgets_only_its_own_entry() {
+        use futures::FutureExt;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = |id| {
+            let work: RefreshWork = futures::future::ready(Ok(true)).boxed();
+            PendingRefresh {
+                id,
+                kept: KeptRefresh::Spawned(work.shared()),
+            }
+        };
+        let check = || {
+            PENDING_REFRESH_CHECK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|entry| entry.id)
+        };
+        *PENDING_REFRESH_CHECK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(entry(2));
+        forget_pending_refresh_check(1);
+        assert_eq!(check(), Some(2));
+        forget_pending_refresh_check(2);
+        assert_eq!(check(), None);
+
+        let handler = || {
+            PENDING_401_HANDLERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("token")
+                .map(|entry| entry.id)
+        };
+        PENDING_401_HANDLERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert("token".to_string(), entry(2));
+        forget_pending_401_handler("token", 1);
+        assert_eq!(handler(), Some(2));
+        forget_pending_401_handler("token", 2);
+        assert_eq!(handler(), None);
+    }
+
+    /// The shared work runs in the stores of the caller that started it, as
+    /// a CC promise inherits its creator's `AsyncLocalStorage`.
+    #[test]
+    fn shared_work_runs_in_its_starters_stores() {
+        use futures::FutureExt;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let work: RefreshWork = async {
+            Ok(crate::utils::cwd::CWD_OVERRIDE
+                .try_with(|cwd| cwd == std::path::Path::new("/starter"))
+                .unwrap_or(false))
+        }
+        .boxed();
+        let (shared, _entry, spawn) = crate::utils::cwd::CWD_OVERRIDE
+            .sync_scope(std::path::PathBuf::from("/starter"), || {
+                start_shared(work, |_| {})
+            });
+        spawn.unwrap().spawn();
+        assert!(block_on(shared).unwrap());
+    }
+
+    /// Work a shut-down runtime drops unpolled still forgets its entry, so
+    /// the next check starts afresh instead of joining a cancelled one.
+    #[test]
+    fn work_dropped_unpolled_forgets_its_entry() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            crate::utils::process_runtime::process_runtime_handle().is_none(),
+            "needs a test process without a process runtime"
+        );
+        let home = RefreshHome::new("refresh-unpolled");
+        home.write_tokens("current", u64::MAX);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        {
+            let _enter = handle.enter();
+            let error = futures::executor::block_on(check_and_refresh_oauth_token_if_needed(false))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "the token refresh check was cancelled");
+        }
+        assert!(
+            PENDING_REFRESH_CHECK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+        assert!(!block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+    }
+
+    /// Without a process runtime the check runs on its awaiters and its
+    /// pending entry does not keep it: dropped with its last awaiter while it
+    /// holds the lock, it releases the lock and forgets its entry.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_check_on_its_awaiters_goes_with_the_last_one() {
+        use crate::utils::secure_storage::mac_os_keychain_storage::{
+            ScriptedRead, script_keychain_read,
+        };
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-awaiters");
+        home.write_tokens("expired", 0);
+        script_keychain_read(ScriptedRead::Ready(Some(serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "keychain",
+                "refreshToken": "refresh-token",
+                "expiresAt": 0,
+                "scopes": ["user:inference"],
+            }
+        }))));
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        script_keychain_read(ScriptedRead::Pending(receiver));
+
+        let from = events_logged();
+        block_on(async {
+            let mut check = Box::pin(check_and_refresh_oauth_token_if_needed(false));
+            while !refresh_events(from)
+                .iter()
+                .any(|event| event == "tengu_oauth_token_refresh_lock_acquired")
+            {
+                assert!(futures::poll!(check.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+            assert!(home.lock_dir().exists());
+        });
+        assert!(
+            PENDING_REFRESH_CHECK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+        assert!(!home.lock_dir().exists());
+        drop(sender);
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// A refresh that fails outside its `try` — an unapproved custom OAuth
+    /// endpoint — logs no refresh failure, and with the stored tokens still
+    /// expired the check is `false` (`:1545-1556`).
+    #[test]
+    fn a_failed_refresh_is_absorbed_into_false() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-absorbed");
+        home.write_tokens("expired", 0);
+        let _custom = EnvVarGuard::set("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://evil.example");
+        let from = events_logged();
+        assert!(!block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+        assert_eq!(
+            refresh_events(from),
+            [
+                "tengu_oauth_token_refresh_lock_acquiring",
+                "tengu_oauth_token_refresh_lock_acquired",
+                "tengu_oauth_token_refresh_starting",
+                "tengu_oauth_token_refresh_lock_releasing",
+                "tengu_oauth_token_refresh_lock_released",
+            ]
+        );
+        assert!(!home.lock_dir().exists());
+    }
+
+    /// A refresh that fails inside its `try` is logged as a failure; when the
+    /// store then holds unexpired tokens — another process won the race; a
+    /// refresh token is not required — the check is `true` (`:1545-1556`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refresh_another_process_won_counts_as_one() {
+        use crate::utils::secure_storage::mac_os_keychain_storage::{
+            ScriptedRead, script_keychain_read,
+        };
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-recovered");
+        home.write_tokens("expired", 0);
+        let _proxy = EnvVarGuard::set("https_proxy", "ftp://proxy:21");
+        let keychain = |expires_at: u64, refresh_token: Option<&str>| {
+            Some(serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "keychain",
+                    "refreshToken": refresh_token,
+                    "expiresAt": expires_at,
+                    "scopes": ["user:inference"],
+                }
+            }))
+        };
+        script_keychain_read(ScriptedRead::Ready(keychain(0, Some("refresh-token"))));
+        script_keychain_read(ScriptedRead::Ready(keychain(0, Some("refresh-token"))));
+        script_keychain_read(ScriptedRead::Ready(keychain(u64::MAX, None)));
+        let from = events_logged();
+        assert!(block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+        assert_eq!(
+            refresh_events(from),
+            [
+                "tengu_oauth_token_refresh_lock_acquiring",
+                "tengu_oauth_token_refresh_lock_acquired",
+                "tengu_oauth_token_refresh_starting",
+                "tengu_oauth_token_refresh_failure",
+                "tengu_oauth_token_refresh_race_recovered",
+                "tengu_oauth_token_refresh_lock_releasing",
+                "tengu_oauth_token_refresh_lock_released",
+            ]
+        );
+        assert!(!home.lock_dir().exists());
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// A 401 for a token the store no longer holds uses the new one; for the
+    /// same token, concurrent handlings share one forced refresh
+    /// (`:1360-1391`).
+    #[test]
+    fn a_401_uses_a_newer_token_or_shares_one_forced_refresh() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let home = RefreshHome::new("refresh-401");
+        home.write_tokens("current", 0);
+        let from = events_logged();
+        assert!(block_on(handle_oauth_401_error("older")).unwrap());
+        assert_eq!(
+            refresh_events(from),
+            ["tengu_oauth_401_recovered_from_keychain"]
+        );
+
+        let from = events_logged();
+        let (first, second) = block_on(futures::future::join(
+            handle_oauth_401_error("current"),
+            handle_oauth_401_error("current"),
+        ));
+        assert!(is_gate(&first.unwrap_err()));
+        assert!(is_gate(&second.unwrap_err()));
+        let acquiring = refresh_events(from)
+            .iter()
+            .filter(|event| *event == "tengu_oauth_token_refresh_lock_acquiring")
+            .count();
+        assert_eq!(acquiring, 1);
+        assert!(
+            PENDING_401_HANDLERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    /// A forced check still skips a token the re-read finds unexpired
+    /// (`:1471-1482`).
+    #[test]
+    fn a_forced_check_skips_an_unexpired_token() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-forced");
+        home.write_tokens("current", u64::MAX);
+        let from = events_logged();
+        assert!(!block_on(check_and_refresh_oauth_token_if_needed(true)).unwrap());
+        assert!(refresh_events(from).is_empty());
+    }
+
+    /// Tokens another process refreshed — seen by the async re-read before
+    /// the lock, or by the read under it — are not refreshed again
+    /// (`:1471-1482`, `:1508-1518`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tokens_refreshed_elsewhere_are_not_refreshed_again() {
+        use crate::utils::secure_storage::mac_os_keychain_storage::{
+            ScriptedRead, script_keychain_read,
+        };
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-elsewhere");
+        home.write_tokens("expired", 0);
+        let tokens = |expires_at: u64| {
+            Some(serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "keychain",
+                    "refreshToken": "refresh-token",
+                    "expiresAt": expires_at,
+                    "scopes": ["user:inference"],
+                }
+            }))
+        };
+
+        script_keychain_read(ScriptedRead::Ready(tokens(u64::MAX)));
+        let from = events_logged();
+        assert!(!block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+        assert!(refresh_events(from).is_empty());
+
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        script_keychain_read(ScriptedRead::Ready(tokens(0)));
+        script_keychain_read(ScriptedRead::Ready(tokens(u64::MAX)));
+        let from = events_logged();
+        assert!(!block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+        assert_eq!(
+            refresh_events(from),
+            [
+                "tengu_oauth_token_refresh_lock_acquiring",
+                "tengu_oauth_token_refresh_lock_acquired",
+                "tengu_oauth_token_refresh_race_resolved",
+                "tengu_oauth_token_refresh_lock_releasing",
+                "tengu_oauth_token_refresh_lock_released",
+            ]
+        );
+        assert!(!home.lock_dir().exists());
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// The token caches are cleared when the plaintext store's mtime moves,
+    /// and kept while it does not (`:1320-1336`).
+    #[test]
+    fn a_credentials_file_that_changed_clears_the_token_caches() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = RefreshHome::new("refresh-mtime");
+        let seed = || {
+            crate::utils::secure_storage::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cache =
+                crate::utils::secure_storage::mac_os_keychain_helpers::KeychainCacheRecord {
+                    data: Some(serde_json::json!({"seeded": true})),
+                    cached_at: Some(Instant::now()),
+                };
+        };
+        let cached = || {
+            crate::utils::secure_storage::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cache
+                .data
+                .is_some()
+        };
+        seed();
+        block_on(invalidate_oauth_cache_if_disk_changed());
+        assert!(cached(), "a missing file clears nothing");
+
+        home.write_tokens("a", 0);
+        block_on(invalidate_oauth_cache_if_disk_changed());
+        assert!(!cached());
+        seed();
+        block_on(invalidate_oauth_cache_if_disk_changed());
+        assert!(cached(), "an unchanged file keeps the caches");
+
+        let file = home.root.join(get_storage_file_name());
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        block_on(invalidate_oauth_cache_if_disk_changed());
+        assert!(!cached());
+    }
+
+    /// The refusals keep their types through a shared check; any other
+    /// failure its message.
+    #[test]
+    fn refresh_failures_keep_the_refusal_types() {
+        use crate::constants::oauth::{
+            ClaudeCodeCredentialStoresReadOnly, OAuthCredentialSideEffectsUnavailable,
+        };
+        let gate = RefreshFailure::from_error(&OAuthCredentialSideEffectsUnavailable.into());
+        assert!(
+            gate.into_error()
+                .is::<OAuthCredentialSideEffectsUnavailable>()
+        );
+        let read_only = RefreshFailure::from_error(&ClaudeCodeCredentialStoresReadOnly.into());
+        assert!(
+            read_only
+                .into_error()
+                .is::<ClaudeCodeCredentialStoresReadOnly>()
+        );
+        let other = RefreshFailure::from_error(&anyhow::anyhow!("disk full"));
+        assert_eq!(other.into_error().to_string(), "disk full");
     }
 }
