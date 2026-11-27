@@ -2622,6 +2622,8 @@ pub fn PromptInput<'a>(
             multiline: true,
             columns: text_input_columns,
             max_visible_lines,
+            // CC PromptInput passes no mask to its text input.
+            mask: String::new(),
             disable_cursor_movement_for_up_down_keys: has_suggestions,
             disable_escape_double_press: has_suggestions,
             // While a query is running, Escape belongs to the Repl-level
@@ -5904,14 +5906,14 @@ mod tests {
         let wrapped_text = "a".repeat(77);
         assert_eq!(
             Cursor::from_text(full_width_text, prompt_text_input_columns(80), 76)
-                .render_lines(None)
+                .render_lines(None, "")
                 .len(),
             1,
             "CC passes columns - 3 and Cursor reserves one more cursor cell"
         );
         assert_eq!(
             Cursor::from_text(wrapped_text, prompt_text_input_columns(80), 77)
-                .render_lines(None)
+                .render_lines(None, "")
                 .len(),
             2,
             "the 77th text cell should wrap after CC's outer and cursor reservations"

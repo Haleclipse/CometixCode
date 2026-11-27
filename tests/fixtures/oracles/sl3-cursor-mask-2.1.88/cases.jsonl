@@ -1,0 +1,32 @@
+{"text":"abcdefghij","columns":80,"offset":10,"masked":"****efghij[ ]","plain":"abcdefghij[ ]"}
+{"text":"abcdefghij","columns":80,"offset":0,"masked":"[*]***efghij","plain":"[a]bcdefghij"}
+{"text":"abcdefghij","columns":80,"offset":7,"masked":"****efg[h]ij","plain":"abcdefg[h]ij"}
+{"text":"abc","columns":80,"offset":3,"masked":"abc[ ]","plain":"abc[ ]"}
+{"text":"abcdef","columns":80,"offset":2,"masked":"ab[c]def","plain":"ab[c]def"}
+{"text":"abcdefg","columns":80,"offset":0,"masked":"[*]bcdefg","plain":"[a]bcdefg"}
+{"text":"","columns":80,"offset":0,"masked":"[ ]","plain":"[ ]"}
+{"text":"abcdefghijklmnop","columns":6,"offset":16,"masked":"*****\n*****\n*****\np[ ]","plain":"abcde\nfghij\nklmno\np[ ]"}
+{"text":"abcdefghijklmnop","columns":6,"offset":7,"masked":"*****\n**[*]**\n*****\np","plain":"abcde\nfg[h]ij\nklmno\np"}
+{"text":"abcdefghijklmnop","columns":6,"offset":0,"masked":"[*]****\n*****\n*****\np","plain":"[a]bcde\nfghij\nklmno\np"}
+{"text":"abcdefghijklmnopqrstu","columns":6,"offset":0,"maxVisibleLines":2,"masked":"[*]****\n*****","plain":"[a]bcde\nfghij"}
+{"text":"abcdefghijklmnopqrstu","columns":6,"offset":21,"maxVisibleLines":2,"masked":"*****\nu[ ]","plain":"pqrst\nu[ ]"}
+{"text":"日本語テキストabc","columns":80,"offset":6,"masked":"****キストab[c]","plain":"日本語テキス[ト]abc"}
+{"text":"日本語テキストabc","columns":80,"offset":24,"masked":"****キストabc[ ]","plain":"日本語テキストabc[ ]"}
+{"text":"👨‍👩‍👧abcdefgh","columns":80,"offset":18,"masked":"***cdefgh[ ]","plain":"👨‍👩‍👧abcdefgh[ ]"}
+{"text":"👨‍👩‍👧abc","columns":80,"offset":0,"masked":"[👨‍👩‍👧]abc","plain":"[👨‍👩‍👧]abc"}
+{"text":"secret\nline2","columns":80,"offset":0,"masked":"[*]*****\nline2","plain":"[s]ecret\nline2"}
+{"text":"secret\nline2","columns":80,"offset":12,"masked":"******\nline2[ ]","plain":"secret\nline2[ ]"}
+{"text":"secret\nab  ","columns":80,"offset":0,"masked":"[*]*****\nab","plain":"[s]ecret\nab"}
+{"text":"abcdefgh  ","columns":80,"offset":0,"masked":"[*]***efgh","plain":"[a]bcdefgh"}
+{"text":"abcdefgh  ","columns":80,"offset":10,"masked":"****efgh  [ ]","plain":"abcdefgh  [ ]"}
+{"text":"abcd efgh ijkl","columns":6,"offset":14,"masked":"*****\n*****\nijkl[ ]","plain":"abcd\nefgh\nijkl[ ]"}
+{"text":"abcdefghij","columns":80,"offset":3,"mask":"••","masked":"•••[•]••••efghij","plain":"abc[d]efghij"}
+{"text":"abcdefgh﻿","columns":80,"offset":0,"masked":"[*]**defgh","plain":"[a]bcdefgh"}
+{"text":"abcdefgh","columns":80,"offset":0,"masked":"[*]**defgh","plain":"[a]bcdefgh"}
+{"text":"secret﻿\nxyz","columns":80,"offset":11,"masked":"*******\nxyz[ ]","plain":"secret\nxyz[ ]"}
+{"text":"secret\nabcdefgh﻿","columns":80,"offset":0,"masked":"[*]*****\n***defgh","plain":"[s]ecret\nabcdefgh"}
+{"text":"secret\nabcdefgh","columns":80,"offset":0,"masked":"[*]*****\n***defgh","plain":"[s]ecret\nabcdefgh"}
+{"text":"abcdefghijklmnop","columns":6,"offset":5,"masked":"*****\n[*]****\n*****\np","plain":"abcde\n[f]ghij\nklmno\np"}
+{"text":"abcd日本","columns":6,"offset":6,"masked":"****\n日本[ ]","plain":"abcd\n日本[ ]"}
+{"text":"abcd日本x","columns":6,"offset":5,"masked":"****\n日[本]x","plain":"abcd\n日[本]x"}
+{"text":"a​bcdefghij","columns":80,"offset":2,"masked":"*[*]***efghij","plain":"a​[b]cdefghij"}

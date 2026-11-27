@@ -4,6 +4,7 @@
 //! source movement operations consult shared Intl grapheme/word boundaries.
 
 use crate::utils::intl::{get_grapheme_segmenter, get_word_segmenter};
+use crate::utils::string_utils::JsTrim;
 use regex::Regex;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
@@ -563,10 +564,37 @@ impl Cursor {
 
     /// Render with a synthetic cursor cell. Maps to `cursor.render(...)` in CC,
     /// but returns structured line segments so iocraft can style the cursor cell.
-    pub fn render_lines(&self, max_visible_lines: Option<usize>) -> Vec<RenderedLine> {
+    ///
+    /// A non-empty `mask` hides the text as CC's `Cursor.ts:224-240` does: the
+    /// last line keeps its trailing 6 graphemes, so the user can confirm what
+    /// they pasted, and earlier wrapped lines are masked whole, so a narrow
+    /// terminal does not leak the start of a token; other lines are trimmed
+    /// (`:242`) and the cursor falls on the masked text by display width
+    /// (`:250-269`).
+    pub fn render_lines(&self, max_visible_lines: Option<usize>, mask: &str) -> Vec<RenderedLine> {
         let lines = self.wrapped_lines();
-        let (cursor_line, _) = self.line_col_with_lines(&lines);
+        let (cursor_line, cursor_column) = self.line_col_with_lines(&lines);
         let (start_line, end_line) = viewport_range(lines.len(), cursor_line, max_visible_lines);
+        if !mask.is_empty() {
+            return lines[start_line..end_line]
+                .iter()
+                .enumerate()
+                .map(|(idx, line)| {
+                    let line_idx = start_line + idx;
+                    let raw = &self.text[line.start..line.end];
+                    let display = masked_line(raw, mask, line_idx + 1 == lines.len());
+                    if line_idx == cursor_line {
+                        split_at_column(&display, cursor_column)
+                    } else {
+                        RenderedLine {
+                            before: display.js_trim_end().to_string(),
+                            cursor: String::new(),
+                            after: String::new(),
+                        }
+                    }
+                })
+                .collect();
+        }
 
         lines[start_line..end_line]
             .iter()
@@ -576,7 +604,7 @@ impl Cursor {
                 let raw = &self.text[line.start..line.end];
                 if line_idx != cursor_line {
                     return RenderedLine {
-                        before: raw.trim_end().to_string(),
+                        before: raw.js_trim_end().to_string(),
                         cursor: String::new(),
                         after: String::new(),
                     };
@@ -589,7 +617,7 @@ impl Cursor {
                     RenderedLine {
                         before,
                         cursor: self.text[cursor..next].to_string(),
-                        after: self.text[next..line.end].trim_end().to_string(),
+                        after: self.text[next..line.end].js_trim_end().to_string(),
                     }
                 } else {
                     RenderedLine {
@@ -776,6 +804,53 @@ fn grapheme_width(s: &str) -> usize {
     UnicodeWidthStr::width(s).max(1)
 }
 
+/// Maps to: CC `utils/Cursor.ts:224-240` — a wrapped line as the mask shows
+/// it: the last line keeps its trailing 6 graphemes, the others are masked
+/// whole.
+fn masked_line(text: &str, mask: &str, is_last_line: bool) -> String {
+    let graphemes = get_grapheme_segmenter().segment(text);
+    if !is_last_line {
+        return mask.repeat(graphemes.len());
+    }
+    let visible_count = graphemes.len().min(6);
+    let mask_count = graphemes.len() - visible_count;
+    let split_offset = if graphemes.len() > visible_count {
+        graphemes[mask_count].index
+    } else {
+        0
+    };
+    format!("{}{}", mask.repeat(mask_count), &text[split_offset..])
+}
+
+/// Maps to: CC `utils/Cursor.ts:250-269` — the cursor line split in one pass
+/// over its graphemes, the cursor falling on the first one that reaches past
+/// the cursor's display column, or on the cursor character when none does;
+/// what follows the cursor is trimmed (`:295`).
+fn split_at_column(display: &str, column: usize) -> RenderedLine {
+    let mut before = String::new();
+    let mut at_cursor = None;
+    let mut after = String::new();
+    let mut current_width = 0;
+    for segment in get_grapheme_segmenter().segment(display) {
+        if at_cursor.is_some() {
+            after.push_str(segment.segment);
+            continue;
+        }
+        let next_width = current_width + display_width(segment.segment);
+        if next_width > column {
+            at_cursor = Some(segment.segment.to_string());
+        } else {
+            current_width = next_width;
+            before.push_str(segment.segment);
+        }
+    }
+    RenderedLine {
+        before,
+        cursor: at_cursor.unwrap_or_else(|| " ".to_string()),
+        after: after.js_trim_end().to_string(),
+    }
+}
+
 /// Native UTF-16 → UTF-8 index carrier. It does not normalize text or segment it.
 pub fn utf16_offset_to_byte(text: &str, offset: usize) -> usize {
     let mut units = 0;
@@ -923,10 +998,68 @@ mod tests {
         assert_eq!(&text[c.offset()..], "world");
     }
 
+    /// The rendered lines as CC's `render` joins them, the cursor cell shown
+    /// as `[x]` (the oracle's `invert`). All three parts are kept, as
+    /// BaseTextInput renders them, so text a line leaves outside `before`
+    /// still shows.
+    fn rendered_text(cursor: &Cursor, max_visible_lines: Option<usize>, mask: &str) -> String {
+        cursor
+            .render_lines(max_visible_lines, mask)
+            .into_iter()
+            .map(|line| {
+                let cursor = if line.cursor.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", line.cursor)
+                };
+                format!("{}{cursor}{}", line.before, line.after)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Expected values are CC 2.1.88's `Cursor.render` on `Cursor.fromText`
+    /// with the same text, columns and UTF-16 offset, printed by
+    /// `tests/fixtures/oracles/generators/sl3_cursor_mask_oracle.mjs`; Node
+    /// and Bun print the same. Among them: wrapped lines masked whole, the
+    /// viewport not counting as the last line, the cursor column taken from
+    /// the raw text's display width while the masked cells are one wide (so
+    /// in the CJK rows CC's cursor lands further right), trailing whitespace
+    /// trimmed after the cursor and on other lines as JS trims it (U+FEFF
+    /// goes, U+0085 stays), a cursor at a soft-wrap boundary, wide characters
+    /// on a wrapped last line, a zero-width space, a two-character mask. The
+    /// unmasked rendering is checked against the same run.
+    #[test]
+    fn render_lines_masks_as_cc_render_does() {
+        let cases = include_str!("../../tests/fixtures/oracles/sl3-cursor-mask-2.1.88/cases.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(cases.len(), 32);
+        for case in cases {
+            let text = case["text"].as_str().unwrap();
+            let columns = case["columns"].as_u64().unwrap() as usize;
+            let offset = case["offset"].as_u64().unwrap() as usize;
+            let max_visible_lines = case["maxVisibleLines"].as_u64().map(|lines| lines as usize);
+            let mask = case["mask"].as_str().unwrap_or("*");
+            let cursor = Cursor::from_text_utf16(text, columns, offset);
+            assert_eq!(
+                rendered_text(&cursor, max_visible_lines, mask),
+                case["masked"],
+                "masked {case}"
+            );
+            assert_eq!(
+                rendered_text(&cursor, max_visible_lines, ""),
+                case["plain"],
+                "unmasked {case}"
+            );
+        }
+    }
+
     #[test]
     fn wraps_by_display_width() {
         let c = Cursor::from_text("abcd", 4, 4); // content width = 3
-        let lines = c.render_lines(None);
+        let lines = c.render_lines(None, "");
         assert_eq!(lines.len(), 2);
     }
 

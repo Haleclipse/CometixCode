@@ -24,6 +24,9 @@ pub struct TextInputProps<'a> {
     pub multiline: bool,
     pub columns: usize,
     pub max_visible_lines: Option<usize>,
+    /// Maps to: CC `types/textInputTypes.ts#BaseTextInputProps.mask`; empty
+    /// is CC's absent mask (`useTextInput`'s `mask = ''`).
+    pub mask: String,
     pub disable_cursor_movement_for_up_down_keys: bool,
     pub disable_escape_double_press: bool,
     /// Native transport for a source parent cancel listener: BaseTextInput's
@@ -101,6 +104,7 @@ pub fn TextInput<'a>(
             multiline: props.multiline,
             columns: props.columns.max(1),
             max_visible_lines: props.max_visible_lines,
+            mask: props.mask.clone(),
             disable_cursor_movement_for_up_down_keys: props
                 .disable_cursor_movement_for_up_down_keys,
             disable_escape_double_press: props.disable_escape_double_press,
@@ -151,6 +155,40 @@ mod tests {
         assert!(text_input_can_show_cursor(true, false));
         assert!(!text_input_can_show_cursor(false, false));
         assert!(!text_input_can_show_cursor(true, true));
+    }
+
+    #[derive(Default, Props)]
+    struct MaskProbeProps {
+        mask: String,
+    }
+
+    #[component]
+    fn MaskProbe(props: &MaskProbeProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let value = hooks.use_state(|| "sk-ant-oat01-secret-tail42".to_string());
+        let cursor = hooks.use_state(|| 0usize);
+        element! {
+            TextInput(value: Some(value), cursor_offset: Some(cursor), focus: true,
+                show_cursor: true, columns: 60usize, mask: props.mask.clone())
+        }
+    }
+
+    #[test]
+    fn text_input_renders_its_value_through_the_mask() {
+        // CC TextInput -> useTextInput({ mask }) -> Cursor.render: all but
+        // the last 6 graphemes hidden; no mask renders the value as is.
+        let render = |mask: &str| {
+            element! {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
+                        MaskProbe(mask: mask.to_string())
+                    }
+                }
+            }
+            .render(Some(80))
+            .to_string()
+        };
+        assert_eq!(render("*"), format!("{}tail42\n", "*".repeat(20)));
+        assert_eq!(render(""), "sk-ant-oat01-secret-tail42\n");
     }
 
     #[test]

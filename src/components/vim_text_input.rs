@@ -49,6 +49,9 @@ pub struct VimTextInputProps<'a> {
     pub multiline: bool,
     pub columns: usize,
     pub max_visible_lines: Option<usize>,
+    /// Maps to: CC `components/VimTextInput.tsx` passing `mask: props.mask`
+    /// to `useVimInput`; empty is CC's absent mask.
+    pub mask: String,
     pub disable_cursor_movement_for_up_down_keys: bool,
     pub disable_escape_double_press: bool,
     pub show_cursor: bool,
@@ -123,6 +126,7 @@ pub fn VimTextInput<'a>(
             multiline: props.multiline,
             columns: props.columns.max(1),
             max_visible_lines: props.max_visible_lines,
+            mask: props.mask.clone(),
             disable_cursor_movement_for_up_down_keys: props
                 .disable_cursor_movement_for_up_down_keys,
             disable_escape_double_press: props.disable_escape_double_press,
@@ -208,6 +212,38 @@ mod tests {
                 )
             }
         }
+    }
+
+    #[component]
+    fn VimMaskHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let value = hooks.use_state(|| "secret-tail42".to_string());
+        let cursor_offset = hooks.use_state(|| 0usize);
+        element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                VimTextInput(
+                    value: value,
+                    cursor_offset: cursor_offset,
+                    focus: true,
+                    columns: 40usize,
+                    mask: "*".to_string(),
+                    initial_mode: Some(VimMode::Insert),
+                    current_mode: VimMode::Insert,
+                )
+            }
+        }
+    }
+
+    #[test]
+    fn vim_text_input_passes_its_mask_to_the_text_input() {
+        // CC VimTextInput.tsx: useVimInput({ ..., mask: props.mask }).
+        let text = element! {
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
+                VimMaskHarness
+            }
+        }
+        .render(Some(80))
+        .to_string();
+        assert_eq!(text, "*******tail42\n");
     }
 
     #[test]
