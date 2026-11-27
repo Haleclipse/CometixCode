@@ -120,13 +120,35 @@ pub struct LogoutCommandProps<'a> {
     pub on_error: HandlerMut<'a, ()>,
 }
 
+/// The times [`schedule_logout_shutdown`] ran, for tests that a refused
+/// logout schedules no exit.
+#[cfg(test)]
+static SCHEDULED_SHUTDOWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Maps to: CC `commands/logout/logout.tsx:83-85`:
+/// `setTimeout(() => gracefulShutdownSync(0, 'logout'), 200)`, which fires
+/// whether or not the UI is still up; in the stores it was set in (A5).
+fn schedule_logout_shutdown() {
+    #[cfg(test)]
+    SCHEDULED_SHUTDOWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() else {
+        return;
+    };
+    runtime.spawn(
+        crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async {
+            futures_timer::Delay::new(std::time::Duration::from_millis(200)).await;
+            crate::utils::graceful_shutdown::graceful_shutdown(0, "logout");
+        }),
+    );
+}
+
 /// Maps to CC `commands/logout/logout.tsx:77-89` `call`, which awaits
 /// `performLogout` before it returns its node. CC never calls onDone: it
-/// renders the success text and exits the process 200 ms later.
-/// Cometix-specific deviation: process shutdown is not wired here, so the
-/// success text is reported as a system result instead and the panel does
-/// not stay mounted; a credential refusal (the closed OAuth side-effect gate,
-/// Claude Code's read-only stores) is reported the same way. The logout runs
+/// renders the success text and exits the process 200 ms later
+/// ([`schedule_logout_shutdown`]); so does the panel. Cometix-specific
+/// deviation: a credential refusal (the closed OAuth side-effect gate,
+/// Claude Code's read-only stores), where CC's `call` rejects, is reported as
+/// a system result, with no exit. The logout runs
 /// as CC's async `call` does, off the render, on the process runtime in the
 /// opening turn's stores; the dialog never waits for a key. A logout that
 /// ends without an outcome (a panic, no process runtime) is CC's rejected
@@ -139,6 +161,7 @@ pub fn LogoutCommand<'a>(
     let theme = hooks.use_context::<Theme>();
     let mut result = hooks.use_state(|| Option::<String>::None);
     let mut failed = hooks.use_state(|| false);
+    let mut logged_out = hooks.use_state(|| false);
     let async_context = props.async_context.clone();
     let outcome = hooks.use_const(move || {
         let (sender, receiver) = async_channel::bounded(1);
@@ -150,6 +173,9 @@ pub fn LogoutCommand<'a>(
                         error.to_string(),
                     )
                 });
+                if outcome.is_ok() {
+                    schedule_logout_shutdown();
+                }
                 let _ = sender.send(outcome).await;
             }));
         }
@@ -161,9 +187,10 @@ pub fn LogoutCommand<'a>(
             return;
         };
         match outcome {
-            Ok(()) => result.set(Some(
-                "Successfully logged out from your Anthropic account.".to_string(),
-            )),
+            // CC returns this node and never calls onDone: the command's turn
+            // stays open, nothing is recorded, the queue stays held, until the
+            // exit 200 ms later.
+            Ok(()) => logged_out.set(true),
             Err((true, message)) => result.set(Some(format!("Logout unavailable: {message}"))),
             Err((false, message)) => {
                 crate::utils::log::log_error(crate::utils::log::LogError::new(message));
@@ -184,6 +211,12 @@ pub fn LogoutCommand<'a>(
             ..Default::default()
         });
     }
+    if logged_out.get() {
+        return element! {
+            Text(content: "Successfully logged out from your Anthropic account.".to_string(), wrap: TextWrap::Wrap)
+        }
+        .into_any();
+    }
     element! {
         Dialog(
             title: "Logout".to_string(),
@@ -192,6 +225,7 @@ pub fn LogoutCommand<'a>(
             Text(content: "Signing out from your Anthropic account…".to_string(), wrap: TextWrap::Wrap)
         }
     }
+    .into_any()
 }
 
 #[cfg(test)]
@@ -268,14 +302,22 @@ mod tests {
     }
 
     /// The panel runs the logout on the process runtime and reports its
-    /// outcome; with the OAuth gate closed, the refusal as a result.
+    /// outcome; with the OAuth gate closed, the refusal as a result, with no
+    /// exit scheduled. A logout that went through would schedule the exit,
+    /// which is intercepted here.
     #[tokio::test]
     async fn the_panel_reports_the_logouts_outcome() {
         crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let result = run_panel()
             .await
             .expect("a refusal is a result, not an error");
         assert!(result.starts_with("Logout unavailable: "), "{result}");
+        // The schedule is counted before the outcome is sent.
+        assert_eq!(
+            SCHEDULED_SHUTDOWNS.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     /// A logout that ends without an outcome — here, no process runtime to
@@ -288,6 +330,23 @@ mod tests {
             "needs a test process without a process runtime"
         );
         assert_eq!(run_panel().await, None);
+    }
+
+    /// CC `logout.tsx:83-85`: after a logout the process shuts down with
+    /// exit code 0 and reason `logout` (200 ms later, on the process
+    /// runtime). A logout the closed gate refuses, the panel's only one in
+    /// tests, never gets here (`the_panel_reports_the_logouts_outcome`).
+    #[test]
+    fn a_logout_schedules_the_shutdown() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
+        schedule_logout_shutdown();
+        // The timer leaves no other trace than the shutdown it requests.
+        use crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test as requested;
+        while requested().is_empty() {
+            std::thread::yield_now();
+        }
+        assert_eq!(requested(), [(0, "logout".to_string())]);
     }
 
     /// CC's `saveGlobalConfig` updater (`logout.tsx:36-51`): the account goes;

@@ -2273,6 +2273,77 @@ fn append_history_rows(
     *history = Arc::new(entries);
 }
 
+/// Maps to: CC `context.setMessages(stripSignatureBlocks)`
+/// (`commands/login/login.tsx:35-37`) over the one history: every assistant
+/// message, rendered or model-only, loses its signature-bearing blocks,
+/// which the new key would reject. CC renders from those messages, so a
+/// render-only assistant row loses them too, and one left with no content
+/// block (its identity sibling aside) goes, as an empty message renders no
+/// row. `None` when nothing changed, as CC hands back the same array; a
+/// history without such blocks is not copied.
+fn strip_signature_blocks_in_history(entries: &[HistoryEntry]) -> Option<Vec<HistoryEntry>> {
+    let has_signature_blocks = |message: &crate::types::message::AssistantMessage| {
+        message.content.iter().any(|block| {
+            matches!(
+                block,
+                crate::types::message::AssistantContent::Thinking { .. }
+                    | crate::types::message::AssistantContent::RedactedThinking { .. }
+            )
+        })
+    };
+    if !entries.iter().any(|entry| match entry {
+        HistoryEntry::Message(Message::Assistant(message))
+        | HistoryEntry::ModelOnly(Message::Assistant(message))
+        | HistoryEntry::Row(RenderableMessage {
+            kind: RenderableMessageKind::Assistant { message },
+            ..
+        }) => has_signature_blocks(message),
+        _ => false,
+    }) {
+        return None;
+    }
+    fn strip(message: &Message, changed: &mut bool) -> Message {
+        let stripped = crate::utils::messages::strip_signature_blocks(vec![message.clone()])
+            .pop()
+            .expect("strip_signature_blocks keeps every message");
+        *changed |= stripped != *message;
+        stripped
+    }
+    let mut changed = false;
+    let entries = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            HistoryEntry::Message(message) => {
+                Some(HistoryEntry::Message(strip(message, &mut changed)))
+            }
+            HistoryEntry::ModelOnly(message) => {
+                Some(HistoryEntry::ModelOnly(strip(message, &mut changed)))
+            }
+            HistoryEntry::Row(RenderableMessage {
+                uuid,
+                kind: RenderableMessageKind::Assistant { message },
+            }) => {
+                let Message::Assistant(message) =
+                    strip(&Message::Assistant(message.clone()), &mut changed)
+                else {
+                    unreachable!("strip_signature_blocks keeps the message's type");
+                };
+                let has_content = crate::components::message::assistant_content_blocks(&message)
+                    .next()
+                    .is_some();
+                has_content.then(|| {
+                    HistoryEntry::Row(RenderableMessage {
+                        uuid: uuid.clone(),
+                        kind: RenderableMessageKind::Assistant { message },
+                    })
+                })
+            }
+            HistoryEntry::Row(_) => Some(entry.clone()),
+        })
+        .collect();
+    changed.then_some(entries)
+}
+
 fn append_prompt_submit_result(
     history_state: &mut State<Arc<Vec<HistoryEntry>>>,
     pending_responses: &mut State<Vec<PendingRuntimeMessage>>,
@@ -9293,6 +9364,25 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         })
     };
 
+    // CC `context.onChangeAPIKey` is useApiKeyVerification's `reverify`
+    // (REPL.tsx:2643, :3243), its promise left running.
+    let on_login_change_api_key = {
+        let api_key_verification = api_key_verification.clone();
+        Handler::from(move |()| drop(api_key_verification.reverify()))
+    };
+    // CC `context.setMessages(stripSignatureBlocks)` (login.tsx:35-37), a
+    // functional update of the latest messages. Owned local-jsx callbacks can
+    // finish after REPL unmount; like React setState, the setter then does
+    // nothing.
+    let on_login_strip_signature_blocks = Handler::from(move |()| {
+        let mut history_state = history_state;
+        let Some(mut history) = history_state.try_write() else {
+            return;
+        };
+        if let Some(entries) = strip_signature_blocks_in_history(&history) {
+            *history = Arc::new(entries);
+        }
+    });
     // CC commands/permissions/permissions.tsx:10-16 calls context.setMessages
     // before onDone. Keep this system member in the typed session ledger;
     // API normalization, not display-row transport, filters it for the model.
@@ -11052,6 +11142,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Login { .. } => Some(element! {
                         crate::commands::login::login::LoginCommand(
                             async_context: active.async_context.clone(),
+                            app_store: Some(app_store.clone()),
+                            on_change_api_key: on_login_change_api_key.clone(),
+                            strip_signature_blocks: on_login_strip_signature_blocks.clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
@@ -11303,6 +11396,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     LocalCommandPanel::Login { .. } => Some(element! {
                         crate::commands::login::login::LoginCommand(
                             async_context: active.async_context.clone(),
+                            app_store: Some(app_store.clone()),
+                            on_change_api_key: on_login_change_api_key.clone(),
+                            strip_signature_blocks: on_login_strip_signature_blocks.clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
@@ -11604,6 +11700,76 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Duration;
+
+    /// CC `login.tsx:35-37` `setMessages(stripSignatureBlocks)`: rendered and
+    /// model-only assistant messages lose their thinking blocks, a
+    /// render-only assistant row too and goes once empty, other entries stay;
+    /// a history without them is left as it is.
+    #[test]
+    fn signature_blocks_are_stripped_across_the_history() {
+        use crate::types::message::{
+            AssistantContent, AssistantMessage, AssistantMessageIdentity, StopReason,
+        };
+        let assistant = |content| AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content,
+            model: None,
+            stop_reason: Some(StopReason::EndTurn),
+            usage: None,
+        };
+        let thinking = || AssistantContent::Thinking {
+            text: "reasoning".to_string(),
+            signature: "sig".to_string(),
+        };
+        let text = || AssistantContent::Text("visible".to_string());
+        let rendered = assistant(vec![thinking(), text()]);
+        let model_only = assistant(vec![AssistantContent::RedactedThinking {
+            data: "redacted".to_string(),
+        }]);
+        // A normalized row carries its message's identity sibling.
+        let identity = || AssistantContent::MessageIdentity(AssistantMessageIdentity::default());
+        let thinking_row = assistant(vec![thinking(), identity()]);
+        let text_row = assistant(vec![text(), identity()]);
+        let user = Message::User(crate::utils::messages::create_user_message("hi".into()));
+        let entries = vec![
+            HistoryEntry::Message(user.clone()),
+            HistoryEntry::Message(Message::Assistant(rendered.clone())),
+            HistoryEntry::ModelOnly(Message::Assistant(model_only.clone())),
+            HistoryEntry::Row(RenderableMessage {
+                uuid: "thinking-row".to_string(),
+                kind: RenderableMessageKind::Assistant {
+                    message: thinking_row,
+                },
+            }),
+            HistoryEntry::Row(RenderableMessage {
+                uuid: "text-row".to_string(),
+                kind: RenderableMessageKind::Assistant {
+                    message: text_row.clone(),
+                },
+            }),
+        ];
+        let stripped = strip_signature_blocks_in_history(&entries).unwrap();
+        assert_eq!(
+            stripped,
+            [
+                HistoryEntry::Message(user),
+                HistoryEntry::Message(Message::Assistant(AssistantMessage {
+                    content: vec![text()],
+                    ..rendered
+                })),
+                HistoryEntry::ModelOnly(Message::Assistant(AssistantMessage {
+                    content: Vec::new(),
+                    ..model_only
+                })),
+                HistoryEntry::Row(RenderableMessage {
+                    uuid: "text-row".to_string(),
+                    kind: RenderableMessageKind::Assistant { message: text_row },
+                }),
+            ]
+        );
+        assert_eq!(strip_signature_blocks_in_history(&stripped), None);
+    }
 
     /// CC `handlePromptSubmit.ts:525-537`: the submission's selectable user
     /// messages are snapshotted under their own ids — a command's loading

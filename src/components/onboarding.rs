@@ -279,9 +279,10 @@ pub(crate) fn Onboarding<'a>(
                 // ApproveApiKey owns its keys (Onboarding.tsx:156-165).
                 OnboardingStepId::ApiKey => {}
                 // @cometix offset: CC's OAuth step has no keys of its own
-                // (Onboarding.tsx:168-176, 248-266); while the L2 OAuth gate
-                // is closed the login cannot succeed, so Enter/Tab/Esc still
-                // move past it. Goes when the gate opens (SL-4).
+                // (Onboarding.tsx:168-176, 248-266); Enter/Tab/Esc still move
+                // past it so the flow can be walked freely, the login there
+                // being unable to succeed while the L2 OAuth gate is closed.
+                // Kept until its removal is asked for, which restores CC's.
                 OnboardingStepId::Preflight | OnboardingStepId::OAuth => {
                     if matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::Esc) {
                         go_next();
