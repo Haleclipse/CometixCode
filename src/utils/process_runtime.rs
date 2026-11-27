@@ -122,10 +122,12 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// first speculation, the pipelined suggestion's generation), the OAuth
 /// refresh check and 401 handling shared by concurrent callers
 /// (`utils/auth.rs#start_shared`, captured where the first caller starts
-/// it), and the `void` / microtask / `setImmediate` work scheduled from
-/// inside an agent's chain (InstructionsLoaded and elicitation Notification
-/// hooks, the
-/// remote plan snapshot from ExitPlanMode and `normalizeToolInput`, the
+/// it), the OAuth callback listener's server and `onReady`
+/// (`services/oauth/auth_code_listener.rs#wait_for_authorization`) and the
+/// rest of its synchronous close (`services/oauth/mod.rs#detach`), and the
+/// `void` / microtask / `setImmediate` work scheduled from inside an agent's
+/// chain (InstructionsLoaded and elicitation Notification hooks, the remote
+/// plan snapshot from ExitPlanMode and `normalizeToolInput`, the
 /// auto-mode dump, the channel permission relay, Read's skill-directory
 /// loader, in-process MCP transport deliveries, the queued-permission
 /// recheck).

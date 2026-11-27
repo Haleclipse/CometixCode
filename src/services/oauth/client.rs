@@ -338,7 +338,7 @@ fn axios_response_body(body: &str) -> Option<String> {
 }
 
 /// `Date.now()`.
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
@@ -455,17 +455,25 @@ pub struct OAuthTokenOrganization {
 }
 
 /// CC `OAuthTokenExchangeResponse`, by its 2.1.88 uses (`index.ts`
-/// `formatTokens`, `refreshOAuthToken`); every field may be absent or null,
-/// and `expires_in` is a JS number.
+/// `formatTokens`, `refreshOAuthToken`); every field may be absent or null.
+/// `expires_in` is kept as JSON, `null` apart from absent, for the JS number
+/// coercion `formatTokens` applies (`null` is 0, absent is NaN).
 #[derive(Clone, Debug, Default, serde::Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OAuthTokenExchangeResponse {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
-    pub expires_in: Option<f64>,
+    #[serde(deserialize_with = "present")]
+    pub expires_in: Option<Value>,
     pub scope: Option<String>,
     pub account: Option<OAuthTokenAccount>,
     pub organization: Option<OAuthTokenOrganization>,
+}
+
+/// A field present in the JSON, `null` included, as `Some`; an absent one
+/// takes the `default`, `None`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    <Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 /// The JSON `POST` of `exchangeCodeForTokens` (`:115-133`), 15 s.
@@ -525,6 +533,12 @@ fn status_text(status: reqwest::StatusCode) -> &'static str {
     status.canonical_reason().unwrap_or("")
 }
 
+/// The body of the last code exchange prepared, for tests of its callers: the
+/// send itself is behind the closed OAuth gate. Process-wide, which only
+/// nextest's process per test makes safe.
+#[cfg(test)]
+pub(crate) static LAST_EXCHANGE_BODY: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
 /// Maps to: CC `services/oauth/client.ts:107-144` `exchangeCodeForTokens`.
 /// Axios rejects a status outside 2xx before CC's own check, which therefore
 /// only sees another 2xx; the send is a closed outlet of the L2 OAuth gate.
@@ -548,6 +562,15 @@ pub async fn exchange_code_for_tokens(
         use_manual_redirect,
         expires_in,
     )?;
+    #[cfg(test)]
+    {
+        *LAST_EXCHANGE_BODY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .and_then(|body| serde_json::from_slice(body).ok());
+    }
     if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }

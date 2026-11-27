@@ -10,12 +10,17 @@
 //! the callback. The valid callback's connection is kept open as CC's
 //! `pendingResponse` for the final redirect.
 //!
+//! CC's `OAuthService` holds the listener while its flow awaits and closes it
+//! from manual code input and cleanup meanwhile, so every method takes
+//! `&self`, the state behind locks.
+//!
 //! Deviations, each where it happens: a request target that does not parse is
 //! dropped without a response (CC's `new URL` throws in the request handler);
 //! a later valid callback replaces the pending connection, closing the earlier
 //! one (CC leaves it open); dropping the listener stops the server without the
 //! error redirect `close` sends.
 
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -28,6 +33,12 @@ struct ListenerState {
     /// CC `expectedState`, for CSRF protection.
     expected_state: Option<String>,
     settle: Option<Settle>,
+    /// Whether the authorization was settled (taken or rejected).
+    settled: bool,
+    /// Whether `close` ran: CC's `removeAllListeners`, after which no request
+    /// is handled. A connection task already past its request when the server
+    /// is aborted checks it before keeping or settling anything.
+    closed: bool,
     /// CC `pendingResponse`: the valid callback's connection, answered by the
     /// success or error redirect.
     pending_response: Option<TcpStream>,
@@ -36,12 +47,12 @@ struct ListenerState {
 /// Maps to: CC `auth-code-listener.ts:18-211` `AuthCodeListener`.
 pub struct AuthCodeListener {
     callback_path: String,
-    port: u16,
+    port: AtomicU16,
     /// Bound by `start`; the server task registers it with the process
     /// runtime, so it does not depend on the runtime `start` ran on.
-    listener: Option<std::net::TcpListener>,
+    listener: Mutex<Option<std::net::TcpListener>>,
     state: Arc<Mutex<ListenerState>>,
-    server: Option<tokio::task::JoinHandle<()>>,
+    server: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AuthCodeListener {
@@ -49,17 +60,17 @@ impl AuthCodeListener {
     pub fn new(callback_path: Option<&str>) -> Self {
         Self {
             callback_path: callback_path.unwrap_or("/callback").to_string(),
-            port: 0,
-            listener: None,
+            port: AtomicU16::new(0),
+            listener: Mutex::new(None),
             state: Arc::default(),
-            server: None,
+            server: Mutex::new(None),
         }
     }
 
     /// Maps to: CC `:37-52` `start`: listens on `localhost` at `port`, or at
     /// one the OS assigns, and returns it. The bind is a closed outlet of the
     /// user-authorized L2 OAuth gate.
-    pub fn start(&mut self, port: Option<u16>) -> anyhow::Result<u16> {
+    pub fn start(&self, port: Option<u16>) -> anyhow::Result<u16> {
         if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
@@ -68,16 +79,17 @@ impl AuthCodeListener {
         self.listen_on(listener).map_err(Into::into)
     }
 
-    fn listen_on(&mut self, listener: std::net::TcpListener) -> std::io::Result<u16> {
+    fn listen_on(&self, listener: std::net::TcpListener) -> std::io::Result<u16> {
         listener.set_nonblocking(true)?;
-        self.port = listener.local_addr()?.port();
-        self.listener = Some(listener);
-        Ok(self.port)
+        let port = listener.local_addr()?.port();
+        self.port.store(port, Ordering::SeqCst);
+        *lock(&self.listener) = Some(listener);
+        Ok(port)
     }
 
     /// Maps to: CC `:54-56` `getPort`.
     pub fn get_port(&self) -> u16 {
-        self.port
+        self.port.load(Ordering::SeqCst)
     }
 
     /// Maps to: CC `:58-60` `hasPendingResponse`.
@@ -93,11 +105,10 @@ impl AuthCodeListener {
     /// listener, so it can be closed meanwhile; closed before settling, it
     /// never settles, as CC's promise does not.
     ///
-    /// `on_ready` is not given the caller's async context (PORTING A5): CC's
-    /// callers (`ConsoleOAuthFlow`, `auth login`, `claude_authenticate`) are
-    /// not on an agent chain.
+    /// The server and `on_ready` run in the caller's stores (PORTING.md A5),
+    /// as Node's request handlers and `void onReady()` inherit them.
     pub fn wait_for_authorization<F>(
-        &mut self,
+        &self,
         state: &str,
         on_ready: F,
     ) -> impl std::future::Future<Output = anyhow::Result<String>> + Send + 'static
@@ -112,12 +123,16 @@ impl AuthCodeListener {
         }
         let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work();
         if let Some(runtime) = runtime.as_ref() {
-            if let Some(listener) = self.listener.take() {
+            let context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
+            if let Some(listener) = lock(&self.listener).take() {
                 let callback_path = self.callback_path.clone();
                 let shared = Arc::clone(&self.state);
-                self.server = Some(runtime.spawn(serve(listener, callback_path, shared)));
+                let server = context
+                    .clone()
+                    .scope(serve(listener, callback_path, shared));
+                *lock(&self.server) = Some(runtime.spawn(server));
             }
-            runtime.spawn(on_ready);
+            runtime.spawn(context.scope(on_ready));
         }
         async move {
             if runtime.is_none() {
@@ -157,17 +172,59 @@ impl AuthCodeListener {
         handle_error_redirect(&self.state).await;
     }
 
-    /// Maps to: CC `:199-210` `close`: a pending response gets the error
-    /// redirect, then the server stops (awaited, so its port is closed when
-    /// this returns) and the authorization is left unsettled.
-    pub async fn close(&mut self) {
-        handle_error_redirect(&self.state).await;
-        self.lock().settle = None;
-        if let Some(server) = self.server.take() {
+    /// Maps to: CC `:199-210` `close`, which is synchronous: when called, a
+    /// pending response is taken for the error redirect, the authorization is
+    /// left unsettled, no further request is handled and the server is
+    /// stopped. The returned future writes the redirect and waits for the
+    /// server to end, so its port is closed once it resolves; a caller that
+    /// cannot wait, as CC's synchronous ones, detaches it (`super::detach`).
+    pub fn close(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let pending = close_state(&mut self.lock());
+        self.finish_close(pending)
+    }
+
+    /// The listener's side of CC `handleManualAuthCodeInput` (`index.ts:
+    /// 157-167`), Rust-only. In CC the listener's settlement forgets the
+    /// service's manual resolver in the microtask after it, before a paste (a
+    /// later macrotask) can run, so a paste after the settlement does nothing.
+    /// Here the paste and the settlement are serialized on this listener's
+    /// lock: unless the authorization is settled, the listener is closed as
+    /// [`Self::close`] does and the rest returned; once it is, nothing is
+    /// done.
+    pub fn close_unless_settled(
+        &self,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let pending = {
+            let mut state = self.lock();
+            if state.settled {
+                return None;
+            }
+            close_state(&mut state)
+        };
+        Some(self.finish_close(pending))
+    }
+
+    /// `close` past the state: the error redirect's event, the server
+    /// aborted and the socket dropped; the redirect's write and the server's
+    /// end returned.
+    fn finish_close(
+        &self,
+        pending: Option<(TcpStream, String)>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let error_redirect = pending.map(error_redirect);
+        let server = lock(&self.server).take();
+        if let Some(server) = server.as_ref() {
             server.abort();
-            let _ = server.await;
         }
-        self.listener = None;
+        *lock(&self.listener) = None;
+        async move {
+            if let Some(error_redirect) = error_redirect {
+                error_redirect.await;
+            }
+            if let Some(server) = server {
+                let _ = server.await;
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ListenerState> {
@@ -178,9 +235,25 @@ impl AuthCodeListener {
     /// (`start`) is behind the closed OAuth gate.
     #[cfg(test)]
     pub(crate) fn listening_for_test(listener: std::net::TcpListener) -> Self {
-        let mut auth_code_listener = Self::new(None);
-        auth_code_listener.listen_on(listener).unwrap();
+        let auth_code_listener = Self::new(None);
+        auth_code_listener.listen_on_for_test(listener);
         auth_code_listener
+    }
+
+    /// Listens on a socket the test bound itself, in place of `start`.
+    #[cfg(test)]
+    pub(crate) fn listen_on_for_test(&self, listener: std::net::TcpListener) -> u16 {
+        self.listen_on(listener).unwrap()
+    }
+
+    /// Whether `close` has run: no socket, no server, nothing to settle.
+    #[cfg(test)]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        let closed = {
+            let state = self.lock();
+            state.closed && state.settle.is_none()
+        };
+        closed && lock(&self.listener).is_none() && lock(&self.server).is_none()
     }
 }
 
@@ -188,7 +261,7 @@ impl Drop for AuthCodeListener {
     /// The server stops with its owner; `close` is the path that also answers
     /// a pending connection.
     fn drop(&mut self) {
-        if let Some(server) = self.server.take() {
+        if let Some(server) = lock(&self.server).take() {
             server.abort();
         }
     }
@@ -197,17 +270,49 @@ impl Drop for AuthCodeListener {
 /// Maps to: CC `:111-123` `handleErrorRedirect`: sends the browser to the
 /// Claude.ai success page (CC's TODO: no error page yet).
 async fn handle_error_redirect(state: &Mutex<ListenerState>) {
-    let Ok(config) = crate::constants::oauth::get_oauth_config() else {
-        return;
-    };
-    let Some(response) = lock(state).pending_response.take() else {
-        return;
-    };
-    redirect(response, &config.claude_ai_success_url).await;
+    let pending = take_error_redirect(&mut lock(state));
+    if let Some(pending) = pending {
+        error_redirect(pending).await;
+    }
+}
+
+/// The pending response with the page `handleErrorRedirect` sends it to.
+fn take_error_redirect(state: &mut ListenerState) -> Option<(TcpStream, String)> {
+    let config = crate::constants::oauth::get_oauth_config().ok()?;
+    let response = state.pending_response.take()?;
+    Some((response, config.claude_ai_success_url))
+}
+
+/// `handleErrorRedirect` from the taken response: the event logged now, as CC
+/// does it synchronously, and the write returned.
+fn error_redirect(
+    (response, error_url): (TcpStream, String),
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     crate::services::analytics::log_event(
         "tengu_oauth_automatic_redirect_error",
         serde_json::json!({}),
     );
+    async move { redirect(response, &error_url).await }
+}
+
+/// `close`'s part under the state lock: no further request is handled, the
+/// authorization is left unsettled, and the pending response is taken for
+/// the error redirect.
+fn close_state(state: &mut ListenerState) -> Option<(TcpStream, String)> {
+    state.closed = true;
+    state.settle = None;
+    take_error_redirect(state)
+}
+
+/// CC `resolve` / `reject` (`:183-197`), taken: only the first settlement
+/// counts, and once one is taken a paste is refused
+/// (`AuthCodeListener::close_unless_settled`).
+fn take_settle(state: &mut ListenerState) -> Option<Settle> {
+    let settle = state.settle.take();
+    if settle.is_some() {
+        state.settled = true;
+    }
+    settle
 }
 
 /// The server, CC's `request` and `error` handlers (`:127-128`). Each
@@ -246,13 +351,23 @@ async fn serve(
     }
 }
 
-/// Maps to: CC `:177-181` `handleError`: logged, the listener closed (a
-/// pending response gets the error redirect, the server stops — the caller
-/// returns), the authorization rejected.
+/// Maps to: CC `:177-181` `handleError`: logged, the listener closed (no
+/// further request handled, a pending response gets the error redirect, the
+/// server stops — the caller returns), the authorization rejected. CC's
+/// `close` leaves the rejecter in place, so the rejection is taken first.
 async fn handle_error(state: &Mutex<ListenerState>, error: std::io::Error) {
     crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
-    handle_error_redirect(state).await;
-    settle(state, Err(error.into()));
+    let (settle, pending) = {
+        let mut listener_state = lock(state);
+        let settle = take_settle(&mut listener_state);
+        (settle, close_state(&mut listener_state))
+    };
+    if let Some(pending) = pending {
+        error_redirect(pending).await;
+    }
+    if let Some(settle) = settle {
+        let _ = settle.send(Err(error.into()));
+    }
 }
 
 /// Maps to: CC `:134-150` `handleRedirect`: `new URL(req.url, 'http://' +
@@ -269,6 +384,10 @@ async fn handle_redirect(mut stream: TcpStream, callback_path: &str, state: &Mut
     else {
         return;
     };
+    if lock(state).closed {
+        // `close` removed CC's request handler.
+        return;
+    }
     if parsed_url.path() != callback_path {
         let _ = respond(&mut stream, "404 Not Found", "").await;
         return;
@@ -284,40 +403,56 @@ async fn handle_redirect(mut stream: TcpStream, callback_path: &str, state: &Mut
 
 /// Maps to: CC `:152-175` `validateAndRespond`. An empty code is missing, as
 /// CC's `!authCode` reads it.
+///
+/// CC handles the request in one synchronous call, so it is decided — the
+/// connection kept or the 400 chosen, the settlement taken — in one critical
+/// section, which a paste or `close` cannot split; a request `close`
+/// overtook is not handled. The 400 is written, then the rejection sent, in
+/// CC's order.
 async fn validate_and_respond(
     auth_code: Option<String>,
     request_state: Option<String>,
-    mut stream: TcpStream,
+    stream: TcpStream,
     state: &Mutex<ListenerState>,
 ) {
-    let Some(auth_code) = auth_code.filter(|code| !code.is_empty()) else {
-        let body = "Authorization code not found";
-        let _ = respond(&mut stream, "400 Bad Request", body).await;
-        let error = anyhow::anyhow!("No authorization code received");
-        settle(state, Err(error));
-        return;
+    let mut stream = Some(stream);
+    let (settle, outcome) = {
+        let mut listener_state = lock(state);
+        if listener_state.closed {
+            return;
+        }
+        let outcome = match auth_code.filter(|code| !code.is_empty()) {
+            None => Err((
+                "Authorization code not found",
+                "No authorization code received",
+            )),
+            Some(_) if request_state != listener_state.expected_state => {
+                Err(("Invalid state parameter", "Invalid state parameter"))
+            }
+            Some(auth_code) => {
+                // Stored for the later redirect (`:171-172`).
+                listener_state.pending_response = stream.take();
+                Ok(auth_code)
+            }
+        };
+        (take_settle(&mut listener_state), outcome)
     };
-    let expected = lock(state).expected_state.clone();
-    if request_state != expected {
-        let _ = respond(&mut stream, "400 Bad Request", "Invalid state parameter").await;
-        settle(state, Err(anyhow::anyhow!("Invalid state parameter")));
-        return;
-    }
-    // Stored for the later redirect (`:171-172`).
-    lock(state).pending_response = Some(stream);
-    settle(state, Ok(auth_code));
-}
-
-/// CC `resolve` / `reject` (`:183-197`): only the first settlement counts.
-fn settle(state: &Mutex<ListenerState>, result: anyhow::Result<String>) {
-    let settle = lock(state).settle.take();
+    let result = match outcome {
+        Ok(auth_code) => Ok(auth_code),
+        Err((body, message)) => {
+            if let Some(mut stream) = stream {
+                let _ = respond(&mut stream, "400 Bad Request", body).await;
+            }
+            Err(anyhow::anyhow!(message))
+        }
+    };
     if let Some(settle) = settle {
         let _ = settle.send(result);
     }
 }
 
-fn lock(state: &Mutex<ListenerState>) -> std::sync::MutexGuard<'_, ListenerState> {
-    state
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -413,7 +548,7 @@ mod tests {
     #[test]
     fn a_valid_callback_takes_the_code_and_waits_for_the_success_redirect() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             let code = listener
@@ -448,7 +583,7 @@ mod tests {
     #[test]
     fn console_scopes_get_the_console_success_page() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             listener
@@ -476,7 +611,7 @@ mod tests {
     #[test]
     fn a_callback_without_a_code_rejects() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             let error = listener
@@ -501,7 +636,7 @@ mod tests {
     #[test]
     fn a_callback_with_another_state_rejects() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             let error = listener
@@ -524,7 +659,7 @@ mod tests {
     #[test]
     fn only_the_first_settlement_counts() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             let code = listener
@@ -552,7 +687,7 @@ mod tests {
     #[test]
     fn an_idle_connection_does_not_hold_up_the_callback() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             let code = listener
@@ -575,7 +710,7 @@ mod tests {
     #[test]
     fn closing_sends_the_error_redirect_and_stops_the_server() {
         run(async {
-            let mut listener = bound();
+            let listener = bound();
             let port = listener.get_port();
             let (sent, received) = tokio::sync::oneshot::channel();
             listener
@@ -594,6 +729,32 @@ mod tests {
             );
             let refused = TcpStream::connect(("127.0.0.1", port)).await.unwrap_err();
             assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        });
+    }
+
+    /// A valid callback that `close` overtook — its connection task past the
+    /// request when the server was aborted — is not handled, as no handler
+    /// runs after CC's `removeAllListeners`: nothing is kept for a redirect.
+    #[test]
+    fn a_request_close_overtook_is_not_handled() {
+        run(async {
+            let listener = bound();
+            let authorization = listener.wait_for_authorization("s", async {});
+            let other = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let browser = TcpStream::connect(other.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (stream, _) = other.accept().await.unwrap();
+            listener.close().await;
+            validate_and_respond(
+                Some("c".to_string()),
+                Some("s".to_string()),
+                stream,
+                &listener.state,
+            )
+            .await;
+            assert!(!listener.has_pending_response());
+            drop((browser, authorization));
         });
     }
 }
