@@ -355,7 +355,7 @@ pub struct ProjectConfig {
     pub mcp_context_uris: Vec<String>,
     /// Keep the source JSON object until the MCP owner applies its schema.
     /// Unknown fields and explicit nulls must survive config caching/saving.
-    #[serde(default, deserialize_with = "deserialize_present_mcp_servers")]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub mcp_servers: Option<serde_json::Value>,
     pub enabled_mcpjson_servers: Option<Vec<String>>,
     pub disabled_mcpjson_servers: Option<Vec<String>>,
@@ -626,6 +626,13 @@ pub struct GlobalConfig {
     pub subscription_notice_count: Option<u32>,
     /// Maps to CC `utils/config.ts:363` `GlobalConfig.hasAvailableSubscription`.
     pub has_available_subscription: Option<bool>,
+    /// Maps to CC `utils/config.ts:397` `GlobalConfig.claudeCodeFirstTokenDate`.
+    /// Typed a string in CC, but `fetchAndStoreClaudeCodeFirstTokenDate`
+    /// stores whatever the API returned, `null` for none: absent is "not
+    /// fetched yet", `null` is "fetched, no date". Kept as JSON so neither is
+    /// lost and an unexpected type does not fail the config's parse.
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub claude_code_first_token_date: Option<serde_json::Value>,
     pub has_acknowledged_cost_threshold: Option<bool>,
     pub has_seen_undercover_auto_notice: Option<bool>,
     pub has_seen_ultraplan_terms: Option<bool>,
@@ -702,7 +709,7 @@ pub struct GlobalConfig {
 
     /// Keep the source JSON object until the MCP owner applies its schema.
     /// Unknown fields and explicit nulls must survive config caching/saving.
-    #[serde(default, deserialize_with = "deserialize_present_mcp_servers")]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub mcp_servers: Option<serde_json::Value>,
     pub claude_ai_mcp_ever_connected: Option<Vec<String>>,
 
@@ -801,11 +808,10 @@ pub struct GlobalConfig {
     pub other_global_fields: HashMap<String, serde_json::Value>,
 }
 
-// Representation adapter for the optional Global/Project `mcpServers` slot:
-// missing stays None; a present JSON null stays Some(Null), as in the JS object.
-fn deserialize_present_mcp_servers<'de, D>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error>
+// Representation adapter for a raw JSON slot (the Global/Project `mcpServers`,
+// `claudeCodeFirstTokenDate`): missing stays None; a present JSON null stays
+// Some(Null), as in the JS object.
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -877,6 +883,7 @@ impl Default for GlobalConfig {
             has_completed_onboarding: None,
             subscription_notice_count: None,
             has_available_subscription: None,
+            claude_code_first_token_date: None,
             has_acknowledged_cost_threshold: None,
             has_seen_undercover_auto_notice: None,
             has_seen_ultraplan_terms: None,
@@ -1055,6 +1062,7 @@ const NULL_BEARING_GLOBAL_CONFIG_KEYS: &[&str] = &[
     "teammateDefaultModel",
     "cachedExtraUsageDisabledReason",
     "mcpServers",
+    "claudeCodeFirstTokenDate",
 ];
 
 fn merge_disk_config_with_official_defaults(
@@ -1171,6 +1179,15 @@ fn global_config_disk_value(config: &GlobalConfig) -> anyhow::Result<serde_json:
         // persisted state. Missing = hardcoded default; null = follow leader.
         if config.teammate_default_model == Some(None) {
             config_object.insert("teammateDefaultModel".to_string(), serde_json::Value::Null);
+        }
+
+        // Likewise for `claudeCodeFirstTokenDate`: missing = not fetched yet;
+        // null = fetched, no date.
+        if config.claude_code_first_token_date == Some(serde_json::Value::Null) {
+            config_object.insert(
+                "claudeCodeFirstTokenDate".to_string(),
+                serde_json::Value::Null,
+            );
         }
 
         // Likewise for `cachedExtraUsageDisabledReason`: missing = no cache

@@ -29,6 +29,10 @@ pub mod client;
 /// Maps to: CC services/api/errorUtils.ts
 pub mod error_utils;
 
+/// The user's first Claude Code token date, fetched after login.
+/// Maps to: CC services/api/firstTokenDate.ts
+pub mod first_token_date;
+
 /// Overage credit grant cached API helpers.
 /// Maps to: CC services/api/overageCreditGrant.ts
 pub mod overage_credit_grant;

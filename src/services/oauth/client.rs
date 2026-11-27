@@ -514,7 +514,7 @@ fn exchange_code_request(
 
 /// Axios's error for a response outside 2xx (its default `validateStatus`),
 /// and for a timeout.
-fn axios_send_error(error: reqwest::Error, timeout_ms: u64) -> anyhow::Error {
+pub(crate) fn axios_send_error(error: reqwest::Error, timeout_ms: u64) -> anyhow::Error {
     if error.is_timeout() {
         anyhow::anyhow!("timeout of {timeout_ms}ms exceeded")
     } else {
@@ -522,7 +522,7 @@ fn axios_send_error(error: reqwest::Error, timeout_ms: u64) -> anyhow::Error {
     }
 }
 
-fn axios_status_error(status: reqwest::StatusCode) -> Option<anyhow::Error> {
+pub(crate) fn axios_status_error(status: reqwest::StatusCode) -> Option<anyhow::Error> {
     (!status.is_success())
         .then(|| anyhow::anyhow!("Request failed with status code {}", status.as_u16()))
 }

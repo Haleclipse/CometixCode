@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod dispatch;
+pub mod handlers;
 pub mod parse;
 pub mod print;
 /// CC `cli/structuredIO.ts`. Private to `cli`: `print` is its only consumer,
