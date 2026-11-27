@@ -11051,6 +11051,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     }.into_any()),
                     LocalCommandPanel::Login { .. } => Some(element! {
                         crate::commands::login::login::LoginCommand(
+                            async_context: active.async_context.clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),
@@ -11301,6 +11302,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     // every immediate panel.
                     LocalCommandPanel::Login { .. } => Some(element! {
                         crate::commands::login::login::LoginCommand(
+                            async_context: active.async_context.clone(),
                             on_done: on_local_command_ui_done.clone(),
                         )
                     }.into_any()),

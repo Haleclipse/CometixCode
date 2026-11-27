@@ -12,7 +12,7 @@
 //! `terminalSetup` installer.
 
 use crate::components::approve_api_key::ApproveApiKey;
-use crate::components::console_oauth_flow::{ConsoleOAuthFlow, ConsoleOAuthMode, OAuthStatus};
+use crate::components::console_oauth_flow::ConsoleOAuthFlow;
 use crate::components::custom_select::{
     Select, SelectInputOptionMeta, SelectLayout, SelectOptionData, UseSelectInputOptions,
     UseSelectStateProps, use_select_input, use_select_state,
@@ -278,6 +278,10 @@ pub(crate) fn Onboarding<'a>(
                 OnboardingStepId::TerminalSetup => {}
                 // ApproveApiKey owns its keys (Onboarding.tsx:156-165).
                 OnboardingStepId::ApiKey => {}
+                // @cometix offset: CC's OAuth step has no keys of its own
+                // (Onboarding.tsx:168-176, 248-266); while the L2 OAuth gate
+                // is closed the login cannot succeed, so Enter/Tab/Esc still
+                // move past it. Goes when the gate opens (SL-4).
                 OnboardingStepId::Preflight | OnboardingStepId::OAuth => {
                     if matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::Esc) {
                         go_next();
@@ -298,7 +302,7 @@ pub(crate) fn Onboarding<'a>(
                 .unwrap_or_default(),
             handle_api_key_done,
         ),
-        Some(OnboardingStepId::OAuth) => render_oauth_step(),
+        Some(OnboardingStepId::OAuth) => render_oauth_step(go_to_next_step),
         Some(OnboardingStepId::Security) => render_security_step(theme),
         Some(OnboardingStepId::TerminalSetup) => render_terminal_setup_step(
             theme,
@@ -619,19 +623,13 @@ fn render_api_key_step(
     .into_any()
 }
 
-fn render_oauth_step() -> AnyElement<'static> {
+/// Maps to: CC `Onboarding.tsx:168-175`; the skip is the step's absence
+/// from `steps`.
+fn render_oauth_step(
+    go_to_next_step: impl Fn() + Copy + Send + Sync + 'static,
+) -> AnyElement<'static> {
     element! {
-        ConsoleOAuthFlow(
-            oauth_status: OAuthStatus::Idle,
-            mode: ConsoleOAuthMode::Login,
-            starting_message: None,
-            force_login_method: None,
-            show_paste_prompt: false,
-            url_copied: false,
-            pasted_code: String::new(),
-            cursor_offset: 0usize,
-            text_input_columns: 60usize,
-        )
+        ConsoleOAuthFlow(on_done: move |()| go_to_next_step())
     }
     .into_any()
 }

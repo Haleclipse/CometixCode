@@ -116,8 +116,10 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// off — its local commands' threads and async handlers, the session-title
 /// generation, the teammate-active mark, the work a local command UI's panel
 /// runs (captured when the UI opens, `ActiveLocalCommandUi.async_context`:
-/// `/logout`'s `perform_logout`) — the AgentTool background launch /
-/// backgrounded continuation / resume `Handle::spawn`s, the in-process
+/// `/logout`'s `perform_logout`, `/login`'s flow, which
+/// `components/console_oauth_flow.rs` starts on this runtime) — the
+/// AgentTool background launch / backgrounded continuation / resume
+/// `Handle::spawn`s, the in-process
 /// teammate start, the background session
 /// (`tasks/local_main_session_task.rs#start_background_session`), the prompt
 /// suggestion chain (the stop hook's `void executePromptSuggestion`, its

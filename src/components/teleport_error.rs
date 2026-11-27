@@ -4,9 +4,7 @@
 //! side effects remain in the teleport/runtime slice. This file ports the
 //! official error prioritization and render branches from caller-provided state.
 
-use crate::components::console_oauth_flow::{
-    ConsoleOAuthFlow, ConsoleOAuthMode, ForceLoginMethod, OAuthStatus,
-};
+use crate::components::console_oauth_flow::{ConsoleOAuthFlow, ConsoleOAuthMode, ForceLoginMethod};
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::dialog::Dialog;
 use crate::components::teleport_stash::{TeleportStash, TeleportStashState};
@@ -105,9 +103,11 @@ pub fn TeleportError(props: &TeleportErrorProps) -> impl Into<AnyElement<'static
         .into_any(),
         TeleportLocalErrorType::NeedsLogin => {
             if props.is_logging_in {
+                // CC `onDone={handleLoginComplete}` (`:66-69`: leave the
+                // login, check the errors again) needs TeleportError's own
+                // state; this port renders caller-provided state.
                 return element! {
                     ConsoleOAuthFlow(
-                        oauth_status: OAuthStatus::Idle,
                         mode: ConsoleOAuthMode::Login,
                         force_login_method: Some(ForceLoginMethod::ClaudeAi),
                     )
@@ -219,17 +219,22 @@ mod tests {
         assert!(stash.contains("Checking git status…"), "canvas=\n{stash}");
     }
 
+    /// CC `:106-114`: the login is ConsoleOAuthFlow forced to the Claude
+    /// account, which starts at once and renders nothing until the browser
+    /// step (`ConsoleOAuthFlow.tsx:68-70`, `:632-633`).
     #[test]
-    fn teleport_error_logging_in_uses_console_oauth_flow_without_external_login_side_effects() {
+    fn teleport_error_logging_in_mounts_the_forced_claude_ai_login() {
         let login = render(TeleportErrorProps {
             current_error: Some(TeleportLocalErrorType::NeedsLogin),
             is_logging_in: true,
             ..TeleportErrorProps::default()
         });
-        assert!(login.contains("Select login method"), "canvas=\n{login}");
+        assert!(login.trim().is_empty(), "canvas=\n{login}");
+        // The forced method's mount event shows the flow is what mounted.
         assert!(
-            login.contains("Claude account with subscription"),
-            "canvas=\n{login}"
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(name, _)| name == "tengu_oauth_claudeai_forced")
         );
     }
 }

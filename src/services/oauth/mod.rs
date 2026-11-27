@@ -292,6 +292,12 @@ impl OAuthService {
         self.lock().auth_code_listener.clone()
     }
 
+    /// The flow's listener, for tests of a caller's cleanup.
+    #[cfg(test)]
+    pub(crate) fn listener_for_test(&self) -> Option<Arc<AuthCodeListener>> {
+        self.listener()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, OAuthServiceState> {
         self.state
             .lock()
