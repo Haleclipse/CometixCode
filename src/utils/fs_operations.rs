@@ -536,7 +536,7 @@ mod tests;
 mod parity_tests;
 
 #[cfg(test)]
-mod injection_tests;
+pub(crate) mod injection_tests;
 
 #[cfg(all(test, windows))]
 mod windows_link_tests;

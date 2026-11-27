@@ -948,12 +948,45 @@ pub fn get_claude_ai_oauth_tokens() -> Option<ClaudeAiOAuthTokensSnapshot> {
         .and_then(|value| credentials_json_tokens(&value))
 }
 
+/// Maps to: CC `utils/auth.ts:1308-1311` `clearOAuthTokenCache`: the next
+/// token read comes from secure storage. CC also clears
+/// `getClaudeAIOAuthTokens`'s memo, which has no counterpart here, as
+/// [`get_claude_ai_oauth_tokens`] reads every time.
+pub fn clear_oauth_token_cache() {
+    crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+}
+
+/// Maps to: CC `utils/auth.ts:1398-1422` `getClaudeAIOAuthTokensAsync`: the
+/// environment and file-descriptor tokens as [`get_claude_ai_oauth_tokens`]
+/// gives them, otherwise secure storage read without blocking.
+pub async fn get_claude_ai_oauth_tokens_async() -> Option<ClaudeAiOAuthTokensSnapshot> {
+    if crate::utils::env_utils::is_bare_mode() {
+        return None;
+    }
+
+    // Env var and FD tokens are sync and don't hit the keychain
+    if crate::utils::process_env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .truthy()
+        .is_some()
+        || get_oauth_token_from_file_descriptor().is_some()
+    {
+        return get_claude_ai_oauth_tokens();
+    }
+
+    crate::utils::secure_storage::get_secure_storage()
+        .read_async()
+        .await
+        .and_then(|value| credentials_json_tokens(&value))
+}
+
 /// Maps to: CC `utils/auth.ts:1360-1371` `handleOAuth401Error`.
 ///
 /// The live Rust reader has no process-long memoized token snapshot, so each
 /// call re-reads the current secure-storage value before comparing it with the
 /// exact token rejected by the proxy. Partial seam: the source's per-token
-/// in-flight promise map and async keychain cache invalidation are unavailable.
+/// in-flight promise map, and the cache clear and async re-read it does
+/// first ([`clear_oauth_token_cache`], [`get_claude_ai_oauth_tokens_async`],
+/// ported but not yet used here), come with SL-2c-4.
 pub async fn handle_oauth_401_error(failed_access_token: &str) -> anyhow::Result<bool> {
     handle_oauth_401_error_impl(failed_access_token).await
 }
@@ -978,9 +1011,10 @@ async fn handle_oauth_401_error_impl(failed_access_token: &str) -> anyhow::Resul
 /// current live path preserves expiry gating, Claude.ai-scope gating, canonical
 /// refresh transport, secure-storage save, and cache invalidation.
 ///
-/// Partial seam: credentials-file mtime invalidation, async keychain re-read,
-/// process lock acquisition/retry/race recovery, and in-flight refresh dedup are
-/// not available in the current Rust auth lifecycle. This path performs one
+/// Partial seam: credentials-file mtime invalidation, the async keychain
+/// re-read ([`get_claude_ai_oauth_tokens_async`], ported but not yet used
+/// here), process lock acquisition/retry/race recovery ([`crate::utils::lockfile`])
+/// and in-flight refresh dedup come with SL-2c-4. This path performs one
 /// refresh attempt and propagates transport/storage errors to its consumer.
 pub async fn check_and_refresh_oauth_token_if_needed(force: bool) -> anyhow::Result<bool> {
     check_and_refresh_oauth_token_if_needed_impl(force).await
@@ -2171,6 +2205,84 @@ mod tests {
         assert_eq!(tokens.refresh_token, None);
         assert_eq!(tokens.expires_at, None);
         assert_eq!(tokens.scopes, vec!["user:inference".to_string()]);
+    }
+
+    /// CC `getClaudeAIOAuthTokensAsync` (`auth.ts:1398-1422`): nothing in
+    /// bare mode; the environment token as the sync read gives it; otherwise
+    /// the stored tokens read asynchronously, none without an access token.
+    #[test]
+    fn claude_ai_oauth_tokens_async_matches_the_sync_read() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(get_claude_ai_oauth_tokens_async())
+        };
+        let root = unique_temp_dir("tokens-async");
+        std::fs::create_dir_all(&root).unwrap();
+        let _remove = RemoveOnDrop(root.clone());
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _oauth = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+        let _bare = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        assert_eq!(read(), None);
+
+        let file = root.join(get_storage_file_name());
+        std::fs::write(&file, r#"{"claudeAiOauth":{"accessToken":""}}"#).unwrap();
+        assert_eq!(read(), None);
+        std::fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"stored","refreshToken":"r","expiresAt":5,"scopes":["user:inference"]}}"#,
+        )
+        .unwrap();
+        let stored = read().expect("stored tokens");
+        assert_eq!(stored.access_token, "stored");
+        assert_eq!(stored.refresh_token.as_deref(), Some("r"));
+        assert_eq!(stored.expires_at, Some(5));
+        assert_eq!(Some(stored), get_claude_ai_oauth_tokens());
+
+        let _env = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "env-token");
+        let env = read().expect("env token");
+        assert_eq!(env.access_token, "env-token");
+        assert_eq!(env.refresh_token, None);
+
+        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
+        assert_eq!(read(), None);
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// The async read goes through the keychain's `readAsync`: a token only
+    /// that read gives comes back, where the sync read would not see it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_ai_oauth_tokens_async_reads_the_keychain_asynchronously() {
+        use crate::utils::secure_storage::mac_os_keychain_storage::{
+            ScriptedRead, script_keychain_read,
+        };
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = unique_temp_dir("tokens-keychain-async");
+        std::fs::create_dir_all(&root).unwrap();
+        let _remove = RemoveOnDrop(root.clone());
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _oauth = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        script_keychain_read(ScriptedRead::Ready(Some(serde_json::json!({
+            "claudeAiOauth": {"accessToken": "from-keychain"}
+        }))));
+        let tokens = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(get_claude_ai_oauth_tokens_async())
+            .expect("the keychain's tokens");
+        assert_eq!(tokens.access_token, "from-keychain");
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
     }
 
     #[test]

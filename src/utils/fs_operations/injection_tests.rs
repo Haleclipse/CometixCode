@@ -7,8 +7,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-struct VirtualFs {
-    calls: Mutex<Vec<&'static str>>,
+/// A backend that records which methods were called; other modules' tests
+/// use it to check they go through the async or sync method CC calls.
+pub(crate) struct VirtualFs {
+    pub(crate) calls: Mutex<Vec<&'static str>>,
 }
 impl VirtualFs {
     fn record(&self, method: &'static str) {
@@ -416,13 +418,13 @@ fn ancestor_symlink_tail_matches_official_node_variadic_join() {
     );
 }
 
-struct RestoreFs;
+pub(crate) struct RestoreFs;
 impl Drop for RestoreFs {
     fn drop(&mut self) {
         set_original_fs_implementation();
     }
 }
-fn install_virtual_fs() -> (RestoreFs, Arc<VirtualFs>) {
+pub(crate) fn install_virtual_fs() -> (RestoreFs, Arc<VirtualFs>) {
     let fs = Arc::new(VirtualFs {
         calls: Mutex::new(Vec::new()),
     });

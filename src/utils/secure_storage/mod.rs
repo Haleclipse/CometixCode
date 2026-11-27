@@ -23,6 +23,9 @@ pub(crate) struct SecureStorageUpdate {
 pub(crate) trait SecureStorageBackend: Send + Sync {
     fn name(&self) -> &str;
     fn read(&self) -> Option<SecureStorageData>;
+    /// CC `readAsync`: the same value without blocking on a subprocess or a
+    /// file read.
+    fn read_async(&self) -> futures::future::BoxFuture<'_, Option<SecureStorageData>>;
     fn update(&self, data: &SecureStorageData) -> anyhow::Result<SecureStorageUpdate>;
     fn delete(&self) -> anyhow::Result<bool>;
 }

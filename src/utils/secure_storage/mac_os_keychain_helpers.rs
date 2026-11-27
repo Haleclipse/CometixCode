@@ -105,12 +105,19 @@ pub(crate) struct KeychainCacheRecord {
     pub(crate) cached_at: Option<Instant>,
 }
 
+/// The shared result of one keychain `readAsync` subprocess.
+pub(crate) type KeychainReadInFlight =
+    futures::future::Shared<futures::future::BoxFuture<'static, Option<super::SecureStorageData>>>;
+
 /// Rust synchronization projection of CC
 /// `utils/secureStorage/macOsKeychainHelpers.ts:71-85` `keychainCacheState`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct KeychainCacheState {
     pub(crate) cache: KeychainCacheRecord,
     pub(crate) generation: u64,
+    /// `readInFlight`: concurrent `readAsync` calls share one subprocess;
+    /// cleared on invalidation so a fresh read does not join a stale one.
+    pub(crate) read_in_flight: Option<KeychainReadInFlight>,
 }
 
 pub(crate) static KEYCHAIN_CACHE_STATE: LazyLock<Mutex<KeychainCacheState>> =
@@ -124,6 +131,7 @@ pub(crate) fn clear_keychain_cache() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.cache = KeychainCacheRecord::default();
     state.generation = state.generation.wrapping_add(1);
+    state.read_in_flight = None;
 }
 
 /// Maps to: CC `utils/secureStorage/macOsKeychainHelpers.ts:98-111`

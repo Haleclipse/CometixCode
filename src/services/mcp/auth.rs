@@ -324,9 +324,10 @@ impl ClaudeAuthProvider {
     /// Maps to: CC `services/mcp/auth.ts:1540-1702`
     /// `ClaudeAuthProvider.tokens`.
     ///
-    /// Partial dependency seam: secure-storage `readAsync` and the imported MCP
-    /// SDK refresh carrier are not yet available at this synchronous settings
-    /// boundary. Current-token projection is source-shaped; a token requiring
+    /// Partial dependency seam: CC reads with `readAsync` (`:1549`), which
+    /// secure storage now has, but this boundary is still synchronous, so it
+    /// reads with `read`; the imported MCP SDK refresh carrier is not yet
+    /// available here either. Current-token projection is source-shaped; a token requiring
     /// proactive refresh reaches the authorized typed closed outlet and cannot
     /// be reported as a successful authenticated state.
     pub fn tokens(&self) -> anyhow::Result<Option<McpOAuthTokens>> {

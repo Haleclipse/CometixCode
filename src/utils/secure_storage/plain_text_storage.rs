@@ -55,6 +55,23 @@ impl SecureStorageBackend for PlainTextStorage {
             .and_then(|data| serde_json::from_str(&data).ok())
     }
 
+    /// Maps to: CC `utils/secureStorage/plainTextStorage.ts:33-43`
+    /// `readAsync`: the same file through the async `readFile`.
+    fn read_async(&self) -> futures::future::BoxFuture<'_, Option<SecureStorageData>> {
+        let (_, storage_path) = get_storage_path();
+        crate::utils::auth::record_auth_io(crate::utils::auth::AuthIoOperation::TokenFileRead);
+        let read = crate::utils::fs_operations::get_fs_implementation().read_file(
+            &storage_path,
+            crate::utils::fs_operations::BufferEncoding::Utf8,
+        );
+        Box::pin(async move {
+            read.await
+                .map(|text| text.to_string_lossy())
+                .ok()
+                .and_then(|data| serde_json::from_str(&data).ok())
+        })
+    }
+
     fn update(&self, data: &SecureStorageData) -> anyhow::Result<SecureStorageUpdate> {
         self.update_with(
             crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
@@ -184,6 +201,49 @@ mod tests {
             .unwrap_err();
         assert!(!missing.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// CC `readAsync` (`plainTextStorage.ts:33-43`): the file's JSON, and
+    /// `None` for a missing file or one that is not JSON.
+    #[test]
+    fn read_async_parses_the_file_or_gives_none() {
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root =
+            std::env::temp_dir().join(format!("cometix-plain-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let read = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(PlainTextStorage.read_async())
+        };
+        assert_eq!(read(), None);
+        let (_, path) = get_storage_path();
+        std::fs::write(&path, b"not json").unwrap();
+        assert_eq!(read(), None);
+        std::fs::write(&path, b"{\"claudeAiOauth\":{\"accessToken\":\"a\"}}").unwrap();
+        assert_eq!(
+            read(),
+            Some(serde_json::json!({"claudeAiOauth": {"accessToken": "a"}}))
+        );
+        assert_eq!(read(), PlainTextStorage.read());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `readAsync` reads through the async `readFile`, not the sync one.
+    #[test]
+    fn read_async_goes_through_the_async_read() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_restore, fs) = crate::utils::fs_operations::injection_tests::install_virtual_fs();
+        let _ = futures::executor::block_on(PlainTextStorage.read_async());
+        assert_eq!(*fs.calls.lock().unwrap(), ["read_file"]);
     }
 
     /// The harness seeds its mock identity (`justfile` `_prep`) under the
