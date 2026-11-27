@@ -367,6 +367,8 @@ pub fn run(config: &CliConfig) -> i32 {
     // (Secondary native-Rust precedent: grok-build registers its
     // process-lifetime handle from every agent entrypoint, idempotently.)
     crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+    // Maps to CC `entrypoints/init.ts:110`, as in `main::run`.
+    crate::main::start_oauth_account_info_populate(runtime.handle());
     if input_format == "stream-json" {
         if config.prompt.is_some() {
             return fail("--input-format=stream-json reads user messages from stdin");

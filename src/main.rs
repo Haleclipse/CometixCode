@@ -1567,6 +1567,24 @@ pub(crate) fn reset_cursor() {
     };
 }
 
+/// Maps to CC `entrypoints/init.ts:108-110`: populate the OAuth account info
+/// if it is not already cached in config (a login through the VS Code
+/// extension may not have). CC's `void` reaches its first request after
+/// init's synchronous rest; each entrypoint starts it once its process
+/// runtime exists, in the stores of that point (none yet, PORTING.md A5).
+pub(crate) fn start_oauth_account_info_populate(runtime: &tokio::runtime::Handle) {
+    runtime.spawn(
+        crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async {
+            use crate::services::oauth::client::populate_oauth_account_info_if_needed;
+            if let Err(error) = populate_oauth_account_info_if_needed().await {
+                crate::utils::debug::log_for_debugging(&format!(
+                    "populateOAuthAccountInfoIfNeeded failed: {error}"
+                ));
+            }
+        }),
+    );
+}
+
 pub fn run(config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
@@ -1661,6 +1679,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // turn started it; here it must ride THIS runtime, because
     // `query.rs#spawn_query` builds and drops a private per-turn runtime.
     utils::process_runtime::set_process_runtime_handle(rt.handle().clone());
+    start_oauth_account_info_populate(rt.handle());
     if let Some(exit_code) = commands::mcp::maybe_run_mcp_xaa_cli(&argv, &rt) {
         utils::cleanup_registry::exit_process(exit_code);
     }

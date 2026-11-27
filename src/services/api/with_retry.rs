@@ -408,6 +408,33 @@ fn is_oauth_token_revoked_error(error: &RetryableError) -> bool {
     }
 }
 
+/// Maps to: CC `services/api/withRetry.ts:245-248`: the token that failed,
+/// if any, goes to `handleOAuth401Error`, which picks up a token another
+/// process stored or force-refreshes this one. A rejection there — in CC a
+/// failed config-home mkdir or lock release (`utils/auth.ts:1486`, `:1559`)
+/// — becomes the attempt's error, which ends the retries (`:377-382`); here
+/// the error is returned for the same. Deviation: the closed L2 OAuth gate's
+/// and the read-only stores' refusals, which CC has no counterpart for, are
+/// logged and the retry goes on with the client as it is.
+async fn handle_oauth_401_before_retry() -> anyhow::Result<()> {
+    let failed_access_token = crate::utils::auth::get_claude_ai_oauth_tokens()
+        .map(|tokens| tokens.access_token)
+        .filter(|token| !token.is_empty());
+    let Some(failed_access_token) = failed_access_token else {
+        return Ok(());
+    };
+    match crate::utils::auth::handle_oauth_401_error(&failed_access_token).await {
+        Ok(_) => Ok(()),
+        Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+            crate::utils::debug::log_for_debugging(&format!(
+                "OAuth 401 handling before the retry refused: {error}"
+            ));
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether the error is a Bedrock auth error.
 ///
 /// Maps to: CC `services/api/withRetry.ts:631-644`
@@ -931,8 +958,19 @@ where
                 .unwrap_or(false);
 
         if mock_error.is_none() && needs_client_refresh {
-            // TODO: On 401/403 OAuth, call handleOAuth401Error once auth module is ported.
-            // See CC `utils/auth.ts:handleOAuth401Error`.
+            // Maps to CC `withRetry.ts:240-249`: on 401 "token expired" or
+            // 403 "token revoked", force a token refresh.
+            if last_error
+                .as_ref()
+                .is_some_and(|e| e.status() == Some(401) || is_oauth_token_revoked_error(e))
+                && let Err(error) = handle_oauth_401_before_retry().await
+            {
+                return Err(CannotRetryError {
+                    original_error: RetryableError::Other(error),
+                    retry_context,
+                }
+                .into());
+            }
             match (get_client)().await {
                 Ok(()) => {
                     client_initialized = true;
@@ -1637,6 +1675,209 @@ mod tests {
             }
             other => panic!("expected one ApiError heartbeat, got {other:?}"),
         }
+    }
+
+    /// CC `withRetry.ts:240-250`: after a 401, or a 403 for a revoked token,
+    /// the stored token that failed goes to handleOAuth401Error before the
+    /// client is built again. The store holds the same token, so the handling
+    /// force-refreshes it under the refresh lock, where the closed OAuth gate
+    /// refuses; that is logged and the retry goes on. A stale connection
+    /// rebuilds the client without the handling.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_401_hands_the_failing_token_to_the_oauth_401_handling() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let root = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-retry-401-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _oauth = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        crate::utils::auth::clear_oauth_token_cache();
+        std::fs::write(
+            root.join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name()),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "current",
+                    "refreshToken": "refresh-token",
+                    "expiresAt": 0,
+                    "scopes": ["user:inference"],
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fn lock_attempts() -> usize {
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .filter(|(name, _)| name == "tengu_oauth_token_refresh_lock_acquiring")
+                .count()
+        }
+        let api_error = |status, message: &str| {
+            RetryableError::Api(ApiError {
+                status: Some(status),
+                message: message.to_string(),
+                headers: Default::default(),
+                body: None,
+            })
+        };
+        // A stale connection rebuilds the client too, but is no auth error.
+        let stale_connection = RetryableError::Connection(ConnectionError {
+            message: "socket hang up".to_string(),
+            code: Some("ECONNRESET".to_string()),
+            timeout: false,
+        });
+        for (first_error, handled) in [
+            (api_error(401, "invalid x-api-key"), true),
+            (api_error(403, "OAuth token has been revoked"), true),
+            (stale_connection, false),
+        ] {
+            let case = first_error.to_string();
+            let before = lock_attempts();
+            // The lock attempts each client build sees: the handling runs
+            // before the client is built again.
+            let clients = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let first_error = std::sync::Arc::new(std::sync::Mutex::new(Some(first_error)));
+            let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(4);
+            let result: Result<(), WithRetryError> = with_retry(
+                {
+                    let clients = clients.clone();
+                    move || {
+                        clients.lock().unwrap().push(lock_attempts());
+                        async { Ok(()) }
+                    }
+                },
+                move |_attempt, _context| {
+                    let attempts = attempts.clone();
+                    let first_error = first_error.clone();
+                    async move {
+                        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        match first_error.lock().unwrap().take() {
+                            Some(error) => Err(error),
+                            None => Ok(()),
+                        }
+                    }
+                },
+                RetryOptions {
+                    max_retries: Some(2),
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    fallback_model: None,
+                    thinking_config: ThinkingConfig::Disabled,
+                    fast_mode: None,
+                    abort_rx: None,
+                    query_source: Some(RetryQuerySource::ReplMainThread),
+                    initial_consecutive_529_errors: None,
+                },
+                heartbeat_tx,
+            )
+            .await;
+            assert!(result.is_ok(), "{case}");
+            let expected = before + usize::from(handled);
+            assert_eq!(*clients.lock().unwrap(), [before, expected], "{case}");
+            assert_eq!(lock_attempts(), expected, "{case}");
+        }
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(format!("{}.lock", root.display()));
+    }
+
+    /// CC `withRetry.ts:245-248`, `:377-382`: an error of handleOAuth401Error
+    /// other than a refusal — here the refresh cannot create the config home
+    /// (`utils/auth.ts:1486`), which sits under a regular file — ends the
+    /// retries with that error. The tokens come from scripted keychain reads.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_401_handling_error_other_than_a_refusal_ends_the_retries() {
+        use crate::utils::secure_storage::mac_os_keychain_storage::{
+            ScriptedRead, script_keychain_read,
+        };
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let root = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-retry-401-mkdir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("file");
+        std::fs::write(&blocker, "").unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", blocker.join("home"));
+        let _oauth = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        crate::utils::auth::clear_oauth_token_cache();
+        for _ in 0..8 {
+            script_keychain_read(ScriptedRead::Ready(Some(serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "current",
+                    "refreshToken": "refresh-token",
+                    "expiresAt": 0,
+                    "scopes": ["user:inference"],
+                }
+            }))));
+        }
+        // The synchronous read is served from the keychain cache, which one
+        // asynchronous (scripted) read fills.
+        let warmed = crate::utils::auth::get_claude_ai_oauth_tokens_async().await;
+        assert_eq!(
+            warmed.map(|tokens| tokens.access_token).as_deref(),
+            Some("current")
+        );
+        let clients = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(4);
+        let result: Result<(), WithRetryError> = with_retry(
+            {
+                let clients = clients.clone();
+                move || {
+                    clients.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(()) }
+                }
+            },
+            {
+                let attempts = attempts.clone();
+                move |_attempt, _context| {
+                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async {
+                        Err(RetryableError::Api(ApiError {
+                            status: Some(401),
+                            message: "invalid x-api-key".to_string(),
+                            headers: Default::default(),
+                            body: None,
+                        }))
+                    }
+                }
+            },
+            RetryOptions {
+                max_retries: Some(2),
+                model: "claude-sonnet-4-20250514".to_string(),
+                fallback_model: None,
+                thinking_config: ThinkingConfig::Disabled,
+                fast_mode: None,
+                abort_rx: None,
+                query_source: Some(RetryQuerySource::ReplMainThread),
+                initial_consecutive_529_errors: None,
+            },
+            heartbeat_tx,
+        )
+        .await;
+        match result {
+            Err(WithRetryError::CannotRetry(CannotRetryError {
+                original_error: RetryableError::Other(error),
+                ..
+            })) => assert!(
+                !crate::utils::auth::is_credential_store_refusal(&error),
+                "{error}"
+            ),
+            other => panic!("expected the handling's error, got {other:?}"),
+        }
+        // One attempt, then the handling's error before a second client.
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(clients.load(std::sync::atomic::Ordering::SeqCst), 1);
+        crate::utils::secure_storage::mac_os_keychain_helpers::clear_keychain_cache();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// CC `withRetry.ts:508` yields for any `APIError`, and the SDK's
