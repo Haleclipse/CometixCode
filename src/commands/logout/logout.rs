@@ -333,21 +333,113 @@ mod tests {
         assert_eq!(run_panel().await, None);
     }
 
+    /// CC `logout.tsx:20-52`, `:77-89`, the gate open: the panel's logout
+    /// wipes the stored tokens, removes the config's API key, drops the
+    /// account and resets onboarding without a request to any OAuth
+    /// endpoint, shows CC's success text, and the exit follows on its own,
+    /// onDone not called by then.
+    #[test]
+    fn a_logout_clears_the_login_shows_the_success_and_exits() {
+        use futures::StreamExt;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let credentials = server
+            .config_home()
+            .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name());
+        std::fs::write(
+            &credentials,
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "stored-access",
+                "refreshToken": "stored-refresh",
+                "expiresAt": 4_102_444_800_000u64,
+                "scopes": ["user:inference"],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::utils::env::get_global_claude_file(),
+            serde_json::json!({
+                "hasCompletedOnboarding": true,
+                "primaryApiKey": "sk-ant-stored-key",
+                "subscriptionNoticeCount": 2,
+                "hasAvailableSubscription": true,
+                "customApiKeyResponses": {"approved": ["stored-key"], "rejected": []},
+                "oauthAccount": {"accountUuid": "stored", "emailAddress": "stored@example.com"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let (sender, outcomes) = async_channel::unbounded::<()>();
+        let on_error = sender.clone();
+        block_on(async {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(crate::utils::theme::DARK)) {
+                    LogoutCommand(
+                        on_done: move |_| {
+                            let _ = sender.try_send(());
+                        },
+                        on_error: move |_| {
+                            let _ = on_error.try_send(());
+                        },
+                    )
+                }
+            };
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(futures::stream::pending()).with_size(80, 10),
+            ));
+            while let Some(frame) = frames.next().await {
+                if frame
+                    .to_string()
+                    .contains("Successfully logged out from your Anthropic account.")
+                {
+                    break;
+                }
+            }
+        });
+        assert_eq!(
+            crate::utils::graceful_shutdown::wait_for_intercepted_graceful_shutdowns_for_test(),
+            [(0, "logout".to_string())]
+        );
+        assert!(outcomes.is_empty(), "CC's call never calls onDone");
+        assert!(!credentials.exists());
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let config = crate::utils::config::load_global_config();
+        assert!(config.oauth_account.is_none());
+        assert!(config.primary_api_key.is_none());
+        assert_eq!(config.has_completed_onboarding, Some(false));
+        assert_eq!(config.subscription_notice_count, Some(0));
+        assert_eq!(config.has_available_subscription, Some(false));
+        assert_eq!(
+            config.custom_api_key_responses.unwrap().approved,
+            Some(Vec::new())
+        );
+        assert!(server.requests().is_empty(), "{:#?}", server.requests());
+    }
+
     /// CC `logout.tsx:83-85`: after a logout the process shuts down with
     /// exit code 0 and reason `logout` (200 ms later, on the process
-    /// runtime). A logout the closed gate refuses, the panel's only one in
-    /// tests, never gets here (`the_panel_reports_the_logouts_outcome`).
+    /// runtime), which `a_logout_clears_the_login_shows_the_success_and_exits`
+    /// sees follow the panel's logout; a refused one never gets here
+    /// (`the_panel_reports_the_logouts_outcome`).
     #[test]
     fn a_logout_schedules_the_shutdown() {
         crate::utils::process_runtime::initialize_test_process_runtime();
         crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         schedule_logout_shutdown();
         // The timer leaves no other trace than the shutdown it requests.
-        use crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test as requested;
-        while requested().is_empty() {
-            std::thread::yield_now();
-        }
-        assert_eq!(requested(), [(0, "logout".to_string())]);
+        assert_eq!(
+            crate::utils::graceful_shutdown::wait_for_intercepted_graceful_shutdowns_for_test(),
+            [(0, "logout".to_string())]
+        );
     }
 
     /// CC's `saveGlobalConfig` updater (`logout.tsx:36-51`): the account goes;

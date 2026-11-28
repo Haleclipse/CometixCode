@@ -705,11 +705,14 @@ impl FakeOAuthRequest {
 ///
 /// Starting it gives the test a config home of its own (the run's shared one
 /// holds the harness identity, which an opened outlet would change for every
-/// other test), opens the gate for the process, and leaves the proxy fence
-/// as the recipe set it: the clients reach loopback through `NO_PROXY`.
-/// Dropping it closes the gate again and puts back the endpoint override it
-/// found. The exchange and the refresh share `POST /v1/oauth/token`; a
-/// chunked request body is not read. Hold [`TEST_ENV_LOCK`] while it lives.
+/// other test) and an empty managed settings root (the host's
+/// `forceLoginOrgUUID` or `forceLoginMethod` would change what the opened
+/// flows do), opens the gate for the process, and leaves the proxy fence as
+/// the recipe set it: the clients reach loopback through `NO_PROXY`.
+/// Dropping it closes the gate again, during an unwind too, and puts back the
+/// endpoint override it found. The exchange and the refresh share
+/// `POST /v1/oauth/token`; a chunked request body is not read. Hold
+/// [`TEST_ENV_LOCK`] while it lives.
 pub struct FakeOAuthServer {
     address: std::net::SocketAddr,
     requests: std::sync::Arc<std::sync::Mutex<Vec<FakeOAuthRequest>>>,
@@ -719,6 +722,7 @@ pub struct FakeOAuthServer {
     config_home: std::path::PathBuf,
     previous_config: Option<crate::constants::oauth::OauthConfig>,
     _config_home_guard: EnvVarGuard,
+    _managed_settings_guard: EnvVarGuard,
 }
 
 impl FakeOAuthServer {
@@ -734,6 +738,11 @@ impl FakeOAuthServer {
         let config_home_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         // The gate's guard first: refused, nothing else is set yet.
         crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+        let managed_settings_guard = EnvVarGuard::set(
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            config_home.join("managed"),
+        );
+        crate::utils::settings::settings_cache::reset_settings_cache();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -767,6 +776,7 @@ impl FakeOAuthServer {
             config_home,
             previous_config,
             _config_home_guard: config_home_guard,
+            _managed_settings_guard: managed_settings_guard,
         }
     }
 
@@ -928,10 +938,12 @@ impl Drop for FakeOAuthServer {
         }
         crate::constants::oauth::set_oauth_config_for_test(self.previous_config.take());
         // Closed again before the config home goes back to the run's shared
-        // one (the guard panics during an unwind only by aborting).
-        if !std::thread::panicking() {
-            crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
-        }
+        // one, an unwind included: a flow still running on another thread
+        // meets a closed outlet there.
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        // The managed root goes back with the guard after this; the settings
+        // read under this one go now.
+        crate::utils::settings::settings_cache::reset_settings_cache();
         let _ = std::fs::remove_dir_all(&self.config_home);
     }
 }

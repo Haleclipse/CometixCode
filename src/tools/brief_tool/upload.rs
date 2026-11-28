@@ -419,4 +419,80 @@ mod tests {
             None
         );
     }
+
+    /// Maps to: CC `upload.ts:92-174`, the gate open against the loopback
+    /// stand-in: an allowed upload (the REPL bridge, or a host's
+    /// `CLAUDE_CODE_BRIEF_UPLOAD`, `attachments.ts:88-104`) posts the file as
+    /// CC's one-part multipart to the OAuth base's `/api/oauth/file_upload`
+    /// with the stored claude.ai token, and a 201 gives its `file_uuid`.
+    #[test]
+    fn an_allowed_upload_posts_the_file_with_the_stored_token() {
+        use crate::utils::test_env::EnvVarGuard;
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _base = EnvVarGuard::unset("ANTHROPIC_BASE_URL");
+        let _bridge_base = EnvVarGuard::unset("CLAUDE_BRIDGE_BASE_URL");
+        let _bridge_token = EnvVarGuard::unset("CLAUDE_BRIDGE_OAUTH_TOKEN");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        server.respond(
+            "POST /api/oauth/file_upload",
+            201,
+            r#"{"file_uuid":"fake-file"}"#,
+        );
+        std::fs::write(
+            server
+                .config_home()
+                .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name()),
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "stored-access",
+                "refreshToken": "stored-refresh",
+                "expiresAt": 4_102_444_800_000u64,
+                "scopes": ["user:inference"],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        crate::utils::auth::clear_oauth_token_cache();
+        let file = server.config_home().join("shot.png");
+        std::fs::write(&file, "png-bytes").unwrap();
+        let path = file.to_str().unwrap();
+        let ctx = super::BriefUploadContext {
+            repl_bridge_enabled: true,
+            abort: None,
+        };
+
+        let uuid = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::upload_brief_attachment(path, 9, &ctx));
+
+        assert_eq!(uuid.as_deref(), Some("fake-file"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let upload = &requests[0];
+        assert_eq!(
+            (upload.method.as_str(), upload.path.as_str()),
+            ("POST", "/api/oauth/file_upload")
+        );
+        assert_eq!(upload.header("authorization"), Some("Bearer stored-access"));
+        let boundary = upload
+            .header("content-type")
+            .and_then(|value| value.strip_prefix("multipart/form-data; boundary="))
+            .expect("a multipart content type");
+        assert!(boundary.starts_with("----FormBoundary"), "{boundary}");
+        assert_eq!(
+            upload.body,
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\npng-bytes\r\n\
+                 --{boundary}--\r\n"
+            )
+        );
+        assert_eq!(
+            upload.header("content-length"),
+            Some(upload.body.len().to_string().as_str())
+        );
+    }
 }

@@ -1414,6 +1414,162 @@ mod tests {
         assert!(listener.is_closed_for_test());
     }
 
+    /// The automatic flow URL the browser was given, the one launch the flow
+    /// made (test builds record it instead of starting the browser).
+    fn launched_url() -> String {
+        let launched = crate::utils::browser::launched_for_test();
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        launched[0].last().unwrap().to_string_lossy().into_owned()
+    }
+
+    /// CC `:195-276`, `:420-495`, `:598-615`, the gate open against the
+    /// loopback stand-in: choosing the Claude account opens the browser at
+    /// the stand-in's authorization page, the pasted code is exchanged, the
+    /// tokens are installed, the organization check (no organization
+    /// required, so no request) lets it through and the success shows with
+    /// the account's email, which Enter completes with `tengu_oauth_success`.
+    #[test]
+    fn a_pasted_code_logs_in_and_enter_completes() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _write = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let authorize_url = crate::constants::oauth::get_oauth_config()
+            .unwrap()
+            .claude_ai_authorize_url;
+        let done = Arc::new(AtomicUsize::new(0));
+        let played = play_keys(
+            harness(ConsoleOAuthMode::Login, None, Arc::clone(&done)),
+            (120, 40),
+            vec![
+                KeyBatch::after("Select login method:", vec![key(KeyCode::Enter)]),
+                KeyBatch::after(PROMPT, typed("pasted-code#state")),
+                KeyBatch::new(vec![key(KeyCode::Enter)]),
+                KeyBatch::after(
+                    "Login successful. Press Enter to continue…",
+                    vec![key(KeyCode::Enter)],
+                ),
+                KeyBatch::after("done=1", vec![key(KeyCode::Down)]),
+            ],
+        );
+        let success = played.settled[3].to_string();
+        assert!(
+            success.contains("Login successful. Press Enter to continue…"),
+            "{success}"
+        );
+        assert!(
+            success.contains("Logged in as fake@example.com"),
+            "{success}"
+        );
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        assert!(
+            launched_url().starts_with(&format!("{authorize_url}?")),
+            "{authorize_url}"
+        );
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect::<Vec<_>>(),
+            [
+                "POST /v1/oauth/token",
+                "GET /api/oauth/profile",
+                "GET /api/oauth/claude_cli/roles",
+                "GET /api/organization/claude_code_first_token_date",
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body["grant_type"], "authorization_code");
+        assert_eq!(body["code"], "pasted-code");
+        let store = server
+            .config_home()
+            .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name());
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap();
+        assert_eq!(
+            stored["claudeAiOauth"]["accessToken"],
+            crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
+        );
+        let events = oauth_events();
+        assert!(
+            !event_names(&events).contains(&"tengu_oauth_error"),
+            "{events:?}"
+        );
+        let successes = events
+            .iter()
+            .filter(|(name, _)| name == "tengu_oauth_success")
+            .map(|(_, metadata)| metadata.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(successes, [json!({ "loginWithClaudeAi": true })]);
+    }
+
+    /// CC `:205-210`, `:239-242`, `:300-316`, `:346-366`, the gate open
+    /// against the loopback stand-in: setup-token exchanges the pasted code
+    /// for a year's token, shows it without saving it, and exits on its own
+    /// with `tengu_oauth_success`.
+    #[test]
+    fn setup_token_shows_the_token_the_pasted_code_is_exchanged_for() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        // Writes enabled, so "not saved" is the flow's choice, not a dry run.
+        let _write = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let done = Arc::new(AtomicUsize::new(0));
+        let played = play_keys(
+            harness(ConsoleOAuthMode::SetupToken, None, Arc::clone(&done)),
+            (120, 40),
+            vec![
+                KeyBatch::after(PROMPT, typed("pasted-code#state")),
+                KeyBatch::new(vec![key(KeyCode::Enter)]),
+                KeyBatch::after(
+                    "Your OAuth token (valid for 1 year):",
+                    vec![key(KeyCode::Down)],
+                ),
+                KeyBatch::after("done=1", vec![key(KeyCode::Down)]),
+            ],
+        );
+        let token = played.settled[2].to_string();
+        assert!(
+            token.contains("✓ Long-lived authentication token created successfully!"),
+            "{token}"
+        );
+        assert!(
+            token.contains(crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN),
+            "{token}"
+        );
+        assert!(!token.contains("Login successful"), "{token}");
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        assert!(launched_url().contains("scope=user%3Ainference&"));
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect::<Vec<_>>(),
+            ["POST /v1/oauth/token", "GET /api/oauth/profile"]
+        );
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body["code"], "pasted-code");
+        assert_eq!(body["expires_in"], 365 * 24 * 60 * 60);
+        // Shown, not saved (CC `:240-241`): the store was never written.
+        assert!(
+            !server
+                .config_home()
+                .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name())
+                .exists()
+        );
+        let successes = oauth_events()
+            .into_iter()
+            .filter(|(name, _)| name == "tengu_oauth_success")
+            .map(|(_, metadata)| metadata)
+            .collect::<Vec<_>>();
+        assert_eq!(successes, [json!({ "loginWithClaudeAi": true })]);
+    }
+
     /// CC `:65-66`, `:77-80`, `:205-210`, `:227-230`: setup-token starts at
     /// once with the inference scope and a year's expiry, and retries into a
     /// new start.

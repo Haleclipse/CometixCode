@@ -81,7 +81,13 @@ fn record_launch_for_test(command: &Command) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(launched);
+    LAUNCH_RECORDED_FOR_TEST.notify_waiters();
 }
+
+/// Woken at each launch recorded, for [`first_launch_for_test`].
+#[cfg(test)]
+static LAUNCH_RECORDED_FOR_TEST: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 
 /// The programs and arguments test builds would have launched, in order.
 #[cfg(test)]
@@ -90,6 +96,20 @@ pub(crate) fn launched_for_test() -> Vec<Vec<std::ffi::OsString>> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
+}
+
+/// The first launch a test build recorded, once there is one.
+#[cfg(test)]
+pub(crate) async fn first_launch_for_test() -> Vec<std::ffi::OsString> {
+    loop {
+        // Taken before the check: `notify_waiters` wakes a `Notified` from
+        // its creation, so a launch recorded in between is not missed.
+        let recorded = LAUNCH_RECORDED_FOR_TEST.notified();
+        if let Some(first) = launched_for_test().into_iter().next() {
+            return first;
+        }
+        recorded.await;
+    }
 }
 
 /// Maps to: CC `utils/browser.ts:24-37` `openPath`.

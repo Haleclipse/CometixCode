@@ -314,6 +314,25 @@ pub(crate) fn intercepted_graceful_shutdowns_for_test() -> Vec<(i32, String)> {
         .unwrap_or_default()
 }
 
+/// Notified at each shutdown recorded.
+#[cfg(test)]
+static SHUTDOWN_INTERCEPTED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Blocks until a shutdown has been recorded since
+/// [`intercept_graceful_shutdown_for_test`], then returns those recorded.
+#[cfg(test)]
+pub(crate) fn wait_for_intercepted_graceful_shutdowns_for_test() -> Vec<(i32, String)> {
+    let mut requests = INTERCEPTED_SHUTDOWNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while requests.as_ref().is_none_or(Vec::is_empty) {
+        requests = SHUTDOWN_INTERCEPTED
+            .wait(requests)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    requests.clone().unwrap_or_default()
+}
+
 /// Maps to: CC `isShuttingDown()` (`gracefulShutdown.ts:366-368`).
 pub fn is_shutting_down() -> bool {
     SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
@@ -335,6 +354,7 @@ pub fn graceful_shutdown(exit_code: i32, reason: &str) {
         .as_mut()
     {
         requests.push((exit_code, reason.to_string()));
+        SHUTDOWN_INTERCEPTED.notify_all();
         return;
     }
     if SHUTDOWN_IN_PROGRESS.swap(true, Ordering::SeqCst) {

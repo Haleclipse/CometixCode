@@ -86,8 +86,16 @@ static OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST: std::sync::atomic::AtomicU8 =
 /// endpoint or the host's `~/.claude`. A test that opens it keeps to
 /// loopback mocks, a config home of its own, and the proxy variables as the
 /// recipe set them.
+///
+/// Closing it during an unwind skips the check: a panic there aborts, closed
+/// is the safe direction, and the one caller then is a dropped stand-in that
+/// opened it, when the same check passed.
 #[cfg(test)]
 pub(crate) fn set_oauth_credential_side_effects_for_test(enabled: bool) {
+    if !enabled && std::thread::panicking() {
+        OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST.store(1, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     let var = |key: &str| crate::utils::process_env::var(key);
     assert_eq!(
         var("NEXTEST_EXECUTION_MODE").as_deref(),

@@ -6245,6 +6245,96 @@ mod tests {
         );
     }
 
+    /// CC `print.ts:3514-3650`, the gate open against the loopback stand-in:
+    /// the pasted code is exchanged against the manual redirect it was
+    /// issued for, the tokens installed, and both the wait sent before the
+    /// callback and the callback are answered with the account —
+    /// `getAccountInformation()` of the new claude.ai login.
+    #[test]
+    fn claude_authenticate_logs_in_and_answers_with_the_account() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let lines = capture_stdout_lines_for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = ClaudeOAuthSlot::default();
+        runtime.block_on(async {
+            claude_authenticate(
+                &oauth_control(
+                    "auth",
+                    serde_json::json!({"subtype": "claude_authenticate"}),
+                ),
+                &slot,
+            )
+            .await;
+            assert_eq!(next_control_response(&lines).await["subtype"], "success");
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "wait",
+                    serde_json::json!({"subtype": "claude_oauth_wait_for_completion"}),
+                ),
+                "claude_oauth_wait_for_completion",
+                &slot,
+            );
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "callback",
+                    serde_json::json!({
+                        "subtype": "claude_oauth_callback",
+                        "authorizationCode": "pasted-code",
+                        "state": "pasted-state",
+                    }),
+                ),
+                "claude_oauth_callback",
+                &slot,
+            );
+            let mut answered = vec![
+                next_control_response(&lines).await,
+                next_control_response(&lines).await,
+            ];
+            answered.sort_by_key(|response| response["request_id"].to_string());
+            for (response, request_id) in answered.iter().zip(["callback", "wait"]) {
+                assert_eq!(
+                    response,
+                    &serde_json::json!({
+                        "subtype": "success",
+                        "request_id": request_id,
+                        "response": {"account": {
+                            "email": "fake@example.com",
+                            "organization": "Fake Org",
+                            "subscriptionType": "Claude Max",
+                            "apiProvider": "firstParty",
+                        }},
+                    })
+                );
+            }
+            assert!(lock_claude_oauth(&slot).is_none());
+        });
+        let exchange = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/v1/oauth/token")
+            .expect("the code's exchange");
+        let body: serde_json::Value = serde_json::from_str(&exchange.body).unwrap();
+        assert_eq!(body["grant_type"], "authorization_code");
+        assert_eq!(body["code"], "pasted-code");
+        assert_eq!(
+            body["redirect_uri"],
+            crate::constants::oauth::get_oauth_config()
+                .unwrap()
+                .manual_redirect_url
+        );
+    }
+
     /// CC `print.ts:3522-3527`, `:3567-3575`: a second request cleans up the
     /// first flow — its listener closed — and takes the slot, which the
     /// first flow, left pending, never empties.

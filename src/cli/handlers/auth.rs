@@ -661,6 +661,215 @@ mod tests {
         );
     }
 
+    /// CC `auth.ts:138-186`, the gate open against the loopback stand-in:
+    /// the refresh token is exchanged, the tokens installed — the account
+    /// from the refreshed profile, the roles and the first token date fetched
+    /// and stored — onboarding marked complete, and the login reported
+    /// successful.
+    #[test]
+    fn login_from_a_refresh_token_installs_the_tokens_and_succeeds() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "env-refresh");
+        let _scopes = EnvVarGuard::set("CLAUDE_CODE_OAUTH_SCOPES", "user:inference user:profile");
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let output = capture_output_for_test();
+        let from = crate::services::analytics::queued_events_for_test().len();
+
+        let code = block_on(auth_login(AuthLoginOptions::default()));
+        let printed = written(&output);
+        assert_eq!(code, 0, "{printed:?}");
+        assert_eq!(printed, [("stdout", "Login successful.\n".to_string())]);
+
+        assert_eq!(
+            routes(&server),
+            [
+                "POST /v1/oauth/token",
+                "GET /api/oauth/profile",
+                "GET /api/oauth/claude_cli/roles",
+                "GET /api/organization/claude_code_first_token_date",
+            ]
+        );
+        // The refreshed tokens keep the subscription the profile gave
+        // (CC `client.ts:187-199`, the re-login through performLogout).
+        let stored = &stored_credentials(&server)["claudeAiOauth"];
+        assert_eq!(
+            stored["accessToken"],
+            crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
+        );
+        assert_eq!(stored["subscriptionType"], "max");
+        assert_eq!(stored["rateLimitTier"], "default_claude_max_20x");
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let config = crate::utils::config::load_global_config();
+        let account = config.oauth_account.expect("the stored account");
+        assert_profile_account(&account);
+        assert_eq!(account.organization_role.as_deref(), Some("admin"));
+        assert_eq!(account.organization_name.as_deref(), Some("Fake Org"));
+        assert_eq!(config.has_completed_onboarding, Some(true));
+        assert!(config.claude_code_first_token_date.is_some());
+        let events = crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .skip(from)
+            .filter(|(name, _)| {
+                name == "tengu_login_from_refresh_token" || name == "tengu_oauth_success"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [
+                (
+                    "tengu_login_from_refresh_token".to_string(),
+                    serde_json::json!({})
+                ),
+                (
+                    "tengu_oauth_success".to_string(),
+                    serde_json::json!({"loginWithClaudeAi": true})
+                ),
+            ]
+        );
+    }
+
+    /// CC `auth.ts:50-110` for a Console login (no `user:inference` scope),
+    /// the gate open against the loopback stand-in: the tokens are not
+    /// stored (utils/auth.ts `saveOAuthTokensIfNeeded`), the profile fetched
+    /// with the new token stores the account, the roles join it, and an API
+    /// key is created with the token and saved — approved in the config, and
+    /// in `primaryApiKey` where no keychain took it (a macOS test build's
+    /// keychain write is compiled out and reports success).
+    #[test]
+    fn installing_a_console_login_creates_and_saves_an_api_key() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let tokens = ClaudeAiOAuthTokensSnapshot {
+            access_token: "console-access".to_string(),
+            refresh_token: Some("console-refresh".to_string()),
+            expires_at: Some(4_102_444_800_000),
+            scopes: vec!["org:create_api_key".to_string(), "user:profile".to_string()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            profile: None,
+            token_account: None,
+        };
+
+        block_on(install_oauth_tokens(&tokens)).unwrap();
+
+        let requests = server.requests();
+        let routes = requests
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect::<Vec<_>>();
+        assert!(
+            !routes
+                .iter()
+                .any(|route| route.contains("claude_code_first_token_date")),
+            "a Console login fetches no first token date: {routes:?}"
+        );
+        let created = requests
+            .iter()
+            .find(|request| request.path == "/api/oauth/claude_cli/create_api_key")
+            .expect("the API key's creation");
+        assert_eq!(
+            created.header("authorization"),
+            Some("Bearer console-access")
+        );
+        assert!(
+            !server
+                .config_home()
+                .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name())
+                .exists()
+        );
+        assert_eq!(
+            events("tengu_oauth_tokens_not_claude_ai"),
+            [(
+                "tengu_oauth_tokens_not_claude_ai".to_string(),
+                serde_json::json!({})
+            )]
+        );
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let config = crate::utils::config::load_global_config();
+        let account = config.oauth_account.clone().expect("the stored account");
+        assert_profile_account(&account);
+        assert_eq!(account.organization_role.as_deref(), Some("admin"));
+        let key = crate::utils::test_env::FakeOAuthServer::API_KEY;
+        let normalized = crate::utils::auth_portable::normalize_api_key_for_config(key);
+        assert_eq!(
+            config
+                .custom_api_key_responses
+                .as_ref()
+                .and_then(|responses| responses.approved.clone()),
+            Some(vec![normalized])
+        );
+        assert_eq!(
+            config.primary_api_key.as_deref(),
+            (!cfg!(target_os = "macos")).then_some(key)
+        );
+    }
+
+    /// CC `auth.ts:321-330`, the gate open: the logout clears the stored
+    /// tokens, the config's API key (utils/auth.ts `removeApiKey`) and the
+    /// account, keeping onboarding, and says so.
+    #[test]
+    fn logout_clears_the_login_and_says_so() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let credentials = server
+            .config_home()
+            .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name());
+        std::fs::write(
+            &credentials,
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "stored-access",
+                "refreshToken": "stored-refresh",
+                "expiresAt": 4_102_444_800_000u64,
+                "scopes": ["user:inference"],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::utils::env::get_global_claude_file(),
+            serde_json::json!({
+                "hasCompletedOnboarding": true,
+                "primaryApiKey": "sk-ant-stored-key",
+                "oauthAccount": {"accountUuid": "stored", "emailAddress": "stored@example.com"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let output = capture_output_for_test();
+
+        assert_eq!(block_on(auth_logout()), 0, "{:?}", written(&output));
+        assert_eq!(
+            written(&output),
+            [(
+                "stdout",
+                "Successfully logged out from your Anthropic account.\n".to_string()
+            )]
+        );
+        assert!(!credentials.exists());
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let config = crate::utils::config::load_global_config();
+        assert!(config.oauth_account.is_none());
+        assert!(config.primary_api_key.is_none());
+        assert_eq!(config.has_completed_onboarding, Some(true));
+    }
+
     /// CC `auth.ts:130-136`, `:188-230`: the settings' `forceLoginMethod`
     /// outranks `--claudeai` and their `forceLoginOrgUUID`, `--email` and
     /// `--sso` go into the authorize URL the handler prints; the browser's
@@ -783,6 +992,373 @@ mod tests {
                 ),
             ]
         );
+        assert!(
+            !events.iter().any(|(name, _)| name == "tengu_oauth_success"),
+            "{events:?}"
+        );
+    }
+
+    /// Plays the browser for an open-gate `auth_login`: once the handler has
+    /// printed its two lines and the flow has opened the browser (recorded;
+    /// test builds start none), sends the browser's callback with `code` and
+    /// the flow's state to the redirect URI the automatic flow URL carries.
+    /// Returns the login's exit code, the callback's raw response, the
+    /// printed (manual) URL and the automatic one.
+    fn login_through_the_browser(
+        output: &async_channel::Receiver<(&'static str, String)>,
+        options: AuthLoginOptions,
+        code: &'static str,
+    ) -> (i32, String, url::Url, url::Url) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let param = |url: &url::Url, name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+                .unwrap()
+        };
+        let browser = async {
+            let (stream, opening) = output.recv().await.unwrap();
+            assert_eq!(stream, "stdout", "{opening}");
+            assert_eq!(opening, "Opening browser to sign in…\n");
+            let (stream, visit) = output.recv().await.unwrap();
+            assert_eq!(stream, "stdout", "{visit}");
+            let manual = url::Url::parse(
+                visit
+                    .strip_prefix("If the browser didn't open, visit: ")
+                    .unwrap()
+                    .trim_end(),
+            )
+            .unwrap();
+            // The browser opens once the handler's promise settles (CC
+            // `services/oauth/index.ts:80-83`).
+            let launched = crate::utils::browser::first_launch_for_test().await;
+            let automatic = url::Url::parse(&launched.last().unwrap().to_string_lossy()).unwrap();
+            let redirect = url::Url::parse(&param(&automatic, "redirect_uri")).unwrap();
+            let state = param(&automatic, "state");
+            let port = redirect.port().unwrap();
+            let mut stream = tokio::net::TcpStream::connect(("localhost", port))
+                .await
+                .unwrap();
+            let request = format!(
+                "GET {}?code={code}&state={state} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n",
+                redirect.path()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            (response, manual, automatic)
+        };
+        let (exit, (response, manual, automatic)) =
+            block_on(async { tokio::join!(auth_login(options), browser) });
+        (exit, response, manual, automatic)
+    }
+
+    /// What the plaintext store in `server`'s config home holds.
+    fn stored_credentials(server: &crate::utils::test_env::FakeOAuthServer) -> serde_json::Value {
+        let store = server
+            .config_home()
+            .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name());
+        serde_json::from_str(&std::fs::read_to_string(store).unwrap()).unwrap()
+    }
+
+    /// The account `installOAuthTokens` stores from the stand-in's profile
+    /// (CC `auth.ts:54-70`), down to the fields only the profile carries:
+    /// the token response's account has the same email and organization, so
+    /// an install that fell back to it fails here.
+    fn assert_profile_account(account: &crate::utils::config::AccountInfo) {
+        assert_eq!(account.account_uuid.as_deref(), Some("fake-account"));
+        assert_eq!(account.email_address.as_deref(), Some("fake@example.com"));
+        assert_eq!(account.organization_uuid.as_deref(), Some("fake-org"));
+        assert_eq!(account.display_name.as_deref(), Some("Fake User"));
+        assert_eq!(account.has_extra_usage_enabled, Some(false));
+        assert_eq!(account.billing_type.as_deref(), Some("stripe_subscription"));
+        assert_eq!(
+            account.subscription_created_at.as_deref(),
+            Some("2025-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            account.account_created_at.as_deref(),
+            Some("2025-01-01T00:00:00Z")
+        );
+    }
+
+    /// The method and path of each request the stand-in answered, in order.
+    fn routes(server: &crate::utils::test_env::FakeOAuthServer) -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect()
+    }
+
+    /// CC `auth.ts:186-218`, the gate open against the loopback stand-in:
+    /// the browser's callback on the automatic flow's redirect URI is
+    /// exchanged, the browser is sent on to the claude.ai success page (by
+    /// the success redirect: the error redirect goes to the same page, CC
+    /// `auth-code-listener.ts:111-123`, so its event tells them apart), the
+    /// tokens are installed, and with no organization required the login
+    /// succeeds.
+    #[test]
+    fn login_through_the_browser_installs_the_tokens_and_succeeds() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _refresh = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_REFRESH_TOKEN");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let config = crate::constants::oauth::get_oauth_config().unwrap();
+        let output = capture_output_for_test();
+
+        let (code, response, manual, automatic) =
+            login_through_the_browser(&output, AuthLoginOptions::default(), "browser-code");
+
+        assert_eq!(code, 0, "{:?}", written(&output));
+        assert_eq!(
+            written(&output),
+            [("stdout", "Login successful.\n".to_string())]
+        );
+        for url in [&manual, &automatic] {
+            assert!(
+                url.as_str()
+                    .starts_with(&format!("{}?", config.claude_ai_authorize_url)),
+                "{url}"
+            );
+        }
+        assert!(
+            response.starts_with("HTTP/1.1 302")
+                && response.contains(&format!("Location: {}\r\n", config.claude_ai_success_url)),
+            "{response}"
+        );
+        assert_eq!(
+            routes(&server),
+            [
+                "POST /v1/oauth/token",
+                "GET /api/oauth/profile",
+                "GET /api/oauth/claude_cli/roles",
+                "GET /api/organization/claude_code_first_token_date",
+            ]
+        );
+        let body: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
+        assert_eq!(body["grant_type"], "authorization_code");
+        assert_eq!(body["code"], "browser-code");
+        let redirect = automatic
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(body["redirect_uri"], redirect);
+        assert_eq!(
+            stored_credentials(&server)["claudeAiOauth"]["accessToken"],
+            crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
+        );
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let account = crate::utils::config::load_global_config()
+            .oauth_account
+            .expect("the installed account");
+        assert_profile_account(&account);
+        let events = events("tengu_oauth");
+        assert_eq!(
+            events.first(),
+            Some(&(
+                "tengu_oauth_flow_start".to_string(),
+                serde_json::json!({"loginWithClaudeAi": true})
+            ))
+        );
+        for event in [
+            (
+                "tengu_oauth_auth_code_received",
+                serde_json::json!({"automatic": true}),
+            ),
+            ("tengu_oauth_automatic_redirect", serde_json::json!({})),
+        ] {
+            assert!(
+                events.contains(&(event.0.to_string(), event.1)),
+                "{events:?}"
+            );
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|(name, _)| name == "tengu_oauth_automatic_redirect_error"),
+            "{events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&(
+                "tengu_oauth_success".to_string(),
+                serde_json::json!({"loginWithClaudeAi": true})
+            ))
+        );
+    }
+
+    /// CC `auth.ts:130-136`, `:186-218` with `--console`, the gate open
+    /// against the loopback stand-in: the Console's authorization page, a
+    /// callback granting the Console's scopes, the browser sent on to the
+    /// Console's success page, the API key created in place of stored
+    /// tokens, and the login reported successful.
+    #[test]
+    fn login_through_the_browser_with_console_creates_an_api_key() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _refresh = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_REFRESH_TOKEN");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        server.respond(
+            "POST /v1/oauth/token",
+            200,
+            serde_json::json!({
+                "access_token": "console-access",
+                "refresh_token": "console-refresh",
+                "expires_in": 3600,
+                "scope": "org:create_api_key user:profile",
+            })
+            .to_string(),
+        );
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let config = crate::constants::oauth::get_oauth_config().unwrap();
+        let output = capture_output_for_test();
+
+        let (code, response, manual, _) = login_through_the_browser(
+            &output,
+            AuthLoginOptions {
+                console: true,
+                ..Default::default()
+            },
+            "console-code",
+        );
+
+        assert_eq!(code, 0, "{:?}", written(&output));
+        assert_eq!(
+            written(&output),
+            [("stdout", "Login successful.\n".to_string())]
+        );
+        assert!(
+            manual
+                .as_str()
+                .starts_with(&format!("{}?", config.console_authorize_url)),
+            "{manual}"
+        );
+        assert!(
+            response.starts_with("HTTP/1.1 302")
+                && response.contains(&format!("Location: {}\r\n", config.console_success_url)),
+            "{response}"
+        );
+        assert_eq!(
+            routes(&server),
+            [
+                "POST /v1/oauth/token",
+                "GET /api/oauth/profile",
+                "GET /api/oauth/claude_cli/roles",
+                "POST /api/oauth/claude_cli/create_api_key",
+            ]
+        );
+        assert_eq!(
+            server.requests()[3].header("authorization"),
+            Some("Bearer console-access")
+        );
+        assert!(
+            !server
+                .config_home()
+                .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name())
+                .exists()
+        );
+        let events = events("tengu_oauth");
+        assert_eq!(
+            events.first(),
+            Some(&(
+                "tengu_oauth_flow_start".to_string(),
+                serde_json::json!({"loginWithClaudeAi": false})
+            ))
+        );
+        assert_eq!(
+            events.last(),
+            Some(&(
+                "tengu_oauth_success".to_string(),
+                serde_json::json!({"loginWithClaudeAi": false})
+            ))
+        );
+    }
+
+    /// CC `auth.ts:205-209` and utils/auth.ts `:1923-1999`, the gate open: a
+    /// login into an organization other than the managed settings'
+    /// `forceLoginOrgUUID` is installed, then the check fetches the profile
+    /// once more and the login fails with CC's message, without a success;
+    /// the installed tokens stay (CC does not roll them back).
+    #[test]
+    fn login_through_the_browser_into_another_organization_fails_the_check() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _refresh = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_REFRESH_TOKEN");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let managed = server.config_home().join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"forceLoginOrgUUID":"required-org"}"#,
+        )
+        .unwrap();
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::auth::clear_oauth_token_cache();
+        let output = capture_output_for_test();
+
+        let (code, response, manual, _) =
+            login_through_the_browser(&output, AuthLoginOptions::default(), "browser-code");
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        assert_eq!(code, 1);
+        assert_eq!(
+            manual
+                .query_pairs()
+                .find(|(key, _)| key == "orgUUID")
+                .map(|(_, value)| value.into_owned())
+                .as_deref(),
+            Some("required-org")
+        );
+        assert!(response.starts_with("HTTP/1.1 302"), "{response}");
+        assert_eq!(
+            written(&output),
+            [(
+                "stderr",
+                "Your authentication token belongs to organization fake-org,\n\
+                 but this machine requires organization required-org.\n\n\
+                 Please log in with the correct organization: claude auth login\n"
+                    .to_string()
+            )]
+        );
+        assert_eq!(
+            routes(&server),
+            [
+                "POST /v1/oauth/token",
+                "GET /api/oauth/profile",
+                "GET /api/oauth/claude_cli/roles",
+                "GET /api/organization/claude_code_first_token_date",
+                "GET /api/oauth/profile",
+            ]
+        );
+        assert_eq!(
+            server.requests()[4].header("authorization"),
+            Some("Bearer fake-oauth-access")
+        );
+        assert_eq!(
+            stored_credentials(&server)["claudeAiOauth"]["accessToken"],
+            crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
+        );
+        let events = events("tengu_oauth");
         assert!(
             !events.iter().any(|(name, _)| name == "tengu_oauth_success"),
             "{events:?}"
