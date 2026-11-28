@@ -268,7 +268,7 @@ fn mtime_ms(metadata: &std::fs::Metadata) -> f64 {
 /// `fs.utimes(path, mtime, mtime)`, by path as libuv does it: `utimensat`,
 /// which needs no read access to the directory; on Windows a handle with
 /// only `FILE_WRITE_ATTRIBUTES`, as libuv opens it.
-fn set_mtime(path: &Path, mtime: f64) -> std::io::Result<()> {
+pub(crate) fn set_mtime(path: &Path, mtime: f64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

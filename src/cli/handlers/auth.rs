@@ -234,9 +234,8 @@ pub async fn auth_login(options: AuthLoginOptions) -> i32 {
 
             // Mark onboarding complete — interactive paths handle this via
             // the Onboarding component, but the env var path skips it.
-            // CC's saveGlobalConfig falls back to an unlocked write when the
-            // lock fails and throws only when that write does; the port's
-            // save has no fallback yet, so a failed lock is a failed login.
+            // As CC's saveGlobalConfig, the save fails (a failed login) only
+            // when its write does, a held lock taking the unlocked fallback.
             crate::utils::config::save_global_config(|current| {
                 current.has_completed_onboarding = Some(true);
             })?;

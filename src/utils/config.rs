@@ -1,8 +1,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
@@ -40,8 +39,6 @@ where
 pub const DEFAULT_MESSAGE_IDLE_NOTIF_THRESHOLD_MS: u64 = 60_000;
 const MAX_CONFIG_BACKUPS: usize = 5;
 const MIN_CONFIG_BACKUP_INTERVAL_MS: u128 = 60_000;
-const CONFIG_LOCK_RETRY_INTERVAL_MS: u64 = 25;
-const CONFIG_LOCK_TIMEOUT_MS: u64 = 10_000;
 const CONFIG_FRESHNESS_POLL_MS: u64 = 5_000;
 
 static GLOBAL_CONFIG_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1311,15 +1308,18 @@ fn system_time_to_millis(time: SystemTime) -> u128 {
 }
 
 fn read_config_file_stats(path: &Path) -> Option<ConfigFileStats> {
-    let metadata = fs::metadata(path).ok()?;
-    Some(ConfigFileStats {
+    fs::metadata(path).ok().as_ref().map(config_file_stats)
+}
+
+fn config_file_stats(metadata: &fs::Metadata) -> ConfigFileStats {
+    ConfigFileStats {
         mtime_ms: metadata
             .modified()
             .ok()
             .map(system_time_to_millis)
             .unwrap_or(0),
         size: metadata.len(),
-    })
+    }
 }
 
 fn remember_last_read_file_stats(stats: Option<ConfigFileStats>) {
@@ -1566,44 +1566,166 @@ fn create_config_backup(path: &Path) {
     }
 }
 
-struct ConfigLockGuard {
-    path: PathBuf,
-}
-
-impl Drop for ConfigLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_config_lock(path: &Path) -> anyhow::Result<ConfigLockGuard> {
-    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
-    let start = current_time_millis();
-
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let _ = writeln!(
-                    file,
-                    "pid={} created_at={}",
-                    std::process::id(),
-                    current_time_millis()
+/// Maps to: CC `utils/config.ts:1153-1324` `saveConfigWithLock` for the
+/// global config file:
+/// 1. `lockSync(file, { lockfilePath: file + '.lock' })`, proper-lockfile's
+///    lock directory (`utils/lockfile.rs`), shared with CC: no retries, so a
+///    held lock — or a file that does not exist yet, which `realpath` cannot
+///    resolve — fails at once, for the caller's unlocked fallback;
+/// 2. an acquisition over 100 ms logged with `tengu_config_lock_contention`;
+/// 3. `tengu_config_stale_write` when the file changed since it was last
+///    read;
+/// 4. the file read again, and nothing written when that would lose the
+///    cached auth state (`tengu_config_auth_loss_prevented`, GH #3117);
+/// 5. the update, nothing written when it changes nothing, else the backup,
+///    the write and the cache written through; the lock released on return.
+///
+/// `cached` is CC's `globalConfigCache.config`, as the save began. An error
+/// before the update leaves `updater` in place for the fallback.
+fn save_config_with_lock(
+    path: &Path,
+    cached: &GlobalConfig,
+    updater: &mut Option<impl FnOnce(&mut GlobalConfig)>,
+) -> anyhow::Result<()> {
+    let start_time = current_time_millis();
+    let mut lockfile_path = path.as_os_str().to_owned();
+    lockfile_path.push(".lock");
+    let _release = crate::utils::lockfile::lock_sync(
+        path,
+        crate::utils::lockfile::LockOptions {
+            lockfile_path: Some(PathBuf::from(lockfile_path)),
+            on_compromised: Some(std::sync::Arc::new(|error| {
+                // Default onCompromised throws from a setTimeout callback, which
+                // becomes an unhandled exception. Log instead -- the lock being
+                // stolen (e.g. after a 10s event-loop stall) is recoverable.
+                crate::utils::debug::log_for_debugging_with_level(
+                    &format!("Config lock compromised: Error: {error}"),
+                    crate::utils::debug::DebugLogLevel::Error,
                 );
-                return Ok(ConfigLockGuard { path: lock_path });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if current_time_millis().saturating_sub(start) > CONFIG_LOCK_TIMEOUT_MS as u128 {
-                    anyhow::bail!("Timed out waiting for config lock {}", lock_path.display());
+            })),
+            ..Default::default()
+        },
+    )?;
+    let lock_time = current_time_millis().saturating_sub(start_time);
+    if lock_time > 100 {
+        crate::utils::debug::log_for_debugging(
+            "Lock acquisition took longer than expected - another Claude instance may be running",
+        );
+        crate::services::analytics::log_event(
+            "tengu_config_lock_contention",
+            serde_json::json!({ "lock_time_ms": lock_time as u64 }),
+        );
+    }
+
+    // Check for stale write - file changed since we last read it
+    let last_read = LAST_READ_FILE_STATS.read().ok().and_then(|stats| *stats);
+    if let Some(last_read) = last_read {
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                if let Some(event) = stale_write_event(last_read, config_file_stats(&metadata)) {
+                    crate::services::analytics::log_event("tengu_config_stale_write", event);
                 }
-                thread::sleep(Duration::from_millis(CONFIG_LOCK_RETRY_INTERVAL_MS));
             }
+            // File doesn't exist yet, no stale check needed
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
+
+    // Re-read the current config to get latest state. If the file is
+    // momentarily corrupted (concurrent writes, kill-during-write), this
+    // returns defaults -- we must not write those back over good config.
+    let original_disk_value = read_global_config_value_or_default(path);
+    let mut current_config = load_global_config_from_value(original_disk_value.clone())
+        .unwrap_or_else(|_| create_official_default_global_config());
+    if would_lose_auth_state(cached, &current_config) {
+        crate::utils::debug::log_for_debugging_with_level(
+            "saveConfigWithLock: re-read config is missing auth that cache has; refusing to write to avoid wiping ~/.claude.json. See GH #3117.",
+            crate::utils::debug::DebugLogLevel::Error,
+        );
+        crate::services::analytics::log_event(
+            "tengu_config_auth_loss_prevented",
+            serde_json::json!({}),
+        );
+        return Ok(());
+    }
+
+    if let Some(updater) = updater.take() {
+        updater(&mut current_config);
+    }
+    let output_value = filtered_config_value_preserving_unknown_fields(
+        original_disk_value.clone(),
+        &current_config,
+    )?;
+    if output_value == original_disk_value {
+        return Ok(());
+    }
+
+    create_config_backup(path);
+    write_config_value(path, &output_value)?;
+    write_through_global_config_cache(path, current_config);
+    Ok(())
+}
+
+/// The `tengu_config_stale_write` metadata (CC `:1188-1211`): the file's
+/// stats now against those of its last read, when they differ. The port's
+/// mtimes are whole milliseconds, where CC's `mtimeMs` keeps the fraction.
+fn stale_write_event(
+    last_read: ConfigFileStats,
+    current: ConfigFileStats,
+) -> Option<serde_json::Value> {
+    (current != last_read).then(|| {
+        serde_json::json!({
+            "read_mtime": last_read.mtime_ms as u64,
+            "write_mtime": current.mtime_ms as u64,
+            "read_size": last_read.size,
+            "write_size": current.size,
+        })
+    })
+}
+
+/// Maps to: the unlocked fallback of CC `saveGlobalConfig` (`:834-865`) and
+/// `saveCurrentProjectConfig` (`:1665-1690`), which `caller` names in the
+/// log, with `saveConfig` (`:1116-1145`): the file read again, nothing written
+/// when that would lose the cached auth state, the update, and the write — no
+/// backup and no stale check.
+fn save_config_without_lock(
+    path: &Path,
+    cached: &GlobalConfig,
+    caller: &str,
+    updater: impl FnOnce(&mut GlobalConfig),
+) -> anyhow::Result<()> {
+    // Fall back to non-locked version on error. This fallback is a race
+    // window: if another process is mid-write (or the file got truncated),
+    // getConfig returns defaults. Refuse to write those over a good cached
+    // config to avoid wiping auth. See GH #3117.
+    let original_disk_value = read_global_config_value_or_default(path);
+    let mut current_config = load_global_config_from_value(original_disk_value.clone())
+        .unwrap_or_else(|_| create_official_default_global_config());
+    if would_lose_auth_state(cached, &current_config) {
+        crate::utils::debug::log_for_debugging_with_level(
+            &format!(
+                "{caller} fallback: re-read config is missing auth that cache has; refusing to write. See GH #3117."
+            ),
+            crate::utils::debug::DebugLogLevel::Error,
+        );
+        crate::services::analytics::log_event(
+            "tengu_config_auth_loss_prevented",
+            serde_json::json!({}),
+        );
+        return Ok(());
+    }
+    updater(&mut current_config);
+    let output_value = filtered_config_value_preserving_unknown_fields(
+        original_disk_value.clone(),
+        &current_config,
+    )?;
+    if output_value == original_disk_value {
+        return Ok(());
+    }
+    write_config_value(path, &output_value)?;
+    write_through_global_config_cache(path, current_config);
+    Ok(())
 }
 
 /// Maps to CC `config.ts:1311-1319`: `writeFileSyncAndFlush_DEPRECATED` with
@@ -1733,7 +1855,25 @@ pub fn clear_global_config_cache_for_testing() {
     CONFIG_CACHE_MISSES.store(0, Ordering::Relaxed);
 }
 
+/// Maps to: CC `utils/config.ts:797-866` `saveGlobalConfig`.
 pub fn save_global_config(updater: impl FnOnce(&mut GlobalConfig)) -> anyhow::Result<()> {
+    save_global_config_as("saveGlobalConfig", updater)
+}
+
+/// `saveGlobalConfig`'s shape, which `saveCurrentProjectConfig` repeats
+/// (`:1625-1690`) with its own name in the fallback's log: the locked save
+/// ([`save_config_with_lock`]), and when that fails — a held lock, a file not
+/// created yet — the error logged and the unlocked one
+/// ([`save_config_without_lock`]).
+///
+/// The updater is `FnOnce`: when the locked save fails after updating (the
+/// serialization or the write fails), the error is returned. CC's fallback
+/// runs the updater again and does both again, where the serialization fails
+/// the same way and the write mostly does.
+fn save_global_config_as(
+    caller: &str,
+    updater: impl FnOnce(&mut GlobalConfig),
+) -> anyhow::Result<()> {
     if !is_write_enabled() {
         tracing::info!(
             "[DRY_RUN] save_global_config: writes are disabled (set COMETIX_WRITE_ENABLED=1 to enable)"
@@ -1746,33 +1886,90 @@ pub fn save_global_config(updater: impl FnOnce(&mut GlobalConfig)) -> anyhow::Re
         fs::create_dir_all(parent)?;
     }
 
+    let _section = enter_save_section();
     let cached_config = load_global_config();
-    let _lock = acquire_config_lock(&path)?;
-    let original_disk_value = read_global_config_value_or_default(&path);
-    let mut current_config = load_global_config_from_value(original_disk_value.clone())
-        .unwrap_or_else(|_| create_official_default_global_config());
+    save_global_config_from(&path, &cached_config, caller, updater)
+}
 
-    if would_lose_auth_state(&cached_config, &current_config) {
-        tracing::warn!(
-            "Refusing to write {} because the re-read config lost auth/onboarding state",
-            path.display()
-        );
-        return Ok(());
+/// Rust-only (PORTING.md A7): CC's save is one synchronous section of a
+/// single-threaded process, so two saves of one process never interleave,
+/// and its lock only ever meets another process's. The port saves from
+/// several threads (the UI, the process runtime, query actors): without this,
+/// the second of two concurrent saves would meet the first's lock directory,
+/// take the unlocked fallback and be written over — one update lost. Held
+/// from the cached snapshot to the end of the save. A save re-entered on the
+/// thread holding it does not wait: it meets the held lock as a nested save
+/// of CC's would (`ELOCKED`, the fallback).
+static SAVE_SECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static IN_SAVE_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SaveSection {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for SaveSection {
+    fn drop(&mut self) {
+        IN_SAVE_SECTION.with(|held| held.set(false));
     }
+}
 
-    updater(&mut current_config);
-    let output_value = filtered_config_value_preserving_unknown_fields(
-        original_disk_value.clone(),
-        &current_config,
-    )?;
-    if output_value == original_disk_value {
-        return Ok(());
+fn enter_save_section() -> Option<SaveSection> {
+    if IN_SAVE_SECTION.with(std::cell::Cell::get) {
+        return None;
     }
+    let guard = match SAVE_SECTION.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            #[cfg(test)]
+            if let Some(waiting) = SAVE_SECTION_WAITING_FOR_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = waiting.send(());
+            }
+            SAVE_SECTION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    };
+    IN_SAVE_SECTION.with(|held| held.set(true));
+    Some(SaveSection { _guard: guard })
+}
 
-    create_config_backup(&path);
-    write_config_value(&path, &output_value)?;
-    write_through_global_config_cache(&path, current_config);
-    Ok(())
+/// Told when a save starts waiting for another's section, so a test can
+/// order two threads' saves by that event.
+#[cfg(test)]
+static SAVE_SECTION_WAITING_FOR_TEST: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// [`save_global_config_as`] past the cached config it compares with.
+fn save_global_config_from(
+    path: &Path,
+    cached_config: &GlobalConfig,
+    caller: &str,
+    updater: impl FnOnce(&mut GlobalConfig),
+) -> anyhow::Result<()> {
+    let mut updater = Some(updater);
+    let error = match save_config_with_lock(path, cached_config, &mut updater) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    crate::utils::debug::log_for_debugging_with_level(
+        &format!(
+            "Failed to save config with lock: {}",
+            crate::utils::errors::js_error_string(&error)
+        ),
+        crate::utils::debug::DebugLogLevel::Error,
+    );
+    let Some(updater) = updater else {
+        return Err(error);
+    };
+    save_config_without_lock(path, cached_config, caller, updater)
 }
 
 /// Maps to CC `utils/config.ts:1602-1623` `getCurrentProjectConfig`.
@@ -1786,7 +1983,7 @@ pub fn get_current_project_config() -> ProjectConfig {
 pub fn save_current_project_config(updater: impl FnOnce(&mut ProjectConfig)) -> anyhow::Result<()> {
     let key = get_project_path_for_config();
 
-    save_global_config(|config| {
+    save_global_config_as("saveCurrentProjectConfig", |config| {
         let project = config.projects.entry(key.clone()).or_default();
         updater(project);
     })
@@ -2493,6 +2690,342 @@ mod tests {
         assert_eq!(fs::read_dir(&backups).unwrap().count(), 2);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A config home of the test's own, writes enabled, no thread-local
+    /// override and an empty cache.
+    struct SaveFixture {
+        root: PathBuf,
+        file: PathBuf,
+        lock: PathBuf,
+        previous: Option<GlobalConfig>,
+        _guards: [EnvVarGuard; 2],
+    }
+
+    impl SaveFixture {
+        fn new(name: &str) -> Self {
+            let root = unique_temp_dir(name);
+            fs::create_dir_all(&root).unwrap();
+            let guards = [
+                EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
+                EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+            ];
+            let previous = replace_test_global_config(None);
+            clear_global_config_cache_for_testing();
+            let file = crate::utils::env::get_global_claude_file();
+            let lock = PathBuf::from(format!("{}.lock", file.display()));
+            Self {
+                root,
+                file,
+                lock,
+                previous,
+                _guards: guards,
+            }
+        }
+
+        fn theme(&self) -> Option<String> {
+            let value: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&self.file).unwrap()).unwrap();
+            value["theme"].as_str().map(ToOwned::to_owned)
+        }
+
+        fn backups(&self) -> usize {
+            fs::read_dir(get_config_backup_dir())
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        }
+    }
+
+    impl Drop for SaveFixture {
+        fn drop(&mut self) {
+            replace_test_global_config(self.previous.take());
+            clear_global_config_cache_for_testing();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn set_theme(theme: &'static str) -> impl FnOnce(&mut GlobalConfig) {
+        move |config| config.theme = Some(theme.to_string())
+    }
+
+    /// CC `config.ts:1169-1177`, `:834-865`: the lock is proper-lockfile's
+    /// directory, taken without retries, so one another process holds sends
+    /// the save through the unlocked fallback at once — written, without a
+    /// backup, the holder's lock left alone. Free, the lock is taken: the
+    /// save backs the file up and releases the lock.
+    #[test]
+    fn a_held_config_lock_sends_the_save_through_the_unlocked_fallback() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("held-lock");
+        fs::write(&fixture.file, r#"{"theme":"light"}"#).unwrap();
+        fs::create_dir(&fixture.lock).unwrap();
+
+        save_global_config(set_theme("light-ansi")).unwrap();
+        assert_eq!(fixture.theme().as_deref(), Some("light-ansi"));
+        assert!(fixture.lock.is_dir(), "the holder's lock is not taken");
+        assert_eq!(fixture.backups(), 0, "the fallback makes no backup");
+
+        fs::remove_dir(&fixture.lock).unwrap();
+        save_global_config(set_theme("light")).unwrap();
+        assert_eq!(fixture.theme().as_deref(), Some("light"));
+        assert!(!fixture.lock.exists(), "the lock is released");
+        assert_eq!(fixture.backups(), 1, "the locked save backs up");
+    }
+
+    /// proper-lockfile's 10 s staleness: a lock left by a process that died
+    /// is taken over, where the port's old lock file waited 10 s on every save
+    /// and then failed. A lock FILE that old builds left is no lock directory
+    /// either way: the save goes through the fallback, fresh or old.
+    #[test]
+    fn a_stale_or_foreign_config_lock_does_not_stop_the_save() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("stale-lock");
+        fs::write(&fixture.file, r#"{"theme":"light"}"#).unwrap();
+        fs::create_dir(&fixture.lock).unwrap();
+        let now = current_time_millis() as f64;
+        crate::utils::lockfile::set_mtime(&fixture.lock, now - 20_000.0).unwrap();
+
+        save_global_config(set_theme("light-ansi")).unwrap();
+        assert_eq!(fixture.theme().as_deref(), Some("light-ansi"));
+        assert!(
+            !fixture.lock.exists(),
+            "the stale lock is taken and released"
+        );
+        assert_eq!(
+            fixture.backups(),
+            1,
+            "taken over, the save is the locked one"
+        );
+
+        for age in [0.0, 20_000.0] {
+            fs::write(&fixture.lock, "pid=1 created_at=0\n").unwrap();
+            crate::utils::lockfile::set_mtime(&fixture.lock, now - age).unwrap();
+            save_global_config(set_theme("light")).unwrap();
+            assert_eq!(fixture.theme().as_deref(), Some("light"));
+            save_global_config(set_theme("light-ansi")).unwrap();
+            assert_eq!(fixture.theme().as_deref(), Some("light-ansi"));
+            fs::remove_file(&fixture.lock).unwrap();
+        }
+    }
+
+    /// The first save, with no file yet: `lockSync`'s realpath fails, and the
+    /// fallback creates the file.
+    #[test]
+    fn the_first_config_save_creates_the_file() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("first-save");
+        assert!(!fixture.file.exists());
+
+        save_global_config(set_theme("light-ansi")).unwrap();
+        assert_eq!(fixture.theme().as_deref(), Some("light-ansi"));
+        assert!(!fixture.lock.exists());
+    }
+
+    /// CC `config.ts:1213-1224`, `:846-853`: re-read without the account or
+    /// the onboarding the cache has, neither the locked save nor its fallback
+    /// writes, and `tengu_config_auth_loss_prevented` is logged; with nothing
+    /// lost, both write.
+    #[test]
+    fn neither_config_save_writes_over_lost_auth_state() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("auth-loss");
+        let on_disk = r#"{"theme":"light"}"#;
+        fs::write(&fixture.file, on_disk).unwrap();
+        let mut cached = load_global_config();
+        cached.oauth_account = Some(AccountInfo {
+            email_address: Some("user@example.com".to_string()),
+            ..Default::default()
+        });
+        let refused = || {
+            crate::services::analytics::queued_events_for_test()
+                .into_iter()
+                .filter(|(name, _)| name == "tengu_config_auth_loss_prevented")
+                .count()
+        };
+
+        for held in [false, true] {
+            if held {
+                fs::create_dir(&fixture.lock).unwrap();
+            }
+            let before = refused();
+            save_global_config_from(
+                &fixture.file,
+                &cached,
+                "saveGlobalConfig",
+                set_theme("light-ansi"),
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&fixture.file).unwrap(), on_disk);
+            assert_eq!(refused(), before + 1, "held: {held}");
+
+            let unchanged = load_global_config();
+            save_global_config_from(
+                &fixture.file,
+                &unchanged,
+                "saveGlobalConfig",
+                set_theme("light-ansi"),
+            )
+            .unwrap();
+            assert_eq!(
+                fixture.theme().as_deref(),
+                Some("light-ansi"),
+                "held: {held}"
+            );
+            assert_eq!(refused(), before + 1);
+            fs::write(&fixture.file, on_disk).unwrap();
+            clear_global_config_cache_for_testing();
+        }
+
+        // The onboarding the cache has completed, re-read as not.
+        let mut onboarded = load_global_config();
+        onboarded.has_completed_onboarding = Some(true);
+        let before = refused();
+        save_global_config_from(
+            &fixture.file,
+            &onboarded,
+            "saveGlobalConfig",
+            set_theme("light-ansi"),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&fixture.file).unwrap(), on_disk);
+        assert_eq!(refused(), before + 1);
+    }
+
+    /// The save section (PORTING.md A7): a save starting while another of
+    /// the process holds it waits for it, instead of meeting its lock and
+    /// writing over it through the fallback — both updates land. The second
+    /// save is let through once it waits, or once it has finished.
+    #[test]
+    fn concurrent_saves_of_one_process_keep_both_updates() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("concurrent");
+        fs::write(&fixture.file, r#"{"theme":"light"}"#).unwrap();
+        let (waiting_sender, waiting) = std::sync::mpsc::channel::<()>();
+        *SAVE_SECTION_WAITING_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waiting_sender.clone());
+        let (inside_sender, inside) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+
+        let first = std::thread::spawn(move || {
+            save_global_config(move |config| {
+                config.theme = Some("light-ansi".to_string());
+                inside_sender.send(()).unwrap();
+                released.recv().unwrap();
+            })
+            .unwrap();
+        });
+        inside.recv().unwrap();
+        let second = std::thread::spawn(move || {
+            save_global_config(|config| config.num_startups = 7).unwrap();
+            let _ = waiting_sender.send(());
+        });
+        waiting.recv().unwrap();
+        release.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        *SAVE_SECTION_WAITING_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&fixture.file).unwrap()).unwrap();
+        assert_eq!(written["theme"], "light-ansi");
+        assert_eq!(written["numStartups"], 7);
+    }
+
+    /// CC `config.ts:1188-1211`, through a save: unchanged since its last
+    /// read, the file logs nothing; changed (a size of its own), it logs
+    /// `tengu_config_stale_write` with the read's and the write's stats.
+    #[test]
+    fn a_save_logs_a_file_changed_since_its_read() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("stale-write");
+        fs::write(&fixture.file, r#"{"theme":"light"}"#).unwrap();
+        let stale = || {
+            crate::services::analytics::queued_events_for_test()
+                .into_iter()
+                .filter(|(name, _)| name == "tengu_config_stale_write")
+                .map(|(_, metadata)| metadata)
+                .collect::<Vec<_>>()
+        };
+
+        clear_global_config_cache_for_testing();
+        let cached = load_global_config();
+        save_global_config_from(
+            &fixture.file,
+            &cached,
+            "saveGlobalConfig",
+            set_theme("light-ansi"),
+        )
+        .unwrap();
+        assert!(stale().is_empty());
+
+        clear_global_config_cache_for_testing();
+        let cached = load_global_config();
+        let read_size = fs::metadata(&fixture.file).unwrap().len();
+        let changed = r#"{"theme":"light-ansi","numStartups":3}"#;
+        fs::write(&fixture.file, changed).unwrap();
+        save_global_config_from(
+            &fixture.file,
+            &cached,
+            "saveGlobalConfig",
+            set_theme("light"),
+        )
+        .unwrap();
+        let events = stale();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["read_size"], read_size);
+        assert_eq!(events[0]["write_size"], changed.len());
+        assert_eq!(fixture.theme().as_deref(), Some("light"));
+    }
+
+    /// CC `config.ts:1188-1211`: the stats at the write against those of the
+    /// last read.
+    #[test]
+    fn a_config_file_changed_since_its_read_is_a_stale_write() {
+        let read = ConfigFileStats {
+            mtime_ms: 1_000,
+            size: 10,
+        };
+        assert_eq!(stale_write_event(read, read), None);
+        assert_eq!(
+            stale_write_event(
+                read,
+                ConfigFileStats {
+                    mtime_ms: 2_000,
+                    size: 10
+                }
+            ),
+            Some(serde_json::json!({
+                "read_mtime": 1_000,
+                "write_mtime": 2_000,
+                "read_size": 10,
+                "write_size": 10,
+            }))
+        );
+        assert!(
+            stale_write_event(
+                read,
+                ConfigFileStats {
+                    mtime_ms: 1_000,
+                    size: 11
+                }
+            )
+            .is_some()
+        );
     }
 
     #[test]
