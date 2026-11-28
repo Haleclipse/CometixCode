@@ -399,13 +399,18 @@ pub fn run(config: &CliConfig) -> i32 {
     register_permission_mode_status(&output);
     // An invalid `--mcp-config` is a launch error (`main.tsx:2270-2279`):
     // stderr and exit 1, before `run()` and its catch.
-    let mcp_state = match runtime.block_on(resolve_headless_mcp(config)) {
-        Ok(mcp_state) => mcp_state,
+    let mcp_configs = match runtime.block_on(resolve_headless_mcp_configs(config)) {
+        Ok(mcp_configs) => mcp_configs,
         Err(error) => {
             eprintln!("{error}");
             return 1;
         }
     };
+    if let Some(message) = runtime.block_on(headless_org_validation_failure()) {
+        eprintln!("{message}");
+        return 1;
+    }
+    let mcp_state = runtime.block_on(connect_headless_mcp(mcp_configs));
     // The command table is the launch's (`main.tsx:2837`), loaded before
     // `run()`, so a failure is not the ask's catch.
     let commands = match runtime.block_on(headless_launch_commands(config, &mcp_state)) {
@@ -1081,11 +1086,15 @@ fn emit_load_error(message: &str, output_format: &str) {
     }
 }
 
-/// An error is a launch error: the whole line written to stderr before the
-/// process exits 1, as `main.tsx:2270-2300` writes it.
-async fn resolve_headless_mcp(
+/// The MCP servers a headless launch starts with, the launch's
+/// configuration checked: an error is a launch error, the whole line written
+/// to stderr before the process exits 1, as `main.tsx:2270-2300` writes it.
+/// Connecting them is [`connect_headless_mcp`] (`:3819` `connectMcpBatch`),
+/// after the organization check (`:3685`).
+async fn resolve_headless_mcp_configs(
     config: &CliConfig,
-) -> Result<crate::state::app_state_store::McpState, String> {
+) -> Result<indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig>, String>
+{
     let (startup, warnings) = crate::main::resolve_mcp_startup_config(config)?;
     for warning in warnings {
         crate::utils::debug::log_for_debugging(&warning);
@@ -1102,8 +1111,16 @@ async fn resolve_headless_mcp(
             .servers
     };
     configs.extend(startup.dynamic);
+    Ok(configs)
+}
+
+/// Maps to `main.tsx:3790-3819#connectMcpBatch`: the headless launch's MCP
+/// servers connected, awaited before the engine starts.
+async fn connect_headless_mcp(
+    configs: indexmap::IndexMap<String, crate::services::mcp::types::ScopedMcpServerConfig>,
+) -> crate::state::app_state_store::McpState {
     if configs.is_empty() {
-        return Ok(crate::state::app_state_store::McpState::default());
+        return crate::state::app_state_store::McpState::default();
     }
     // Maps to main.tsx#connectMcpBatch: seed pending clients in configuration
     // order before any callback; print awaits completion before exposing state
@@ -1122,7 +1139,7 @@ async fn resolve_headless_mcp(
         &configs,
     )
     .await;
-    Ok(state.into_inner().unwrap())
+    state.into_inner().unwrap()
 }
 
 /// Native extraction of `main.tsx:3790-3809#connectMcpBatch`'s callback at
@@ -1157,6 +1174,17 @@ fn apply_headless_mcp_connection_attempt(
     state
         .commands
         .retain(|command| command_names.insert(command.name.clone()));
+}
+
+/// Maps to CC `main.tsx:3683-3689`: a non-interactive session checks the
+/// active token's organization against the policy's forceLoginOrgUUID
+/// before it loads its commands; a failure is the message on stderr and
+/// exit code 1, as an invalid `--mcp-config` is.
+async fn headless_org_validation_failure() -> Option<String> {
+    let result = crate::utils::auth::validate_force_login_org()
+        .await
+        .map_err(|error| error.to_string());
+    crate::main::org_validation_failure(Some(&result))
 }
 
 /// The commands headless mode starts with: the launch's `getCommands(cwd)`
@@ -3417,13 +3445,18 @@ async fn run_stream_json(
     }
     let workspace_trusted = crate::utils::config::check_has_trust_dialog_accepted();
     crate::main::initialize_lsp_if_trusted(workspace_trusted);
-    let initial_mcp = match resolve_headless_mcp(config).await {
-        Ok(mcp) => mcp,
+    let mcp_configs = match resolve_headless_mcp_configs(config).await {
+        Ok(mcp_configs) => mcp_configs,
         Err(error) => {
             eprintln!("{error}");
             return 1;
         }
     };
+    if let Some(message) = headless_org_validation_failure().await {
+        eprintln!("{message}");
+        return 1;
+    }
+    let initial_mcp = connect_headless_mcp(mcp_configs).await;
 
     let sdk_control = SdkControlBridge::default();
     let can_use_tool = get_can_use_tool_fn(
@@ -5669,6 +5702,45 @@ mod mcp_server_status_tests {
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+
+    /// CC `main.tsx:3683-3689`: with the policy's forceLoginOrgUUID set and
+    /// a token the closed OAuth gate keeps from being checked, the headless
+    /// organization check fails with its message; without the policy
+    /// setting it passes.
+    #[test]
+    fn the_headless_org_check_fails_closed_under_the_policy() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let managed = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-print-org-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&managed).unwrap();
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "env-token");
+        let _socket = EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET");
+        // Bare mode reads no tokens, which would pass the check.
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        assert_eq!(runtime.block_on(headless_org_validation_failure()), None);
+
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"forceLoginOrgUUID":"org-required"}"#,
+        )
+        .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let message = runtime.block_on(headless_org_validation_failure()).unwrap();
+        assert!(
+            message.starts_with("Unable to verify organization"),
+            "{message}"
+        );
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(&managed);
+    }
 
     /// [`handle_control_request`] for tests that do not look at the
     /// elicitation registration or the prompt-suggestion option: a set and

@@ -988,6 +988,20 @@ impl Default for MainProps {
     }
 }
 
+/// The message a launch exits with after the organization check (CC
+/// `main.tsx:3336-3338`, `:3686-3689`): an invalid organization's, or the
+/// check's error, where CC's `await validateForceLoginOrg()` would throw out
+/// of the action.
+pub(crate) fn org_validation_failure(
+    result: Option<&Result<crate::utils::auth::OrgValidationResult, String>>,
+) -> Option<String> {
+    match result? {
+        Ok(crate::utils::auth::OrgValidationResult::Valid) => None,
+        Ok(crate::utils::auth::OrgValidationResult::Invalid { message }) => Some(message.clone()),
+        Err(error) => Some(error.clone()),
+    }
+}
+
 /// Maps to: CC `main.tsx:4240-4310` (`--continue`) and `:4570-4626`,
 /// `:5000-5052` (`--resume <value>`), inline in main's action handler: the
 /// conversation a CLI launch resumes, processed for the REPL. A UUID is the
@@ -1096,6 +1110,24 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     });
     let restore_tx = restore_channel.0.clone();
     let restore_rx = restore_channel.1.clone();
+    // CC `main.tsx:3332-3338`: after setup, the active token's organization
+    // checked against the policy's forceLoginOrgUUID before the REPL starts.
+    let mut org_validation_started = hooks.use_state(|| false);
+    let mut org_validation =
+        hooks.use_state(|| Option::<Result<crate::utils::auth::OrgValidationResult, String>>::None);
+    let org_validation_channel = hooks.use_const(|| {
+        Arc::new(async_channel::bounded::<
+            Result<crate::utils::auth::OrgValidationResult, String>,
+        >(1))
+    });
+    hooks.use_future({
+        let org_validation_rx = org_validation_channel.1.clone();
+        async move {
+            if let Ok(result) = org_validation_rx.recv().await {
+                org_validation.set(Some(result));
+            }
+        }
+    });
 
     hooks.use_future({
         let app_store = props.app_store.clone();
@@ -1140,8 +1172,16 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // launch model, in parallel with the rest of the launch, and the REPL
     // gets them still pending (`:5126-5131`). `--continue` and `--resume`
     // (the picker included) run 'resume' in the loader instead; print and
-    // `--init`/`--init-only`/`--maintenance` never reach this launch.
-    if setup_complete.get() && plugin_hooks_loaded.get() && session_start_hooks.read().is_none() {
+    // `--init`/`--init-only`/`--maintenance` never reach this launch. They
+    // start once the organization check passed (`:3335` comes first).
+    if setup_complete.get()
+        && plugin_hooks_loaded.get()
+        && session_start_hooks.read().is_none()
+        && matches!(
+            org_validation.read().as_ref(),
+            Some(Ok(crate::utils::auth::OrgValidationResult::Valid))
+        )
+    {
         let pending = matches!(
             &props.session_launch,
             commands::resume::CliSessionLaunch::None
@@ -1192,6 +1232,38 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         resolved_commands.set(Some(Arc::new(crate::commands::get_commands(&cwd))));
     }
 
+    // Maps to CC `main.tsx:3307-3338`, after setup. Skipping a `/login`
+    // prompt just handled by onboarding (`:3308-3310`) has nothing to skip:
+    // the port's interactive launch does not carry the CLI prompt. After an
+    // onboarding CC refreshes the auth-dependent services (`:3312-3330`):
+    // the remotely managed settings, the policy limits, the user cache,
+    // GrowthBook and the trusted device — not ported, or with nothing to
+    // refresh, as after /login (`commands/login/login.rs`). Then the
+    // organization check, whose failure exits (`exitWithError`).
+    if setup_complete.get() && !org_validation_started.get() {
+        org_validation_started.set(true);
+        let org_validation_tx = org_validation_channel.0.clone();
+        let run =
+            crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
+                use futures::FutureExt as _;
+                // A panic is the check's failure too, not a launch left waiting.
+                let result =
+                    std::panic::AssertUnwindSafe(crate::utils::auth::validate_force_login_org())
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("the organization check panicked")))
+                        .map_err(|error| format!("{error:#}"));
+                let _ = org_validation_tx.send(result).await;
+            });
+        // As the SessionStart hooks above: the process runtime, or a thread
+        // of its own where none is published (PORTING A3).
+        if let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() {
+            runtime.spawn(run);
+        } else {
+            std::thread::spawn(move || crate::services::hooks::block_on_hook_future(run));
+        }
+    }
+
     if setup_complete.get()
         && !resume_caches_cleared.get()
         && !matches!(
@@ -1209,7 +1281,10 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         // store from an ambient context.
         show_setup_screens(setup_snapshot, props.startup_settings.clone(), {
             let store = props.app_store.clone();
-            move |_| {
+            // CC `main.tsx:3250` `onboardingShown`: what CC does with it — the
+            // `/login` prompt skip and the auth refreshes (`:3307-3330`) —
+            // has nothing to act on here (see the organization check below).
+            move |_onboarding_shown: bool| {
                 // Maps to CC `main.tsx:4050` — `initialState` (including
                 // `settings: getInitialSettings()`) is built AFTER
                 // `await showSetupScreens()` (:3250). Cometix's retained
@@ -1240,7 +1315,13 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 setup_complete.set(true)
             }
         })
-    } else if resolved_commands.read().is_none() || resolved_initial_tools.read().is_none() {
+    } else if let Some(message) = org_validation_failure(org_validation.read().as_ref()) {
+        // Maps to CC `main.tsx:3336-3338` `exitWithError(root, message)`.
+        exit_with_error(&mut hooks.use_context_mut::<SystemContext>(), message)
+    } else if resolved_commands.read().is_none()
+        || resolved_initial_tools.read().is_none()
+        || org_validation.read().is_none()
+    {
         element! {
             View(flex_direction: FlexDirection::Row) {
                 Spinner
@@ -2686,6 +2767,102 @@ mod tests {
             ),
             (Some("startup"), Some("reviewer"), Some(model.as_str()))
         );
+    }
+
+    /// CC `main.tsx:3336-3338`, `:3686-3689`: a launch exits after the
+    /// organization check with an invalid organization's message, or the
+    /// check's error; a valid organization, or no result yet, does not.
+    #[test]
+    fn org_validation_failure_is_the_invalid_message_or_the_error() {
+        use crate::utils::auth::OrgValidationResult;
+        assert_eq!(org_validation_failure(None), None);
+        assert_eq!(
+            org_validation_failure(Some(&Ok(OrgValidationResult::Valid))),
+            None
+        );
+        assert_eq!(
+            org_validation_failure(Some(&Ok(OrgValidationResult::Invalid {
+                message: "wrong organization".to_string(),
+            }))),
+            Some("wrong organization".to_string())
+        );
+        assert_eq!(
+            org_validation_failure(Some(&Err("refresh failed".to_string()))),
+            Some("refresh failed".to_string())
+        );
+    }
+
+    /// CC `main.tsx:3332-3338`: after setup, an organization the policy's
+    /// forceLoginOrgUUID requires but the token cannot be shown to belong to
+    /// (the profile fetch closed by the OAuth gate fails closed) exits with
+    /// the check's message (`exitWithError`, exit code 1) instead of
+    /// starting the REPL.
+    #[test]
+    fn a_failed_org_check_after_setup_exits_with_its_message() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-main-org-check-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let _process_state = MainProcessStateGuard::enter(&root, &["CLAUBBIT"]);
+        crate::utils::process_env::set("CLAUBBIT", "1");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let managed = root.join("managed");
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"forceLoginOrgUUID":"org-required"}"#,
+        )
+        .unwrap();
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "env-token");
+        let _socket = EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET");
+        // Bare mode reads no tokens, which would pass the check.
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        utils::settings::settings_cache::reset_settings_cache();
+        utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
+        utils::config::reset_trust_dialog_accepted_cache_for_testing();
+        let _projects_guard =
+            utils::session_storage::set_test_projects_dir_override(root.join("projects"));
+        let mut app = element! {
+            Main(
+                app_store: AppStore::new(AppState::default(), None),
+                startup_settings: Arc::new(SettingsWithErrors::default()),
+                setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
+                repl_props: ReplProps::default(),
+                session_launch: commands::resume::CliSessionLaunch::None,
+                exit_code: Arc::new(AtomicI32::new(0)),
+            )
+        };
+        let _ = utils::graceful_shutdown::take_render_exit();
+        let frames = futures::executor::block_on(async {
+            app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(stream::empty()).with_size(160, 20),
+            )
+            .map(|canvas| canvas.to_string())
+            .collect::<Vec<_>>()
+            .await
+        });
+        assert_eq!(
+            utils::graceful_shutdown::take_render_exit(),
+            utils::graceful_shutdown::RenderExit::ProcessExit(1),
+            "frames=\n{}",
+            frames.join("\n--- frame ---\n")
+        );
+        // The REPL never started: its prompt footer is in no frame.
+        assert!(
+            !frames.iter().any(|frame| frame.contains("? for shortcuts")),
+            "frames=\n{}",
+            frames.join("\n--- frame ---\n")
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.contains("Unable to verify organization")),
+            "frames=\n{}",
+            frames.join("\n--- frame ---\n")
+        );
+        utils::settings::settings_cache::reset_settings_cache();
     }
 
     #[test]

@@ -227,7 +227,9 @@ struct SetupScreensHostProps<'a> {
     /// source (disk snapshot resolved before mount), never from the main
     /// AppStore. Contract B clause 4b: no pre-mount store reads.
     pub startup_settings: Arc<SettingsWithErrors>,
-    pub on_done: HandlerMut<'a, ()>,
+    /// CC `showSetupScreens`' resolution, `onboardingShown`
+    /// (`interactiveHelpers.tsx:164-169`, `:403`).
+    pub on_done: HandlerMut<'a, bool>,
 }
 
 /// Maps to: CC `interactiveHelpers.tsx#showSetupScreens`.
@@ -273,7 +275,7 @@ fn ExitMessage(props: &ExitMessageProps, hooks: Hooks) -> impl Into<AnyElement<'
 pub fn show_setup_screens(
     snapshot: SetupScreensSnapshot,
     startup_settings: Arc<SettingsWithErrors>,
-    on_done: impl FnMut(()) + Send + Sync + 'static,
+    on_done: impl FnMut(bool) + Send + Sync + 'static,
 ) -> AnyElement<'static> {
     element! {
         SetupScreensHost(
@@ -575,7 +577,7 @@ fn SetupScreensHost<'a>(
             if !setup_screens_completed_logged.get() {
                 setup_screens_completed_logged.set(true);
                 crate::utils::debug::log_for_debugging("[STARTUP] showSetupScreens() completed");
-                (props.on_done)(());
+                (props.on_done)(setup_screens_snapshot.show_onboarding);
             }
             element! { Fragment }.into_any()
         }
