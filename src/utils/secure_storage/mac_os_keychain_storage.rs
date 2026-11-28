@@ -487,6 +487,24 @@ mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
+    /// The justfile's keychain fence: `security` resolves to its stand-in
+    /// first on PATH, so nothing a test runs can reach the host's keychain.
+    /// Resolved only — nothing is run.
+    #[test]
+    fn security_resolves_to_the_test_fence() {
+        let path = crate::utils::process_env::var("PATH").unwrap_or_default();
+        let found = std::env::split_paths(&path)
+            .map(|dir| dir.join("security"))
+            .find(|candidate| candidate.is_file())
+            .expect("a `security` on PATH");
+        let content = std::fs::read_to_string(&found).unwrap_or_default();
+        assert!(
+            content.contains("cometix test fence"),
+            "`security` resolves to {} — run the tests through `just`",
+            found.display()
+        );
+    }
+
     #[test]
     fn keychain_read_serves_stale_cache_when_refresh_fails_like_official() {
         let _lock = TEST_ENV_LOCK

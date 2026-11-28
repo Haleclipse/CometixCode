@@ -1,0 +1,8 @@
+#!/bin/sh
+# The test fence's `security` (justfile `unhost` puts this directory first on
+# PATH). No test or mock run may reach the macOS keychain, reads included: the
+# port's own `security` calls are compiled out of test builds, and anything
+# else that runs `security` under `just` lands here instead. It fails as a
+# missing keychain item does (exit 44, errSecItemNotFound), touching nothing.
+echo "cometix test fence: security $*" >&2
+exit 44
