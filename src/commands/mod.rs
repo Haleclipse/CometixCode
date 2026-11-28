@@ -56,7 +56,7 @@ pub mod terminal_setup;
 pub mod theme;
 pub mod vim;
 
-use crate::utils::auth::is_claude_ai_subscriber;
+use crate::utils::auth::{is_claude_ai_subscriber, is_using_3p_services};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -547,18 +547,6 @@ fn logout_enabled() -> bool {
     !crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("DISABLE_LOGOUT_COMMAND").as_deref(),
     )
-}
-
-fn is_using_3p_services() -> bool {
-    [
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ]
-    .into_iter()
-    .any(|key| {
-        crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var(key).as_deref())
-    })
 }
 
 fn is_console_user() -> bool {

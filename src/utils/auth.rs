@@ -2045,6 +2045,20 @@ pub fn get_oauth_account_info() -> Option<crate::utils::config::AccountInfo> {
     crate::utils::config::load_global_config().oauth_account
 }
 
+/// Maps to: CC `utils/auth.ts:1732-1738` `isUsing3PServices`: Bedrock,
+/// Vertex or Foundry.
+pub fn is_using_3p_services() -> bool {
+    [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ]
+    .into_iter()
+    .any(|key| {
+        crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var(key).as_deref())
+    })
+}
+
 /// Maps to: CC `utils/auth.ts:1564-1570` `isClaudeAISubscriber`.
 pub fn is_claude_ai_subscriber() -> bool {
     if !is_anthropic_auth_enabled() {

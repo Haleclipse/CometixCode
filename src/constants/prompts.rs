@@ -11,9 +11,10 @@ use crate::utils::process_env::JsTruthy;
 pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
 
 /// Maps to: CC `MACRO.ISSUES_EXPLAINER` as interpolated at `prompts.ts:218`
-/// (`To give feedback, users should ${MACRO.ISSUES_EXPLAINER}`). There is no
+/// (`To give feedback, users should ${MACRO.ISSUES_EXPLAINER}`) and
+/// `claudeCodeGuideAgent.ts:93` (`direct the user to …`). There is no
 /// `constants/macros.ts` — the bundler injects this literal.
-const ISSUES_EXPLAINER: &str =
+pub(crate) const ISSUES_EXPLAINER: &str =
     "report the issue at https://github.com/anthropics/claude-code/issues";
 
 /// Maps to: CC `constants/prompts.ts:758` `DEFAULT_AGENT_PROMPT`.

@@ -79,9 +79,17 @@ Complete the user's request by providing accurate, documentation-based guidance.
     )
 }
 
-/// Maps to CC `claudeCodeGuideAgent.ts#getFeedbackGuideline` default branch.
-fn get_feedback_guideline() -> &'static str {
-    "- When you cannot find an answer or the feature doesn't exist, direct the user to use /feedback to report a feature request or bug"
+/// Maps to CC `claudeCodeGuideAgent.ts:89-96` `getFeedbackGuideline`.
+fn get_feedback_guideline() -> String {
+    // For 3P services (Bedrock/Vertex/Foundry), /feedback command is disabled
+    // Direct users to the appropriate feedback channel instead
+    if crate::utils::auth::is_using_3p_services() {
+        return format!(
+            "- When you cannot find an answer or the feature doesn't exist, direct the user to {}",
+            crate::constants::prompts::ISSUES_EXPLAINER
+        );
+    }
+    "- When you cannot find an answer or the feature doesn't exist, direct the user to use /feedback to report a feature request or bug".to_string()
 }
 
 /// Maps to CC `CLAUDE_CODE_GUIDE_AGENT.getSystemPrompt(...)`.
@@ -144,5 +152,28 @@ mod tests {
                 .as_deref()
                 .is_some_and(|prompt| prompt.contains("/feedback"))
         );
+    }
+
+    /// CC `claudeCodeGuideAgent.ts:89-96`: under a third-party provider,
+    /// where /feedback is disabled, the guideline points at the issues page.
+    #[test]
+    fn the_feedback_guideline_points_third_party_users_at_the_issues() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _bedrock = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
+        let _foundry = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
+        let _no_vertex = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
+        let first_party = get_feedback_guideline();
+        let _vertex = crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_USE_VERTEX", "1");
+        assert_eq!(
+            get_feedback_guideline(),
+            "- When you cannot find an answer or the feature doesn't exist, direct the user to report the issue at https://github.com/anthropics/claude-code/issues"
+        );
+        assert!(
+            first_party
+                .ends_with("direct the user to use /feedback to report a feature request or bug")
+        );
+        assert!(claude_code_guide_system_prompt().ends_with(&get_feedback_guideline()));
     }
 }

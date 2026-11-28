@@ -123,7 +123,7 @@ pub fn is_oauth_token_expired(expires_at: Option<u64>) -> bool {
 }
 
 #[cfg(test)]
-static LAST_PREPARED_REFRESH_REQUEST: std::sync::Mutex<Option<(String, Value)>> =
+pub(crate) static LAST_PREPARED_REFRESH_REQUEST: std::sync::Mutex<Option<(String, Value)>> =
     std::sync::Mutex::new(None);
 
 /// Maps to: CC `services/oauth/client.ts:146-274` `refreshOAuthToken`: the
