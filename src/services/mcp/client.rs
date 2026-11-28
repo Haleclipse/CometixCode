@@ -1966,7 +1966,8 @@ mod runtime {
         );
 
         let oauth_token = crate::services::mcp::auth::ClaudeAuthProvider::new(name, config)
-            .tokens()?
+            .tokens()
+            .await?
             .and_then(|tokens| tokens.access_token)
             .filter(|token| !token.is_empty());
         let (session_bearer, session_headers) = session_ingress_auth();
@@ -2132,7 +2133,8 @@ mod runtime {
             crate::services::mcp::headers_helper::get_mcp_server_headers(name, config).await,
         );
         if let Some(token) = crate::services::mcp::auth::ClaudeAuthProvider::new(name, config)
-            .tokens()?
+            .tokens()
+            .await?
             .and_then(|tokens| tokens.access_token)
             .filter(|token| !token.is_empty())
         {

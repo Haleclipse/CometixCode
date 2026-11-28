@@ -563,10 +563,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn canvas_text(canvas: &Canvas) -> String {
-        canvas.to_string()
-    }
-
     fn app_state_with_mcp_clients(
         clients: Vec<McpServerConnection>,
     ) -> crate::state::app_state_store::AppState {
@@ -904,7 +900,7 @@ mod tests {
             crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("docs-mcp"),
         )]);
 
-        let canvas = element! {
+        let mut app = element! {
             ContextProvider(value: Context::owned(current_theme)) {
                 // AppStateProvider is OUTSIDE the manager, matching
                 // production nesting (Provider -> REPL -> manager). The
@@ -920,9 +916,24 @@ mod tests {
                     }.into_any()),
                 )
             }
-        }
-        .render(Some(120));
-        let text = canvas_text(&canvas);
+        };
+        // CC lists the servers once `prepareServers` settles
+        // (`MCPSettings.tsx:46-131`), a frame after the first.
+        let text = futures::executor::block_on(async {
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(futures::stream::pending()).with_size(120, 40),
+            ));
+            loop {
+                let text = render_loop
+                    .next()
+                    .await
+                    .expect("the panel ended")
+                    .to_string();
+                if text.contains("1 server") {
+                    break text;
+                }
+            }
+        });
 
         assert!(text.contains("Manage MCP servers"), "canvas=\n{text}");
         assert!(text.contains("1 server"), "canvas=\n{text}");

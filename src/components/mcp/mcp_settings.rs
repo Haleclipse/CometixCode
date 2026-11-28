@@ -78,19 +78,24 @@ pub struct MCPSettingsProps {
     pub on_complete: Handler<crate::types::command::LocalCommandUiDone>,
 }
 
-fn remote_server_authentication_state_for_settings(
+/// Maps to: CC `components/mcp/MCPSettings.tsx:56-83`, `prepareServers`'
+/// `isAuthenticated` for one client: an SSE or HTTP server is authenticated
+/// with OAuth tokens — its provider's `tokens()`, which may refresh them —
+/// with session auth while connected, or while connected with tools; a
+/// claude.ai proxy is not; any other has none. A credential refusal from
+/// `tokens()` counts as no tokens.
+async fn remote_server_authentication_state_for_settings(
     name: &str,
     config: &ScopedMcpServerConfig,
     client_type: McpServerConnectionType,
     tools_count: usize,
 ) -> Option<bool> {
-    // Maps to: CC `components/mcp/MCPSettings.tsx#prepareServers`
-    // `isAuthenticated` derivation for SSE/HTTP/claudeai-proxy clients.
     match config.transport {
         Transport::Sse | Transport::Http => {
             let has_oauth_tokens =
                 crate::services::mcp::auth::ClaudeAuthProvider::new(name, config)
                     .tokens()
+                    .await
                     .ok()
                     .flatten()
                     .is_some();
@@ -105,23 +110,58 @@ fn remote_server_authentication_state_for_settings(
     }
 }
 
+/// Maps to: CC `components/mcp/MCPSettings.tsx:46-131` `prepareServers`, the
+/// part that awaits: every filtered client's `isAuthenticated`, by name. The
+/// clients `prepareServers` saw are the keys, so a client that arrives later
+/// waits for the next preparation, as CC's `servers` state does.
+pub async fn prepare_servers_authentication(
+    mcp: &crate::state::app_state_store::McpState,
+) -> BTreeMap<String, Option<bool>> {
+    let clients = mcp.clients.iter().filter(|client| client.name() != "ide");
+    futures::future::join_all(clients.map(|client| async move {
+        let name = client.name().to_owned();
+        let tools_count =
+            crate::services::mcp::utils::filter_tools_by_server(&mcp.tools, &name).len();
+        let is_authenticated = remote_server_authentication_state_for_settings(
+            &name,
+            client.config(),
+            client.connection_type(),
+            tools_count,
+        )
+        .await;
+        (name, is_authenticated)
+    }))
+    .await
+    .into_iter()
+    .collect()
+}
+
 /// Maps to CC `MCPSettings.tsx` consuming the already-flattened
-/// `mcp.tools`/`mcp.commands` arrays.
+/// `mcp.tools`/`mcp.commands` arrays, without authentication: the servers'
+/// `isAuthenticated` is `prepareServers`' ([`prepare_servers_authentication`]).
 pub fn server_infos_from_mcp_state(
     mcp: &crate::state::app_state_store::McpState,
 ) -> Vec<ServerInfo> {
-    server_infos_from_capability_arrays(&mcp.clients, &mcp.tools, &mcp.commands, &mcp.resources)
+    server_infos_from_capability_arrays(
+        &mcp.clients,
+        &mcp.tools,
+        &mcp.commands,
+        &mcp.resources,
+        &BTreeMap::new(),
+    )
 }
 
 /// Maps to: CC `components/mcp/MCPSettings.tsx:46-117`: `filteredClients`
 /// (every client but `ide`, by name), each projected by the nested
 /// `prepareServers` without precomputing the remote menu's Claude.ai
-/// authentication URL.
+/// authentication URL; `authentication` holds what the last preparation
+/// found for each, a client it did not see having none.
 fn server_infos_from_capability_arrays(
     runtime_servers: &[McpServerConnection],
     runtime_tools: &[crate::types::tools::Tool],
     runtime_commands: &[crate::commands::Command],
     runtime_resources: &BTreeMap<String, Vec<crate::services::mcp::types::ServerResource>>,
+    authentication: &BTreeMap<String, Option<bool>>,
 ) -> Vec<ServerInfo> {
     let mut servers = runtime_servers
         .iter()
@@ -151,12 +191,7 @@ fn server_infos_from_capability_arrays(
                 }
                 _ => (None, None),
             };
-            let is_authenticated = remote_server_authentication_state_for_settings(
-                &name,
-                &config,
-                client_type,
-                tools.len(),
-            );
+            let is_authenticated = authentication.get(&name).copied().flatten();
             // CC's server menus count `filterMcpPromptsByServer(mcp.commands,
             // name)` (`MCPRemoteServerMenu.tsx:277`, `MCPStdioServerMenu.tsx:75`).
             let prompts_count =
@@ -213,10 +248,88 @@ fn latest_tool_for_detail(
 pub fn MCPSettings(props: &MCPSettingsProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut view_state = hooks.use_state(MCPViewState::default);
     let did_complete_empty = hooks.use_state(|| false);
-    let runtime_mcp =
-        crate::state::app_state::use_app_state(&mut hooks, |state| (*state.mcp).clone());
     // Maps to: CC `MCPSettings.tsx` reading `useAppState(s => s.mcp)`.
-    let servers = server_infos_from_mcp_state(&runtime_mcp);
+    let runtime_mcp = crate::state::app_state::use_app_state(&mut hooks, |state| state.mcp.clone());
+
+    // CC `servers` (`:38`), set when a `prepareServers` settles (`:46-131`):
+    // the authentication it found, by client; none until the first settles.
+    let mut prepared = hooks.use_state(|| None::<BTreeMap<String, Option<bool>>>);
+    let preparations = hooks.use_const(|| {
+        let (sender, receiver) =
+            async_channel::unbounded::<std::sync::Arc<crate::state::app_state_store::McpState>>();
+        (sender, std::sync::Arc::new(receiver))
+    });
+    // The effect's dependencies `[filteredClients, mcp.tools]`, as last seen.
+    let prepared_for = hooks.use_const(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            None::<(Vec<McpServerConnection>, Vec<crate::types::tools::Tool>)>,
+        ))
+    });
+    let filtered_clients = || {
+        runtime_mcp
+            .clients
+            .iter()
+            .filter(|client| client.name() != "ide")
+    };
+    let filtered_count = filtered_clients().count();
+    {
+        let mut prepared_for = prepared_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = prepared_for.as_ref().is_none_or(|(clients, tools)| {
+            !clients.iter().eq(filtered_clients()) || *tools != runtime_mcp.tools
+        });
+        if changed {
+            *prepared_for = Some((
+                filtered_clients().cloned().collect(),
+                runtime_mcp.tools.clone(),
+            ));
+            let _ = preparations.0.try_send(std::sync::Arc::clone(&runtime_mcp));
+        }
+    }
+    hooks.use_future({
+        let receiver = preparations.1.clone();
+        async move {
+            use futures::FutureExt;
+            let Ok(mut mcp) = receiver.recv().await else {
+                return;
+            };
+            loop {
+                // A newer preparation starts at once and cancels this one's
+                // result (`cancelled = true`); a refresh this one started
+                // runs on regardless, as CC's promise does.
+                futures::select! {
+                    authentication = prepare_servers_authentication(&mcp).fuse() => {
+                        prepared.set(Some(authentication));
+                        let Ok(next) = receiver.recv().await else {
+                            return;
+                        };
+                        mcp = next;
+                    }
+                    newer = receiver.recv().fuse() => {
+                        let Ok(newer) = newer else {
+                            return;
+                        };
+                        mcp = newer;
+                    }
+                }
+            }
+        }
+    });
+    let authentication = prepared.read().clone();
+    let servers = match &authentication {
+        Some(authentication) => server_infos_from_capability_arrays(
+            &runtime_mcp.clients,
+            &runtime_mcp.tools,
+            &runtime_mcp.commands,
+            &runtime_mcp.resources,
+            authentication,
+        )
+        .into_iter()
+        .filter(|server| authentication.contains_key(&server.name))
+        .collect(),
+        None => Vec::new(),
+    };
     // Maps to CC `MCPSettings.tsx:33` `useAppState(s => s.agentDefinitions)` and
     // `:40-43` `extractAgentMcpServers(agentDefinitions.allAgents)`: the loaded
     // definitions in AppState, not a fresh load from disk on every render.
@@ -225,7 +338,9 @@ pub fn MCPSettings(props: &MCPSettingsProps, mut hooks: Hooks) -> impl Into<AnyE
     });
     let agent_servers = crate::services::mcp::utils::extract_agent_mcp_servers(&all_agents);
 
-    let no_servers = servers.is_empty() && agent_servers.is_empty();
+    // CC `:133-137`: no servers yet while clients exist is still loading.
+    let still_loading = servers.is_empty() && filtered_count > 0;
+    let no_servers = !still_loading && servers.is_empty() && agent_servers.is_empty();
     hooks.use_effect(
         {
             let mut did_complete_empty = did_complete_empty;
@@ -875,9 +990,99 @@ mod tests {
             ..Default::default()
         };
 
-        let infos = server_infos_from_mcp_state(&state);
+        let authentication = futures::executor::block_on(prepare_servers_authentication(&state));
+        assert_eq!(authentication.get("docs"), Some(&Some(true)));
+        let infos = server_infos_from_capability_arrays(
+            &state.clients,
+            &state.tools,
+            &state.commands,
+            &state.resources,
+            &authentication,
+        );
         let docs = infos.iter().find(|server| server.name == "docs").unwrap();
         assert_eq!(docs.transport, Transport::Http);
         assert_eq!(docs.is_authenticated, Some(true));
+    }
+
+    /// CC `MCPSettings.tsx:46-83`: `prepareServers` asks each SSE or HTTP
+    /// server's provider for its tokens — one with stored tokens is
+    /// authenticated, one without is not while not connected — gives a
+    /// claude.ai proxy `false` and a stdio server nothing, and leaves `ide`
+    /// out.
+    #[test]
+    fn mcp_settings_prepares_remote_authentication_from_the_providers_tokens() {
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home =
+            std::env::temp_dir().join(format!("cometix-mcp-settings-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &home);
+        let http = |url: &str| ScopedMcpServerConfig {
+            name: None,
+            scope: ConfigScope::User,
+            transport: Transport::Http,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.to_string()),
+            headers: BTreeMap::new(),
+            headers_helper: None,
+            oauth: None,
+            ide_running_in_windows: None,
+            ide_name: None,
+            auth_token: None,
+            id: None,
+            plugin_source: None,
+        };
+        let signed_in_key = crate::services::mcp::auth::get_server_key(
+            "signed-in",
+            "http",
+            "https://in.example/mcp",
+            &BTreeMap::new(),
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        std::fs::write(
+            home.join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name()),
+            serde_json::json!({"mcpOAuth": {signed_in_key: {
+                "accessToken": "access",
+                "expiresAt": now + 10 * 60_000,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let proxy = ScopedMcpServerConfig {
+            transport: Transport::ClaudeAiProxy,
+            url: None,
+            id: Some("mcprs_abc".to_string()),
+            ..http("https://proxy.example/mcp")
+        };
+        let state = crate::state::app_state_store::McpState {
+            clients: vec![
+                McpServerConnection::pending("signed-in", http("https://in.example/mcp")),
+                McpServerConnection::pending("signed-out", http("https://out.example/mcp")),
+                McpServerConnection::needs_auth("claudeai", proxy),
+                McpServerConnection::pending("local", ScopedMcpServerConfig::stdio_for_test("x")),
+                McpServerConnection::pending("ide", http("https://ide.example/mcp")),
+            ],
+            ..Default::default()
+        };
+
+        let authentication = futures::executor::block_on(prepare_servers_authentication(&state));
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(
+            authentication,
+            BTreeMap::from([
+                ("claudeai".to_string(), Some(false)),
+                ("local".to_string(), None),
+                ("signed-in".to_string(), Some(true)),
+                ("signed-out".to_string(), Some(false)),
+            ])
+        );
     }
 }

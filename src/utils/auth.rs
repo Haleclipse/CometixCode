@@ -1091,18 +1091,19 @@ async fn invalidate_oauth_cache_if_disk_changed() {
     }
 }
 
-/// What a shared refresh check or 401 handling settles to. The two
-/// credential refusals keep their types through the sharing, as their
-/// callers recognize them; any other error that escapes keeps its message.
+/// What a shared refresh — a check, a 401 handling, an MCP server's
+/// `refreshAuthorization` — fails with. The two credential refusals keep
+/// their types through the sharing, as their callers recognize them; any
+/// other error that escapes keeps its message.
 #[derive(Clone, Debug)]
-enum RefreshFailure {
+pub(crate) enum RefreshFailure {
     Gate,
     ReadOnly,
     Other(String),
 }
 
 impl RefreshFailure {
-    fn from_error(error: &anyhow::Error) -> Self {
+    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
         if error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>() {
             Self::Gate
         } else if error.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>() {
@@ -1112,7 +1113,7 @@ impl RefreshFailure {
         }
     }
 
-    fn into_error(self) -> anyhow::Error {
+    pub(crate) fn into_error(self) -> anyhow::Error {
         match self {
             Self::Gate => crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into(),
             Self::ReadOnly => crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly.into(),
@@ -1121,29 +1122,30 @@ impl RefreshFailure {
     }
 }
 
-type RefreshWork = futures::future::BoxFuture<'static, std::result::Result<bool, RefreshFailure>>;
-type SharedRefresh = futures::future::Shared<RefreshWork>;
+pub(crate) type RefreshWork<T = bool> =
+    futures::future::BoxFuture<'static, std::result::Result<T, RefreshFailure>>;
+pub(crate) type SharedRefresh<T = bool> = futures::future::Shared<RefreshWork<T>>;
 
-/// What a pending map keeps of a started check or 401 handling.
-enum KeptRefresh {
+/// What a pending map (or slot) keeps of a started refresh.
+pub(crate) enum KeptRefresh<T = bool> {
     /// The spawned work's result; the work runs to its end whoever awaits it.
-    Spawned(SharedRefresh),
+    Spawned(SharedRefresh<T>),
     /// Without a process runtime the work runs on its awaiters, and the map
     /// keeps a weak handle only, so the work — with a held refresh lock —
     /// goes with its last awaiter rather than waiting parked in the map.
-    OnAwaiters(futures::future::WeakShared<RefreshWork>),
+    OnAwaiters(futures::future::WeakShared<RefreshWork<T>>),
 }
 
 /// An entry of a pending map. Its `id` lets the work's `finally` forget its
 /// own entry, never a newer one under the same key.
-struct PendingRefresh {
-    id: u64,
-    kept: KeptRefresh,
+pub(crate) struct PendingRefresh<T = bool> {
+    pub(crate) id: u64,
+    kept: KeptRefresh<T>,
 }
 
-impl PendingRefresh {
+impl<T: Clone> PendingRefresh<T> {
     /// The work to join, unless it already went with its last awaiter.
-    fn join(&self) -> Option<SharedRefresh> {
+    pub(crate) fn join(&self) -> Option<SharedRefresh<T>> {
         match &self.kept {
             KeptRefresh::Spawned(shared) => Some(shared.clone()),
             KeptRefresh::OnAwaiters(weak) => weak.upgrade(),
@@ -1174,21 +1176,21 @@ impl<F: FnOnce()> Drop for Finally<F> {
 
 /// The end of spawned work. Dropped unfinished, its fields go in order, so
 /// the pending entry is forgotten before an awaiter can see the work gone.
-struct SpawnedEnd<F: FnOnce()> {
+struct SpawnedEnd<F: FnOnce(), T> {
     finally: Finally<F>,
-    sender: futures::channel::oneshot::Sender<std::result::Result<bool, RefreshFailure>>,
+    sender: futures::channel::oneshot::Sender<std::result::Result<T, RefreshFailure>>,
 }
 
-/// Work a started check or 401 handling leaves to spawn once the pending
-/// map's lock is released: a runtime that has shut down drops the spawned
-/// work inside `spawn`, and the work's `finally` takes that lock.
-struct SpawnLater(
+/// Work a started refresh leaves to spawn once the pending map's lock is
+/// released: a runtime that has shut down drops the spawned work inside
+/// `spawn`, and the work's `finally` takes that lock.
+pub(crate) struct SpawnLater(
     tokio::runtime::Handle,
     futures::future::BoxFuture<'static, ()>,
 );
 
 impl SpawnLater {
-    fn spawn(self) {
+    pub(crate) fn spawn(self) {
         drop(self.0.spawn(self.1));
     }
 }
@@ -1207,10 +1209,10 @@ impl SpawnLater {
 /// is the session's current-thread one, driven by `block_on`). Without a
 /// process runtime the work runs on its awaiters instead (SDK embedders and
 /// tests that publish none), see [`KeptRefresh::OnAwaiters`].
-fn start_shared(
-    work: RefreshWork,
+pub(crate) fn start_shared<T: Clone + Send + Sync + 'static>(
+    work: RefreshWork<T>,
     finally: impl FnOnce(u64) + Send + 'static,
-) -> (SharedRefresh, PendingRefresh, Option<SpawnLater>) {
+) -> (SharedRefresh<T>, PendingRefresh<T>, Option<SpawnLater>) {
     use futures::FutureExt;
     let id = NEXT_PENDING_REFRESH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Built here, not at the first poll, so work dropped unpolled forgets its
@@ -1579,7 +1581,7 @@ async fn refresh_under_lock() -> std::result::Result<bool, RefreshFailure> {
 
 /// `Math.random()`: a uniform sample in `[0, 1)`; a failing OS generator
 /// gives 0, the shortest wait.
-fn math_random() -> f64 {
+pub(crate) fn math_random() -> f64 {
     let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).ok();
     (u64::from_le_bytes(bytes) >> 11) as f64 / (1_u64 << 53) as f64

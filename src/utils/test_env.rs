@@ -858,6 +858,12 @@ impl FakeOAuthServer {
         &self.config_home
     }
 
+    /// `http://127.0.0.1:<port>`, for a test that points another protocol's
+    /// endpoints (an MCP server's authorization server) here.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
     /// Reads one request whole (headers, then a `content-length` body) and
     /// answers it, closing the connection; a route without a response is a
     /// 404.
