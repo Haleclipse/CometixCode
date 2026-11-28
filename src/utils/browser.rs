@@ -54,7 +54,7 @@ pub async fn open_browser(url: &str) -> anyhow::Result<bool> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     #[cfg(test)]
@@ -169,5 +169,21 @@ mod tests {
             let reached_spawn = open_browser(case["u"].as_str().unwrap()).await.is_err();
             assert_eq!(reached_spawn, case["br"] == true, "{line}");
         }
+    }
+
+    /// The outlet reads the switch through its function: set open for this
+    /// test's process, the launch goes through — recorded, as a test build
+    /// starts no application.
+    #[tokio::test]
+    async fn an_open_switch_lets_the_browser_launch_through() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+        assert!(open_browser("https://example.com/oauth").await.unwrap());
+        let launched = launched_for_test();
+        assert!(
+            launched
+                .last()
+                .is_some_and(|args| args.iter().any(|arg| arg == "https://example.com/oauth")),
+            "{launched:?}"
+        );
     }
 }

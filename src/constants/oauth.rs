@@ -53,8 +53,63 @@ pub const MCP_CLIENT_METADATA_URL: &str = "https://claude.ai/oauth/claude-code-c
 
 /// No CC counterpart. This is the sole user-authorized L2 product switch for
 /// OAuth network, process/listener, credential-storage, revocation, and
-/// credential-cache side effects. It is intentionally compile-time only.
+/// credential-cache side effects. It is intentionally compile-time only in
+/// every build that ships. Outlets read it through
+/// [`oauth_credential_side_effects_enabled`].
 pub const OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED: bool = false;
+
+/// The L2 switch at an outlet: [`OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED`],
+/// compile-time in every build that ships. A test build may set it for its
+/// own process ([`set_oauth_credential_side_effects_for_test`]) to drive an
+/// outlet against local mocks; the setting is the whole process's, which
+/// nextest's process per test keeps to that one test.
+pub fn oauth_credential_side_effects_enabled() -> bool {
+    #[cfg(test)]
+    match OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED
+}
+
+/// 0: the constant; 1: closed; 2: open.
+#[cfg(test)]
+static OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the L2 switch for the rest of this test's process — only where the
+/// process is that test's alone and fenced as the justfile's recipes fence
+/// it, or it panics before setting anything: under `cargo test` every test
+/// shares the process, and a bare `cargo nextest run` has neither the network
+/// fence nor a pinned config home, so an opened outlet could reach a real
+/// endpoint or the host's `~/.claude`. A test that opens it keeps to
+/// loopback mocks, a config home of its own, and the proxy variables as the
+/// recipe set them.
+#[cfg(test)]
+pub(crate) fn set_oauth_credential_side_effects_for_test(enabled: bool) {
+    let var = |key: &str| crate::utils::process_env::var(key);
+    assert_eq!(
+        var("NEXTEST_EXECUTION_MODE").as_deref(),
+        Some("process-per-test"),
+        "the OAuth switch is set for a whole process: run the tests through `just`"
+    );
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        assert_eq!(
+            var(key).as_deref(),
+            Some("http://127.0.0.1:9"),
+            "{key} is not the test network fence: run the tests through `just`"
+        );
+    }
+    assert!(
+        var("CLAUDE_CONFIG_DIR").is_some_and(|dir| !dir.is_empty()),
+        "no CLAUDE_CONFIG_DIR: an opened outlet would write to the host's config home"
+    );
+    OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
 
 /// Stable message for the user-authorized default-closed OAuth outlet gate.
 pub const OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE: &str =
@@ -63,7 +118,7 @@ pub const OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE: &str =
 /// Minimal typed L2 failure shared by source-owned OAuth outlet functions.
 ///
 /// This type carries no policy; each canonical source function checks the one
-/// constant immediately before its own final side effect.
+/// switch immediately before its own final side effect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OAuthCredentialSideEffectsUnavailable;
 
@@ -324,6 +379,48 @@ mod tests {
                 .downcast_ref::<ClaudeCodeCredentialStoresReadOnly>()
                 .is_some()
         );
+    }
+
+    /// The setting refuses a process the justfile has not fenced — a proxy
+    /// that is not the fence, no `process-per-test` — before it sets
+    /// anything.
+    #[test]
+    fn the_switch_is_not_set_outside_the_recipes_fence() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key, value) in [
+            ("HTTPS_PROXY", Some("http://proxy.example:8080")),
+            ("NEXTEST_EXECUTION_MODE", None),
+            ("CLAUDE_CONFIG_DIR", None),
+        ] {
+            let _guard = match value {
+                Some(value) => crate::utils::test_env::EnvVarGuard::set(key, value),
+                None => crate::utils::test_env::EnvVarGuard::unset(key),
+            };
+            let attempt =
+                std::panic::catch_unwind(|| set_oauth_credential_side_effects_for_test(true));
+            assert!(attempt.is_err(), "{key}");
+            assert_eq!(
+                oauth_credential_side_effects_enabled(),
+                OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED,
+                "{key}"
+            );
+        }
+    }
+
+    /// The outlets' read is the constant until a test sets it for its own
+    /// process, either way.
+    #[test]
+    fn the_switch_read_is_the_constant_unless_this_test_sets_it() {
+        assert_eq!(
+            oauth_credential_side_effects_enabled(),
+            OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED
+        );
+        set_oauth_credential_side_effects_for_test(true);
+        assert!(oauth_credential_side_effects_enabled());
+        set_oauth_credential_side_effects_for_test(false);
+        assert!(!oauth_credential_side_effects_enabled());
     }
 
     #[test]

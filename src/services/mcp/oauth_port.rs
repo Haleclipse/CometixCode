@@ -49,7 +49,7 @@ pub async fn find_available_port() -> anyhow::Result<u16> {
         // Deviation (L2, user-authorized OAuth safety gate): CC temporarily
         // binds this prepared random callback port. Reject only at the final
         // OAuth-only socket outlet; do not extract a parallel gate function.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
@@ -59,7 +59,7 @@ pub async fn find_available_port() -> anyhow::Result<u16> {
 
     // The source independently tries its fallback listener, so this alternate
     // final socket outlet uses the same sole product switch.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     if TcpListener::bind(("127.0.0.1", REDIRECT_PORT_FALLBACK)).is_ok() {

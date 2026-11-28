@@ -56,7 +56,7 @@ async fn fetch_and_store() -> anyhow::Result<()> {
     let request = first_token_date_request(&client, &url, &auth_headers.headers)?;
     // Deviation (L2, user-authorized OAuth safety gate): the prepared request
     // is not sent.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = client

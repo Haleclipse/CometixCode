@@ -384,7 +384,7 @@ impl ClaudeAuthProvider {
                 })
                 .unwrap_or(true);
         if should_try_xaa {
-            if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
                 return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
             }
             anyhow::bail!("MCP XAA silent token exchange is unavailable in this partial provider");
@@ -414,7 +414,7 @@ impl ClaudeAuthProvider {
                 .as_deref()
                 .is_some_and(|token| !token.is_empty())
         {
-            if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
                 return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
             }
             anyhow::bail!("MCP OAuth proactive refresh is unavailable in this partial provider");
@@ -566,7 +566,7 @@ mod runtime {
             let request = client
                 .get(configured_metadata_url)
                 .header(reqwest::header::ACCEPT, "application/json");
-            if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
                 return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
             }
             let response = request.send().await?;
@@ -584,7 +584,7 @@ mod runtime {
         let manager =
             AuthorizationManager::new_with_oauth_http_client(server_url, oauth_http_client()?)
                 .await?;
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         match manager.resolve_metadata().await {
@@ -1345,7 +1345,7 @@ mod runtime {
         // Deviation (L2, user-authorized OAuth safety gate): seeding rmcp's
         // mutable credential store is a credential-cache outlet. Metadata and
         // the complete source-shaped stored value are prepared first.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         store.save(stored_credentials).await?;
@@ -1369,7 +1369,7 @@ mod runtime {
             // `services/mcp/auth.ts:2222-2240` refreshes with the selected
             // metadata/client/token state. All preparation above remains live;
             // only the final SDK credential exchange is default-closed.
-            if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
                 return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
             }
             match manager.refresh_token().await {
@@ -1633,7 +1633,7 @@ mod runtime {
         // Deviation (L2, user-authorized OAuth safety gate): CC
         // `services/mcp/auth.ts:381-456` sends the prepared RFC 7009 request.
         // Cometix rejects at the final credential HTTP outlet.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
@@ -1660,7 +1660,7 @@ mod runtime {
                 // Deviation (L2, same OAuth safety gate): the source's
                 // non-compliant Bearer retry is independently guarded so no
                 // alternate revocation send bypasses the product switch.
-                if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+                if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
                     return Err(
                         crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into(),
                     );
@@ -2218,7 +2218,7 @@ mod runtime {
         let request = client
             .get(&resource_metadata_url)
             .header(reqwest::header::ACCEPT, "application/json");
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
@@ -2398,7 +2398,7 @@ mod runtime {
             // Deviation (L2, user-authorized OAuth safety gate): dynamic
             // registration can mint a client secret. Metadata, scopes, and the
             // complete registration inputs remain prepared before the SDK send.
-            if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
                 return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
             }
             let client_config = manager
@@ -2410,14 +2410,14 @@ mod runtime {
         // authorization-request construction to mutation of its PKCE/state
         // store in `get_authorization_url`. Guard the SDK method boundary so a
         // blocked flow leaves that credential state cache unchanged.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let authorization_url = manager.get_authorization_url(&scope_refs).await?;
         // Deviation (L2, same gate): independently guard the callback listener
         // bind so this outlet cannot bypass the product switch if SDK behavior
         // or the switch changes later.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let listener = TokioTcpListener::bind(("127.0.0.1", port))
@@ -2461,7 +2461,7 @@ mod runtime {
         // `services/mcp/auth.ts:1219-1224` performs the final authorization-code
         // token exchange only after callback/state validation. The SDK request
         // is fully prepared before this default-closed outlet.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         // DEVIATION(SECURITY): CC hands the SDK only the code; MCP SDK 1.29

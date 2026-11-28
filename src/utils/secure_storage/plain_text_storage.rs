@@ -106,7 +106,7 @@ impl PlainTextStorage {
         // Deviation (L2, user-authorized OAuth safety gate): CC writes the
         // prepared plaintext credential object here. Directory creation,
         // bytes, and permissions remain untouched while the sole switch is off.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let updated = (|| -> std::io::Result<()> {
@@ -141,7 +141,7 @@ impl PlainTextStorage {
         crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
             use_claude_code_stores,
         )?;
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         match crate::utils::fs_operations::get_fs_implementation().unlink_sync(&storage_path) {

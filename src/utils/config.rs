@@ -1567,7 +1567,8 @@ fn create_config_backup(path: &Path) {
 }
 
 /// Maps to: CC `utils/config.ts:1153-1324` `saveConfigWithLock` for the
-/// global config file:
+/// global config file (first, Cometix-only, an earlier build's stale lock
+/// file is cleared: [`remove_old_build_lock_file`]):
 /// 1. `lockSync(file, { lockfilePath: file + '.lock' })`, proper-lockfile's
 ///    lock directory (`utils/lockfile.rs`), shared with CC: no retries, so a
 ///    held lock — or a file that does not exist yet, which `realpath` cannot
@@ -1590,10 +1591,12 @@ fn save_config_with_lock(
     let start_time = current_time_millis();
     let mut lockfile_path = path.as_os_str().to_owned();
     lockfile_path.push(".lock");
+    let lockfile_path = PathBuf::from(lockfile_path);
+    remove_old_build_lock_file(&lockfile_path);
     let _release = crate::utils::lockfile::lock_sync(
         path,
         crate::utils::lockfile::LockOptions {
-            lockfile_path: Some(PathBuf::from(lockfile_path)),
+            lockfile_path: Some(lockfile_path),
             on_compromised: Some(std::sync::Arc::new(|error| {
                 // Default onCompromised throws from a setTimeout callback, which
                 // becomes an unhandled exception. Log instead -- the lock being
@@ -1665,6 +1668,58 @@ fn save_config_with_lock(
     write_config_value(path, &output_value)?;
     write_through_global_config_cache(path, current_config);
     Ok(())
+}
+
+/// Cometix-specific deviation, no CC counterpart: earlier builds of the port
+/// locked the global config with a FILE at `<file>.lock` holding
+/// `pid=<pid> created_at=<ms>`, which a crash left behind for good. To
+/// proper-lockfile — CC's and the port's — a file there is a lock that never
+/// goes (fresh, `ELOCKED`; stale, `rmdir` fails with `ENOTDIR`), so every
+/// save, CC's on a shared file too, would take the unlocked fallback. Such a
+/// file is removed once it is past proper-lockfile's 10 s staleness — as
+/// proper-lockfile takes over a lock nobody refreshes, an old build saving
+/// for under that keeps its own. Only a regular file (not a link, not a
+/// directory — CC's lock — nor a FIFO) of that one line is touched. The
+/// check and the removal go by path, so another old build creating a fresh
+/// file in between could lose it; new builds and CC never use such a file.
+fn remove_old_build_lock_file(lockfile_path: &Path) {
+    // "pid=" + a u32 + " created_at=" + a u128 + "\n".
+    const MAX_OLD_BUILD_LOCK_LEN: u64 = 128;
+    let Ok(metadata) = fs::symlink_metadata(lockfile_path) else {
+        return;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_OLD_BUILD_LOCK_LEN {
+        return;
+    }
+    let stale = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age.as_secs_f64() * 1000.0 > crate::utils::lockfile::DEFAULT_STALE_MS);
+    if !stale {
+        return;
+    }
+    let Ok(content) = fs::read_to_string(lockfile_path) else {
+        return;
+    };
+    if is_old_build_lock_content(&content) && fs::remove_file(lockfile_path).is_ok() {
+        crate::utils::debug::log_for_debugging(&format!(
+            "Removed an earlier build's config lock file {}",
+            lockfile_path.display()
+        ));
+    }
+}
+
+/// What earlier builds wrote into their lock file:
+/// `writeln!("pid={} created_at={}")`.
+fn is_old_build_lock_content(content: &str) -> bool {
+    let all_digits =
+        |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    content
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix("pid="))
+        .and_then(|rest| rest.split_once(" created_at="))
+        .is_some_and(|(pid, created_at)| all_digits(pid) && all_digits(created_at))
 }
 
 /// The `tengu_config_stale_write` metadata (CC `:1188-1211`): the file's
@@ -2776,8 +2831,9 @@ mod tests {
 
     /// proper-lockfile's 10 s staleness: a lock left by a process that died
     /// is taken over, where the port's old lock file waited 10 s on every save
-    /// and then failed. A lock FILE that old builds left is no lock directory
-    /// either way: the save goes through the fallback, fresh or old.
+    /// and then failed. A lock FILE an earlier build left is removed once past
+    /// the staleness (a fresh one may be an earlier build saving, and is kept,
+    /// the save taking the fallback); a file of any other content is kept.
     #[test]
     fn a_stale_or_foreign_config_lock_does_not_stop_the_save() {
         let _env = TEST_ENV_LOCK
@@ -2801,14 +2857,89 @@ mod tests {
             "taken over, the save is the locked one"
         );
 
-        for age in [0.0, 20_000.0] {
-            fs::write(&fixture.lock, "pid=1 created_at=0\n").unwrap();
+        for (content, age, removed) in [
+            ("pid=1 created_at=0\n", 0.0, false),
+            ("not a lock\n", 20_000.0, false),
+            ("pid=1 created_at=0\n", 20_000.0, true),
+        ] {
+            fs::write(&fixture.lock, content).unwrap();
+            let now = current_time_millis() as f64;
             crate::utils::lockfile::set_mtime(&fixture.lock, now - age).unwrap();
-            save_global_config(set_theme("light")).unwrap();
+            // Inside the locked save the lock directory is there; in the
+            // fallback the path holds the file still.
+            let lock = fixture.lock.clone();
+            let locked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = std::sync::Arc::clone(&locked);
+            save_global_config(move |config| {
+                seen.store(lock.is_dir(), std::sync::atomic::Ordering::SeqCst);
+                config.theme = Some("light".to_string());
+            })
+            .unwrap();
+            assert_eq!(
+                locked.load(std::sync::atomic::Ordering::SeqCst),
+                removed,
+                "{content:?}, {age} ms old: the locked save"
+            );
             assert_eq!(fixture.theme().as_deref(), Some("light"));
+            assert_eq!(
+                fixture.lock.is_file(),
+                !removed,
+                "{content:?}, {age} ms old"
+            );
             save_global_config(set_theme("light-ansi")).unwrap();
             assert_eq!(fixture.theme().as_deref(), Some("light-ansi"));
-            fs::remove_file(&fixture.lock).unwrap();
+            if !removed {
+                fs::remove_file(&fixture.lock).unwrap();
+            }
+            assert!(!fixture.lock.exists());
+        }
+    }
+
+    /// Only a regular file is cleared: a link at the lock path, even to a
+    /// stale lock file of the old content, stays, and so does its target.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_config_lock_path_is_not_cleared() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("linked-lock");
+        fs::write(&fixture.file, r#"{"theme":"light"}"#).unwrap();
+        let target = fixture.root.join("old-lock");
+        fs::write(&target, "pid=1 created_at=0\n").unwrap();
+        let now = current_time_millis() as f64;
+        crate::utils::lockfile::set_mtime(&target, now - 20_000.0).unwrap();
+        std::os::unix::fs::symlink(&target, &fixture.lock).unwrap();
+
+        save_global_config(set_theme("light-ansi")).unwrap();
+        assert_eq!(fixture.theme().as_deref(), Some("light-ansi"));
+        assert!(
+            fs::symlink_metadata(&fixture.lock)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(target.is_file());
+    }
+
+    /// The content earlier builds wrote: `pid=<digits> created_at=<digits>`
+    /// and a newline, nothing else.
+    #[test]
+    fn only_an_earlier_builds_lock_content_matches() {
+        assert!(is_old_build_lock_content(
+            "pid=123 created_at=1700000000000\n"
+        ));
+        for other in [
+            "",
+            "pid=123 created_at=1700000000000",
+            "pid=123 created_at=1700000000000\n\n",
+            "pid= created_at=1\n",
+            "pid=1 created_at=\n",
+            "pid=x created_at=1\n",
+            " pid=1 created_at=1\n",
+            "pid=1  created_at=1\n",
+        ] {
+            assert!(!is_old_build_lock_content(other), "{other:?}");
         }
     }
 

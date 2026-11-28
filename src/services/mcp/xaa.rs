@@ -195,7 +195,7 @@ mod runtime {
         server_url: &str,
     ) -> anyhow::Result<Option<reqwest::Url>> {
         let request = client.get(server_url);
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
@@ -222,7 +222,7 @@ mod runtime {
         let request = client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json");
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
@@ -311,7 +311,7 @@ mod runtime {
             crate::services::mcp::auth::oauth_http_client()?,
         )
         .await?;
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let metadata = manager.resolve_metadata().await?.metadata;
@@ -432,7 +432,7 @@ mod runtime {
         // Deviation (L2, user-authorized OAuth safety gate): CC
         // `services/mcp/xaa.ts:233-318` sends the fully prepared ID-token
         // exchange. Cometix rejects at the final credential HTTP outlet.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
@@ -525,7 +525,7 @@ mod runtime {
         // Deviation (L2, user-authorized OAuth safety gate): CC
         // `services/mcp/xaa.ts:337-405` sends the prepared ID-JAG bearer
         // grant. Cometix rejects at the final credential HTTP outlet.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;

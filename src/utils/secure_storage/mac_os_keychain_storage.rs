@@ -161,7 +161,7 @@ impl MacOsKeychainStorage {
         // Deviation (L2, user-authorized OAuth safety gate): all source
         // serialization and key selection above remain live; reject immediately
         // before cache invalidation or the `security` process outlet.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         super::mac_os_keychain_helpers::clear_keychain_cache();
@@ -245,7 +245,7 @@ impl MacOsKeychainStorage {
         crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
             use_claude_code_stores,
         )?;
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         super::mac_os_keychain_helpers::clear_keychain_cache();

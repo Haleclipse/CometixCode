@@ -24,7 +24,7 @@ async fn delete_with(use_claude_code_stores: bool) -> anyhow::Result<()> {
     crate::constants::oauth::refuse_write_to_claude_code_credential_stores(use_claude_code_stores)?;
     // Deviation (L2, user-authorized OAuth safety gate): closed immediately
     // before the `security` process outlet.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
 

@@ -459,7 +459,7 @@ mod runtime {
         // Deviation (L2, user-authorized OAuth safety gate): CC
         // `services/mcp/xaaIdpLogin.ts:443-454` sends the prepared OIDC code
         // exchange. Cometix rejects at the final credential HTTP outlet.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;
@@ -570,7 +570,7 @@ mod runtime {
         // `waitForCallback`; keep the guard at that source-owned final socket
         // outlet, after the caller has prepared metadata, redirect URI, state,
         // PKCE, and the authorization URL.
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let listener = TokioTcpListener::bind(("127.0.0.1", port))
@@ -728,7 +728,7 @@ mod runtime {
         let request = http_client()?
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json");
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = request.send().await?;

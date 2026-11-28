@@ -643,7 +643,7 @@ pub async fn save_api_key(api_key: &str) -> anyhow::Result<()> {
 
     // Deviation (L2, user-authorized OAuth safety gate): the config can hold
     // the key itself.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     // Save config with all updates
@@ -681,7 +681,7 @@ async fn save_api_key_to_macos_keychain(
     crate::constants::oauth::refuse_write_to_claude_code_credential_stores(use_claude_code_stores)?;
     // Deviation (L2, user-authorized OAuth safety gate): closed immediately
     // before the `security` process outlet.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
 
@@ -750,7 +750,7 @@ pub async fn remove_api_key() -> anyhow::Result<()> {
 
     // Also remove from config instead of returning early, for older clients
     // that set keys before we supported keychain.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     crate::utils::config::save_global_config(|current| current.primary_api_key = None)?;
@@ -939,7 +939,7 @@ pub(crate) fn save_oauth_tokens_if_needed(
     // Deviation (L2, user-authorized OAuth safety gate): CC
     // `utils/auth.ts:1231` persists the prepared merge. A blocked write returns
     // before credential bytes or beta/tool-schema caches are mutated.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     saved_oauth_tokens(&storage_backend, secure_storage.update(&credentials))

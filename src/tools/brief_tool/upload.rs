@@ -267,7 +267,7 @@ pub(crate) async fn upload_brief_attachment(
     // HTTP outlet, which fails closed exactly like every other OAuth egress in
     // this build; everything above and `parse_upload_response` below is the
     // official logic and is exercised directly by tests.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         debug(&format!(
             "upload threw for {full_path}: {}",
             crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE

@@ -462,9 +462,8 @@ fn plaintext_update_keeps_authorized_oauth_gate_before_fs_effects() {
     use crate::utils::secure_storage::{
         SecureStorageBackend, plain_text_storage::PlainTextStorage,
     };
-    if crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
-        return;
-    }
+    // The closed gate's path, whatever the shipped constant.
+    crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
     let _lock = TEST_ENV_LOCK.lock().unwrap();
     let (root, _env) = environment();
     let fs = Arc::new(RecordingFs {

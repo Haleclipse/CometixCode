@@ -71,7 +71,7 @@ impl AuthCodeListener {
     /// one the OS assigns, and returns it. The bind is a closed outlet of the
     /// user-authorized L2 OAuth gate.
     pub fn start(&self, port: Option<u16>) -> anyhow::Result<u16> {
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let listener = std::net::TcpListener::bind(("localhost", port.unwrap_or(0)))

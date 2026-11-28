@@ -194,7 +194,7 @@ async fn refresh(
     // Deviation (L2, user-authorized OAuth safety gate): CC
     // `services/oauth/client.ts:169-174` sends the prepared refresh request;
     // Cometix fails closed at the final HTTP outlet with no runtime bypass.
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = client
@@ -571,7 +571,7 @@ pub async fn exchange_code_for_tokens(
             .and_then(reqwest::Body::as_bytes)
             .and_then(|body| serde_json::from_slice(body).ok());
     }
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = client
@@ -621,7 +621,7 @@ pub async fn fetch_and_store_user_roles(access_token: &str) -> anyhow::Result<()
     let config = get_oauth_config()?;
     let client = crate::utils::proxy::create_axios_instance()?.build()?;
     let request = roles_request(&client, &config, access_token)?;
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = client.execute(request).await?;
@@ -685,7 +685,7 @@ pub async fn create_and_store_api_key(access_token: &str) -> anyhow::Result<Opti
         let config = get_oauth_config()?;
         let client = crate::utils::proxy::create_axios_instance()?.build()?;
         let request = api_key_request(&client, &config, access_token)?;
-        if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
         let response = client.execute(request).await?;

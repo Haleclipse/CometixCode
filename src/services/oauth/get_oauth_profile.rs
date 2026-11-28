@@ -93,7 +93,7 @@ async fn fetch_profile(
     client: &reqwest::Client,
     request: reqwest::Request,
 ) -> anyhow::Result<OAuthProfileResponse> {
-    if !crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED {
+    if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = client.execute(request).await.map_err(|error| {

@@ -154,9 +154,12 @@ fn or_zero(value: f64) -> f64 {
     if value.is_nan() { 0.0 } else { value }
 }
 
+/// proper-lockfile's staleness when `stale` is absent, in milliseconds.
+pub(crate) const DEFAULT_STALE_MS: f64 = 10_000.0;
+
 /// `Math.max(stale || 0, 2000)`, 10 s when absent.
 fn settle_stale(stale: Option<f64>) -> f64 {
-    or_zero(stale.unwrap_or(10_000.0)).max(2000.0)
+    or_zero(stale.unwrap_or(DEFAULT_STALE_MS)).max(2000.0)
 }
 
 fn settle(options: LockOptions) -> Settled {
