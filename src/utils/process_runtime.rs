@@ -117,7 +117,10 @@ pub fn runtime_handle_for_detached_work() -> Option<Handle> {
 /// generation, the teammate-active mark, the work a local command UI's panel
 /// runs (captured when the UI opens, `ActiveLocalCommandUi.async_context`:
 /// `/logout`'s `perform_logout`, `/login`'s flow, which
-/// `components/console_oauth_flow.rs` starts on this runtime) — the
+/// `components/console_oauth_flow.rs` starts on this runtime) — print's
+/// `claude_authenticate` flow and the detached responses of
+/// `claude_oauth_callback` / `claude_oauth_wait_for_completion`
+/// (`cli/print.rs#spawn_detached_session_work`) — the
 /// AgentTool background launch / backgrounded continuation / resume
 /// `Handle::spawn`s, the in-process
 /// teammate start, the background session

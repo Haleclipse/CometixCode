@@ -1642,10 +1642,13 @@ pub fn get_account_information() -> Option<UserAccountInfo> {
         account_info.api_key_source = Some(api_key.source);
     }
 
+    // CC reads the account through `getOauthAccountInfo()` (`:1892`, `:1897`),
+    // nothing while Anthropic auth is disabled — an external key or token
+    // beside a stored claude.ai login.
     if matches!(auth_token_source, AuthTokenSource::ClaudeAi)
         || api_key.source == ApiKeySource::LoginManagedKey
     {
-        let oauth_account = crate::utils::config::load_global_config().oauth_account;
+        let oauth_account = get_oauth_account_info();
         account_info.organization = oauth_account
             .as_ref()
             .and_then(|account| account.organization_name.clone())
@@ -2108,6 +2111,53 @@ mod tests {
     use super::*;
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// CC `auth.ts:1886-1903`, `:1615-1617`: the organization and the email
+    /// come through `getOauthAccountInfo()`, so a `/login managed key` beside
+    /// an external `ANTHROPIC_AUTH_TOKEN` (Anthropic auth disabled) carries
+    /// neither; without the token the same stored account shows both.
+    #[test]
+    fn account_information_reads_the_account_only_while_anthropic_auth_is_enabled() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _socket = EnvVarGuard::unset("ANTHROPIC_UNIX_SOCKET");
+        let _api_key = EnvVarGuard::unset("ANTHROPIC_API_KEY");
+        let _oauth_token = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN");
+        let _key_fd = EnvVarGuard::unset("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR");
+        let mut config = GlobalConfig {
+            primary_api_key: Some("sk-managed".to_string()),
+            ..GlobalConfig::default()
+        };
+        config.oauth_account = Some(crate::utils::config::AccountInfo {
+            email_address: Some("user@example.com".to_string()),
+            organization_name: Some("Org".to_string()),
+            ..Default::default()
+        });
+        crate::utils::config::set_test_global_config(Some(config));
+
+        let external = {
+            let _token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "external-token");
+            get_account_information()
+        };
+        let stored = get_account_information();
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(
+            external,
+            Some(UserAccountInfo {
+                token_source: Some("ANTHROPIC_AUTH_TOKEN".to_string()),
+                api_key_source: Some(ApiKeySource::LoginManagedKey),
+                ..Default::default()
+            })
+        );
+        let stored = stored.unwrap();
+        assert_eq!(stored.api_key_source, Some(ApiKeySource::LoginManagedKey));
+        assert_eq!(stored.organization.as_deref(), Some("Org"));
+        assert_eq!(stored.email.as_deref(), Some("user@example.com"));
+    }
 
     /// CC `auth.ts:435-450`: `parseInt(envTtl, 10)`, kept when not NaN and
     /// `>= 0`, else the five-minute default.

@@ -2167,6 +2167,8 @@ struct HeadlessStreaming {
     handle_elicitation: crate::tool::HandleElicitationCallback,
     /// CC `elicitationRegistered` (`print.ts:1254`).
     elicitation_registered: ElicitationRegistered,
+    /// CC `claudeOAuth` (`print.ts:2802`).
+    claude_oauth: ClaudeOAuthSlot,
     turn_result: TurnResult,
     held_back_result: HeldBackResult,
     /// CC `options.promptSuggestions` (`print.ts:1005`), which only the
@@ -2242,6 +2244,7 @@ impl HeadlessStreaming {
             sdk_control,
             handle_elicitation,
             elicitation_registered: ElicitationRegistered::default(),
+            claude_oauth: ClaudeOAuthSlot::default(),
             turn_result,
             held_back_result: HeldBackResult::default(),
             prompt_suggestions: false,
@@ -2453,6 +2456,7 @@ impl HeadlessStreaming {
                     &self.sdk_control,
                     registered,
                     &register_elicitation,
+                    &self.claude_oauth,
                 )
                 .await
                 {
@@ -3582,6 +3586,7 @@ async fn handle_control_request(
     sdk_control: &SdkControlBridge,
     elicitation_registered: &ElicitationRegistered,
     register_elicitation: &dyn Fn(&[crate::services::mcp::types::McpServerConnection]),
+    claude_oauth: &ClaudeOAuthSlot,
 ) -> bool {
     let subtype = control
         .request
@@ -4112,12 +4117,260 @@ async fn handle_control_request(
             }
             Err(error) => control_error(&control.request_id, &error),
         },
+        "claude_authenticate" => claude_authenticate(&control, claude_oauth).await,
+        "claude_oauth_callback" | "claude_oauth_wait_for_completion" => {
+            claude_oauth_callback_or_wait(&control, subtype, claude_oauth);
+        }
         other => control_error(
             &control.request_id,
             &format!("Unsupported control request subtype: {other}"),
         ),
     }
     false
+}
+
+/// Maps to: CC `cli/print.ts:2797-2805` `claudeOAuth`, the in-flight
+/// Anthropic OAuth flow (`claude_authenticate`). Single-slot: a second
+/// authenticate request cleans up the first. The service holds the PKCE
+/// verifier and the localhost listener; the flow settles after
+/// `installOAuthTokens`, by when the token caches are cleared and the next API
+/// call picks up the new credentials.
+///
+/// Shared, as the flow's own `.finally` empties it from the task that runs
+/// the flow.
+type ClaudeOAuthSlot = std::sync::Arc<std::sync::Mutex<Option<ClaudeOAuth>>>;
+
+struct ClaudeOAuth {
+    service: std::sync::Arc<crate::services::oauth::OAuthService>,
+    /// CC's `flow` promise: every awaiter sees the one settlement, the
+    /// rejection as `errorMessage(error)`.
+    flow: futures::future::Shared<futures::future::BoxFuture<'static, Result<(), String>>>,
+}
+
+fn lock_claude_oauth(slot: &ClaudeOAuthSlot) -> std::sync::MutexGuard<'_, Option<ClaudeOAuth>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// CC's `void` work in this session (PORTING.md A3/A5): on the process
+/// runtime, which print's session runtime is ([`run`] publishes it), in the
+/// caller's stores. Without one (an embedding that published none) the work
+/// is not started, as `services/oauth/mod.rs#detach` does not start its own.
+fn spawn_detached_session_work(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    let Some(runtime) = crate::utils::process_runtime::runtime_handle_for_detached_work() else {
+        crate::utils::debug::log_for_debugging("print: no process runtime for detached work");
+        return;
+    };
+    runtime.spawn(crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(future));
+}
+
+/// Maps to: CC `cli/print.ts:3514-3607`, the `claude_authenticate` request:
+/// Anthropic OAuth over the control channel. The SDK client owns the user's
+/// browser (the session is headless), so both URLs go back and the flow
+/// waits: the automatic one reaches the localhost listener if the browser is
+/// on this host, and the manual one's success page shows `code#state` for
+/// `claude_oauth_callback`.
+///
+/// `loginWithClaudeAi ?? true` is the value as sent (CC's stdin does not check
+/// a request against a schema): the events carry it, and its truthiness picks
+/// the authorize URL.
+///
+/// A flow that a later request replaced while it waited for its code stays a
+/// pending task on the process runtime until the process ends, where CC's
+/// promise is collected; its listener is closed and its resolver dropped, so
+/// it holds no port.
+async fn claude_authenticate(control: &ControlInput, claude_oauth: &ClaudeOAuthSlot) {
+    use futures::FutureExt as _;
+    let login_with_claude_ai = match control.request.get("loginWithClaudeAi") {
+        None | Some(serde_json::Value::Null) => serde_json::Value::Bool(true),
+        Some(value) => value.clone(),
+    };
+
+    // Clean up any prior flow. cleanup() closes the localhost listener and
+    // forgets the manual resolver. The prior flow is left pending (the
+    // listener's close does not settle it).
+    if let Some(prior) = lock_claude_oauth(claude_oauth).as_ref() {
+        prior.service.cleanup();
+    }
+
+    crate::services::analytics::log_event(
+        "tengu_oauth_flow_start",
+        serde_json::json!({ "loginWithClaudeAi": login_with_claude_ai }),
+    );
+
+    let service = std::sync::Arc::new(crate::services::oauth::OAuthService::new());
+    let (url_resolver, url_promise) = futures::channel::oneshot::channel::<(String, String)>();
+    let flow = {
+        let service = std::sync::Arc::clone(&service);
+        let slot = std::sync::Arc::clone(claude_oauth);
+        async move {
+            let result: anyhow::Result<()> = async {
+                let tokens = service
+                    .start_oauth_flow(
+                        move |manual_url, automatic_url| async move {
+                            // automaticUrl is always defined when skipBrowserOpen
+                            // is set.
+                            let _ =
+                                url_resolver.send((manual_url, automatic_url.unwrap_or_default()));
+                        },
+                        crate::services::oauth::StartOAuthFlowOptions {
+                            login_with_claude_ai: crate::utils::zod::js_to_boolean(
+                                &login_with_claude_ai,
+                            ),
+                            skip_browser_open: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                // installOAuthTokens: performLogout (clear stale state) →
+                // store profile → saveOAuthTokensIfNeeded →
+                // clearOAuthTokenCache → clearAuthRelatedCaches.
+                crate::cli::handlers::auth::install_oauth_tokens(&tokens).await?;
+                crate::services::analytics::log_event(
+                    "tengu_oauth_success",
+                    serde_json::json!({ "loginWithClaudeAi": login_with_claude_ai }),
+                );
+                Ok(())
+            }
+            .await;
+            // CC's `.finally`.
+            service.cleanup();
+            {
+                let mut slot = lock_claude_oauth(&slot);
+                if slot
+                    .as_ref()
+                    .is_some_and(|active| std::sync::Arc::ptr_eq(&active.service, &service))
+                {
+                    *slot = None;
+                }
+            }
+            // CC's `void flow.catch(…)`, after the `.finally`.
+            result.map_err(|error| {
+                crate::utils::debug::log_for_debugging_with_level(
+                    &format!(
+                        "claude_authenticate flow ended: {}",
+                        crate::utils::errors::js_error_string(&error)
+                    ),
+                    crate::utils::debug::DebugLogLevel::Info,
+                );
+                error.to_string()
+            })
+        }
+    };
+    let flow = crate::utils::process_runtime::AsyncContextSnapshot::capture()
+        .scope(flow)
+        .boxed()
+        .shared();
+    // Set before the flow runs, so its `.finally` comes after, as in CC.
+    *lock_claude_oauth(claude_oauth) = Some(ClaudeOAuth {
+        service,
+        flow: flow.clone(),
+    });
+    // CC's promise runs to its end whoever awaits it.
+    spawn_detached_session_work(flow.clone().map(drop));
+
+    // Race against the flow: if it fails before handing over the URLs (the
+    // listener does not start), the URLs would never come and the stdin loop
+    // would wedge. The flow ending first otherwise is unreachable in practice
+    // (it is suspended on the same URLs).
+    let urls = tokio::select! {
+        biased;
+        Ok(urls) = url_promise => Ok(urls),
+        result = flow => Err(result.err().unwrap_or_else(|| {
+            "OAuth flow completed without producing auth URLs".to_string()
+        })),
+    };
+    match urls {
+        Ok((manual_url, automatic_url)) => control_success(
+            &control.request_id,
+            Some(serde_json::json!({
+                "manualUrl": manual_url,
+                "automaticUrl": automatic_url,
+            })),
+        ),
+        Err(message) => control_error(&control.request_id, &message),
+    }
+}
+
+/// Maps to: CC `cli/print.ts:3608-3650`, the `claude_oauth_callback` and
+/// `claude_oauth_wait_for_completion` requests. The manual code goes in at
+/// once, in stdin order, so a later `claude_authenticate` cannot replace the
+/// service before it lands. The response waits for the flow on a task of its
+/// own: the stdin loop is serial, and the flow may only settle through a
+/// later callback on stdin.
+///
+/// A missing or non-string `authorizationCode` reaches the exchange as an
+/// empty string, where CC passes the value as sent (absent, it leaves the
+/// body's `code` out); the server rejects both.
+fn claude_oauth_callback_or_wait(
+    control: &ControlInput,
+    subtype: &str,
+    claude_oauth: &ClaudeOAuthSlot,
+) {
+    let active = lock_claude_oauth(claude_oauth)
+        .as_ref()
+        .map(|active| (std::sync::Arc::clone(&active.service), active.flow.clone()));
+    let Some((service, flow)) = active else {
+        control_error(&control.request_id, "No active claude_authenticate flow");
+        return;
+    };
+    if subtype == "claude_oauth_callback" {
+        let field = |name| {
+            control
+                .request
+                .get(name)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        };
+        service.handle_manual_auth_code_input(field("authorizationCode"), field("state"));
+    }
+    let request_id = control.request_id.clone();
+    spawn_detached_session_work(async move {
+        match flow.await {
+            Ok(()) => control_success(
+                &request_id,
+                Some(serde_json::json!({
+                    "account": sdk_account(
+                        crate::utils::auth::get_account_information(),
+                        crate::utils::model::providers::get_api_provider().as_str(),
+                    ),
+                })),
+            ),
+            Err(message) => control_error(&request_id, &message),
+        }
+    });
+}
+
+/// Maps to: CC `cli/print.ts:4470-4479` and `:3637-3644`, the `account` of
+/// the initialize response and of a finished OAuth flow:
+/// `getAccountInformation()`'s fields and `getAPIProvider()`, which tells "not
+/// logged in" (first party, `tokenSource: none`) from "third party, login not
+/// applicable" (no other field). A field CC leaves `undefined` is left out.
+fn sdk_account(
+    account: Option<crate::utils::auth::UserAccountInfo>,
+    api_provider: &str,
+) -> serde_json::Value {
+    let account = account.unwrap_or_default();
+    let mut fields = serde_json::Map::new();
+    for (key, value) in [
+        ("email", account.email),
+        ("organization", account.organization),
+        ("subscriptionType", account.subscription),
+        ("tokenSource", account.token_source),
+        (
+            "apiKeySource",
+            account
+                .api_key_source
+                .and_then(crate::utils::auth::ApiKeySource::status_label)
+                .map(ToOwned::to_owned),
+        ),
+    ] {
+        if let Some(value) = value {
+            fields.insert(key.to_string(), value.into());
+        }
+    }
+    fields.insert("apiProvider".to_string(), api_provider.into());
+    fields.into()
 }
 
 fn read_state_seed_from_control(
@@ -4728,9 +4981,10 @@ async fn initialize_control_response(
             ),
             "available_output_styles": available_output_styles,
             "models": sdk_model_infos(),
-            "account": {
-                "apiProvider": crate::utils::model::providers::get_api_provider_for_statsig()
-            },
+            "account": sdk_account(
+                crate::utils::auth::get_account_information(),
+                crate::utils::model::providers::get_api_provider().as_str(),
+            ),
             "pid": std::process::id(),
         })
     })
@@ -5307,9 +5561,35 @@ fn stdout_json_line(value: serde_json::Value) {
 
 fn write_stdout_line(line: &str) {
     use std::io::Write;
+    #[cfg(test)]
+    if let Some(lines) = STDOUT_LINES_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        let _ = lines.try_send(line.to_string());
+        return;
+    }
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{line}");
     let _ = stdout.flush();
+}
+
+/// Where [`write_stdout_line`] sends its lines once a test has asked for them
+/// ([`capture_stdout_lines_for_test`]), so the test reads them as they come —
+/// those a detached task writes included. Process-wide, which only nextest's
+/// process per test makes safe.
+#[cfg(test)]
+static STDOUT_LINES_FOR_TEST: std::sync::Mutex<Option<async_channel::Sender<String>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn capture_stdout_lines_for_test() -> async_channel::Receiver<String> {
+    let (sender, receiver) = async_channel::unbounded();
+    *STDOUT_LINES_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+    receiver
 }
 
 fn fail(message: &str) -> i32 {
@@ -5742,6 +6022,363 @@ mod tests {
         let _ = std::fs::remove_dir_all(&managed);
     }
 
+    /// The next control response written to stdout, whichever task wrote it.
+    async fn next_control_response(lines: &async_channel::Receiver<String>) -> serde_json::Value {
+        loop {
+            let line = lines.recv().await.expect("stdout capture");
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if value["type"] == "control_response" {
+                return value["response"].clone();
+            }
+        }
+    }
+
+    fn oauth_control(request_id: &str, request: serde_json::Value) -> ControlInput {
+        ControlInput {
+            request_id: request_id.to_string(),
+            request,
+        }
+    }
+
+    /// The `tengu_oauth_*` events logged so far, in order.
+    fn oauth_events() -> Vec<(String, serde_json::Value)> {
+        crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("tengu_oauth"))
+            .collect()
+    }
+
+    /// CC `print.ts:3514-3607`: a flow whose listener does not start (the
+    /// closed gate refuses the bind) fails before handing over the URLs, so
+    /// the race answers with its error, after the flow's `.finally` emptied
+    /// the slot; a callback then finds no flow (`:3611-3616`).
+    #[test]
+    fn claude_authenticate_answers_a_flow_that_fails_before_its_urls() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let lines = capture_stdout_lines_for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = ClaudeOAuthSlot::default();
+        runtime.block_on(async {
+            claude_authenticate(
+                &oauth_control("auth", serde_json::json!({"subtype": "claude_authenticate"})),
+                &slot,
+            )
+            .await;
+            assert_eq!(
+                next_control_response(&lines).await,
+                serde_json::json!({
+                    "subtype": "error",
+                    "request_id": "auth",
+                    "error": crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE,
+                })
+            );
+            assert!(lock_claude_oauth(&slot).is_none());
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "callback",
+                    serde_json::json!({
+                        "subtype": "claude_oauth_callback",
+                        "authorizationCode": "code",
+                        "state": "state",
+                    }),
+                ),
+                "claude_oauth_callback",
+                &slot,
+            );
+            assert_eq!(
+                next_control_response(&lines).await,
+                serde_json::json!({
+                    "subtype": "error",
+                    "request_id": "callback",
+                    "error": "No active claude_authenticate flow",
+                })
+            );
+        });
+        assert_eq!(
+            oauth_events(),
+            [(
+                "tengu_oauth_flow_start".to_string(),
+                serde_json::json!({"loginWithClaudeAi": true})
+            )]
+        );
+    }
+
+    /// CC `print.ts:3514-3650`: with a listener running, both URLs come back
+    /// (the automatic one redirecting to its localhost port). A wait sent
+    /// before the callback and the callback itself are answered once the
+    /// flow settles — here with the exchange the closed gate refuses, the
+    /// pasted code in its body — and the flow's `.finally` has emptied the
+    /// slot by then. `loginWithClaudeAi` goes as sent: `""` is not nullish,
+    /// so the event carries it, and falsy, so the Console authorizes.
+    #[test]
+    fn claude_authenticate_hands_back_both_urls_and_answers_the_callback() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        // The production OAuth endpoints.
+        let _local = EnvVarGuard::unset("USE_LOCAL_OAUTH");
+        let _staging = EnvVarGuard::unset("USE_STAGING_OAUTH");
+        let _custom = EnvVarGuard::unset("CLAUDE_CODE_CUSTOM_OAUTH_URL");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        crate::services::oauth::queue_listener_socket_for_test(socket);
+        let lines = capture_stdout_lines_for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = ClaudeOAuthSlot::default();
+        runtime.block_on(async {
+            claude_authenticate(
+                &oauth_control(
+                    "auth",
+                    serde_json::json!({"subtype": "claude_authenticate", "loginWithClaudeAi": ""}),
+                ),
+                &slot,
+            )
+            .await;
+            let response = next_control_response(&lines).await;
+            assert_eq!(response["subtype"], "success", "{response}");
+            assert_eq!(response["request_id"], "auth");
+            let manual_url = response["response"]["manualUrl"].as_str().unwrap();
+            let automatic_url = response["response"]["automaticUrl"].as_str().unwrap();
+            for url in [manual_url, automatic_url] {
+                assert!(
+                    url.starts_with("https://platform.claude.com/oauth/authorize?"),
+                    "{url}"
+                );
+            }
+            assert!(
+                manual_url.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"),
+                "{manual_url}"
+            );
+            assert!(
+                automatic_url.contains(&format!(
+                    "redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback"
+                )),
+                "{automatic_url}"
+            );
+            assert!(lock_claude_oauth(&slot).is_some());
+
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "wait",
+                    serde_json::json!({"subtype": "claude_oauth_wait_for_completion"}),
+                ),
+                "claude_oauth_wait_for_completion",
+                &slot,
+            );
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "callback",
+                    serde_json::json!({
+                        "subtype": "claude_oauth_callback",
+                        "authorizationCode": "pasted-code",
+                        "state": "pasted-state",
+                    }),
+                ),
+                "claude_oauth_callback",
+                &slot,
+            );
+            let mut answered = vec![
+                next_control_response(&lines).await,
+                next_control_response(&lines).await,
+            ];
+            answered.sort_by_key(|response| response["request_id"].to_string());
+            for (response, request_id) in answered.iter().zip(["callback", "wait"]) {
+                assert_eq!(
+                    response,
+                    &serde_json::json!({
+                        "subtype": "error",
+                        "request_id": request_id,
+                        "error": crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE,
+                    })
+                );
+            }
+            assert!(lock_claude_oauth(&slot).is_none());
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "late",
+                    serde_json::json!({"subtype": "claude_oauth_wait_for_completion"}),
+                ),
+                "claude_oauth_wait_for_completion",
+                &slot,
+            );
+            assert_eq!(
+                next_control_response(&lines).await,
+                serde_json::json!({
+                    "subtype": "error",
+                    "request_id": "late",
+                    "error": "No active claude_authenticate flow",
+                })
+            );
+        });
+        let body = crate::services::oauth::client::LAST_EXCHANGE_BODY
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(body["code"], "pasted-code");
+        assert_eq!(
+            oauth_events(),
+            [
+                (
+                    "tengu_oauth_flow_start".to_string(),
+                    serde_json::json!({"loginWithClaudeAi": ""})
+                ),
+                (
+                    "tengu_oauth_auth_code_received".to_string(),
+                    serde_json::json!({"automatic": false})
+                ),
+            ]
+        );
+    }
+
+    /// CC `print.ts:3522-3527`, `:3567-3575`: a second request cleans up the
+    /// first flow — its listener closed — and takes the slot, which the
+    /// first flow, left pending, never empties.
+    #[test]
+    fn a_second_claude_authenticate_replaces_the_first() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        for _ in 0..2 {
+            crate::services::oauth::queue_listener_socket_for_test(
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            );
+        }
+        let lines = capture_stdout_lines_for_test();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let slot = ClaudeOAuthSlot::default();
+        let authenticate = serde_json::json!({"subtype": "claude_authenticate"});
+        runtime.block_on(async {
+            claude_authenticate(&oauth_control("first", authenticate.clone()), &slot).await;
+            assert_eq!(next_control_response(&lines).await["subtype"], "success");
+            let first = std::sync::Arc::clone(&lock_claude_oauth(&slot).as_ref().unwrap().service);
+            let first_listener = first.listener_for_test().unwrap();
+            assert!(!first_listener.is_closed_for_test());
+
+            claude_authenticate(&oauth_control("second", authenticate), &slot).await;
+            assert_eq!(next_control_response(&lines).await["subtype"], "success");
+            assert!(first_listener.is_closed_for_test());
+            let slot = lock_claude_oauth(&slot);
+            let second = &slot.as_ref().unwrap().service;
+            assert!(!std::sync::Arc::ptr_eq(&first, second));
+            assert!(!second.listener_for_test().unwrap().is_closed_for_test());
+        });
+    }
+
+    /// CC `print.ts:3568-3573`: a flow that settles after a later request
+    /// replaced it leaves the slot to its successor (`claudeOAuth?.service
+    /// === service`). On print's own topology — the session's current_thread
+    /// runtime published as the process runtime — the pasted code only wakes
+    /// the first flow, and the second request takes the slot before that flow
+    /// runs its exchange (which the closed gate refuses) and its `.finally`.
+    #[test]
+    fn a_replaced_flow_that_settles_leaves_the_slot_to_its_successor() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        crate::utils::process_runtime::set_process_runtime_handle(runtime.handle().clone());
+        assert_eq!(
+            crate::utils::process_runtime::process_runtime_handle()
+                .unwrap()
+                .runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+        for _ in 0..2 {
+            crate::services::oauth::queue_listener_socket_for_test(
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            );
+        }
+        let lines = capture_stdout_lines_for_test();
+        let slot = ClaudeOAuthSlot::default();
+        let authenticate = serde_json::json!({"subtype": "claude_authenticate"});
+        runtime.block_on(async {
+            claude_authenticate(&oauth_control("first", authenticate.clone()), &slot).await;
+            assert_eq!(next_control_response(&lines).await["subtype"], "success");
+            let first = std::sync::Arc::clone(&lock_claude_oauth(&slot).as_ref().unwrap().service);
+            claude_oauth_callback_or_wait(
+                &oauth_control(
+                    "callback",
+                    serde_json::json!({
+                        "subtype": "claude_oauth_callback",
+                        "authorizationCode": "first-code",
+                        "state": "first-state",
+                    }),
+                ),
+                "claude_oauth_callback",
+                &slot,
+            );
+            claude_authenticate(&oauth_control("second", authenticate), &slot).await;
+            let mut answered = vec![
+                next_control_response(&lines).await,
+                next_control_response(&lines).await,
+            ];
+            answered.sort_by_key(|response| response["request_id"].to_string());
+            assert_eq!(
+                answered[0],
+                serde_json::json!({
+                    "subtype": "error",
+                    "request_id": "callback",
+                    "error": crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE,
+                })
+            );
+            assert_eq!(answered[1]["request_id"], "second");
+            assert_eq!(answered[1]["subtype"], "success");
+            let slot = lock_claude_oauth(&slot);
+            let active = slot.as_ref().expect("the second flow keeps the slot");
+            assert!(!std::sync::Arc::ptr_eq(&first, &active.service));
+        });
+        let body = crate::services::oauth::client::LAST_EXCHANGE_BODY
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(body["code"], "first-code");
+    }
+
+    /// CC `print.ts:4470-4479`, `:3637-3644`: the fields
+    /// `getAccountInformation()` set, in CC's order, and `apiProvider`; under
+    /// a third-party provider (no account information) only `apiProvider`.
+    #[test]
+    fn sdk_account_leaves_out_what_cc_leaves_undefined() {
+        assert_eq!(
+            sdk_account(None, "bedrock").to_string(),
+            r#"{"apiProvider":"bedrock"}"#
+        );
+        let account = crate::utils::auth::UserAccountInfo {
+            subscription: Some("Claude Max".to_string()),
+            token_source: None,
+            api_key_source: Some(crate::utils::auth::ApiKeySource::LoginManagedKey),
+            organization: Some("Org".to_string()),
+            email: Some("user@example.com".to_string()),
+        };
+        assert_eq!(
+            sdk_account(Some(account), "firstParty").to_string(),
+            r#"{"email":"user@example.com","organization":"Org","subscriptionType":"Claude Max","apiKeySource":"/login managed key","apiProvider":"firstParty"}"#
+        );
+    }
+
     /// [`handle_control_request`] for tests that do not look at the
     /// elicitation registration or the prompt-suggestion option: a set and
     /// an option of its own, and no registration.
@@ -5759,6 +6396,7 @@ mod tests {
             sdk_control,
             &ElicitationRegistered::default(),
             &|_| {},
+            &ClaudeOAuthSlot::default(),
         )
         .await
     }
@@ -6002,6 +6640,7 @@ mod tests {
             &SdkControlBridge::default(),
             &registered,
             &|_| panic!("nothing connected"),
+            &ClaudeOAuthSlot::default(),
         )
         .await;
         assert!(registered.lock().unwrap().is_empty());
@@ -6092,6 +6731,7 @@ mod tests {
             &SdkControlBridge::default(),
             &registered,
             &|_| panic!("nothing connected"),
+            &ClaudeOAuthSlot::default(),
         )
         .await;
         assert!(registered.lock().unwrap().is_empty());
@@ -13691,6 +14331,7 @@ mod tests {
                 &bridge,
                 &ElicitationRegistered::default(),
                 &|_| {},
+                &ClaudeOAuthSlot::default(),
             )
             .await;
             // A store not made yet is CC's initial state, with the flag off.
@@ -15803,6 +16444,46 @@ mod tests {
                 .iter()
                 .filter(|command| command.user_invocable)
                 .count()
+        );
+    }
+
+    /// CC `print.ts:4470-4479`: the initialize response's `account` is
+    /// `getAccountInformation()`'s and the provider — the OAuth token's source
+    /// for a first-party session holding an environment token, the provider
+    /// alone under Bedrock.
+    #[tokio::test(flavor = "current_thread")]
+    async fn initialize_carries_the_account_information() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _api_key = EnvVarGuard::unset("ANTHROPIC_API_KEY");
+        let _auth_token = EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN");
+        let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
+        let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
+        let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_TOKEN", "env-token");
+        let commands = std::sync::Arc::new(Vec::new());
+        {
+            let _bedrock = EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK");
+            let response = initialize_control_response(std::sync::Arc::clone(&commands))
+                .await
+                .expect("response worker");
+            assert_eq!(
+                response["account"],
+                serde_json::json!({
+                    "tokenSource": "CLAUDE_CODE_OAUTH_TOKEN",
+                    "apiProvider": "firstParty",
+                })
+            );
+        }
+        let _bedrock = EnvVarGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
+        let response = initialize_control_response(commands)
+            .await
+            .expect("response worker");
+        assert_eq!(
+            response["account"],
+            serde_json::json!({"apiProvider": "bedrock"})
         );
     }
 
