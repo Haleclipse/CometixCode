@@ -696,6 +696,24 @@ impl FakeOAuthRequest {
     }
 }
 
+/// What a [`FakeOAuthServer::respond_with`] handler answers.
+#[derive(Clone, Debug)]
+pub struct FakeOAuthReply {
+    pub status: u16,
+    /// Besides `content-length` and `connection`; `content-type` is
+    /// `application/json` unless given.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+type FakeOAuthHandler = std::sync::Arc<dyn Fn(&FakeOAuthRequest) -> FakeOAuthReply + Send + Sync>;
+
+#[derive(Clone)]
+enum FakeOAuthResponse {
+    Fixed(u16, String),
+    Handler(FakeOAuthHandler),
+}
+
 /// A loopback stand-in for the Anthropic OAuth endpoints, for a test that
 /// opens the L2 gate (PORTING.md, `OAuth credential side-effect closure`):
 /// every endpoint of the OAuth configuration (`constants/oauth.rs`'s test
@@ -716,7 +734,8 @@ impl FakeOAuthRequest {
 pub struct FakeOAuthServer {
     address: std::net::SocketAddr,
     requests: std::sync::Arc<std::sync::Mutex<Vec<FakeOAuthRequest>>>,
-    responses: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>>,
+    responses:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, FakeOAuthResponse>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     server: Option<std::thread::JoinHandle<()>>,
     config_home: std::path::PathBuf,
@@ -780,7 +799,7 @@ impl FakeOAuthServer {
         }
     }
 
-    fn default_responses() -> std::collections::HashMap<String, (u16, String)> {
+    fn default_responses() -> std::collections::HashMap<String, FakeOAuthResponse> {
         let profile = serde_json::json!({
             "account": {
                 "uuid": "fake-account",
@@ -831,7 +850,12 @@ impl FakeOAuthServer {
             ),
         ]
         .into_iter()
-        .map(|(route, body)| (route.to_string(), (200, body.to_string())))
+        .map(|(route, body)| {
+            (
+                route.to_string(),
+                FakeOAuthResponse::Fixed(200, body.to_string()),
+            )
+        })
         .collect()
     }
 
@@ -841,7 +865,27 @@ impl FakeOAuthServer {
         self.responses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(route.to_string(), (status, body.into()));
+            .insert(
+                route.to_string(),
+                FakeOAuthResponse::Fixed(status, body.into()),
+            );
+    }
+
+    /// Answers `route` with what `handler` makes of each request from now
+    /// on — for a protocol whose answer depends on the request (an MCP
+    /// server behind its own authorization).
+    pub fn respond_with(
+        &self,
+        route: &str,
+        handler: impl Fn(&FakeOAuthRequest) -> FakeOAuthReply + Send + Sync + 'static,
+    ) {
+        self.responses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                route.to_string(),
+                FakeOAuthResponse::Handler(std::sync::Arc::new(handler)),
+            );
     }
 
     /// The requests answered so far, in order.
@@ -870,7 +914,7 @@ impl FakeOAuthServer {
     fn answer(
         mut stream: std::net::TcpStream,
         requests: &std::sync::Mutex<Vec<FakeOAuthRequest>>,
-        responses: &std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
+        responses: &std::sync::Mutex<std::collections::HashMap<String, FakeOAuthResponse>>,
     ) {
         use std::io::{Read as _, Write as _};
         let mut request = Vec::new();
@@ -909,27 +953,56 @@ impl FakeOAuthServer {
         }
         let body_end = request.len().min(header_end + length);
         let route = format!("{method} {path}");
+        let request = FakeOAuthRequest {
+            method: method.clone(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers,
+            body: String::from_utf8_lossy(&request[header_end..body_end]).into_owned(),
+        };
         requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(FakeOAuthRequest {
-                method: method.clone(),
-                path: path.to_string(),
-                query: query.to_string(),
-                headers,
-                body: String::from_utf8_lossy(&request[header_end..body_end]).into_owned(),
-            });
-        let (status, body) = responses
+            .push(request.clone());
+        let response = responses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&route)
-            .cloned()
-            .unwrap_or((404, r#"{"error":"not_found"}"#.to_string()));
+            .cloned();
+        // The handler runs outside the lock, which it may want for `respond`.
+        let reply = match response {
+            Some(FakeOAuthResponse::Fixed(status, body)) => FakeOAuthReply {
+                status,
+                headers: Vec::new(),
+                body,
+            },
+            Some(FakeOAuthResponse::Handler(handler)) => handler(&request),
+            None => FakeOAuthReply {
+                status: 404,
+                headers: Vec::new(),
+                body: r#"{"error":"not_found"}"#.to_string(),
+            },
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            reply.status,
+            if reply.status < 400 { "OK" } else { "Error" }
+        );
+        if !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
+            head.push_str("content-type: application/json\r\n");
+        }
+        for (name, value) in &reply.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            if status < 400 { "OK" } else { "Error" },
-            body.len()
+            "{head}content-length: {}\r\nconnection: close\r\n\r\n{}",
+            reply.body.len(),
+            reply.body
         );
     }
 }

@@ -830,6 +830,13 @@ mod runtime {
     use crate::services::mcp::sdk_control_transport::{
         SdkControlClientTransport, SendMcpMessageCallback,
     };
+    use crate::utils::mcp_sdk::client::auth::UnauthorizedError;
+    use crate::utils::mcp_sdk::client::streamable_http::{
+        AuthorizedHttpClient, AuthorizedHttpError,
+    };
+    use crate::utils::mcp_sdk::shared::transport::{
+        FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
+    };
     use futures::StreamExt;
     use futures::stream::{self, BoxStream};
     use http::{HeaderName, HeaderValue};
@@ -1919,20 +1926,52 @@ mod runtime {
         }
     }
 
-    pub(super) fn streamable_http_auth_header(
-        oauth_token: Option<String>,
-        session_bearer: Option<String>,
-        has_static_authorization: bool,
-    ) -> Option<String> {
-        // Maps to: CC HTTP MCP request header precedence in
-        // `connectToServer`: OAuth provider wins; otherwise session ingress
-        // bearer is attached when no static Authorization header overrides it.
-        if oauth_token.is_some() {
-            oauth_token
-        } else if !has_static_authorization {
-            session_bearer
-        } else {
-            None
+    /// Maps to: CC `services/mcp/client.ts:463` `MCP_REQUEST_TIMEOUT_MS`.
+    const MCP_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+    /// Maps to: CC `services/mcp/client.ts:471` `MCP_STREAMABLE_HTTP_ACCEPT`.
+    const MCP_STREAMABLE_HTTP_ACCEPT: &str = "application/json, text/event-stream";
+
+    /// Maps to: CC `services/mcp/client.ts:492-550` `wrapFetchWithTimeout`: a
+    /// GET as it is — for MCP transports a long-lived SSE stream — anything
+    /// else with the Accept value the Streamable HTTP spec requires and a
+    /// fresh 60 s timeout. Deviation: the timeout runs until the body is
+    /// read, where CC's ends with the response headers; the requests this
+    /// fetch sends are OAuth's, whose bodies are small JSON.
+    fn wrap_fetch_with_timeout(base_fetch: Arc<dyn FetchLike>) -> Arc<dyn FetchLike> {
+        Arc::new(TimeoutFetch { base_fetch })
+    }
+
+    struct TimeoutFetch {
+        base_fetch: Arc<dyn FetchLike>,
+    }
+
+    impl FetchLike for TimeoutFetch {
+        fn fetch(
+            &self,
+            mut request: FetchRequest,
+        ) -> futures::future::BoxFuture<'_, Result<FetchResponse, FetchError>> {
+            Box::pin(async move {
+                // Skip timeout for GET requests - in MCP transports, these are long-lived SSE streams.
+                if request.method == reqwest::Method::GET {
+                    return self.base_fetch.fetch(request).await;
+                }
+                if !request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("accept"))
+                {
+                    request
+                        .headers
+                        .push(("accept".to_string(), MCP_STREAMABLE_HTTP_ACCEPT.to_string()));
+                }
+                tokio::time::timeout(
+                    Duration::from_millis(MCP_REQUEST_TIMEOUT_MS),
+                    self.base_fetch.fetch(request),
+                )
+                .await
+                .map_err(|_| FetchError::Other(anyhow::anyhow!("The operation timed out.")))?
+            })
         }
     }
 
@@ -1951,47 +1990,6 @@ mod runtime {
         Ok(result)
     }
 
-    async fn streamable_http_config(
-        name: &str,
-        config: &ScopedMcpServerConfig,
-        url: &str,
-    ) -> anyhow::Result<StreamableHttpClientTransportConfig> {
-        // Maps to: CC `StreamableHTTPClientTransportOptions.requestInit.headers`.
-        let mut headers = BTreeMap::from([(
-            "User-Agent".to_string(),
-            crate::utils::http::get_mcp_user_agent(),
-        )]);
-        headers.extend(
-            crate::services::mcp::headers_helper::get_mcp_server_headers(name, config).await,
-        );
-
-        let oauth_token = crate::services::mcp::auth::ClaudeAuthProvider::new(name, config)
-            .tokens()
-            .await?
-            .and_then(|tokens| tokens.access_token)
-            .filter(|token| !token.is_empty());
-        let (session_bearer, session_headers) = session_ingress_auth();
-        let has_static_authorization = headers
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case("authorization"));
-        let auth_header =
-            streamable_http_auth_header(oauth_token, session_bearer, has_static_authorization);
-        if auth_header.is_none() && !has_static_authorization {
-            headers.extend(session_headers);
-        }
-
-        // rmcp re-initializes an expired session in the transport by default.
-        // The SDK transport CC uses throws instead, and the tool call clears
-        // the connection and retries on a fresh one (`client.ts:3210-3231`,
-        // `:1912-1922`).
-        Ok(
-            StreamableHttpClientTransportConfig::with_uri(url.to_string())
-                .custom_headers(header_map_from_strings(headers)?)
-                .reinit_on_expired_session(false)
-                .auth_header(auth_header.unwrap_or_default()),
-        )
-    }
-
     fn claude_ai_proxy_http_config(
         url: &str,
         token: String,
@@ -2008,7 +2006,7 @@ mod runtime {
             ),
         ]);
         // No session re-initialization in the transport, as in
-        // `streamable_http_config`.
+        // `serve_streamable_http`.
         Ok(
             StreamableHttpClientTransportConfig::with_uri(url.to_string())
                 .custom_headers(header_map_from_strings(headers)?)
@@ -2017,17 +2015,68 @@ mod runtime {
         )
     }
 
+    /// Maps to: CC `services/mcp/client.ts:800-865`, `connectToServer`'s
+    /// `http` transport: a `ClaudeAuthProvider` authorizing each request,
+    /// the fetch CC wraps for it, and `requestInit` headers — the user agent,
+    /// the session ingress token when the server has no OAuth tokens, then
+    /// the server's own headers, which override both and the provider's.
     async fn serve_streamable_http(
         name: &str,
         config: &ScopedMcpServerConfig,
         url: &str,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        let mut transport_config = streamable_http_config(name, config, url).await?;
-        if transport_config.auth_header.as_deref() == Some("") {
-            transport_config.auth_header = None;
+        let session_ingress_token =
+            crate::utils::session_ingress_auth::get_session_ingress_auth_token();
+        // Create an auth provider for this server
+        let auth_provider = crate::services::mcp::auth::ClaudeAuthProvider::new(name, config);
+        // Get combined headers (static + dynamic)
+        let combined_headers =
+            crate::services::mcp::headers_helper::get_mcp_server_headers(name, config).await;
+        // Check if this server has stored OAuth tokens. If so, the SDK's
+        // authProvider will set Authorization — don't override with the
+        // session ingress token (SDK merges requestInit AFTER authProvider).
+        let has_oauth_tokens = auth_provider.tokens().await?.is_some();
+
+        let mut headers = BTreeMap::from([(
+            "User-Agent".to_string(),
+            crate::utils::http::get_mcp_user_agent(),
+        )]);
+        if let Some(token) = session_ingress_token.filter(|_| !has_oauth_tokens) {
+            headers.insert("Authorization".to_string(), format!("Bearer {token}"));
         }
-        let transport =
-            StreamableHttpClientTransport::with_client(streamable_http_client()?, transport_config);
+        headers.extend(combined_headers);
+
+        // Use fresh timeout per request to avoid stale AbortSignal bug.
+        // Step-up detection wraps innermost so the 403 is seen before the
+        // SDK's handler calls auth() → tokens().
+        let fetch = wrap_fetch_with_timeout(
+            crate::services::mcp::auth::wrap_fetch_with_step_up_detection(
+                Arc::new(GlobalFetch),
+                Arc::clone(&auth_provider),
+            ),
+        );
+        let step_up_provider = Arc::clone(&auth_provider);
+        let client = AuthorizedHttpClient::new(
+            streamable_http_client()?,
+            auth_provider,
+            reqwest::Url::parse(url)?,
+            fetch,
+            Some(headers.clone().into_iter().collect()),
+            Arc::new(move |www_authenticate: &str| {
+                crate::services::mcp::auth::detect_step_up(
+                    &step_up_provider,
+                    Some(www_authenticate),
+                );
+            }),
+        );
+        // rmcp re-initializes an expired session in the transport by default.
+        // The SDK transport CC uses throws instead, and the tool call clears
+        // the connection and retries on a fresh one (`client.ts:3210-3231`,
+        // `:1912-1922`).
+        let transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
+            .custom_headers(header_map_from_strings(headers)?)
+            .reinit_on_expired_session(false);
+        let transport = StreamableHttpClientTransport::with_client(client, transport_config);
         let handler = CometixMcpClientHandler::new(name);
         let timeout = Duration::from_millis(connection_timeout_ms());
         Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
@@ -2447,11 +2496,11 @@ mod runtime {
         Ok(())
     }
 
-    fn remote_auth_context<'a>(
-        config: &'a ScopedMcpServerConfig,
-    ) -> Option<(&'static str, &'a str)> {
+    /// The legacy SSE transport's server, whose 401 is still refreshed and
+    /// recorded here rather than by the SDK's `auth()` in the transport, as
+    /// the Streamable HTTP transport's is.
+    fn remote_auth_context(config: &ScopedMcpServerConfig) -> Option<(&'static str, &str)> {
         match config.transport {
-            Transport::Http => config.url.as_deref().map(|url| ("http", url)),
             Transport::Sse => config.url.as_deref().map(|url| ("sse", url)),
             _ => None,
         }
@@ -2514,7 +2563,8 @@ mod runtime {
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
         match serve_transport(name, config).await {
             Ok(service) => Ok(service),
-            Err(error) if is_auth_error(&error) => {
+            // The Streamable HTTP transport authorizes inside itself.
+            Err(error) if config.transport != Transport::Http && is_auth_error(&error) => {
                 record_remote_auth_challenge(name, config, &error)?;
                 if refresh_after_remote_auth_failure(name, config, &error).await? {
                     match serve_transport(name, config).await {
@@ -2534,7 +2584,82 @@ mod runtime {
         }
     }
 
+    /// Maps to: CC `services/mcp/client.ts:335-361` `handleRemoteAuthFailure`:
+    /// the `tengu_mcp_server_needs_auth` event, the server's needs-auth cache
+    /// entry, and the needs-auth connection.
+    fn handle_remote_auth_failure(
+        name: String,
+        config: ScopedMcpServerConfig,
+        transport_type: &'static str,
+    ) -> McpServerConnection {
+        let mut metadata = Map::new();
+        metadata.insert("transportType".to_string(), transport_type.into());
+        // CC `mcpBaseUrlAnalytics` (`:323-333`).
+        if let Some(url) = crate::services::mcp::utils::get_logging_safe_mcp_base_url(&config) {
+            metadata.insert("mcpServerBaseUrl".to_string(), url.into());
+        }
+        crate::services::analytics::log_event(
+            "tengu_mcp_server_needs_auth",
+            Value::Object(metadata),
+        );
+        let label = match transport_type {
+            "sse" => "SSE",
+            "http" => "HTTP",
+            _ => "claude.ai proxy",
+        };
+        crate::utils::log::log_mcp_debug(
+            &name,
+            &format!("Authentication required for {label} server"),
+        );
+        set_mcp_auth_cache_entry(&name);
+        McpServerConnection::needs_auth(name, config)
+    }
+
+    /// The authorized Streamable HTTP client's own error in `error`, as rmcp
+    /// carries it out of the transport.
+    fn authorized_http_error(error: &anyhow::Error) -> Option<&AuthorizedHttpError> {
+        fn client(transport: &DynamicTransportError) -> Option<&AuthorizedHttpError> {
+            match transport
+                .error
+                .downcast_ref::<StreamableHttpError<AuthorizedHttpError>>()
+            {
+                Some(StreamableHttpError::Client(error)) => Some(error),
+                _ => None,
+            }
+        }
+        error.chain().find_map(|cause| {
+            match (
+                cause.downcast_ref::<ClientInitializeError>(),
+                cause.downcast_ref::<ServiceError>(),
+            ) {
+                (Some(ClientInitializeError::TransportError { error, .. }), _) => client(error),
+                (_, Some(ServiceError::TransportSend(error))) => client(error),
+                _ => None,
+            }
+        })
+    }
+
+    /// CC `error instanceof UnauthorizedError` for a Streamable HTTP
+    /// connection's error.
+    fn is_unauthorized_error(error: &anyhow::Error) -> bool {
+        error
+            .chain()
+            .any(|cause| cause.downcast_ref::<UnauthorizedError>().is_some())
+            || matches!(
+                authorized_http_error(error),
+                Some(AuthorizedHttpError::Unauthorized(_))
+            )
+    }
+
     pub(super) fn is_auth_error(error: &anyhow::Error) -> bool {
+        // CC `errorCode === 401 || e instanceof UnauthorizedError`
+        // (`client.ts:3197-3199`) for the authorized client's errors: its
+        // `StreamableHTTPError` code, or the redirect it could not follow.
+        match authorized_http_error(error) {
+            Some(AuthorizedHttpError::Unauthorized(_)) => return true,
+            Some(AuthorizedHttpError::Status { status, .. }) => return *status == 401,
+            _ => {}
+        }
         for cause in error.chain() {
             if let Some(error) = cause.downcast_ref::<McpRemoteAuthHttpError>() {
                 if matches!(error.status, 401 | 403) {
@@ -2575,12 +2700,17 @@ mod runtime {
     /// Maps to: CC `client.ts:193-206` `isMcpSessionExpiredError`: a 404 to a
     /// request that carried a session id — rmcp's
     /// `StreamableHttpError::SessionExpired`, which reaches the caller inside
-    /// `ServiceError::TransportSend`. CC also requires the body's JSON-RPC
-    /// code -32001; rmcp returns that error before reading the body.
+    /// `ServiceError::TransportSend`, over the authorized client of an `http`
+    /// server or the plain one of a `claudeai-proxy` server. CC also requires
+    /// the body's JSON-RPC code -32001; rmcp returns that error before
+    /// reading the body.
     fn is_mcp_session_expired_error(error: &anyhow::Error) -> bool {
         let session_expired = |cause: &(dyn std::error::Error + 'static)| {
             matches!(
                 cause.downcast_ref::<StreamableHttpError<reqwest::Error>>(),
+                Some(StreamableHttpError::SessionExpired)
+            ) || matches!(
+                cause.downcast_ref::<StreamableHttpError<AuthorizedHttpError>>(),
                 Some(StreamableHttpError::SessionExpired)
             )
         };
@@ -3440,17 +3570,28 @@ mod runtime {
     ) -> McpServerConnection {
         let service = match serve_transport_with_auth_retry(&name, &config).await {
             Ok(service) => service,
+            // CC `client.ts:1110-1123`: an HTTP server needs authentication
+            // only when the SDK's `auth()` cannot authorize without the user.
+            Err(error) if config.transport == Transport::Http && is_unauthorized_error(&error) => {
+                return handle_remote_auth_failure(name, config, "http");
+            }
             Err(error)
-                if remote_transport_uses_auth_cache(config.transport) && is_auth_error(&error) =>
+                if config.transport != Transport::Http
+                    && remote_transport_uses_auth_cache(config.transport)
+                    && is_auth_error(&error) =>
             {
                 if let Err(gate_error) = record_remote_auth_challenge(&name, &config, &error) {
                     return McpConnectionDiscovery::failed(name, &config, gate_error.to_string())
                         .server;
                 }
-                set_mcp_auth_cache_entry(&name);
-                return McpServerConnection::needs_auth(name, config);
+                let transport_type = if config.transport == Transport::Sse {
+                    "sse"
+                } else {
+                    "claudeai-proxy"
+                };
+                return handle_remote_auth_failure(name, config, transport_type);
             }
-            Err(error) if is_auth_error(&error) => {
+            Err(error) if config.transport != Transport::Http && is_auth_error(&error) => {
                 if let Err(gate_error) = record_remote_auth_challenge(&name, &config, &error) {
                     return McpConnectionDiscovery::failed(name, &config, gate_error.to_string())
                         .server;
@@ -3789,10 +3930,13 @@ mod runtime {
 
     /// Maps to: CC `callMCPTool` (`client.ts:3029-3245`) on `client`: the
     /// request, then its error handling — an expired session clears the
-    /// connection and throws `McpSessionExpiredError` (`:3210-3231`). A 401
-    /// refreshes the token and retries once on a fresh connection, where CC
-    /// throws `McpAuthError` (`:3198-3208`). The result is the raw
-    /// `CallToolResult`; `isError` and `processMCPResult` are the caller's.
+    /// connection and throws `McpSessionExpiredError` (`:3210-3231`). A
+    /// legacy SSE server's 401 refreshes the token and retries once on a
+    /// fresh connection, where CC throws `McpAuthError` (`:3198-3208`); an
+    /// `http` server's 401 its transport authorizes, as the SDK's does, and
+    /// one it cannot only sets the needs-auth cache entry. The result is the
+    /// raw `CallToolResult`; `isError` and `processMCPResult` are the
+    /// caller's.
     pub async fn call_mcp_tool(
         client: &McpClient,
         tool_name: &str,
@@ -9419,12 +9563,15 @@ rl.on('line', line => {
                     plugin_source: None,
                 };
                 let client = runtime::connect_to_server(SERVER, &config).await;
+                // The transport's `auth()` meets the closed gate at its first
+                // discovery request; the connection fails with that refusal.
                 assert_eq!(client.connection_type(), McpServerConnectionType::Failed);
-                assert_eq!(
-                    failed_error(&client),
-                    Some(
+                let error = failed_error(&client).unwrap_or_default();
+                assert!(
+                    error.contains(
                         crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE
-                    )
+                    ),
+                    "{error}"
                 );
                 server.await.expect("fixture server task");
                 assert!(!config_home.join(get_storage_file_name()).exists());
@@ -9616,28 +9763,6 @@ rl.on('line', line => {
     }
 
     #[test]
-    fn streamable_http_auth_header_precedence_matches_official_connect_to_server() {
-        assert_eq!(
-            runtime::streamable_http_auth_header(
-                Some("oauth-token".to_string()),
-                Some("session-token".to_string()),
-                false,
-            )
-            .as_deref(),
-            Some("oauth-token")
-        );
-        assert_eq!(
-            runtime::streamable_http_auth_header(None, Some("session-token".to_string()), false,)
-                .as_deref(),
-            Some("session-token")
-        );
-        assert_eq!(
-            runtime::streamable_http_auth_header(None, Some("session-token".to_string()), true,),
-            None
-        );
-    }
-
-    #[test]
     fn runtime_auth_helpers_extract_legacy_sse_www_authenticate_challenges() {
         let insufficient_scope_header =
             "Bearer error=\"insufficient_scope\", scope=\"admin write\"".to_string();
@@ -9824,6 +9949,582 @@ rl.on('line', line => {
         assert_eq!(
             authenticate.mcp_user_facing_name().as_deref(),
             Some(auth.user_facing_name())
+        );
+    }
+
+    /// An `http` MCP server at `/mcp` behind its own authorization server,
+    /// both answered by one [`FakeOAuthServer`] with the gate open. The MCP
+    /// server takes a request whose `Authorization` `accepts` lets through
+    /// and answers `initialize`, `notifications/initialized` and
+    /// `tools/list`; anything else gets `accepts`' refusal.
+    mod http_auth_fixture {
+        use super::*;
+        use crate::utils::test_env::{FakeOAuthReply, FakeOAuthServer};
+
+        pub(super) const SERVER: &str = "docs";
+
+        pub(super) fn config(server: &FakeOAuthServer) -> ScopedMcpServerConfig {
+            ScopedMcpServerConfig {
+                name: None,
+                scope: crate::services::mcp::types::ConfigScope::User,
+                transport: Transport::Http,
+                command: None,
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                url: Some(format!("{}/mcp", server.base_url())),
+                headers: BTreeMap::from([("X-Docs".to_string(), "static".to_string())]),
+                headers_helper: None,
+                oauth: None,
+                ide_running_in_windows: None,
+                ide_name: None,
+                auth_token: None,
+                id: None,
+                plugin_source: None,
+            }
+        }
+
+        /// No session ingress token from the host: none in the environment,
+        /// no file descriptor, and the well-known file somewhere empty.
+        pub(super) fn without_session_ingress(server: &FakeOAuthServer) -> [EnvVarGuard; 3] {
+            [
+                EnvVarGuard::unset("CLAUDE_CODE_SESSION_ACCESS_TOKEN"),
+                EnvVarGuard::unset("CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR"),
+                EnvVarGuard::set(
+                    "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+                    server.config_home().join("no-session-ingress-token"),
+                ),
+            ]
+        }
+
+        pub(super) fn server_key(config: &ScopedMcpServerConfig) -> String {
+            crate::services::mcp::auth::get_server_key(
+                SERVER,
+                "http",
+                config.url.as_deref().unwrap(),
+                &config.headers,
+            )
+        }
+
+        pub(super) fn resource_metadata_url(server: &FakeOAuthServer) -> String {
+            format!(
+                "{}/.well-known/oauth-protected-resource/mcp",
+                server.base_url()
+            )
+        }
+
+        /// A 401 pointing at the protected resource metadata.
+        pub(super) fn unauthorized(server: &FakeOAuthServer) -> FakeOAuthReply {
+            FakeOAuthReply {
+                status: 401,
+                headers: vec![(
+                    "WWW-Authenticate".to_string(),
+                    format!(
+                        r#"Bearer resource_metadata="{}""#,
+                        resource_metadata_url(server)
+                    ),
+                )],
+                body: r#"{"error":"invalid_token"}"#.to_string(),
+            }
+        }
+
+        pub(super) fn serve_mcp(
+            server: &FakeOAuthServer,
+            accepts: impl Fn(Option<&str>) -> Result<(), FakeOAuthReply> + Send + Sync + 'static,
+        ) {
+            server.respond_with("POST /mcp", move |request| {
+                if let Err(refusal) = accepts(request.header("authorization")) {
+                    return refusal;
+                }
+                let message: serde_json::Value =
+                    serde_json::from_str(&request.body).unwrap_or_default();
+                let id = message.get("id").cloned().unwrap_or_default();
+                let result = match message["method"].as_str().unwrap_or_default() {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "docs-fixture", "version": "1.0.0" },
+                    }),
+                    "tools/list" => serde_json::json!({ "tools": [] }),
+                    _ => {
+                        return FakeOAuthReply {
+                            status: 202,
+                            headers: Vec::new(),
+                            body: String::new(),
+                        };
+                    }
+                };
+                FakeOAuthReply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                        .to_string(),
+                }
+            });
+            server.respond("GET /mcp", 405, "");
+            server.respond("DELETE /mcp", 405, "");
+        }
+
+        /// RFC 9728 metadata naming the fake as the authorization server,
+        /// its RFC 8414 metadata with registration, and a token endpoint
+        /// that issues `mcp-new`.
+        pub(super) fn serve_authorization_server(server: &FakeOAuthServer) {
+            let base = server.base_url();
+            server.respond(
+                "GET /.well-known/oauth-protected-resource/mcp",
+                200,
+                serde_json::json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": [base],
+                    "scopes_supported": ["mcp:read"],
+                })
+                .to_string(),
+            );
+            server.respond(
+                "GET /.well-known/oauth-authorization-server",
+                200,
+                serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                })
+                .to_string(),
+            );
+            server.respond(
+                "POST /register",
+                201,
+                serde_json::json!({
+                    "client_id": "dcr-client",
+                    "redirect_uris": ["http://localhost:3118/callback"],
+                })
+                .to_string(),
+            );
+            server.respond(
+                "POST /token",
+                200,
+                serde_json::json!({
+                    "access_token": "mcp-new",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "mcp-refresh-2",
+                })
+                .to_string(),
+            );
+        }
+
+        /// The server's stored entry: a token good for an hour with its
+        /// refresh token and scope, and the registered client.
+        pub(super) fn store_tokens(server: &FakeOAuthServer, config: &ScopedMcpServerConfig) {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let store = serde_json::json!({
+                "mcpOAuth": {
+                    server_key(config): {
+                        "serverName": SERVER,
+                        "serverUrl": config.url,
+                        "accessToken": "mcp-old",
+                        "refreshToken": "mcp-refresh-1",
+                        "expiresAt": now_ms + 3_600_000,
+                        "scope": "mcp:read",
+                        "clientId": "stored-client",
+                    }
+                }
+            });
+            std::fs::write(
+                server.config_home().join(get_storage_file_name()),
+                store.to_string(),
+            )
+            .unwrap();
+        }
+
+        pub(super) fn stored_entry(
+            server: &FakeOAuthServer,
+            config: &ScopedMcpServerConfig,
+        ) -> serde_json::Value {
+            let store: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(server.config_home().join(get_storage_file_name()))
+                    .unwrap(),
+            )
+            .unwrap();
+            store["mcpOAuth"][server_key(config)].clone()
+        }
+
+        pub(super) fn routes(server: &FakeOAuthServer) -> Vec<String> {
+            server
+                .requests()
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect()
+        }
+    }
+
+    /// The SDK's `send` on a 401 (`streamableHttp.js:314-335`): `auth()`
+    /// with the challenge's resource metadata finds the authorization
+    /// server, registers a client (RFC 7591) and, with no tokens to refresh,
+    /// redirects — a transport's provider persisting the scope it would ask
+    /// for and going no further — so the connection needs authentication
+    /// (CC `client.ts:1110-1123`). Its requests go through `_fetchWithInit`,
+    /// carrying the server's own headers.
+    #[test]
+    fn an_http_server_without_tokens_registers_a_client_then_needs_auth() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = config(&server);
+        let refusal = unauthorized(&server);
+        serve_mcp(&server, move |_| Err(refusal.clone()));
+        serve_authorization_server(&server);
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::NeedsAuth,
+                "{:?}",
+                failed_error(&client)
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(
+            routes(&server)[..4],
+            [
+                "POST /mcp",
+                "GET /.well-known/oauth-protected-resource/mcp",
+                "GET /.well-known/oauth-authorization-server",
+                "POST /register",
+            ]
+        );
+        assert!(!routes(&server).contains(&"POST /token".to_string()));
+        let requests = server.requests();
+        assert_eq!(requests[0].header("authorization"), None);
+        for discovery in &requests[1..4] {
+            assert_eq!(discovery.header("x-docs"), Some("static"), "{discovery:?}");
+        }
+        // `wrapFetchWithTimeout` gives a POST without one the Streamable HTTP
+        // Accept value.
+        assert_eq!(
+            requests[3].header("accept"),
+            Some("application/json, text/event-stream")
+        );
+        let registration: serde_json::Value = serde_json::from_str(&requests[3].body).unwrap();
+        assert_eq!(
+            registration,
+            serde_json::json!({
+                "client_name": "Claude Code (docs)",
+                "redirect_uris": ["http://localhost:3118/callback"],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            })
+        );
+        let entry = stored_entry(&server, &config);
+        assert_eq!(entry["clientId"], "dcr-client");
+        assert_eq!(entry["accessToken"], "");
+        assert_eq!(entry["expiresAt"], 0);
+        assert_eq!(
+            entry["discoveryState"],
+            serde_json::json!({
+                "authorizationServerUrl": server.base_url(),
+                "resourceMetadataUrl": resource_metadata_url(&server),
+            })
+        );
+        assert_eq!(entry["stepUpScope"], "mcp:read");
+        assert!(runtime::is_mcp_auth_cached(SERVER));
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(name, metadata)| name == "tengu_mcp_server_needs_auth"
+                    && metadata["transportType"] == "http")
+        );
+    }
+
+    /// The SDK's `send` takes any 401 to `auth()`, a challenge or not
+    /// (`streamableHttp.js:314-335`). Without a challenge or protected
+    /// resource metadata, discovery falls back from the path-aware URL to
+    /// the root one and then to the server's own origin as the authorization
+    /// server (`auth.js:651-674`), which registers the client; the redirect
+    /// has no scope to persist.
+    #[test]
+    fn an_http_401_without_a_challenge_still_authorizes_then_needs_auth() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = config(&server);
+        serve_mcp(&server, |_| {
+            Err(crate::utils::test_env::FakeOAuthReply {
+                status: 401,
+                headers: Vec::new(),
+                body: "unauthorized".to_string(),
+            })
+        });
+        serve_authorization_server(&server);
+        server.respond("GET /.well-known/oauth-protected-resource/mcp", 404, "");
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::NeedsAuth,
+                "{:?}",
+                failed_error(&client)
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(
+            routes(&server),
+            [
+                "POST /mcp",
+                "GET /.well-known/oauth-protected-resource/mcp",
+                "GET /.well-known/oauth-protected-resource",
+                "GET /.well-known/oauth-authorization-server",
+                "POST /register",
+            ]
+        );
+        let entry = stored_entry(&server, &config);
+        assert_eq!(entry["clientId"], "dcr-client");
+        assert_eq!(
+            entry["discoveryState"],
+            serde_json::json!({ "authorizationServerUrl": format!("{}/", server.base_url()) })
+        );
+        assert_eq!(entry.get("stepUpScope"), None);
+        assert!(runtime::is_mcp_auth_cached(SERVER));
+    }
+
+    /// Deviation (L2): with the gate closed, the protected resource discovery
+    /// `authInternal` makes for a cached state without resource metadata
+    /// refuses, and the refusal fails the connection — where the SDK's
+    /// `catch {}` (`auth.js:180-186`) would go on to a redirect and
+    /// needs-auth.
+    #[test]
+    fn a_closed_gate_refuses_the_cached_states_resource_discovery() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = config(&server);
+        let base = server.base_url();
+        let store = serde_json::json!({
+            "mcpOAuth": {
+                server_key(&config): {
+                    "serverName": SERVER,
+                    "serverUrl": config.url,
+                    "accessToken": "",
+                    "expiresAt": 0,
+                    "clientId": "stored-client",
+                    "discoveryState": {
+                        "authorizationServerUrl": base,
+                        "authorizationServerMetadata": {
+                            "issuer": base,
+                            "authorization_endpoint": format!("{base}/authorize"),
+                            "token_endpoint": format!("{base}/token"),
+                            "response_types_supported": ["code"],
+                        },
+                    },
+                }
+            }
+        });
+        std::fs::write(
+            server.config_home().join(get_storage_file_name()),
+            store.to_string(),
+        )
+        .unwrap();
+        let refusal = unauthorized(&server);
+        serve_mcp(&server, move |_| Err(refusal.clone()));
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(client.connection_type(), McpServerConnectionType::Failed);
+            let error = failed_error(&client).unwrap_or_default();
+            assert!(
+                error.contains(
+                    crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE
+                ),
+                "{error}"
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(routes(&server), ["POST /mcp"]);
+        assert!(!runtime::is_mcp_auth_cached(SERVER));
+    }
+
+    /// A 401 to a stored token that has not expired: the transport's
+    /// `auth()` refreshes it (`auth.js` `authInternal`, `:274-296`) and the
+    /// message goes again with the new token.
+    #[test]
+    fn an_http_401_refreshes_the_stored_token_and_sends_again() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = config(&server);
+        store_tokens(&server, &config);
+        let refusal = unauthorized(&server);
+        serve_mcp(&server, move |authorization| {
+            if authorization == Some("Bearer mcp-new") {
+                Ok(())
+            } else {
+                Err(refusal.clone())
+            }
+        });
+        serve_authorization_server(&server);
+        // `response.json()` decodes as UTF-8 and drops a BOM.
+        server.respond(
+            "POST /token",
+            200,
+            "\u{feff}{\"access_token\":\"mcp-new\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"mcp-refresh-2\"}",
+        );
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::Connected,
+                "{:?}",
+                failed_error(&client)
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        let requests = server.requests();
+        assert_eq!(requests[0].header("authorization"), Some("Bearer mcp-old"));
+        let token = requests
+            .iter()
+            .find(|request| request.path == "/token")
+            .expect("a refresh");
+        let form = url::form_urlencoded::parse(token.body.as_bytes())
+            .into_owned()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(form["grant_type"], "refresh_token");
+        assert_eq!(form["refresh_token"], "mcp-refresh-1");
+        assert_eq!(form["client_id"], "stored-client");
+        assert_eq!(form["resource"], format!("{}/mcp", server.base_url()));
+        let resent = requests
+            .iter()
+            .filter(|request| request.path == "/mcp" && request.method == "POST")
+            .nth(1)
+            .expect("the message again");
+        assert_eq!(resent.header("authorization"), Some("Bearer mcp-new"));
+        let entry = stored_entry(&server, &config);
+        assert_eq!(entry["accessToken"], "mcp-new");
+        assert_eq!(entry["refreshToken"], "mcp-refresh-2");
+        assert!(!runtime::is_mcp_auth_cached(SERVER));
+    }
+
+    /// A 403 `insufficient_scope` (`streamableHttp.js:336-362`): CC's
+    /// step-up detection marks the scope pending before the SDK's handler
+    /// runs `auth()` (`auth.ts:1344-1374`), so the token is not refreshed —
+    /// a refresh cannot raise it — and the redirect persists the scope the
+    /// challenge asked for. That `auth()` runs on `_fetch`, without the
+    /// server's own headers.
+    #[test]
+    fn an_http_403_for_more_scope_holds_back_the_refresh_then_needs_auth() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = config(&server);
+        store_tokens(&server, &config);
+        let challenge = format!(
+            r#"Bearer error="insufficient_scope", scope="mcp:write", resource_metadata="{}""#,
+            resource_metadata_url(&server)
+        );
+        serve_mcp(&server, move |_| {
+            Err(crate::utils::test_env::FakeOAuthReply {
+                status: 403,
+                headers: vec![("WWW-Authenticate".to_string(), challenge.clone())],
+                body: r#"{"error":"insufficient_scope"}"#.to_string(),
+            })
+        });
+        serve_authorization_server(&server);
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::NeedsAuth,
+                "{:?}",
+                failed_error(&client)
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert!(!routes(&server).contains(&"POST /token".to_string()));
+        let requests = server.requests();
+        let discovery = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/.well-known/"))
+            .collect::<Vec<_>>();
+        assert!(!discovery.is_empty(), "{:?}", routes(&server));
+        for request in discovery {
+            assert_eq!(request.header("x-docs"), None, "{request:?}");
+        }
+        assert_eq!(stored_entry(&server, &config)["stepUpScope"], "mcp:write");
+    }
+
+    /// CC `client.ts:829-838`: the server's own `Authorization` is spread
+    /// after the provider's — and after the session ingress token, which only
+    /// a server without OAuth tokens gets.
+    #[test]
+    fn an_http_servers_own_authorization_wins_and_ingress_needs_no_oauth_tokens() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _ingress = EnvVarGuard::set("CLAUDE_CODE_SESSION_ACCESS_TOKEN", "ingress-token");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_mcp(&server, |_| Ok(()));
+        let connect = |config: ScopedMcpServerConfig| {
+            block_on_with_process_runtime(async move {
+                let client = runtime::connect_to_server(SERVER, &config).await;
+                assert_eq!(
+                    client.connection_type(),
+                    McpServerConnectionType::Connected,
+                    "{:?}",
+                    failed_error(&client)
+                );
+                runtime::clear_server_cache(SERVER, None).await;
+            });
+        };
+        // No OAuth tokens: the ingress token.
+        connect(config(&server));
+        assert_eq!(
+            server.requests()[0].header("authorization"),
+            Some("Bearer ingress-token")
+        );
+
+        // Stored tokens: the provider's, not the ingress token.
+        store_tokens(&server, &config(&server));
+        let before = server.requests().len();
+        connect(config(&server));
+        assert_eq!(
+            server.requests()[before].header("authorization"),
+            Some("Bearer mcp-old")
+        );
+
+        // The server's own header over both — over stored tokens of its own
+        // (the headers are part of the server key).
+        let mut own = config(&server);
+        own.headers
+            .insert("Authorization".to_string(), "Bearer static".to_string());
+        store_tokens(&server, &own);
+        let before = server.requests().len();
+        connect(own);
+        let sent = &server.requests()[before];
+        assert_eq!(
+            sent.headers
+                .iter()
+                .filter(|(name, _)| name == "authorization")
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>(),
+            ["Bearer static"]
         );
     }
 }

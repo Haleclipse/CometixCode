@@ -120,6 +120,7 @@ pub mod markdown_config_loader;
 pub mod mcp;
 pub mod mcp_instructions_delta;
 pub mod mcp_output_storage;
+pub(crate) mod mcp_sdk;
 pub mod mcp_validation;
 pub mod mcp_websocket_transport;
 pub mod memoize;
