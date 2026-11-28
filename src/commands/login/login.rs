@@ -250,6 +250,8 @@ mod tests {
         app_store: &crate::state::store::AppStore,
         batches: Vec<KeyBatch>,
     ) -> crate::utils::test_render::Played {
+        // The flow stays short of success with the gate closed; F3 sends it.
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         play_keys(
             element! {
                 ContextProvider(value: Context::owned(*crate::utils::theme::current())) {

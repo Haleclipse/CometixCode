@@ -1176,6 +1176,7 @@ mod tests {
     /// choice again.
     #[test]
     fn a_refused_flow_ends_in_the_error_and_retries_into_the_choice() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -1256,6 +1257,7 @@ mod tests {
     /// closed gate refuses) with the manual redirect.
     #[test]
     fn the_paste_prompt_masks_a_code_and_hands_it_to_the_flow() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -1417,6 +1419,7 @@ mod tests {
     /// new start.
     #[test]
     fn setup_token_asks_for_inference_for_a_year_and_retries_into_a_new_start() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _settings = IsolatedProjectSettings::pin();
         crate::utils::process_runtime::initialize_test_process_runtime();

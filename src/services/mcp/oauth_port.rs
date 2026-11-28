@@ -112,6 +112,7 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_port_probe_uses_the_single_default_closed_switch() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

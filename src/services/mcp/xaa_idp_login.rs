@@ -772,6 +772,7 @@ mod runtime {
 
         #[tokio::test]
         async fn oidc_discovery_url_is_joined_like_official() {
+            crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
             // `new URL('.well-known/openid-configuration', base)` throws
             // `Invalid URL` for an unparseable issuer; a parseable one reaches
             // the default-closed request.
@@ -855,6 +856,7 @@ mod runtime {
 
         #[tokio::test]
         async fn xaa_idp_exchange_and_listener_use_canonical_default_closed_gate() {
+            crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
             crate::utils::tls_provider::install_crypto_provider();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -960,6 +962,7 @@ mod tests {
 
     #[test]
     fn issuer_key_jwt_parsing_and_default_closed_cache_write_match_contract() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
             let future_exp = chrono::Utc::now().timestamp() + 3600;
             let jwt = fake_jwt_with_exp(future_exp);

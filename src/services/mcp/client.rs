@@ -9341,6 +9341,7 @@ rl.on('line', line => {
 
     #[test]
     fn streamable_http_401_challenge_returns_unavailable_without_credential_or_auth_cache_write() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let config_home =
             std::env::temp_dir().join(format!("cometix-mcp-http-401-{}", uuid::Uuid::new_v4()));

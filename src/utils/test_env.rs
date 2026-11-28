@@ -675,6 +675,267 @@ impl Drop for FailingApi {
     }
 }
 
+/// One request [`FakeOAuthServer`] answered.
+#[derive(Clone, Debug)]
+pub struct FakeOAuthRequest {
+    pub method: String,
+    /// Without the query.
+    pub path: String,
+    pub query: String,
+    /// Names lowercased, in order.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl FakeOAuthRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A loopback stand-in for the Anthropic OAuth endpoints, for a test that
+/// opens the L2 gate (PORTING.md, `OAuth credential side-effect closure`):
+/// every endpoint of the OAuth configuration (`constants/oauth.rs`'s test
+/// override, CC's local layout with one base) answers here with a canned
+/// success — the token exchange and refresh, the profile, the roles, the API
+/// key, the first token date — which [`Self::respond`] replaces per route.
+///
+/// Starting it gives the test a config home of its own (the run's shared one
+/// holds the harness identity, which an opened outlet would change for every
+/// other test), opens the gate for the process, and leaves the proxy fence
+/// as the recipe set it: the clients reach loopback through `NO_PROXY`.
+/// Dropping it closes the gate again and puts back the endpoint override it
+/// found. The exchange and the refresh share `POST /v1/oauth/token`; a
+/// chunked request body is not read. Hold [`TEST_ENV_LOCK`] while it lives.
+pub struct FakeOAuthServer {
+    address: std::net::SocketAddr,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<FakeOAuthRequest>>>,
+    responses: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+    config_home: std::path::PathBuf,
+    previous_config: Option<crate::constants::oauth::OauthConfig>,
+    _config_home_guard: EnvVarGuard,
+}
+
+impl FakeOAuthServer {
+    pub const ACCESS_TOKEN: &'static str = "fake-oauth-access";
+    pub const REFRESH_TOKEN: &'static str = "fake-oauth-refresh";
+    pub const API_KEY: &'static str = "sk-ant-fake-oauth-key";
+
+    pub fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let config_home = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-fake-oauth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&config_home).unwrap();
+        let config_home_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
+        // The gate's guard first: refused, nothing else is set yet.
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let responses = std::sync::Arc::new(std::sync::Mutex::new(Self::default_responses()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server = {
+            let requests = std::sync::Arc::clone(&requests);
+            let responses = std::sync::Arc::clone(&responses);
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let requests = std::sync::Arc::clone(&requests);
+                    let responses = std::sync::Arc::clone(&responses);
+                    std::thread::spawn(move || Self::answer(stream, &requests, &responses));
+                }
+            })
+        };
+        let previous_config = crate::constants::oauth::set_oauth_config_for_test(Some(
+            crate::constants::oauth::local_oauth_config_for_test(&format!("http://{address}")),
+        ));
+        Self {
+            address,
+            requests,
+            responses,
+            stop,
+            server: Some(server),
+            config_home,
+            previous_config,
+            _config_home_guard: config_home_guard,
+        }
+    }
+
+    fn default_responses() -> std::collections::HashMap<String, (u16, String)> {
+        let profile = serde_json::json!({
+            "account": {
+                "uuid": "fake-account",
+                "email": "fake@example.com",
+                "display_name": "Fake User",
+                "created_at": "2025-01-01T00:00:00Z",
+                "has_claude_max": true,
+                "has_claude_pro": false,
+            },
+            "organization": {
+                "uuid": "fake-org",
+                "organization_type": "claude_max",
+                "rate_limit_tier": "default_claude_max_20x",
+                "has_extra_usage_enabled": false,
+                "billing_type": "stripe_subscription",
+                "subscription_created_at": "2025-01-01T00:00:00Z",
+            },
+        });
+        [
+            (
+                "POST /v1/oauth/token",
+                serde_json::json!({
+                    "access_token": Self::ACCESS_TOKEN,
+                    "refresh_token": Self::REFRESH_TOKEN,
+                    "expires_in": 3600,
+                    "scope": "user:inference user:profile",
+                    "account": {"uuid": "fake-account", "email_address": "fake@example.com"},
+                    "organization": {"uuid": "fake-org"},
+                }),
+            ),
+            ("GET /api/oauth/profile", profile.clone()),
+            ("GET /api/claude_cli_profile", profile),
+            (
+                "GET /api/oauth/claude_cli/roles",
+                serde_json::json!({
+                    "organization_role": "admin",
+                    "workspace_role": null,
+                    "organization_name": "Fake Org",
+                }),
+            ),
+            (
+                "POST /api/oauth/claude_cli/create_api_key",
+                serde_json::json!({ "raw_key": Self::API_KEY }),
+            ),
+            (
+                "GET /api/organization/claude_code_first_token_date",
+                serde_json::json!({ "first_token_date": "2025-01-02T00:00:00Z" }),
+            ),
+        ]
+        .into_iter()
+        .map(|(route, body)| (route.to_string(), (200, body.to_string())))
+        .collect()
+    }
+
+    /// Answers `route` (`"POST /v1/oauth/token"`) with `status` and `body`
+    /// from now on.
+    pub fn respond(&self, route: &str, status: u16, body: impl Into<String>) {
+        self.responses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(route.to_string(), (status, body.into()));
+    }
+
+    /// The requests answered so far, in order.
+    pub fn requests(&self) -> Vec<FakeOAuthRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The config home it set as `CLAUDE_CONFIG_DIR` (a later guard in the
+    /// test may point elsewhere).
+    pub fn config_home(&self) -> &std::path::Path {
+        &self.config_home
+    }
+
+    /// Reads one request whole (headers, then a `content-length` body) and
+    /// answers it, closing the connection; a route without a response is a
+    /// 404.
+    fn answer(
+        mut stream: std::net::TcpStream,
+        requests: &std::sync::Mutex<Vec<FakeOAuthRequest>>,
+        responses: &std::sync::Mutex<std::collections::HashMap<String, (u16, String)>>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let mut lines = head.lines();
+        let mut request_line = lines.next().unwrap_or_default().split(' ');
+        let method = request_line.next().unwrap_or_default().to_string();
+        let target = request_line.next().unwrap_or_default();
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let headers = lines
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                Some((key.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect::<Vec<_>>();
+        let length = headers
+            .iter()
+            .find(|(key, _)| key == "content-length")
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        while request.len() < header_end + length {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => request.extend_from_slice(&chunk[..read]),
+            }
+        }
+        let body_end = request.len().min(header_end + length);
+        let route = format!("{method} {path}");
+        requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(FakeOAuthRequest {
+                method: method.clone(),
+                path: path.to_string(),
+                query: query.to_string(),
+                headers,
+                body: String::from_utf8_lossy(&request[header_end..body_end]).into_owned(),
+            });
+        let (status, body) = responses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&route)
+            .cloned()
+            .unwrap_or((404, r#"{"error":"not_found"}"#.to_string()));
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            if status < 400 { "OK" } else { "Error" },
+            body.len()
+        );
+    }
+}
+
+impl Drop for FakeOAuthServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wakes the accept loop so it sees the stop.
+        let _ = std::net::TcpStream::connect(self.address);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        crate::constants::oauth::set_oauth_config_for_test(self.previous_config.take());
+        // Closed again before the config home goes back to the run's shared
+        // one (the guard panics during an unwind only by aborting).
+        if !std::thread::panicking() {
+            crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        }
+        let _ = std::fs::remove_dir_all(&self.config_home);
+    }
+}
+
 /// The threads waiting to enter a lock that a product module holds for a
 /// whole synchronous turn (`LogTurn`, `MemoizeTurn`, the env snapshot read),
 /// for a test that holds it and must know another thread is blocked on it.

@@ -1685,6 +1685,7 @@ mod tests {
     /// rebuilds the client without the handling.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_401_hands_the_failing_token_to_the_oauth_401_handling() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

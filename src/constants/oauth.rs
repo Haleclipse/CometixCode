@@ -264,6 +264,14 @@ pub fn get_oauth_config_for_audience(
     get_env: impl Fn(&str) -> Option<String>,
     audience: crate::utils::build_profile::BuildAudience,
 ) -> anyhow::Result<OauthConfig> {
+    #[cfg(test)]
+    if let Some(config) = OAUTH_CONFIG_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
+        return Ok(config);
+    }
     let mut config = if crate::utils::build_profile::audience_has_internal_capability(
         audience,
         crate::utils::build_profile::InternalCapability::Authentication,
@@ -309,6 +317,41 @@ pub fn get_oauth_config_for_audience(
     }
 
     Ok(config)
+}
+
+/// The OAuth endpoints a test points at a loopback stand-in
+/// (`test_env::FakeOAuthServer`), in both audiences — CC's own route there,
+/// `USE_LOCAL_OAUTH`, is internal-only. Process-wide, as the gate's setting.
+#[cfg(test)]
+static OAUTH_CONFIG_FOR_TEST: std::sync::Mutex<Option<OauthConfig>> = std::sync::Mutex::new(None);
+
+/// Sets the override, returning the one it replaces. It short-circuits the
+/// whole of `getOauthConfig`, the custom-URL allowlist and the client-id
+/// override included.
+#[cfg(test)]
+pub(crate) fn set_oauth_config_for_test(config: Option<OauthConfig>) -> Option<OauthConfig> {
+    std::mem::replace(
+        &mut *OAUTH_CONFIG_FOR_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        config,
+    )
+}
+
+/// CC's local OAuth configuration (`USE_LOCAL_OAUTH`) with every base — and
+/// the MCP proxy — at `base`. The file suffix is left empty, as
+/// `file_suffix_for_oauth_config` reads it from the environment, not from
+/// here.
+#[cfg(test)]
+pub(crate) fn local_oauth_config_for_test(base: &str) -> OauthConfig {
+    OauthConfig {
+        oauth_file_suffix: String::new(),
+        mcp_proxy_url: base.to_string(),
+        ..get_local_oauth_config(&|key: &str| {
+            key.starts_with("CLAUDE_LOCAL_OAUTH_")
+                .then(|| base.to_string())
+        })
+    }
 }
 
 /// Maps to: CC `constants/oauth.ts:186-238` `getOauthConfig`.

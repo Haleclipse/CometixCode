@@ -1340,6 +1340,7 @@ mod tests {
 
     #[test]
     fn refresh_oauth_preparation_and_gate_closed_behavior_match_contract() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _env_lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1809,6 +1810,7 @@ mod tests {
     /// logged as CC's catch logs it (`:330-340`).
     #[test]
     fn create_and_store_api_key_is_closed_by_the_oauth_gate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

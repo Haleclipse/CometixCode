@@ -246,6 +246,7 @@ mod tests {
     /// function logs the failure and yields none, as CC's catch does.
     #[tokio::test]
     async fn the_send_is_closed_by_the_oauth_gate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let config = get_oauth_config().unwrap();
         let client = crate::utils::proxy::create_axios_instance()
             .unwrap()

@@ -537,6 +537,7 @@ mod tests {
     /// CC `start` binds a callback listener: a closed outlet of the OAuth gate.
     #[test]
     fn starting_is_closed_by_the_oauth_gate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let error = AuthCodeListener::new(None).start(None).unwrap_err();
         assert!(error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>());
     }

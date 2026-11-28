@@ -2799,6 +2799,7 @@ mod tests {
     /// starting the REPL.
     #[test]
     fn a_failed_org_check_after_setup_exits_with_its_message() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("cometix-main-org-check-{}", uuid::Uuid::new_v4()));

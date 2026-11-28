@@ -2643,6 +2643,7 @@ mod tests {
 
     #[test]
     fn save_oauth_tokens_if_needed_prepares_official_merge_before_the_outlet_gate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2912,6 +2913,7 @@ mod tests {
 
     #[test]
     fn blocked_oauth_save_preserves_credential_bytes_and_request_shape_caches() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3365,7 +3367,7 @@ mod tests {
     /// they were.
     #[test]
     fn save_and_remove_api_key_are_closed_by_the_oauth_gate() {
-        assert!(!crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_stored_api_key(|file| {
             let before = std::fs::read(file).unwrap();
             assert!(is_gate(&block_on(save_api_key("sk-ant-new")).unwrap_err()));
@@ -3383,6 +3385,7 @@ mod tests {
     /// closed gate stops them before the file changes.
     #[test]
     fn a_failing_keychain_falls_through_to_the_gated_config_write() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_stored_api_key(|file| {
             let _custom = EnvVarGuard::set("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://evil.example");
             let before = std::fs::read(file).unwrap();
@@ -3409,6 +3412,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_keychain_delete_wrapper_propagates_the_refusals() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3422,6 +3426,7 @@ mod tests {
     /// before the `security` process.
     #[test]
     fn the_keychain_write_is_refused_before_the_process() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3534,6 +3539,7 @@ mod tests {
     /// and the lock released (`auth.ts:1486-1562`).
     #[test]
     fn the_closed_gate_stops_the_refresh_under_the_lock() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3560,6 +3566,80 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_none()
         );
+    }
+
+    /// The gate open, against the loopback stand-in: an expired token is
+    /// refreshed under the lock — the refresh grant carries the stored refresh
+    /// token to the token endpoint — the new tokens are saved, and the refresh
+    /// logs its success inside the lock's events.
+    #[test]
+    fn an_open_gate_refreshes_an_expired_token_at_the_token_endpoint() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let home = RefreshHome::new("refresh-open");
+        home.write_tokens("expired", 0);
+        clear_oauth_token_cache();
+        let from = events_logged();
+
+        assert!(block_on(check_and_refresh_oauth_token_if_needed(false)).unwrap());
+
+        let requests = server.requests();
+        let refresh = requests
+            .iter()
+            .find(|request| request.path == "/v1/oauth/token")
+            .expect("a refresh grant");
+        let grant: serde_json::Value = serde_json::from_str(&refresh.body).unwrap();
+        assert_eq!(grant["grant_type"], "refresh_token");
+        assert_eq!(grant["refresh_token"], "refresh-token");
+        // No stored account, so the refresh fetched the profile with the
+        // new access token.
+        let profile = requests
+            .iter()
+            .find(|request| request.method == "GET" && request.path == "/api/oauth/profile")
+            .expect("a profile fetch");
+        assert_eq!(
+            profile.header("authorization"),
+            Some(
+                format!(
+                    "Bearer {}",
+                    crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
+                )
+                .as_str()
+            )
+        );
+        let stored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.root.join(get_storage_file_name())).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored["claudeAiOauth"]["accessToken"],
+            crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
+        );
+        assert_eq!(
+            stored["claudeAiOauth"]["refreshToken"],
+            crate::utils::test_env::FakeOAuthServer::REFRESH_TOKEN
+        );
+        assert_eq!(stored["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(
+            stored["claudeAiOauth"]["rateLimitTier"],
+            "default_claude_max_20x"
+        );
+        assert_eq!(
+            refresh_events(from),
+            [
+                "tengu_oauth_token_refresh_lock_acquiring",
+                "tengu_oauth_token_refresh_lock_acquired",
+                "tengu_oauth_token_refresh_starting",
+                "tengu_oauth_token_refresh_success",
+                "tengu_oauth_profile_fetch_success",
+                "tengu_oauth_tokens_saved",
+                "tengu_oauth_token_refresh_lock_releasing",
+                "tengu_oauth_token_refresh_lock_released",
+            ]
+        );
+        assert!(!home.lock_dir().exists());
     }
 
     /// A held lock is retried, 1–2 s apart, up to five times; then the check
@@ -3613,6 +3693,7 @@ mod tests {
     /// its awaiter is dropped midway, as CC's promise does (`:1427-1445`).
     #[test]
     fn concurrent_checks_share_one_that_settles_on_its_own() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3909,6 +3990,7 @@ mod tests {
     /// (`:1360-1391`).
     #[test]
     fn a_401_uses_a_newer_token_or_shares_one_forced_refresh() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4158,6 +4240,7 @@ mod tests {
     /// gate here) fails closed.
     #[test]
     fn validate_force_login_org_checks_before_the_profile_like_official() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

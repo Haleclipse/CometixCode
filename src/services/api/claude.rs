@@ -11031,6 +11031,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn non_streaming_oauth_refusal_precedes_request_plan_construction() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _env_guard = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

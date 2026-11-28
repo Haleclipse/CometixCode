@@ -89,6 +89,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_keychain_delete_is_refused_before_the_process() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         use crate::constants::oauth::{
             ClaudeCodeCredentialStoresReadOnly, OAuthCredentialSideEffectsUnavailable,
         };

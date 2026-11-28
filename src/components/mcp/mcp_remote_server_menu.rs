@@ -1331,6 +1331,7 @@ mod tests {
 
     #[test]
     fn handle_claude_ai_auth_matches_official_url_selection_and_closed_outlet() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _env_lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1475,6 +1476,8 @@ mod tests {
         ) {
             return;
         }
+        // In the child, which runs the test: a setting does not cross into it.
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         crate::utils::process_runtime::initialize_test_process_runtime();
         let _oauth = EnvVarGuard::unset("CLAUDE_CODE_CUSTOM_OAUTH_URL");
         let (sender, receiver) = async_channel::unbounded();

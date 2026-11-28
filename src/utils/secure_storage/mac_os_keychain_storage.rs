@@ -539,6 +539,7 @@ mod tests {
 
     #[test]
     fn keychain_update_and_delete_are_default_closed_before_cache_mutation() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -585,6 +586,7 @@ mod tests {
     /// the read-only error before the cache is invalidated.
     #[test]
     fn claude_codes_keychain_is_read_only() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         use crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly;
         let _lock = TEST_ENV_LOCK
             .lock()

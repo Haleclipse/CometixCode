@@ -2585,6 +2585,7 @@ mod tests {
 
     #[test]
     fn mcp_token_presence_and_discovery_only_state_use_the_auth_owner() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|dir| {
             let config = crate::services::mcp::types::ScopedMcpServerConfig {
                 name: None,
@@ -2841,6 +2842,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_revocation_send_uses_canonical_default_closed_gate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         crate::utils::tls_provider::install_crypto_provider();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -2907,6 +2909,7 @@ mod tests {
 
     #[test]
     fn mcp_client_secret_helpers_are_default_closed_without_changing_bytes() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
             let credentials_path = home.join(get_storage_file_name());
             let original = br#"{"mcpOAuthClientConfig":{},"other":"preserved"}"#;
@@ -3043,6 +3046,7 @@ mod tests {
 
     #[test]
     fn blocked_www_authenticate_cache_write_returns_unavailable_and_preserves_bytes() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
             let credentials_path = home.join(get_storage_file_name());
             let original = br#"{"other":"preserved"}"#;
@@ -3068,6 +3072,7 @@ mod tests {
 
     #[test]
     fn blocked_mcp_token_delete_preserves_step_up_entry_bytes() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
             let server_key =
                 get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
@@ -3123,6 +3128,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_resource_metadata_url_is_parsed_like_official_then_kept_same_origin() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         // CC `auth.ts:921-930`: an empty value is skipped and an unparseable
         // one is logged and skipped. A cross-origin URL is the DEVIATION(SECURITY);
         // a same-origin one goes on to the default-closed request.

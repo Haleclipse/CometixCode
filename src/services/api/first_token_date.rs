@@ -233,6 +233,7 @@ mod tests {
     /// OAuth gate, its refusal returned.
     #[test]
     fn the_fetch_runs_only_when_needed_like_official() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -6054,6 +6054,7 @@ mod tests {
     /// the slot; a callback then finds no flow (`:3611-3616`).
     #[test]
     fn claude_authenticate_answers_a_flow_that_fails_before_its_urls() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6119,6 +6120,7 @@ mod tests {
     /// so the event carries it, and falsy, so the Console authorizes.
     #[test]
     fn claude_authenticate_hands_back_both_urls_and_answers_the_callback() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6290,6 +6292,7 @@ mod tests {
     /// runs its exchange (which the closed gate refuses) and its `.finally`.
     #[test]
     fn a_replaced_flow_that_settles_leaves_the_slot_to_its_successor() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

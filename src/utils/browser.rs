@@ -148,6 +148,7 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_browser_preparation_is_source_shaped_and_spawn_is_default_closed() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         assert!(!open_browser("file:///tmp/token").await.unwrap());
         assert!(!open_browser("not a URL").await.unwrap());
         let error = open_browser("https://example.com/oauth")

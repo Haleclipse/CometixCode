@@ -772,6 +772,7 @@ mod tests {
 
     #[tokio::test]
     async fn xaa_token_exchange_outlets_use_canonical_default_closed_gate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         crate::utils::tls_provider::install_crypto_provider();
         let (listener, endpoint) = unaccepted_endpoint();
         let error = request_jwt_authorization_grant(

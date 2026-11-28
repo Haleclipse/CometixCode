@@ -248,7 +248,7 @@ mod tests {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(!crate::constants::oauth::OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let dir = std::env::temp_dir().join(format!("cometix-logout-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
@@ -307,6 +307,7 @@ mod tests {
     /// which is intercepted here.
     #[tokio::test]
     async fn the_panel_reports_the_logouts_outcome() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         crate::utils::process_runtime::initialize_test_process_runtime();
         crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
         let result = run_panel()

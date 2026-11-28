@@ -489,6 +489,7 @@ mod tests {
     /// flow waiting.
     #[test]
     fn a_pasted_code_is_exchanged_with_the_manual_redirect() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         run(async {
             let service = Arc::new(OAuthService::new());
             let port = queue_socket();
@@ -546,6 +547,7 @@ mod tests {
     /// browser to the error page before the listener closes.
     #[test]
     fn a_browser_callback_that_fails_is_sent_to_the_error_page() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         run(async {
             let service = Arc::new(OAuthService::new());
             let port = queue_socket();
@@ -737,6 +739,7 @@ mod tests {
     /// refuses leaves it for cleanup; the handler is never called.
     #[test]
     fn a_listener_that_cannot_start_ends_the_flow() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         run(async {
             let service = Arc::new(OAuthService::new());
             let (flow, urls) = start(&service, StartOAuthFlowOptions::default());

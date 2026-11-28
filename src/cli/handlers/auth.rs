@@ -611,6 +611,7 @@ mod tests {
     /// a failed login.
     #[test]
     fn login_from_a_refresh_token_needs_its_scopes_then_refreshes() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -667,6 +668,7 @@ mod tests {
     /// browser is sent to the error page and the login fails.
     #[test]
     fn login_through_the_browser_prints_the_url_and_reports_the_refused_exchange() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let _lock = TEST_ENV_LOCK
             .lock()
@@ -1099,6 +1101,7 @@ mod tests {
     /// every test's of the run.
     #[test]
     fn logout_reports_a_refused_logout() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1120,6 +1123,7 @@ mod tests {
     /// returned and the config is untouched.
     #[test]
     fn installing_is_refused_before_anything_changes() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
