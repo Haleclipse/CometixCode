@@ -6,8 +6,13 @@
 //! the fields the client reads. `parse` checks what the schema checks: the
 //! required fields, every listed field's type, and the URL fields — `z.url()`
 //! is a URL that parses, `SafeUrlSchema` one that is also not `javascript:`,
-//! `data:` or `vbscript:`. zod's own error text is not reproduced; the
-//! message names the field.
+//! `data:` or `vbscript:` — and keeps a URL field as zod outputs it, its
+//! href. zod's own error text is not reproduced; the message names the
+//! field. Not reproduced either: a `z.object`'s output keeps only its own
+//! keys, in its order (here the OIDC metadata keeps its own keys in the
+//! response's order, and the client information keeps them all), and
+//! `OptionalSafeUrlSchema` outputs `""` as
+//! `undefined` (kept as `""` here).
 
 use serde_json::Value;
 
@@ -26,13 +31,26 @@ enum FieldType {
     Any,
 }
 
-fn is_url(value: &str) -> bool {
-    url::Url::parse(value).is_ok()
+/// `z.url()`'s check and output (zod 3.25.74 `v4/core/schemas.js:155-209`,
+/// `$ZodURL`): a value `new URL` takes, written back as its `href` — less
+/// the `/` the href ends with when the value did not.
+fn zod_url_output(value: &str) -> Option<String> {
+    let href = ada_url::Url::parse(value, None).ok()?.href().to_owned();
+    Some(match href.strip_suffix('/') {
+        Some(trimmed) if !value.ends_with('/') => trimmed.to_owned(),
+        _ => href,
+    })
 }
 
+fn is_url(value: &str) -> bool {
+    zod_url_output(value).is_some()
+}
+
+/// `SafeUrlSchema`'s refinements see `z.url()`'s output.
 fn is_safe_url(value: &str) -> bool {
-    url::Url::parse(value)
-        .is_ok_and(|url| !matches!(url.scheme(), "javascript" | "data" | "vbscript"))
+    zod_url_output(value)
+        .and_then(|output| ada_url::Url::parse(&output, None).ok())
+        .is_some_and(|url| !matches!(url.protocol(), "javascript:" | "data:" | "vbscript:"))
 }
 
 fn field_matches(value: &Value, field_type: FieldType) -> bool {
@@ -78,6 +96,30 @@ fn check_fields(
     Ok(())
 }
 
+/// A checked object as the schema outputs it: the URL fields' values
+/// written back as `z.url()` writes them ([`zod_url_output`]).
+fn url_fields_output(value: &Value, fields: &[(&str, FieldType, bool)]) -> Value {
+    let mut output = value.clone();
+    let Some(object) = output.as_object_mut() else {
+        return output;
+    };
+    let rewrite = |field: &mut Value| {
+        if let Some(written) = field.as_str().and_then(zod_url_output) {
+            *field = Value::String(written);
+        }
+    };
+    for (name, field_type, _) in fields {
+        match (field_type, object.get_mut(*name)) {
+            (FieldType::Url | FieldType::SafeUrl, Some(field)) => rewrite(field),
+            (FieldType::SafeUrlArray, Some(Value::Array(items))) => {
+                items.iter_mut().for_each(rewrite);
+            }
+            _ => {}
+        }
+    }
+    output
+}
+
 fn string_field(value: &Value, name: &str) -> Option<String> {
     value.get(name)?.as_str().map(ToOwned::to_owned)
 }
@@ -105,26 +147,24 @@ pub(crate) struct OAuthProtectedResourceMetadata {
 impl OAuthProtectedResourceMetadata {
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         use FieldType::*;
-        check_fields(
-            value,
-            "OAuthProtectedResourceMetadata",
-            &[
-                ("resource", Url, true),
-                ("authorization_servers", SafeUrlArray, false),
-                ("jwks_uri", Url, false),
-                ("scopes_supported", StringArray, false),
-                ("bearer_methods_supported", StringArray, false),
-                ("resource_signing_alg_values_supported", StringArray, false),
-                ("resource_name", Text, false),
-                ("resource_documentation", Text, false),
-                ("resource_policy_uri", Url, false),
-                ("resource_tos_uri", Url, false),
-                ("tls_client_certificate_bound_access_tokens", Boolean, false),
-                ("authorization_details_types_supported", StringArray, false),
-                ("dpop_signing_alg_values_supported", StringArray, false),
-                ("dpop_bound_access_tokens_required", Boolean, false),
-            ],
-        )?;
+        const FIELDS: &[(&str, FieldType, bool)] = &[
+            ("resource", Url, true),
+            ("authorization_servers", SafeUrlArray, false),
+            ("jwks_uri", Url, false),
+            ("scopes_supported", StringArray, false),
+            ("bearer_methods_supported", StringArray, false),
+            ("resource_signing_alg_values_supported", StringArray, false),
+            ("resource_name", Text, false),
+            ("resource_documentation", Text, false),
+            ("resource_policy_uri", Url, false),
+            ("resource_tos_uri", Url, false),
+            ("tls_client_certificate_bound_access_tokens", Boolean, false),
+            ("authorization_details_types_supported", StringArray, false),
+            ("dpop_signing_alg_values_supported", StringArray, false),
+            ("dpop_bound_access_tokens_required", Boolean, false),
+        ];
+        check_fields(value, "OAuthProtectedResourceMetadata", FIELDS)?;
+        let value = &url_fields_output(value, FIELDS);
         Ok(Self {
             raw: value.clone(),
             resource: string_field(value, "resource").unwrap_or_default(),
@@ -151,6 +191,130 @@ pub(crate) struct AuthorizationServerMetadata {
     pub(crate) client_id_metadata_document_supported: Option<bool>,
     pub(crate) revocation_endpoint: Option<String>,
 }
+
+/// `OAuthMetadataSchema`'s fields (`:43-63`).
+const OAUTH_METADATA_FIELDS: &[(&str, FieldType, bool)] = {
+    use FieldType::*;
+    &[
+        ("issuer", Text, true),
+        ("authorization_endpoint", SafeUrl, true),
+        ("token_endpoint", SafeUrl, true),
+        ("registration_endpoint", SafeUrl, false),
+        ("scopes_supported", StringArray, false),
+        ("response_types_supported", StringArray, true),
+        ("response_modes_supported", StringArray, false),
+        ("grant_types_supported", StringArray, false),
+        ("token_endpoint_auth_methods_supported", StringArray, false),
+        (
+            "token_endpoint_auth_signing_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        ("service_documentation", SafeUrl, false),
+        ("revocation_endpoint", SafeUrl, false),
+        (
+            "revocation_endpoint_auth_methods_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "revocation_endpoint_auth_signing_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        ("introspection_endpoint", Text, false),
+        (
+            "introspection_endpoint_auth_methods_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "introspection_endpoint_auth_signing_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        ("code_challenge_methods_supported", StringArray, false),
+        ("client_id_metadata_document_supported", Boolean, false),
+    ]
+};
+
+/// `OpenIdProviderDiscoveryMetadataSchema`'s fields (`:68-116`): the OIDC
+/// provider metadata's (`OpenIdProviderMetadataSchema`) with OAuth's
+/// `code_challenge_methods_supported`.
+const OPENID_PROVIDER_DISCOVERY_METADATA_FIELDS: &[(&str, FieldType, bool)] = {
+    use FieldType::*;
+    &[
+        ("issuer", Text, true),
+        ("authorization_endpoint", SafeUrl, true),
+        ("token_endpoint", SafeUrl, true),
+        ("userinfo_endpoint", SafeUrl, false),
+        ("jwks_uri", SafeUrl, true),
+        ("registration_endpoint", SafeUrl, false),
+        ("scopes_supported", StringArray, false),
+        ("response_types_supported", StringArray, true),
+        ("response_modes_supported", StringArray, false),
+        ("grant_types_supported", StringArray, false),
+        ("acr_values_supported", StringArray, false),
+        ("subject_types_supported", StringArray, true),
+        ("id_token_signing_alg_values_supported", StringArray, true),
+        (
+            "id_token_encryption_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "id_token_encryption_enc_values_supported",
+            StringArray,
+            false,
+        ),
+        ("userinfo_signing_alg_values_supported", StringArray, false),
+        (
+            "userinfo_encryption_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "userinfo_encryption_enc_values_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "request_object_signing_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "request_object_encryption_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        (
+            "request_object_encryption_enc_values_supported",
+            StringArray,
+            false,
+        ),
+        ("token_endpoint_auth_methods_supported", StringArray, false),
+        (
+            "token_endpoint_auth_signing_alg_values_supported",
+            StringArray,
+            false,
+        ),
+        ("display_values_supported", StringArray, false),
+        ("claim_types_supported", StringArray, false),
+        ("claims_supported", StringArray, false),
+        ("service_documentation", Text, false),
+        ("claims_locales_supported", StringArray, false),
+        ("ui_locales_supported", StringArray, false),
+        ("claims_parameter_supported", Boolean, false),
+        ("request_parameter_supported", Boolean, false),
+        ("request_uri_parameter_supported", Boolean, false),
+        ("require_request_uri_registration", Boolean, false),
+        ("op_policy_uri", SafeUrl, false),
+        ("op_tos_uri", SafeUrl, false),
+        ("client_id_metadata_document_supported", Boolean, false),
+        ("code_challenge_methods_supported", StringArray, false),
+    ]
+};
 
 impl AuthorizationServerMetadata {
     fn from_checked(value: &Value) -> Self {
@@ -181,53 +345,11 @@ impl AuthorizationServerMetadata {
 
     /// `OAuthMetadataSchema.parse` (`:43-63`).
     pub(crate) fn parse_oauth(value: &Value) -> Result<Self, String> {
-        use FieldType::*;
-        check_fields(
+        check_fields(value, "OAuthMetadata", OAUTH_METADATA_FIELDS)?;
+        Ok(Self::from_checked(&url_fields_output(
             value,
-            "OAuthMetadata",
-            &[
-                ("issuer", Text, true),
-                ("authorization_endpoint", SafeUrl, true),
-                ("token_endpoint", SafeUrl, true),
-                ("registration_endpoint", SafeUrl, false),
-                ("scopes_supported", StringArray, false),
-                ("response_types_supported", StringArray, true),
-                ("response_modes_supported", StringArray, false),
-                ("grant_types_supported", StringArray, false),
-                ("token_endpoint_auth_methods_supported", StringArray, false),
-                (
-                    "token_endpoint_auth_signing_alg_values_supported",
-                    StringArray,
-                    false,
-                ),
-                ("service_documentation", SafeUrl, false),
-                ("revocation_endpoint", SafeUrl, false),
-                (
-                    "revocation_endpoint_auth_methods_supported",
-                    StringArray,
-                    false,
-                ),
-                (
-                    "revocation_endpoint_auth_signing_alg_values_supported",
-                    StringArray,
-                    false,
-                ),
-                ("introspection_endpoint", Text, false),
-                (
-                    "introspection_endpoint_auth_methods_supported",
-                    StringArray,
-                    false,
-                ),
-                (
-                    "introspection_endpoint_auth_signing_alg_values_supported",
-                    StringArray,
-                    false,
-                ),
-                ("code_challenge_methods_supported", StringArray, false),
-                ("client_id_metadata_document_supported", Boolean, false),
-            ],
-        )?;
-        Ok(Self::from_checked(value))
+            OAUTH_METADATA_FIELDS,
+        )))
     }
 
     /// `OpenIdProviderDiscoveryMetadataSchema.parse` (`:68-116`): the OIDC
@@ -236,80 +358,9 @@ impl AuthorizationServerMetadata {
     /// `looseObject`, so the keys it does not list are stripped — a
     /// nonstandard `scope` among them.
     pub(crate) fn parse_openid(value: &Value) -> Result<Self, String> {
-        use FieldType::*;
-        const FIELDS: &[(&str, FieldType, bool)] = &[
-            ("issuer", Text, true),
-            ("authorization_endpoint", SafeUrl, true),
-            ("token_endpoint", SafeUrl, true),
-            ("userinfo_endpoint", SafeUrl, false),
-            ("jwks_uri", SafeUrl, true),
-            ("registration_endpoint", SafeUrl, false),
-            ("scopes_supported", StringArray, false),
-            ("response_types_supported", StringArray, true),
-            ("response_modes_supported", StringArray, false),
-            ("grant_types_supported", StringArray, false),
-            ("acr_values_supported", StringArray, false),
-            ("subject_types_supported", StringArray, true),
-            ("id_token_signing_alg_values_supported", StringArray, true),
-            (
-                "id_token_encryption_alg_values_supported",
-                StringArray,
-                false,
-            ),
-            (
-                "id_token_encryption_enc_values_supported",
-                StringArray,
-                false,
-            ),
-            ("userinfo_signing_alg_values_supported", StringArray, false),
-            (
-                "userinfo_encryption_alg_values_supported",
-                StringArray,
-                false,
-            ),
-            (
-                "userinfo_encryption_enc_values_supported",
-                StringArray,
-                false,
-            ),
-            (
-                "request_object_signing_alg_values_supported",
-                StringArray,
-                false,
-            ),
-            (
-                "request_object_encryption_alg_values_supported",
-                StringArray,
-                false,
-            ),
-            (
-                "request_object_encryption_enc_values_supported",
-                StringArray,
-                false,
-            ),
-            ("token_endpoint_auth_methods_supported", StringArray, false),
-            (
-                "token_endpoint_auth_signing_alg_values_supported",
-                StringArray,
-                false,
-            ),
-            ("display_values_supported", StringArray, false),
-            ("claim_types_supported", StringArray, false),
-            ("claims_supported", StringArray, false),
-            ("service_documentation", Text, false),
-            ("claims_locales_supported", StringArray, false),
-            ("ui_locales_supported", StringArray, false),
-            ("claims_parameter_supported", Boolean, false),
-            ("request_parameter_supported", Boolean, false),
-            ("request_uri_parameter_supported", Boolean, false),
-            ("require_request_uri_registration", Boolean, false),
-            ("op_policy_uri", SafeUrl, false),
-            ("op_tos_uri", SafeUrl, false),
-            ("client_id_metadata_document_supported", Boolean, false),
-            ("code_challenge_methods_supported", StringArray, false),
-        ];
+        const FIELDS: &[(&str, FieldType, bool)] = OPENID_PROVIDER_DISCOVERY_METADATA_FIELDS;
         check_fields(value, "OpenIdProviderDiscoveryMetadata", FIELDS)?;
-        let stripped = value
+        let stripped = url_fields_output(value, FIELDS)
             .as_object()
             .map(|object| {
                 object
@@ -323,13 +374,20 @@ impl AuthorizationServerMetadata {
     }
 
     /// A cached value (`cachedState.authorizationServerMetadata`), which the
-    /// SDK uses as it is, read as OAuth metadata. Deviation: a cached value
-    /// missing what the client reads is no metadata here, where JS would
-    /// read `undefined` out of it.
+    /// SDK uses as it is (no URL written back), read as OAuth metadata.
+    /// Deviation: a cached value missing what the client reads is no
+    /// metadata here, where JS would read `undefined` out of it.
     pub(crate) fn from_cached(value: &Value) -> Option<Self> {
-        Self::parse_oauth(value)
-            .or_else(|_| Self::parse_openid(value))
-            .ok()
+        check_fields(value, "OAuthMetadata", OAUTH_METADATA_FIELDS)
+            .or_else(|_| {
+                check_fields(
+                    value,
+                    "OpenIdProviderDiscoveryMetadata",
+                    OPENID_PROVIDER_DISCOVERY_METADATA_FIELDS,
+                )
+            })
+            .ok()?;
+        Some(Self::from_checked(value))
     }
 }
 
@@ -347,28 +405,44 @@ pub(crate) struct OAuthTokens {
 impl OAuthTokens {
     /// `OAuthTokensSchema.parse`: `access_token` and `token_type` strings,
     /// `expires_in` coerced to a number (`z.coerce.number()`, which fails NaN
-    /// and the infinities), the others strings when present.
-    pub(crate) fn parse(value: &Value) -> Option<Self> {
-        let object = value.as_object()?;
-        let optional_string = |key: &str| match object.get(key) {
-            None => Some(None),
-            Some(Value::String(text)) => Some(Some(text.clone())),
-            Some(_) => None,
+    /// and the infinities), the others strings when present. A refusal names
+    /// the field, as zod's issues do, and never carries the value (a
+    /// response that fails here still holds tokens).
+    pub(crate) fn parse(value: &Value) -> Result<Self, String> {
+        const SCHEMA: &str = "OAuthTokens";
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{SCHEMA}: not an object"))?;
+        let invalid = |key: &str| format!("{SCHEMA}: `{key}` is invalid");
+        let string = |key: &str| match object.get(key) {
+            None => Err(format!("{SCHEMA}: `{key}` is required")),
+            Some(Value::String(text)) => Ok(text.clone()),
+            Some(_) => Err(invalid(key)),
         };
+        let optional_string = |key: &str| match object.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            Some(_) => Err(invalid(key)),
+        };
+        // In the schema's order, so the first failing field is zod's first
+        // issue.
+        let access_token = string("access_token")?;
+        let id_token = optional_string("id_token")?;
+        let token_type = string("token_type")?;
         let expires_in = match object.get("expires_in") {
             None => None,
             Some(value) => {
                 let number = crate::utils::zod::js_to_number(value);
                 if !number.is_finite() {
-                    return None;
+                    return Err(invalid("expires_in"));
                 }
                 Some(number)
             }
         };
-        Some(Self {
-            access_token: object.get("access_token")?.as_str()?.to_string(),
-            id_token: optional_string("id_token")?,
-            token_type: object.get("token_type")?.as_str()?.to_string(),
+        Ok(Self {
+            access_token,
+            id_token,
+            token_type,
             expires_in,
             scope: optional_string("scope")?,
             refresh_token: optional_string("refresh_token")?,
@@ -441,39 +515,39 @@ pub(crate) struct OAuthClientInformationFull {
 impl OAuthClientInformationFull {
     pub(crate) fn parse(value: &Value) -> Result<Self, String> {
         use FieldType::*;
-        check_fields(
-            value,
-            "OAuthClientInformationFull",
-            &[
-                ("redirect_uris", SafeUrlArray, true),
-                ("token_endpoint_auth_method", Text, false),
-                ("grant_types", StringArray, false),
-                ("response_types", StringArray, false),
-                ("client_name", Text, false),
-                ("client_uri", SafeUrl, false),
-                ("scope", Text, false),
-                ("contacts", StringArray, false),
-                ("policy_uri", Text, false),
-                ("jwks_uri", SafeUrl, false),
-                ("jwks", Any, false),
-                ("software_id", Text, false),
-                ("software_version", Text, false),
-                ("software_statement", Text, false),
-                ("client_id", Text, true),
-                ("client_secret", Text, false),
-                ("client_id_issued_at", Number, false),
-                ("client_secret_expires_at", Number, false),
-            ],
-        )?;
+        const FIELDS: &[(&str, FieldType, bool)] = &[
+            ("redirect_uris", SafeUrlArray, true),
+            ("token_endpoint_auth_method", Text, false),
+            ("grant_types", StringArray, false),
+            ("response_types", StringArray, false),
+            ("client_name", Text, false),
+            ("client_uri", SafeUrl, false),
+            ("scope", Text, false),
+            ("contacts", StringArray, false),
+            ("policy_uri", Text, false),
+            ("jwks_uri", SafeUrl, false),
+            ("jwks", Any, false),
+            ("software_id", Text, false),
+            ("software_version", Text, false),
+            ("software_statement", Text, false),
+            ("client_id", Text, true),
+            ("client_secret", Text, false),
+            ("client_id_issued_at", Number, false),
+            ("client_secret_expires_at", Number, false),
+        ];
+        check_fields(value, "OAuthClientInformationFull", FIELDS)?;
         // `logo_uri` / `tos_uri` (`OptionalSafeUrlSchema`) also take "".
-        for key in ["logo_uri", "tos_uri"] {
-            if let Some(field) = value.get(key)
+        const OPTIONAL_SAFE_URL_FIELDS: &[(&str, FieldType, bool)] =
+            &[("logo_uri", SafeUrl, false), ("tos_uri", SafeUrl, false)];
+        for (key, _, _) in OPTIONAL_SAFE_URL_FIELDS {
+            if let Some(field) = value.get(*key)
                 && field.as_str() != Some("")
                 && !field_matches(field, SafeUrl)
             {
                 return Err(format!("OAuthClientInformationFull: `{key}` is invalid"));
             }
         }
+        let value = &url_fields_output(&url_fields_output(value, FIELDS), OPTIONAL_SAFE_URL_FIELDS);
         Ok(Self {
             raw: value.clone(),
             client: OAuthClientInformation {
@@ -574,20 +648,100 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tokens.expires_in, Some(3600.0));
-        assert!(OAuthTokens::parse(&json!({"access_token": "a"})).is_none());
-        assert!(
+        assert_eq!(
+            OAuthTokens::parse(&json!({"access_token": "a"})).unwrap_err(),
+            "OAuthTokens: `token_type` is required"
+        );
+        assert_eq!(
             OAuthTokens::parse(
                 &json!({"access_token": "a", "token_type": "Bearer", "expires_in": "soon"})
             )
-            .is_none()
+            .unwrap_err(),
+            "OAuthTokens: `expires_in` is invalid"
         );
         // `z.number()` fails the infinities as well.
         assert!(
             OAuthTokens::parse(
                 &json!({"access_token": "a", "token_type": "Bearer", "expires_in": "Infinity"})
             )
-            .is_none()
+            .is_err()
         );
+        // The refusal never carries a value: the response holds tokens.
+        assert_eq!(
+            OAuthTokens::parse(&json!({"access_token": "secret", "id_token": null})).unwrap_err(),
+            "OAuthTokens: `id_token` is invalid"
+        );
+    }
+
+    /// `z.url()` writes a URL back as its href, less the `/` the href adds
+    /// (zod 3.25.74, Node 24 values from a probe), in every schema's URL
+    /// fields; a cached value is used as it is.
+    #[test]
+    fn url_fields_are_written_back_as_zod_writes_them() {
+        for (value, output) in [
+            (
+                "HTTP://IDP.Example.com:80/token",
+                "http://idp.example.com/token",
+            ),
+            ("https://as.example", "https://as.example"),
+            ("https://as.example/", "https://as.example/"),
+            ("https://a.example/b/../c", "https://a.example/c"),
+            ("https://A.example:443", "https://a.example"),
+            ("https://a.example/x?", "https://a.example/x?"),
+            (
+                "https://a.example/%7e?q=a b",
+                "https://a.example/%7e?q=a%20b",
+            ),
+            ("https://a.example//", "https://a.example//"),
+            ("https://Ü.example/p", "https://xn--tda.example/p"),
+            ("a:b", "a:b"),
+        ] {
+            assert_eq!(zod_url_output(value).as_deref(), Some(output), "{value}");
+        }
+
+        let metadata = json!({
+            "issuer": "https://AS.example",
+            "authorization_endpoint": "HTTPS://AS.example:443/authorize",
+            "token_endpoint": "https://as.example/a/../token",
+            "response_types_supported": ["code"],
+        });
+        let parsed = AuthorizationServerMetadata::parse_oauth(&metadata).unwrap();
+        assert_eq!(parsed.issuer, "https://AS.example");
+        assert_eq!(
+            parsed.authorization_endpoint,
+            "https://as.example/authorize"
+        );
+        assert_eq!(parsed.token_endpoint, "https://as.example/token");
+        assert_eq!(parsed.raw["token_endpoint"], "https://as.example/token");
+        assert_eq!(
+            AuthorizationServerMetadata::from_cached(&metadata)
+                .unwrap()
+                .token_endpoint,
+            "https://as.example/a/../token"
+        );
+
+        let resource = OAuthProtectedResourceMetadata::parse(&json!({
+            "resource": "HTTPS://MCP.example/mcp",
+            "authorization_servers": ["https://AS.example:443"],
+        }))
+        .unwrap();
+        assert_eq!(resource.resource, "https://mcp.example/mcp");
+        assert_eq!(
+            resource.authorization_servers.as_deref(),
+            Some(&["https://as.example".to_string()][..])
+        );
+
+        let client = OAuthClientInformationFull::parse(&json!({
+            "client_id": "id",
+            "redirect_uris": ["HTTP://LOCALHOST:80/callback"],
+            "logo_uri": "https://Logo.example",
+        }))
+        .unwrap();
+        assert_eq!(
+            client.raw["redirect_uris"],
+            json!(["http://localhost/callback"])
+        );
+        assert_eq!(client.raw["logo_uri"], "https://logo.example");
     }
 
     #[test]

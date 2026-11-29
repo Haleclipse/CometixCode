@@ -154,12 +154,6 @@ fn parse_callback_port(args: &[String]) -> anyhow::Result<Option<u16>> {
     Ok(Some(port as u16))
 }
 
-fn format_iso_millis(ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
-        .unwrap_or_else(chrono::Utc::now)
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
 fn run_xaa_setup(args: &[String]) -> anyhow::Result<()> {
     let issuer = option_value(args, "--issuer")
         .ok_or_else(|| cli_error("Error: missing required option '--issuer <url>'"))?;
@@ -203,11 +197,18 @@ fn run_xaa_setup(args: &[String]) -> anyhow::Result<()> {
     }
 
     if let Some(secret) = secret {
-        crate::services::mcp::xaa_idp_login::save_idp_client_secret(&issuer, &secret).map_err(|error| {
-            cli_error(format!(
-                "Error: settings written but keychain save failed — {error}. Re-run with --client-secret once keychain is available."
-            ))
-        })?;
+        // `xaaIdpCommand.ts:137-145`: the update's `{ success, warning }`.
+        let update = crate::services::mcp::xaa_idp_login::save_idp_client_secret(&issuer, &secret)?;
+        if !update.success {
+            return Err(cli_error(format!(
+                "Error: settings written but keychain save failed{}. Re-run with --client-secret once keychain is available.",
+                update
+                    .warning
+                    .filter(|warning| !warning.is_empty())
+                    .map(|warning| format!(" — {warning}"))
+                    .unwrap_or_default()
+            )));
+        }
     }
     println!("XAA IdP connection configured for {issuer}");
     Ok(())
@@ -225,7 +226,7 @@ fn run_xaa_login(args: &[String], rt: &tokio::runtime::Runtime) -> anyhow::Resul
         println!(
             "id_token cached for {} (expires {})",
             idp.issuer,
-            format_iso_millis(expires_at)
+            crate::utils::js_date::date_to_iso_string(expires_at)?
         );
         return Ok(());
     }
@@ -254,6 +255,7 @@ fn run_xaa_login(args: &[String], rt: &tokio::runtime::Runtime) -> anyhow::Resul
                 println!("If the browser did not open, visit:\n  {url}");
             })),
             skip_browser_open: false,
+            abort_signal: None,
         },
     ));
     match result {

@@ -990,7 +990,7 @@ mod runtime {
         let Ok(parsed) = serde_json::from_str::<Value>(&response.body) else {
             return response;
         };
-        if OAuthTokens::parse(&parsed).is_some() {
+        if OAuthTokens::parse(&parsed).is_ok() {
             return response;
         }
         let Some((error, description)) = oauth_error_response(&parsed) else {
@@ -2288,6 +2288,7 @@ mod runtime {
                 callback_port: idp.callback_port,
                 on_authorization_url: Some(authorization_callback),
                 skip_browser_open: options.skip_browser_open,
+                abort_signal: None,
             },
         )
         .await?;

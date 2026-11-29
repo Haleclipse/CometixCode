@@ -1045,12 +1045,32 @@ async fn execute_token_request(
         return Err(parse_error_response(response.status, &response.body).into());
     }
     let value: Value = serde_json::from_str(&response.body)?;
-    OAuthTokens::parse(&value).ok_or_else(|| {
-        anyhow::anyhow!(
-            "the token endpoint's response is not OAuth tokens: {}",
-            response.body
-        )
-    })
+    OAuthTokens::parse(&value).map_err(|reason| anyhow::anyhow!("{reason}"))
+}
+
+/// Maps to: `:781-791` `exchangeAuthorization`: the authorization code grant
+/// with the given client, verifier and redirect URI.
+pub(crate) async fn exchange_authorization(
+    authorization_server_url: &str,
+    metadata: Option<&AuthorizationServerMetadata>,
+    client: &OAuthClientInformation,
+    authorization_code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    resource: Option<&url::Url>,
+    fetch: &dyn FetchLike,
+) -> anyhow::Result<OAuthTokens> {
+    let token_request_params =
+        prepare_authorization_code_request(authorization_code, code_verifier, redirect_uri);
+    execute_token_request(
+        authorization_server_url,
+        metadata,
+        token_request_params,
+        Some(client),
+        resource,
+        fetch,
+    )
+    .await
 }
 
 /// Maps to: `:804-819` `refreshAuthorization`: the refresh grant, the tokens
