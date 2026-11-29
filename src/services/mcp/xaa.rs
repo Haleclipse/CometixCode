@@ -827,7 +827,7 @@ mod runtime {
 pub(crate) use runtime::perform_cross_app_access;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::runtime::{exchange_jwt_auth_grant, request_jwt_authorization_grant};
     use super::*;
 
@@ -904,7 +904,7 @@ mod tests {
     /// that AS's RFC 8414 metadata (`as_extra` merged in) with a jwt-bearer
     /// token endpoint at `/as/token`, and the IdP's token endpoint at
     /// `/idp/token`.
-    fn serve_xaa(server: &FakeOAuthServer, as_extra: Value) {
+    pub(crate) fn serve_xaa(server: &FakeOAuthServer, as_extra: Value) {
         let base = server.base_url();
         server.respond(
             "GET /.well-known/oauth-protected-resource/mcp",

@@ -33,19 +33,21 @@ pub fn get_server_key(
     format!("{server_name}|{hash}")
 }
 
+/// `serverConfig.oauth?.xaa`.
+fn is_xaa_server(config: &super::types::ScopedMcpServerConfig) -> bool {
+    config
+        .oauth
+        .as_ref()
+        .and_then(|oauth| oauth.get("xaa"))
+        .is_some_and(crate::utils::zod::js_to_boolean)
+}
+
 /// Maps to: CC `services/mcp/auth.ts:349-379` `hasMcpDiscoveryButNoToken`.
 pub fn has_mcp_discovery_but_no_token(
     server_name: &str,
     config: &super::types::ScopedMcpServerConfig,
 ) -> bool {
-    if crate::services::mcp::xaa_idp_login::is_xaa_enabled()
-        && config
-            .oauth
-            .as_ref()
-            .and_then(|oauth| oauth.get("xaa"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
+    if crate::services::mcp::xaa_idp_login::is_xaa_enabled() && is_xaa_server(config) {
         return false;
     }
     let transport_type = match config.transport {
@@ -431,30 +433,49 @@ impl ClaudeAuthProvider {
                 .map(|expires_at| (expires_at - now_ms() as f64) / 1000.0)
         };
 
-        // XAA: a cached id_token plays the refresh token's part (`:1585-1615`).
-        let xaa_configured = crate::services::mcp::xaa_idp_login::is_xaa_enabled()
-            && self
-                .server_config
-                .oauth
-                .as_ref()
-                .and_then(|oauth| oauth.get("xaa"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-        if xaa_configured
-            && !token_data
-                .as_ref()
-                .is_some_and(|entry| truthy(entry, "refreshToken"))
-            && token_data.as_ref().is_none_or(|entry| {
-                !truthy(entry, "accessToken") || expires_in(entry).is_some_and(|in_s| in_s <= 300.0)
-            })
+        // XAA (`:1554-1615`): a cached id_token plays the refresh token's
+        // part — the silent exchange gets a fresh access token without a
+        // browser. Only without a refresh token (the normal refresh is one
+        // request, the XAA chain four), for a server never authed, one left
+        // with an empty access token, or one expiring within five minutes.
+        // `tokenData?.refreshToken` and `expiresAt - Date.now()` as JS reads
+        // them.
+        let entry_field = |key: &str| token_data.as_ref().and_then(|entry| entry.get(key));
+        if crate::services::mcp::xaa_idp_login::is_xaa_enabled()
+            && is_xaa_server(&self.server_config)
+            && !entry_field("refreshToken").is_some_and(crate::utils::zod::js_to_boolean)
+            && (!entry_field("accessToken").is_some_and(crate::utils::zod::js_to_boolean)
+                || (entry_field("expiresAt").map_or(f64::NAN, crate::utils::zod::js_to_number)
+                    - now_ms() as f64)
+                    / 1000.0
+                    <= 300.0)
         {
-            // Deviation (L2): the silent exchange `xaaRefresh` runs
-            // (`:1751-1850`) is closed here. Opened, it does not run yet —
-            // its port is the XAA block's — and the provider goes on as CC
-            // does when `xaaRefresh` finds no cached id_token.
-            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-                return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+            let silent_exchange = self.shared_refresh(
+                if token_data.is_some() {
+                    "XAA: access_token expiring, attempting silent exchange"
+                } else {
+                    "XAA: no access_token yet, attempting silent exchange"
+                },
+                None,
+                |provider| {
+                    use futures::FutureExt;
+                    async move { provider.xaa_refresh().await }.boxed()
+                },
+            );
+            match silent_exchange.await {
+                Ok(Some(refreshed)) => return Ok(Some(refreshed)),
+                Ok(None) => {}
+                Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+                    return Err(error);
+                }
+                Err(error) => crate::utils::log::log_mcp_debug(
+                    &self.server_name,
+                    &format!("XAA silent exchange failed: {error}"),
+                ),
             }
+            // Fall through: no cached id_token, or the exchange failed. The
+            // normal path below gives no tokens for a server never authed,
+            // and the expired ones otherwise.
         }
 
         let Some(token_data) = token_data else {
@@ -512,7 +533,19 @@ impl ClaudeAuthProvider {
             && !needs_step_up
         {
             let refresh_token = refresh_token.clone().unwrap_or_default();
-            match self.shared_refresh(refresh_token, expires_in).await {
+            let start_log = format!(
+                "Token expires in {}s, attempting proactive refresh",
+                expires_in.unwrap_or(f64::NAN).floor()
+            );
+            let refresh = self.shared_refresh(
+                &start_log,
+                Some("Token refresh already in progress, reusing existing promise"),
+                move |provider| {
+                    use futures::FutureExt;
+                    async move { provider.refresh_authorization(refresh_token).await }.boxed()
+                },
+            );
+            match refresh.await {
                 Ok(Some(refreshed)) => {
                     crate::utils::log::log_mcp_debug(
                         &self.server_name,
@@ -579,14 +612,22 @@ impl ClaudeAuthProvider {
         Ok(Some(tokens))
     }
 
-    /// CC's `this._refreshInProgress` (`:1651-1667`): a refresh already in
-    /// progress is joined, else one is started — self-driven on the process
-    /// runtime in the caller's stores, as a CC promise runs whoever awaits
-    /// it — and forgets itself when it ends.
+    /// CC's `this._refreshInProgress` (`:1599-1601`, `:1651-1667`), which the
+    /// XAA silent exchange and the token refresh share: a refresh already in
+    /// progress is joined (`join_log` logged, when there is one), else
+    /// `start_log` is logged and `start`'s work started — self-driven on the
+    /// process runtime in the caller's stores, as a CC promise runs whoever
+    /// awaits it — which forgets itself when it ends.
     async fn shared_refresh(
         &self,
-        refresh_token: String,
-        expires_in: Option<f64>,
+        start_log: &str,
+        join_log: Option<&str>,
+        start: impl FnOnce(
+            std::sync::Arc<Self>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            anyhow::Result<Option<McpOAuthTokens>>,
+        >,
     ) -> anyhow::Result<Option<McpOAuthTokens>> {
         use futures::FutureExt;
         let Some(this) = self.this.upgrade() else {
@@ -603,24 +644,16 @@ impl ClaudeAuthProvider {
                 .and_then(crate::utils::auth::PendingRefresh::join)
             {
                 Some(refresh) => {
-                    crate::utils::log::log_mcp_debug(
-                        &self.server_name,
-                        "Token refresh already in progress, reusing existing promise",
-                    );
+                    if let Some(join_log) = join_log {
+                        crate::utils::log::log_mcp_debug(&self.server_name, join_log);
+                    }
                     (refresh, None)
                 }
                 None => {
-                    crate::utils::log::log_mcp_debug(
-                        &self.server_name,
-                        &format!(
-                            "Token expires in {}s, attempting proactive refresh",
-                            expires_in.unwrap_or(f64::NAN).floor()
-                        ),
-                    );
-                    let provider = std::sync::Arc::clone(&this);
+                    crate::utils::log::log_mcp_debug(&self.server_name, start_log);
+                    let started = start(std::sync::Arc::clone(&this));
                     let work = async move {
-                        provider
-                            .refresh_authorization(refresh_token)
+                        started
                             .await
                             .map_err(|error| crate::utils::auth::RefreshFailure::from_error(&error))
                     }
@@ -730,7 +763,7 @@ mod runtime {
     use crate::utils::mcp_sdk::shared::transport;
     use crate::utils::process_env::JsTruthy;
     use futures::future::BoxFuture;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener as TokioTcpListener;
@@ -796,81 +829,64 @@ mod runtime {
         client_secret: &str,
         tokens: &crate::services::mcp::xaa::XaaResult,
     ) -> anyhow::Result<()> {
-        // Maps to: CC `performMCPXaaAuth` / `ClaudeAuthProvider.xaaRefresh`
-        // direct keychain writes.
+        // Maps to: CC `services/mcp/auth.ts:796-823` (`performMCPXaaAuth`)
+        // and `:1809-1832` (`xaaRefresh`), the same write: `{...existing,
+        // mcpOAuth: {...existing.mcpOAuth, [serverKey]: {...prev, …}}}`. A
+        // key `prev` has keeps its place; `refreshToken: r ?? prev?.refreshToken`
+        // is absent when both are; `scope: tokens.scope` is `undefined` when
+        // the response has none, which `JSON.stringify` drops, so the old
+        // scope goes. The update's result is unread.
         let mut credentials = read_credentials_json_for_update();
         if !credentials.is_object() {
             credentials = serde_json::json!({});
         }
         let root = credentials.as_object_mut().expect("object checked above");
-        let mcp_oauth = root
-            .entry("mcpOAuth".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if !mcp_oauth.is_object() {
-            *mcp_oauth = serde_json::json!({});
-        }
-        let mut entry = mcp_oauth
-            .get(server_key)
-            .cloned()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}));
-        let entry_obj = entry.as_object_mut().expect("entry object");
-        entry_obj.insert(
-            "serverName".to_string(),
-            Value::String(server_name.to_string()),
-        );
-        entry_obj.insert(
-            "serverUrl".to_string(),
-            Value::String(server_url.to_string()),
-        );
-        entry_obj.insert(
+        let mut mcp_oauth = match root.get("mcpOAuth") {
+            Some(Value::Object(entries)) => entries.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let mut entry = match mcp_oauth.get(server_key) {
+            Some(Value::Object(prev)) => prev.clone(),
+            _ => serde_json::Map::new(),
+        };
+        entry.insert("serverName".to_string(), server_name.into());
+        entry.insert("serverUrl".to_string(), server_url.into());
+        entry.insert(
             "accessToken".to_string(),
-            Value::String(tokens.access_token.clone()),
+            tokens.access_token.clone().into(),
         );
-        if let Some(refresh_token) = tokens
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-        {
-            entry_obj.insert(
-                "refreshToken".to_string(),
-                Value::String(refresh_token.to_string()),
-            );
+        if let Some(refresh_token) = &tokens.refresh_token {
+            entry.insert("refreshToken".to_string(), refresh_token.clone().into());
         }
         // `(tokens.expires_in || 3600)`: zero and NaN count as absent.
         let expires_in = tokens
             .expires_in
             .filter(|seconds| *seconds != 0.0 && !seconds.is_nan())
             .unwrap_or(3600.0);
-        entry_obj.insert(
+        entry.insert(
             "expiresAt".to_string(),
             crate::utils::zod::js_number_to_json(now_ms() as f64 + expires_in * 1000.0),
         );
-        if let Some(scope) = tokens
-            .scope
-            .as_deref()
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-        {
-            entry_obj.insert("scope".to_string(), Value::String(scope.to_string()));
+        match &tokens.scope {
+            Some(scope) => {
+                entry.insert("scope".to_string(), scope.clone().into());
+            }
+            None => {
+                entry.shift_remove("scope");
+            }
         }
-        entry_obj.insert("clientId".to_string(), Value::String(client_id.to_string()));
-        entry_obj.insert(
-            "clientSecret".to_string(),
-            Value::String(client_secret.to_string()),
-        );
-        entry_obj.insert(
+        entry.insert("clientId".to_string(), client_id.into());
+        entry.insert("clientSecret".to_string(), client_secret.into());
+        entry.insert(
             "discoveryState".to_string(),
             serde_json::json!({
                 "authorizationServerUrl": tokens.authorization_server_url,
             }),
         );
-        mcp_oauth
-            .as_object_mut()
-            .expect("mcpOAuth object")
-            .insert(server_key.to_string(), entry);
-        write_credentials_json(&credentials)
+        mcp_oauth.insert(server_key.to_string(), Value::Object(entry));
+        root.insert("mcpOAuth".to_string(), Value::Object(mcp_oauth));
+        crate::utils::secure_storage::get_secure_storage().update(&credentials)?;
+        Ok(())
     }
 
     fn mcp_oauth_entry_by_key(server_key: &str) -> Option<Value> {
@@ -881,14 +897,14 @@ mod runtime {
             .filter(Value::is_object)
     }
 
+    /// `data?.mcpOAuthClientConfig?.[serverKey]?.clientSecret` as it is
+    /// stored; callers test it for truth.
     fn mcp_oauth_client_secret_by_key(server_key: &str) -> Option<String> {
         read_credentials_json_for_update()
             .get("mcpOAuthClientConfig")?
             .get(server_key)?
             .get("clientSecret")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|secret| !secret.is_empty())
             .map(ToOwned::to_owned)
     }
 
@@ -926,7 +942,10 @@ mod runtime {
         write_credentials_json(&credentials)
     }
 
-    /// Maps to: CC `services/mcp/auth.ts#getMcpClientConfig`.
+    /// Maps to: CC `services/mcp/auth.ts:2430-2437` `getMcpClientConfig`, read
+    /// for its one field: the stored `clientSecret` as it is (callers test it
+    /// for truth). The error is a transport without OAuth, which CC's types
+    /// rule out.
     pub fn get_mcp_client_config(
         server_name: &str,
         config: &ScopedMcpServerConfig,
@@ -1215,6 +1234,121 @@ mod runtime {
     }
 
     impl super::ClaudeAuthProvider {
+        /// Maps to: CC `services/mcp/auth.ts:1733-1850` `xaaRefresh`: the XAA
+        /// silent refresh — cached id_token → the RFC 8693 + RFC 7523
+        /// exchange → a new access token, no browser. Nothing (`undefined`)
+        /// when the IdP connection or the cached id_token is gone, the
+        /// server's client is incomplete, or the IdP's discovery fails, so the
+        /// caller falls through to needs-authentication; the tokens written
+        /// as `performMCPXaaAuth` writes them. An exchange the IdP refused
+        /// clears the cached id_token.
+        ///
+        /// Deviation (L2): a credential refusal is returned — from the
+        /// discovery, rather than logged as a failed discovery; from the
+        /// tokens' write; from the cached id_token's clear, in place of the
+        /// exchange's error.
+        pub(super) async fn xaa_refresh(&self) -> anyhow::Result<Option<McpOAuthTokens>> {
+            let Some(idp) = crate::services::mcp::xaa_idp_login::get_xaa_idp_settings() else {
+                return Ok(None); // config was removed mid-session
+            };
+
+            let Some(id_token) =
+                crate::services::mcp::xaa_idp_login::get_cached_idp_id_token(&idp.issuer)
+                    .filter(|id_token| !id_token.is_empty())
+            else {
+                crate::utils::log::log_mcp_debug(
+                    &self.server_name,
+                    "XAA: id_token not cached, needs interactive re-auth",
+                );
+                return Ok(None);
+            };
+
+            let client_id = oauth_configured_client_id(&self.server_config).map(ToOwned::to_owned);
+            let server_key = self.server_key();
+            let client_secret = get_mcp_client_config(&self.server_name, &self.server_config)
+                .ok()
+                .flatten()
+                .filter(|secret| !secret.is_empty());
+            let (Some(client_id), Some(client_secret), Some(server_key)) =
+                (client_id, client_secret, server_key)
+            else {
+                crate::utils::log::log_mcp_debug(
+                    &self.server_name,
+                    "XAA: missing clientId or clientSecret in config — skipping silent refresh",
+                );
+                return Ok(None); // shouldn't happen if `mcp add` was correct
+            };
+
+            let idp_client_secret =
+                crate::services::mcp::xaa_idp_login::get_idp_client_secret(&idp.issuer);
+
+            // The silent tokens() path soft-fails to undefined, so the
+            // caller falls through to needs-authentication instead of
+            // throwing mid-connect.
+            let oidc = match crate::services::mcp::xaa_idp_login::discover_oidc(&idp.issuer).await {
+                Ok(oidc) => oidc,
+                Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    crate::utils::log::log_mcp_debug(
+                        &self.server_name,
+                        &format!("XAA: OIDC discovery failed in silent refresh: {error}"),
+                    );
+                    return Ok(None);
+                }
+            };
+
+            let server_url = self.server_config.url.clone().unwrap_or_default();
+            let exchanged: anyhow::Result<Option<McpOAuthTokens>> = async {
+                let tokens = crate::services::mcp::xaa::perform_cross_app_access(
+                    &server_url,
+                    crate::services::mcp::xaa::XaaConfig {
+                        client_id: client_id.clone(),
+                        client_secret: client_secret.clone(),
+                        idp_client_id: idp.client_id.clone(),
+                        idp_client_secret,
+                        idp_id_token: id_token,
+                        idp_token_endpoint: oidc.token_endpoint,
+                    },
+                    &self.server_name,
+                    None,
+                )
+                .await?;
+                // Written directly, so clientId + clientSecret land even when
+                // this is the first write for the server: a later revocation
+                // reads them.
+                persist_mcp_xaa_tokens(
+                    &self.server_name,
+                    &server_key,
+                    &server_url,
+                    &client_id,
+                    &client_secret,
+                    &tokens,
+                )?;
+                Ok(Some(McpOAuthTokens {
+                    access_token: Some(tokens.access_token),
+                    refresh_token: tokens.refresh_token,
+                    expires_in: tokens.expires_in,
+                    scope: tokens.scope,
+                    token_type: "Bearer".to_string(),
+                }))
+            }
+            .await;
+            if let Err(error) = &exchanged
+                && error
+                    .downcast_ref::<crate::services::mcp::xaa::XaaTokenExchangeError>()
+                    .is_some_and(|error| error.should_clear_id_token)
+            {
+                crate::services::mcp::xaa_idp_login::clear_idp_id_token(&idp.issuer)?;
+                crate::utils::log::log_mcp_debug(
+                    &self.server_name,
+                    "XAA: cleared id_token after exchange failure",
+                );
+            }
+            exchanged
+        }
+
         /// Maps to: CC `services/mcp/auth.ts:2090-2175`
         /// `ClaudeAuthProvider.refreshAuthorization`: under a lock in the
         /// config home that other Claude Code processes take too, the stored
@@ -2241,100 +2375,229 @@ mod runtime {
         parsed_url.to_string()
     }
 
+    /// Maps to: CC `services/mcp/auth.ts:641-645` `XaaFailureStage`.
+    #[derive(Clone, Copy)]
+    enum XaaFailureStage {
+        IdpLogin,
+        Discovery,
+        TokenExchange,
+        JwtBearer,
+    }
+
+    impl XaaFailureStage {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::IdpLogin => "idp_login",
+                Self::Discovery => "discovery",
+                Self::TokenExchange => "token_exchange",
+                Self::JwtBearer => "jwt_bearer",
+            }
+        }
+    }
+
+    /// Maps to: CC `services/mcp/auth.ts:647-845` `performMCPXaaAuth`: the
+    /// IdP's id_token (cached, or one OIDC browser pop), the RFC 8693 + RFC
+    /// 7523 exchange, the tokens saved in the server's slot; an abort is
+    /// `AuthenticationCancelledError`, any other failure the flow's failure
+    /// event with the stage it failed at.
+    ///
+    /// Deviation (L2): a credential refusal is the flow's failure as it is —
+    /// not made a cancellation when the signal is aborted too; from the
+    /// cached id_token's clear, in place of the exchange's error (CC's clear
+    /// does not throw); from the tokens' write, with the failure event where
+    /// CC logs its success.
     async fn perform_mcp_xaa_auth(
         server_name: &str,
         config: &ScopedMcpServerConfig,
         server_key: &str,
         server_url: &str,
-        options: &McpOAuthFlowOptions,
-    ) -> anyhow::Result<Option<String>> {
-        // Maps to: CC `services/mcp/auth.ts#performMCPXaaAuth`.
+        on_authorization_url: Option<McpAuthorizationUrlCallback>,
+        abort_signal: Option<&McpOAuthAbortSignal>,
+        skip_browser_open: bool,
+    ) -> anyhow::Result<()> {
+        if !is_xaa_server(config) {
+            anyhow::bail!("XAA: oauth.xaa must be set"); // guarded by caller
+        }
+
+        // IdP config comes from user-level settings, not per-server.
         let Some(idp) = crate::services::mcp::xaa_idp_login::get_xaa_idp_settings() else {
             anyhow::bail!(
                 "XAA: no IdP connection configured. Run 'claude mcp xaa setup --issuer <url> --client-id <id> --client-secret' to configure."
             );
         };
+
         let Some(client_id) = oauth_configured_client_id(config).map(ToOwned::to_owned) else {
             anyhow::bail!(
                 "XAA: server '{server_name}' needs an AS client_id. Re-add with --client-id."
             );
         };
-        let Some(client_secret) = mcp_oauth_client_secret_by_key(server_key) else {
+
+        let Some(client_secret) =
+            get_mcp_client_config(server_name, config)?.filter(|secret| !secret.is_empty())
+        else {
+            // Diagnostic context for serverKey mismatch debugging. Only
+            // computed on the error path.
+            let have_keys = read_credentials_json_for_update()
+                .get("mcpOAuthClientConfig")
+                .and_then(Value::as_object)
+                .map(|configs| configs.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            let headers_for_logging = Value::Object(
+                config
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        let value = if name.to_lowercase() == "authorization" {
+                            "[REDACTED]".to_string()
+                        } else {
+                            value.clone()
+                        };
+                        (name.clone(), Value::String(value))
+                    })
+                    .collect(),
+            );
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!(
+                    "XAA: secret lookup miss. wanted={server_key} have=[{}] configHeaders={}",
+                    have_keys.join(", "),
+                    crate::utils::slow_operations::json_stringify(&headers_for_logging, 0)
+                ),
+            );
             anyhow::bail!(
                 "XAA: AS client secret not found for '{server_name}'. Re-add with --client-secret."
             );
         };
 
+        crate::utils::log::log_mcp_debug(server_name, "XAA: starting cross-app access flow");
+
+        // IdP client secret lives in a separate keychain slot (keyed by IdP
+        // issuer), NOT the AS secret — different trust domain. Optional: if
+        // absent, PKCE-only.
         let idp_client_secret =
             crate::services::mcp::xaa_idp_login::get_idp_client_secret(&idp.issuer);
-        let observed_authorization_url = Arc::new(Mutex::new(None::<String>));
-        let observed_for_callback = Arc::clone(&observed_authorization_url);
-        let outer_callback = options.on_authorization_url.clone();
-        let authorization_callback: crate::services::mcp::xaa_idp_login::XaaAuthorizationUrlCallback =
-            Arc::new(move |url| {
-                *observed_for_callback
-                    .lock()
-                    .expect("XAA authorization URL mutex") = Some(url.clone());
-                if let Some(callback) = &outer_callback {
-                    callback(url);
-                }
-            });
 
-        let id_token = crate::services::mcp::xaa_idp_login::acquire_idp_id_token(
-            crate::services::mcp::xaa_idp_login::IdpLoginOptions {
-                idp_issuer: idp.issuer.clone(),
-                idp_client_id: idp.client_id.clone(),
-                idp_client_secret: idp_client_secret.clone(),
-                callback_port: idp.callback_port,
-                on_authorization_url: Some(authorization_callback),
-                skip_browser_open: options.skip_browser_open,
-                abort_signal: None,
-            },
-        )
-        .await?;
-        let oidc = crate::services::mcp::xaa_idp_login::discover_oidc(&idp.issuer).await?;
-        let result = crate::services::mcp::xaa::perform_cross_app_access(
-            server_url,
-            crate::services::mcp::xaa::XaaConfig {
-                client_id: client_id.clone(),
-                client_secret: client_secret.clone(),
-                idp_client_id: idp.client_id,
-                idp_client_secret,
-                idp_id_token: id_token,
-                idp_token_endpoint: oidc.token_endpoint,
-            },
-            server_name,
-            None,
-        )
-        .await;
-        match result {
-            Ok(tokens) => {
-                persist_mcp_xaa_tokens(
-                    server_name,
-                    server_key,
-                    server_url,
-                    &client_id,
-                    &client_secret,
-                    &tokens,
-                )?;
-                Ok(observed_authorization_url
-                    .lock()
-                    .expect("XAA authorization URL mutex")
-                    .clone())
-            }
-            Err(error) => {
-                if error
-                    .downcast_ref::<crate::services::mcp::xaa::XaaTokenExchangeError>()
-                    .is_some_and(|error| error.should_clear_id_token)
-                {
-                    let _ = crate::services::mcp::xaa_idp_login::clear_idp_id_token(&idp.issuer);
-                    tracing::debug!(
-                        server = server_name,
-                        "XAA: cleared cached id_token after token-exchange failure"
-                    );
+        // Peek the cache first so idTokenCacheHit is reported before
+        // acquireIdpIdToken potentially writes a fresh one.
+        let id_token_cache_hit =
+            crate::services::mcp::xaa_idp_login::get_cached_idp_id_token(&idp.issuer).is_some();
+
+        // `if (abortSignal?.aborted) throw new AuthenticationCancelledError()`
+        // — except over a credential refusal, which is returned as it is.
+        let cancelled = |error: &anyhow::Error| {
+            abort_signal.is_some_and(McpOAuthAbortSignal::is_aborted)
+                && !crate::utils::auth::is_credential_store_refusal(error)
+        };
+        let mut failure_stage = XaaFailureStage::IdpLogin;
+        let attempt: anyhow::Result<()> = async {
+            let id_token = match crate::services::mcp::xaa_idp_login::acquire_idp_id_token(
+                crate::services::mcp::xaa_idp_login::IdpLoginOptions {
+                    idp_issuer: idp.issuer.clone(),
+                    idp_client_id: idp.client_id.clone(),
+                    idp_client_secret: idp_client_secret.clone(),
+                    callback_port: idp.callback_port,
+                    on_authorization_url,
+                    skip_browser_open,
+                    abort_signal: abort_signal.cloned(),
+                },
+            )
+            .await
+            {
+                Ok(id_token) => id_token,
+                Err(error) if cancelled(&error) => {
+                    return Err(AuthenticationCancelledError.into());
                 }
+                Err(error) => return Err(error),
+            };
+
+            // Discover the IdP's token endpoint for the RFC 8693 exchange.
+            failure_stage = XaaFailureStage::Discovery;
+            let oidc = crate::services::mcp::xaa_idp_login::discover_oidc(&idp.issuer).await?;
+
+            // performCrossAppAccess throws XaaTokenExchangeError for the IdP
+            // leg and "jwt-bearer grant failed" for the AS leg.
+            failure_stage = XaaFailureStage::TokenExchange;
+            let tokens = match crate::services::mcp::xaa::perform_cross_app_access(
+                server_url,
+                crate::services::mcp::xaa::XaaConfig {
+                    client_id: client_id.clone(),
+                    client_secret: client_secret.clone(),
+                    idp_client_id: idp.client_id.clone(),
+                    idp_client_secret: idp_client_secret.clone(),
+                    idp_id_token: id_token,
+                    idp_token_endpoint: oidc.token_endpoint,
+                },
+                server_name,
+                abort_signal,
+            )
+            .await
+            {
+                Ok(tokens) => tokens,
+                Err(error) if cancelled(&error) => {
+                    return Err(AuthenticationCancelledError.into());
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    // If the IdP says the id_token is bad, drop it from the
+                    // cache so the next attempt does a fresh IdP login.
+                    if let Some(exchange) =
+                        error.downcast_ref::<crate::services::mcp::xaa::XaaTokenExchangeError>()
+                    {
+                        if exchange.should_clear_id_token {
+                            crate::services::mcp::xaa_idp_login::clear_idp_id_token(&idp.issuer)?;
+                            crate::utils::log::log_mcp_debug(
+                                server_name,
+                                "XAA: cleared cached id_token after token-exchange failure",
+                            );
+                        }
+                    } else if message.contains("PRM discovery failed")
+                        || message.contains("AS metadata discovery failed")
+                        || message.contains("no authorization server supports jwt-bearer")
+                    {
+                        // PRM + AS discovery run before the actual exchange.
+                        failure_stage = XaaFailureStage::Discovery;
+                    } else if message.contains("jwt-bearer") {
+                        failure_stage = XaaFailureStage::JwtBearer;
+                    }
+                    return Err(error);
+                }
+            };
+
+            persist_mcp_xaa_tokens(
+                server_name,
+                server_key,
+                server_url,
+                &client_id,
+                &client_secret,
+                &tokens,
+            )?;
+
+            crate::utils::log::log_mcp_debug(server_name, "XAA: tokens saved");
+            crate::services::analytics::log_event(
+                "tengu_mcp_oauth_flow_success",
+                serde_json::json!({
+                    "authMethod": "xaa",
+                    "idTokenCacheHit": id_token_cache_hit,
+                }),
+            );
+            Ok(())
+        }
+        .await;
+        match attempt {
+            // User-initiated cancel (Esc during IdP browser pop) isn't a failure.
+            Err(error) if error.is::<AuthenticationCancelledError>() => Err(error),
+            Err(error) => {
+                crate::services::analytics::log_event(
+                    "tengu_mcp_oauth_flow_failure",
+                    serde_json::json!({
+                        "authMethod": "xaa",
+                        "xaaFailureStage": failure_stage.as_str(),
+                        "idTokenCacheHit": id_token_cache_hit,
+                    }),
+                );
                 Err(error)
             }
+            Ok(()) => Ok(()),
         }
     }
 
@@ -3040,13 +3303,9 @@ mod runtime {
             }
             crate::services::analytics::log_event(name, Value::Object(metadata));
         };
-        if config
-            .oauth
-            .as_ref()
-            .and_then(|oauth| oauth.get("xaa"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        // XAA (SEP-990): no silent fallback — if `oauth.xaa` is set, XAA is
+        // the only path (`:857-901`).
+        if is_xaa_server(config) {
             if !crate::services::mcp::xaa_idp_login::is_xaa_enabled() {
                 anyhow::bail!(
                     "XAA is not enabled (set CLAUDE_CODE_ENABLE_XAA=1). Remove 'oauth.xaa' from server '{server_name}' to use the standard consent flow."
@@ -3059,22 +3318,18 @@ mod runtime {
                     ("authMethod".to_string(), "xaa".into()),
                 ]),
             );
-            if crate::services::mcp::xaa_idp_login::get_xaa_idp_settings().is_none() {
-                anyhow::bail!(
-                    "XAA: no IdP connection configured. Run 'claude mcp xaa setup --issuer <url> --client-id <id> --client-secret' to configure."
-                );
-            }
-            if oauth_configured_client_id(config).is_none() {
-                anyhow::bail!(
-                    "XAA: server '{server_name}' needs an AS client_id. Re-add with --client-id."
-                );
-            }
-            if mcp_oauth_client_secret_by_key(&server_key).is_none() {
-                anyhow::bail!(
-                    "XAA: AS client secret not found for '{server_name}'. Re-add with --client-secret."
-                );
-            }
-            perform_mcp_xaa_auth(server_name, config, &server_key, server_url, &options).await?;
+            // performMCPXaaAuth logs its own success/failure events (with
+            // idTokenCacheHit + xaaFailureStage).
+            perform_mcp_xaa_auth(
+                server_name,
+                config,
+                &server_key,
+                server_url,
+                options.on_authorization_url.clone(),
+                options.abort_signal.as_ref(),
+                options.skip_browser_open,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -4283,19 +4538,27 @@ mod tests {
     /// on one provider while its token expires share one refresh — the
     /// second joins it, so the lock is taken once (without the sharing the
     /// lock and the re-read under it would still keep the request single).
+    /// The token endpoint answers once the join is logged: otherwise the
+    /// refresh, run on the process runtime, can end before the second call
+    /// gets there, and the second starts one of its own.
     #[test]
     fn concurrent_tokens_on_one_provider_share_one_refresh() {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let debug = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let recorded = std::sync::Arc::clone(&debug);
+        const JOINED: &str = "Token refresh already in progress, reusing existing promise";
+        let logged = std::sync::Arc::new((
+            std::sync::Mutex::new(Vec::<String>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let recorded = std::sync::Arc::clone(&logged);
         crate::utils::log::attach_error_log_sink(crate::utils::log::ErrorLogSink {
             log_error: std::sync::Arc::new(|_| Ok(())),
             log_mcp_error: std::sync::Arc::new(|_, _| Ok(())),
             log_mcp_debug: std::sync::Arc::new(move |_, message| {
-                recorded.lock().unwrap().push(message.to_string());
+                recorded.0.lock().unwrap().push(message.to_string());
+                recorded.1.notify_all();
                 Ok(())
             }),
             get_errors_path: std::sync::Arc::new(|| Err(std::io::ErrorKind::Unsupported.into())),
@@ -4303,11 +4566,22 @@ mod tests {
         })
         .unwrap();
         let server = crate::utils::test_env::FakeOAuthServer::start();
-        server.respond(
-            MCP_TOKEN_ROUTE,
-            200,
-            r#"{"access_token":"mcp-new","refresh_token":"mcp-refresh-2","expires_in":3600,"token_type":"Bearer"}"#,
-        );
+        let joined = std::sync::Arc::clone(&logged);
+        server.respond_with(MCP_TOKEN_ROUTE, move |_| {
+            let (lines, logged) = &*joined;
+            drop(
+                logged
+                    .wait_while(lines.lock().unwrap(), |lines| {
+                        !lines.iter().any(|line| line == JOINED)
+                    })
+                    .unwrap(),
+            );
+            crate::utils::test_env::FakeOAuthReply {
+                status: 200,
+                headers: Vec::new(),
+                body: r#"{"access_token":"mcp-new","refresh_token":"mcp-refresh-2","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+            }
+        });
         write_mcp_entry(&server, 60_000);
         let provider = ClaudeAuthProvider::new("docs", &test_http_config());
 
@@ -4324,13 +4598,9 @@ mod tests {
         }
         assert_eq!(server.requests().len(), 1, "{:#?}", server.requests());
         assert_eq!(mcp_refresh_events().len(), 1);
-        let debug = debug.lock().unwrap().clone();
+        let debug = logged.0.lock().unwrap().clone();
         let count = |message: &str| debug.iter().filter(|line| *line == message).count();
-        assert_eq!(
-            count("Token refresh already in progress, reusing existing promise"),
-            1,
-            "{debug:#?}"
-        );
+        assert_eq!(count(JOINED), 1, "{debug:#?}");
         assert_eq!(count("Acquiring refresh lock (attempt 1)"), 1, "{debug:#?}");
     }
 
@@ -6404,5 +6674,926 @@ mod tests {
         ] {
             assert!(debug.contains(&line.to_string()), "{line} in {debug:#?}");
         }
+    }
+
+    /// An XAA server against the TLS stand-in: the stand-in is the MCP
+    /// server, its AS and the IdP (`xaa.rs`'s `serve_xaa`, with the IdP's
+    /// OIDC discovery under `/idp`), `settings.xaaIdp` names it, and the
+    /// store has the server's AS secret and, when asked, a cached id_token.
+    struct XaaSetup {
+        server: crate::utils::test_env::FakeOAuthServer,
+        config: crate::services::mcp::types::ScopedMcpServerConfig,
+        key: String,
+        issuer: String,
+        _enabled: EnvVarGuard,
+    }
+
+    impl XaaSetup {
+        fn start(cached_id_token: bool) -> Self {
+            let server = crate::utils::test_env::FakeOAuthServer::start_tls();
+            let enabled = EnvVarGuard::set("CLAUDE_CODE_ENABLE_XAA", "1");
+            let base = server.base_url();
+            let issuer = format!("{base}/idp");
+            std::fs::write(
+                server.config_home().join("settings.json"),
+                serde_json::json!({"xaaIdp": {"issuer": issuer, "clientId": "idp-client"}})
+                    .to_string(),
+            )
+            .unwrap();
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let mut config = test_http_config();
+            config.url = Some(format!("{base}/mcp"));
+            config.oauth = Some(serde_json::json!({"clientId": "as client", "xaa": true}));
+            let key = get_server_key("docs", "http", &format!("{base}/mcp"), &config.headers);
+            let setup = Self {
+                server,
+                config,
+                key,
+                issuer,
+                _enabled: enabled,
+            };
+            setup.serve();
+            let mut store = serde_json::json!({
+                "mcpOAuthClientConfig": {setup.key.clone(): {"clientSecret": "as-secret"}},
+            });
+            if cached_id_token {
+                store["mcpXaaIdp"] = setup.cached_id_token();
+            }
+            write_flow_store(&setup.server, store);
+            setup
+        }
+
+        /// Every party answering as it should.
+        fn serve(&self) {
+            crate::services::mcp::xaa::tests::serve_xaa(&self.server, serde_json::json!({}));
+            self.server.respond(
+                "GET /idp/.well-known/openid-configuration",
+                200,
+                serde_json::json!({
+                    "issuer": self.issuer,
+                    "authorization_endpoint": format!("{}/authorize", self.issuer),
+                    "token_endpoint": format!("{}/token", self.issuer),
+                    "jwks_uri": format!("{}/jwks", self.issuer),
+                    "response_types_supported": ["code"],
+                    "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["RS256"],
+                })
+                .to_string(),
+            );
+        }
+
+        fn cached_id_token(&self) -> Value {
+            serde_json::json!({
+                crate::services::mcp::xaa_idp_login::issuer_key(&self.issuer): {
+                    "idToken": "cached-id-token",
+                    "expiresAt": now_ms() + 3_600_000,
+                },
+            })
+        }
+
+        fn store(&self) -> Value {
+            stored_flow_store(&self.server)
+        }
+
+        fn edit_store(&self, edit: impl FnOnce(&mut Value)) {
+            let mut store = self.store();
+            edit(&mut store);
+            write_flow_store(&self.server, store);
+        }
+
+        fn flow(&self, options: McpOAuthFlowOptions) -> anyhow::Result<()> {
+            block_on(perform_mcp_oauth_flow("docs", &self.config, options))
+        }
+
+        fn id_token_cached(&self) -> bool {
+            crate::services::mcp::xaa_idp_login::get_cached_idp_id_token(&self.issuer).is_some()
+        }
+    }
+
+    /// CC `:647-845`, the gate open with an id_token cached: no IdP login,
+    /// the IdP's discovery, the exchange, and the tokens written as the
+    /// spread writes them — an earlier entry's keys where they were, its
+    /// refresh token kept (the AS sends none), its discovery state replaced
+    /// whole, its scope replaced or, when the AS sends none, gone with the
+    /// other keys left in order — then `tengu_mcp_oauth_flow_success` with
+    /// the cache hit, and CC's debug lines under the server's name.
+    #[test]
+    fn an_xaa_login_saves_the_exchanged_tokens_as_the_spread_writes_them() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug_by_server();
+        let setup = XaaSetup::start(true);
+        let base = setup.server.base_url();
+        setup.edit_store(|store| {
+            store["mcpOAuth"] = serde_json::json!({setup.key.clone(): {
+                "refreshToken": "kept-refresh",
+                "scope": "old",
+                "accessToken": "old-at",
+                "custom": 1,
+                "discoveryState": {
+                    "authorizationServerUrl": "https://old.example",
+                    "resourceMetadataUrl": "https://old.example/prm",
+                },
+            }});
+        });
+
+        let before = now_ms();
+        setup.flow(McpOAuthFlowOptions::default()).unwrap();
+
+        assert_eq!(
+            flow_routes(&setup.server),
+            [
+                "GET /idp/.well-known/openid-configuration",
+                "GET /.well-known/oauth-protected-resource/mcp",
+                "GET /.well-known/oauth-authorization-server",
+                "POST /idp/token",
+                "POST /as/token",
+            ]
+        );
+        let exchange = &setup.server.requests()[3];
+        assert!(
+            url::form_urlencoded::parse(exchange.body.as_bytes())
+                .any(|(key, value)| key == "subject_token" && value == "cached-id-token"),
+            "{}",
+            exchange.body
+        );
+        let store = setup.store();
+        let entry = &store["mcpOAuth"][&setup.key];
+        assert_eq!(
+            entry.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "refreshToken",
+                "scope",
+                "accessToken",
+                "custom",
+                "discoveryState",
+                "serverName",
+                "serverUrl",
+                "expiresAt",
+                "clientId",
+                "clientSecret",
+            ]
+        );
+        assert_eq!(entry["refreshToken"], "kept-refresh");
+        assert_eq!(entry["scope"], "mcp:read");
+        assert_eq!(entry["accessToken"], "mcp-xaa");
+        assert_eq!(entry["custom"], 1);
+        assert_eq!(entry["serverName"], "docs");
+        assert_eq!(entry["serverUrl"], format!("{base}/mcp"));
+        assert_eq!(entry["clientId"], "as client");
+        assert_eq!(entry["clientSecret"], "as-secret");
+        assert_eq!(
+            entry["discoveryState"],
+            serde_json::json!({"authorizationServerUrl": base})
+        );
+        let expires_at = entry["expiresAt"].as_u64().unwrap();
+        assert!(
+            expires_at >= before + 3_600_000 && expires_at <= now_ms() + 3_600_000,
+            "{expires_at}"
+        );
+        let events = mcp_flow_events();
+        assert_eq!(events.len(), 2, "{events:#?}");
+        assert_eq!(events[0].0, "tengu_mcp_oauth_flow_start");
+        assert_eq!(
+            events[1],
+            (
+                "tengu_mcp_oauth_flow_success".to_string(),
+                serde_json::json!({"authMethod": "xaa", "idTokenCacheHit": true})
+            )
+        );
+        let lines = debug.lock().unwrap().clone();
+        for line in ["XAA: starting cross-app access flow", "XAA: tokens saved"] {
+            let line = ("docs".to_string(), line.to_string());
+            assert!(lines.contains(&line), "{line:?} in {lines:#?}");
+        }
+
+        // `scope: tokens.scope` with no scope in the response: the key goes,
+        // and the others keep their order (a swap-remove would not).
+        setup.server.respond(
+            "POST /as/token",
+            200,
+            serde_json::json!({"access_token": "mcp-xaa-2", "expires_in": 60}).to_string(),
+        );
+        setup.flow(McpOAuthFlowOptions::default()).unwrap();
+        let store = setup.store();
+        let entry = &store["mcpOAuth"][&setup.key];
+        assert_eq!(entry["accessToken"], "mcp-xaa-2");
+        assert_eq!(entry["refreshToken"], "kept-refresh");
+        assert_eq!(
+            entry.as_object().unwrap().keys().collect::<Vec<_>>(),
+            [
+                "refreshToken",
+                "accessToken",
+                "custom",
+                "discoveryState",
+                "serverName",
+                "serverUrl",
+                "expiresAt",
+                "clientId",
+                "clientSecret",
+            ]
+        );
+    }
+
+    /// The MCP debug lines logged from now on, with the server each is
+    /// logged under.
+    fn capture_mcp_debug_by_server() -> std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&lines);
+        crate::utils::log::attach_error_log_sink(crate::utils::log::ErrorLogSink {
+            log_error: std::sync::Arc::new(|_| Ok(())),
+            log_mcp_error: std::sync::Arc::new(|_, _| Ok(())),
+            log_mcp_debug: std::sync::Arc::new(move |server, message| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((server.to_string(), message.to_string()));
+                Ok(())
+            }),
+            get_errors_path: std::sync::Arc::new(|| Err(std::io::ErrorKind::Unsupported.into())),
+            get_mcp_logs_path: std::sync::Arc::new(|_| Err(std::io::ErrorKind::Unsupported.into())),
+        })
+        .unwrap();
+        lines
+    }
+
+    /// CC `:647-845` with no id_token cached: the IdP login runs (the browser
+    /// played by the URL callback, none launched with `skipBrowserOpen`),
+    /// its fresh id_token is exchanged and cached, and the success event
+    /// reports no cache hit.
+    #[test]
+    fn an_xaa_login_without_a_cached_id_token_logs_in_at_the_idp_first() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let setup = XaaSetup::start(false);
+        // The IdP's token endpoint answers both its code grant and the
+        // RFC 8693 exchange.
+        setup.server.respond_with("POST /idp/token", |request| {
+            let grant = url::form_urlencoded::parse(request.body.as_bytes())
+                .find(|(key, _)| key == "grant_type")
+                .map(|(_, value)| value.into_owned());
+            let body = if grant.as_deref() == Some("authorization_code") {
+                serde_json::json!({
+                    "access_token": "idp-at",
+                    "token_type": "Bearer",
+                    "id_token": "fresh-id-token",
+                    "expires_in": 3600,
+                })
+            } else {
+                serde_json::json!({
+                    "access_token": "id-jag-1",
+                    "issued_token_type": "urn:ietf:params:oauth:token-type:id-jag",
+                    "expires_in": "300",
+                })
+            };
+            crate::utils::test_env::FakeOAuthReply {
+                status: 200,
+                headers: Vec::new(),
+                body: body.to_string(),
+            }
+        });
+        let visit = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let on_authorization_url: McpAuthorizationUrlCallback = {
+            let visit = std::sync::Arc::clone(&visit);
+            std::sync::Arc::new(move |url: String| {
+                let url = url::Url::parse(&url).unwrap();
+                let state = query_param(&url, "state").unwrap();
+                let port = url::Url::parse(&query_param(&url, "redirect_uri").unwrap())
+                    .unwrap()
+                    .port()
+                    .unwrap();
+                *visit.lock().unwrap() = Some(std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    stream
+                        .write_all(
+                            format!(
+                                "GET /callback?code=c-1&state={state} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                    let mut page = String::new();
+                    let _ = stream.read_to_string(&mut page);
+                    page
+                }));
+            })
+        };
+
+        setup
+            .flow(McpOAuthFlowOptions {
+                on_authorization_url: Some(on_authorization_url),
+                skip_browser_open: true,
+                ..McpOAuthFlowOptions::default()
+            })
+            .unwrap();
+
+        let page = visit.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(crate::utils::browser::launched_for_test().is_empty());
+        let exchange = setup
+            .server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/idp/token")
+            .nth(1)
+            .unwrap();
+        assert!(
+            url::form_urlencoded::parse(exchange.body.as_bytes())
+                .any(|(key, value)| key == "subject_token" && value == "fresh-id-token"),
+            "{}",
+            exchange.body
+        );
+        assert_eq!(
+            crate::services::mcp::xaa_idp_login::get_cached_idp_id_token(&setup.issuer).as_deref(),
+            Some("fresh-id-token")
+        );
+        assert_eq!(
+            mcp_flow_events().last().unwrap(),
+            &(
+                "tengu_mcp_oauth_flow_success".to_string(),
+                serde_json::json!({"authMethod": "xaa", "idTokenCacheHit": false})
+            )
+        );
+    }
+
+    /// The gate closed: the XAA login is refused at its first outlet — the
+    /// IdP's discovery after a cached id_token (`discovery`), the IdP
+    /// login's own without one (`idp_login`) — the refusal itself, not a
+    /// cancellation even with the signal aborted, with the failure event,
+    /// and the store left as it was.
+    #[test]
+    fn a_closed_gate_xaa_login_is_refused_with_its_stage() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let setup = XaaSetup::start(true);
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        let store_path = setup.server.config_home().join(get_storage_file_name());
+        let refusal = |error: anyhow::Error| {
+            assert!(
+                error
+                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
+                    )
+                    .is_some(),
+                "{error}"
+            );
+            mcp_flow_events().last().unwrap().1["xaaFailureStage"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let bytes = std::fs::read(&store_path).unwrap();
+        assert_eq!(
+            refusal(setup.flow(McpOAuthFlowOptions::default()).unwrap_err()),
+            "discovery"
+        );
+        assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
+
+        let mut store = setup.store();
+        store.as_object_mut().unwrap().shift_remove("mcpXaaIdp");
+        write_flow_store(&setup.server, store);
+        let bytes = std::fs::read(&store_path).unwrap();
+        let handle = McpOAuthAbortHandle::new();
+        handle.abort();
+        let error = setup
+            .flow(McpOAuthFlowOptions {
+                abort_signal: Some(handle.signal()),
+                skip_browser_open: true,
+                ..McpOAuthFlowOptions::default()
+            })
+            .unwrap_err();
+        assert_eq!(refusal(error), "idp_login");
+        assert_eq!(std::fs::read(&store_path).unwrap(), bytes);
+        assert!(setup.server.requests().is_empty());
+    }
+
+    /// CC `:724-844`: the stage a failed XAA login failed at goes into
+    /// `tengu_mcp_oauth_flow_failure` with the cache hit — the IdP's
+    /// discovery and PRM or AS discovery are `discovery`, the AS's grant
+    /// `jwt_bearer`, the IdP's exchange `token_exchange` (a 4xx clears the
+    /// cached id_token, a 5xx keeps it), and a failing IdP login, the cache
+    /// empty, `idp_login`.
+    #[test]
+    fn xaa_failures_are_reported_with_the_stage_they_failed_at() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let setup = XaaSetup::start(true);
+        let failure = |cache_hit: bool| {
+            let error = setup
+                .flow(McpOAuthFlowOptions::default())
+                .unwrap_err()
+                .to_string();
+            let (name, metadata) = mcp_flow_events().last().unwrap().clone();
+            assert_eq!(name, "tengu_mcp_oauth_flow_failure", "{error}");
+            assert_eq!(metadata["authMethod"], "xaa");
+            assert_eq!(metadata["idTokenCacheHit"], cache_hit, "{error}");
+            assert_eq!(
+                metadata.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["authMethod", "xaaFailureStage", "idTokenCacheHit"]
+            );
+            setup.serve();
+            (
+                error,
+                metadata["xaaFailureStage"].as_str().unwrap().to_string(),
+            )
+        };
+
+        setup
+            .server
+            .respond("GET /idp/.well-known/openid-configuration", 503, "");
+        let (error, stage) = failure(true);
+        assert!(
+            error.starts_with("XAA IdP: OIDC discovery failed: HTTP 503"),
+            "{error}"
+        );
+        assert_eq!(stage, "discovery");
+
+        setup
+            .server
+            .respond("GET /.well-known/oauth-protected-resource/mcp", 404, "");
+        let (error, stage) = failure(true);
+        assert!(error.starts_with("XAA: PRM discovery failed"), "{error}");
+        assert_eq!(stage, "discovery");
+
+        crate::services::mcp::xaa::tests::serve_xaa(
+            &setup.server,
+            serde_json::json!({"grant_types_supported": ["authorization_code"]}),
+        );
+        let (error, stage) = failure(true);
+        assert!(
+            error.starts_with("XAA: no authorization server supports jwt-bearer"),
+            "{error}"
+        );
+        assert_eq!(stage, "discovery");
+
+        setup
+            .server
+            .respond("POST /as/token", 400, r#"{"error":"invalid_client"}"#);
+        let (error, stage) = failure(true);
+        assert!(
+            error.starts_with("XAA: jwt-bearer grant failed: HTTP 400"),
+            "{error}"
+        );
+        assert_eq!(stage, "jwt_bearer");
+
+        setup.server.respond("POST /idp/token", 503, "down");
+        let (error, stage) = failure(true);
+        assert!(
+            error.starts_with("XAA: token exchange failed: HTTP 503"),
+            "{error}"
+        );
+        assert_eq!(stage, "token_exchange");
+        assert!(setup.id_token_cached(), "a 5xx keeps the id_token");
+
+        setup
+            .server
+            .respond("POST /idp/token", 400, r#"{"error":"invalid_grant"}"#);
+        let (error, stage) = failure(true);
+        assert!(
+            error.starts_with("XAA: token exchange failed: HTTP 400"),
+            "{error}"
+        );
+        assert_eq!(stage, "token_exchange");
+        assert!(!setup.id_token_cached(), "a 4xx clears the id_token");
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"XAA: cleared cached id_token after token-exchange failure".to_string())
+        );
+
+        // The cache empty, the IdP login runs, and its discovery fails.
+        setup
+            .server
+            .respond("GET /idp/.well-known/openid-configuration", 503, "");
+        let (error, stage) = failure(false);
+        assert!(
+            error.starts_with("XAA IdP: OIDC discovery failed: HTTP 503"),
+            "{error}"
+        );
+        assert_eq!(stage, "idp_login");
+    }
+
+    /// CC `:735-738`, `:764-765`, `:832-835`: an abort during the IdP login
+    /// or during the exchange is `AuthenticationCancelledError`, and no
+    /// failure event.
+    #[test]
+    fn an_aborted_xaa_login_is_cancelled_without_a_failure_event() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let setup = XaaSetup::start(false);
+        let handle = McpOAuthAbortHandle::new();
+        handle.abort();
+        // The signal reaches the IdP login: its wait fails before the
+        // listener is up, so the URL is never handed over.
+        let aborted = || McpOAuthFlowOptions {
+            abort_signal: Some(handle.signal()),
+            skip_browser_open: true,
+            on_authorization_url: Some(std::sync::Arc::new(|_| {
+                panic!("the authorization URL was handed over")
+            })),
+            ..McpOAuthFlowOptions::default()
+        };
+
+        // No id_token cached: the IdP login is cancelled.
+        let error = setup.flow(aborted()).unwrap_err();
+        assert!(error.is::<AuthenticationCancelledError>(), "{error}");
+        // An id_token cached: the exchange's first request is aborted.
+        setup.edit_store(|store| store["mcpXaaIdp"] = setup.cached_id_token());
+        let error = setup.flow(aborted()).unwrap_err();
+        assert!(error.is::<AuthenticationCancelledError>(), "{error}");
+
+        assert!(
+            mcp_flow_events()
+                .iter()
+                .all(|(name, _)| name == "tengu_mcp_oauth_flow_start"),
+            "{:#?}",
+            mcp_flow_events()
+        );
+        assert!(
+            !flow_routes(&setup.server)
+                .iter()
+                .any(|route| route.starts_with("POST")),
+            "{:#?}",
+            flow_routes(&setup.server)
+        );
+    }
+
+    /// CC `:690-711`: an AS secret not found under the server's key is
+    /// logged with the key wanted, the keys there are and the config's
+    /// headers, `Authorization` redacted in any case — and fails before the
+    /// flow's attempt, so with no failure event. The headers come in the
+    /// config map's sorted order; CC's are in the config's own (the
+    /// `BTreeMap` deviation registered in the census).
+    #[test]
+    fn a_missing_as_secret_logs_the_lookup_with_the_authorization_header_redacted() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let setup = XaaSetup::start(true);
+        let mut config = setup.config.clone();
+        config.headers = BTreeMap::from([
+            ("AUTHORIZATION".to_string(), "Bearer t".to_string()),
+            ("X-Team".to_string(), "a".to_string()),
+        ]);
+        let wanted = get_server_key(
+            "docs",
+            "http",
+            config.url.as_deref().unwrap(),
+            &config.headers,
+        );
+
+        let error = block_on(perform_mcp_oauth_flow(
+            "docs",
+            &config,
+            McpOAuthFlowOptions::default(),
+        ))
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "XAA: AS client secret not found for 'docs'. Re-add with --client-secret."
+        );
+        let line = format!(
+            r#"XAA: secret lookup miss. wanted={wanted} have=[{}] configHeaders={{"AUTHORIZATION":"[REDACTED]","X-Team":"a"}}"#,
+            setup.key
+        );
+        assert!(
+            debug.lock().unwrap().contains(&line),
+            "{line} in {:#?}",
+            debug.lock().unwrap()
+        );
+        assert!(
+            mcp_flow_events()
+                .iter()
+                .all(|(name, _)| name == "tengu_mcp_oauth_flow_start")
+        );
+        assert!(setup.server.requests().is_empty());
+    }
+
+    /// CC `:1554-1615`, `:1751-1850`, the gate open: with no refresh token,
+    /// a server never authed gets the silent exchange's tokens (written with
+    /// the client), valid tokens are returned as stored, expiring ones are
+    /// exchanged again; with a refresh token the normal path runs.
+    #[test]
+    fn tokens_run_the_xaa_silent_exchange_without_a_refresh_token() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let setup = XaaSetup::start(true);
+        let provider = ClaudeAuthProvider::new("docs", &setup.config);
+        // The IdP leg is the exchange's own; the AS leg a refresh shares.
+        let exchanges = || {
+            flow_routes(&setup.server)
+                .iter()
+                .filter(|route| *route == "POST /idp/token")
+                .count()
+        };
+
+        let tokens = block_on(provider.tokens()).unwrap().unwrap();
+        assert_eq!(tokens.access_token.as_deref(), Some("mcp-xaa"));
+        assert_eq!(tokens.token_type, "Bearer");
+        assert_eq!(tokens.scope.as_deref(), Some("mcp:read"));
+        assert_eq!(tokens.expires_in, Some(3600.0));
+        let entry = setup.store()["mcpOAuth"][&setup.key].clone();
+        assert_eq!(entry["clientId"], "as client");
+        assert_eq!(entry["clientSecret"], "as-secret");
+        assert_eq!(
+            entry["discoveryState"],
+            serde_json::json!({"authorizationServerUrl": setup.server.base_url()})
+        );
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"XAA: no access_token yet, attempting silent exchange".to_string())
+        );
+        assert_eq!(exchanges(), 1);
+
+        // Valid for an hour: returned as stored.
+        assert_eq!(
+            block_on(provider.tokens())
+                .unwrap()
+                .unwrap()
+                .access_token
+                .as_deref(),
+            Some("mcp-xaa")
+        );
+        assert_eq!(exchanges(), 1);
+
+        // Expiring within five minutes: exchanged again.
+        setup.edit_store(|store| {
+            store["mcpOAuth"][&setup.key]["expiresAt"] = (now_ms() + 100_000).into();
+        });
+        block_on(provider.tokens()).unwrap().unwrap();
+        assert_eq!(exchanges(), 2);
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"XAA: access_token expiring, attempting silent exchange".to_string())
+        );
+
+        // A refresh token, expiring too: the normal path's refresh (one
+        // request) rather than the four-request exchange.
+        setup.edit_store(|store| {
+            store["mcpOAuth"][&setup.key]["refreshToken"] = "rt".into();
+            store["mcpOAuth"][&setup.key]["expiresAt"] = (now_ms() + 100_000).into();
+        });
+        setup.server.respond(
+            "POST /as/token",
+            200,
+            serde_json::json!({
+                "access_token": "refreshed-at",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "rt-2",
+            })
+            .to_string(),
+        );
+        block_on(provider.tokens()).unwrap().unwrap();
+        assert_eq!(exchanges(), 2);
+        let refresh = setup
+            .server
+            .requests()
+            .into_iter()
+            .rfind(|request| request.path == "/as/token")
+            .unwrap();
+        assert!(
+            url::form_urlencoded::parse(refresh.body.as_bytes())
+                .any(|(key, value)| key == "grant_type" && value == "refresh_token"),
+            "{}",
+            refresh.body
+        );
+    }
+
+    /// CC `:1751-1850`: the silent exchange gives nothing — and `tokens()`
+    /// goes on to its normal path — with no cached id_token, an incomplete
+    /// client, or a failing IdP discovery, each logged; an exchange the IdP
+    /// refuses clears the cached id_token and is logged as failed.
+    #[test]
+    fn the_xaa_silent_exchange_falls_through_when_it_cannot_run() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let setup = XaaSetup::start(false);
+        let provider = ClaudeAuthProvider::new("docs", &setup.config);
+        let logged = |line: &str| debug.lock().unwrap().iter().any(|logged| logged == line);
+
+        assert_eq!(block_on(provider.tokens()).unwrap(), None);
+        assert!(logged(
+            "XAA: id_token not cached, needs interactive re-auth"
+        ));
+        assert!(logged("No token data found"));
+        assert!(setup.server.requests().is_empty());
+
+        setup.edit_store(|store| store["mcpXaaIdp"] = setup.cached_id_token());
+        setup
+            .server
+            .respond("GET /idp/.well-known/openid-configuration", 503, "");
+        assert_eq!(block_on(provider.tokens()).unwrap(), None);
+        assert!(
+            debug.lock().unwrap().iter().any(|line| line.starts_with(
+                "XAA: OIDC discovery failed in silent refresh: XAA IdP: OIDC discovery failed: HTTP 503"
+            )),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+
+        setup.serve();
+        setup
+            .server
+            .respond("POST /idp/token", 400, r#"{"error":"invalid_grant"}"#);
+        assert_eq!(block_on(provider.tokens()).unwrap(), None);
+        assert!(logged("XAA: cleared id_token after exchange failure"));
+        assert!(
+            debug.lock().unwrap().iter().any(|line| line
+                .starts_with("XAA silent exchange failed: XAA: token exchange failed: HTTP 400")),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+        assert!(!setup.id_token_cached());
+
+        // An incomplete client is found before the IdP is asked anything
+        // (`:1764-1772`): no request at all.
+        setup.serve();
+        setup.edit_store(|store| {
+            store["mcpXaaIdp"] = setup.cached_id_token();
+            store["mcpOAuthClientConfig"] = serde_json::json!({});
+        });
+        let requests = setup.server.requests().len();
+        assert_eq!(block_on(provider.tokens()).unwrap(), None);
+        assert!(logged(
+            "XAA: missing clientId or clientSecret in config — skipping silent refresh"
+        ));
+        assert_eq!(setup.server.requests().len(), requests);
+
+        debug.lock().unwrap().clear();
+        setup.edit_store(|store| {
+            store["mcpOAuthClientConfig"] =
+                serde_json::json!({setup.key.clone(): {"clientSecret": "as-secret"}});
+        });
+        let mut without_client_id = setup.config.clone();
+        without_client_id.oauth = Some(serde_json::json!({"xaa": true}));
+        let provider = ClaudeAuthProvider::new("docs", &without_client_id);
+        assert_eq!(block_on(provider.tokens()).unwrap(), None);
+        assert!(logged(
+            "XAA: missing clientId or clientSecret in config — skipping silent refresh"
+        ));
+        assert_eq!(setup.server.requests().len(), requests);
+    }
+
+    /// CC `:1585-1591`, the entry read as JS reads it: an empty access token
+    /// (the SDK's partial write) or an empty refresh token is falsy, so the
+    /// exchange runs — its start log the "expiring" one, the entry being
+    /// there; an access token with no `expiresAt` is NaN seconds from
+    /// expiring, never `<= 300`, so it does not.
+    #[test]
+    fn the_silent_exchange_condition_reads_the_entry_as_js_does() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let setup = XaaSetup::start(true);
+        let provider = ClaudeAuthProvider::new("docs", &setup.config);
+        let exchanges = || {
+            flow_routes(&setup.server)
+                .iter()
+                .filter(|route| *route == "POST /idp/token")
+                .count()
+        };
+        let entry = |entry: Value| {
+            setup.edit_store(|store| {
+                store["mcpOAuth"] = serde_json::json!({setup.key.clone(): entry})
+            });
+        };
+
+        // Valid for an hour: only the empty access token's falsiness fires it.
+        entry(serde_json::json!({"accessToken": "", "expiresAt": now_ms() + 3_600_000}));
+        block_on(provider.tokens()).unwrap().unwrap();
+        assert_eq!(exchanges(), 1);
+        let lines = debug.lock().unwrap().clone();
+        assert!(
+            lines.contains(&"XAA: access_token expiring, attempting silent exchange".to_string()),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.contains(&"XAA: no access_token yet, attempting silent exchange".to_string())
+        );
+
+        entry(serde_json::json!({
+            "accessToken": "at",
+            "refreshToken": "",
+            "expiresAt": now_ms() + 100_000,
+        }));
+        block_on(provider.tokens()).unwrap().unwrap();
+        assert_eq!(exchanges(), 2);
+
+        entry(serde_json::json!({"accessToken": "at"}));
+        let tokens = block_on(provider.tokens()).unwrap().unwrap();
+        assert_eq!(tokens.access_token.as_deref(), Some("at"));
+        assert_eq!(exchanges(), 2);
+    }
+
+    /// CC's shared `_refreshInProgress`: two `tokens()` calls at once make
+    /// one exchange and both get its tokens; the second joins without a log
+    /// of its own (the XAA branch has no "already in progress" line).
+    #[test]
+    fn concurrent_tokens_calls_share_one_xaa_exchange() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let setup = XaaSetup::start(true);
+        let provider = ClaudeAuthProvider::new("docs", &setup.config);
+
+        let (first, second) =
+            block_on(async { futures::join!(provider.tokens(), provider.tokens()) });
+
+        assert_eq!(
+            first.unwrap().unwrap().access_token.as_deref(),
+            Some("mcp-xaa")
+        );
+        assert_eq!(
+            second.unwrap().unwrap().access_token.as_deref(),
+            Some("mcp-xaa")
+        );
+        assert_eq!(
+            flow_routes(&setup.server)
+                .iter()
+                .filter(|route| *route == "POST /as/token")
+                .count(),
+            1
+        );
+        let lines = debug.lock().unwrap().clone();
+        let count = |line: &str| lines.iter().filter(|logged| *logged == line).count();
+        assert_eq!(
+            count("XAA: no access_token yet, attempting silent exchange"),
+            1,
+            "{lines:#?}"
+        );
+        assert_eq!(
+            count("Token refresh already in progress, reusing existing promise"),
+            0
+        );
+    }
+
+    /// The gate closed, an id_token cached: the silent exchange's first
+    /// outlet (the IdP's discovery) refuses, and `tokens()` returns the
+    /// refusal rather than logging a failed discovery.
+    #[test]
+    fn the_xaa_silent_exchange_returns_a_closed_gate_refusal() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        with_temp_config_home(|home| {
+            let _enabled = EnvVarGuard::set("CLAUDE_CODE_ENABLE_XAA", "1");
+            let issuer = "https://idp.example/tenant";
+            std::fs::write(
+                home.join("settings.json"),
+                serde_json::json!({"xaaIdp": {"issuer": issuer, "clientId": "idp-client"}})
+                    .to_string(),
+            )
+            .unwrap();
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let config = test_http_xaa_config();
+            let key = get_server_key("docs", "http", "https://example.com/mcp", &config.headers);
+            std::fs::write(
+                home.join(get_storage_file_name()),
+                serde_json::json!({
+                    "mcpOAuthClientConfig": {key: {"clientSecret": "as-secret"}},
+                    "mcpXaaIdp": {crate::services::mcp::xaa_idp_login::issuer_key(issuer): {
+                        "idToken": "cached-id-token",
+                        "expiresAt": now_ms() + 3_600_000,
+                    }},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let provider = ClaudeAuthProvider::new("docs", &config);
+            let bytes = std::fs::read(home.join(get_storage_file_name())).unwrap();
+
+            let error = block_on(provider.tokens()).unwrap_err();
+
+            assert!(
+                error
+                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
+                    )
+                    .is_some(),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read(home.join(get_storage_file_name())).unwrap(),
+                bytes
+            );
+        });
     }
 }
