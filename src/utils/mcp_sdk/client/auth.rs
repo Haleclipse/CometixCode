@@ -220,6 +220,16 @@ pub(crate) enum AuthResult {
     Redirect,
 }
 
+impl std::fmt::Display for AuthResult {
+    /// The SDK's result strings, `'AUTHORIZED'` and `'REDIRECT'`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Authorized => "AUTHORIZED",
+            Self::Redirect => "REDIRECT",
+        })
+    }
+}
+
 /// The scopes `invalidateCredentials` is called with — by `auth()` and by
 /// CC's `_doRefresh`. The type's other three (`client`, `verifier`,
 /// `discovery`) have no caller in the SDK or in CC.

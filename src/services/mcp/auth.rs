@@ -122,7 +122,17 @@ impl McpManualCallbackSubmit {
 pub type McpWaitingForCallbackCallback =
     std::sync::Arc<dyn Fn(McpManualCallbackSubmit) + Send + Sync>;
 
-const AUTHENTICATION_CANCELLED_MESSAGE: &str = "Authentication cancelled";
+/// Maps to: CC `services/mcp/auth.ts:313-318` `AuthenticationCancelledError`.
+#[derive(Debug)]
+pub struct AuthenticationCancelledError;
+
+impl std::fmt::Display for AuthenticationCancelledError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Authentication was cancelled")
+    }
+}
+
+impl std::error::Error for AuthenticationCancelledError {}
 
 struct McpOAuthAbortState {
     aborted: std::sync::atomic::AtomicBool,
@@ -201,16 +211,24 @@ impl McpOAuthAbortSignal {
         self.inner.aborted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Resolves once the signal is aborted. The waiter is registered before
+    /// the flag is read, so an abort between the two is not missed.
     pub async fn cancelled(&self) {
-        while !self.is_aborted() {
-            self.inner.notify.notified().await;
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_aborted() {
+                return;
+            }
+            notified.await;
         }
     }
 }
 
 /// Maps to: CC `error instanceof AuthenticationCancelledError`.
 pub fn is_authentication_cancelled_error(error: &anyhow::Error) -> bool {
-    error.to_string() == AUTHENTICATION_CANCELLED_MESSAGE
+    error.is::<AuthenticationCancelledError>()
 }
 
 /// Maps to: CC `services/mcp/auth.ts#performMCPOAuthFlow` options relevant to
@@ -240,19 +258,6 @@ impl std::fmt::Debug for McpOAuthFlowOptions {
     }
 }
 
-/// Result of a completed MCP OAuth flow.
-/// Maps to: CC `performMCPOAuthFlow(...)` success path plus the authorization
-/// URL callback used by `McpAuthTool`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct McpOAuthFlowResult {
-    pub authorization_url: String,
-    pub redirect_uri: String,
-    pub port: u16,
-    pub state: String,
-    pub server_key: String,
-    pub access_token_saved: bool,
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -277,8 +282,7 @@ pub struct McpOAuthTokens {
 ///
 /// One per connection, shared through `Arc` as CC's object is between the
 /// transport and its callers. `_authorizationUrl` and its getter are not
-/// here: their one reader is `performMCPOAuthFlow`, which [`perform_mcp_oauth_flow`]
-/// does not build on this provider yet.
+/// here: CC has no reader of them.
 pub struct ClaudeAuthProvider {
     /// The `Arc` this provider is in: a refresh it starts runs on the process
     /// runtime holding it, as CC's promise holds the object.
@@ -301,26 +305,59 @@ pub struct ClaudeAuthProvider {
 
 impl ClaudeAuthProvider {
     /// Maps to: CC `services/mcp/auth.ts:1393-1405`
-    /// `ClaudeAuthProvider.constructor` with default redirect options.
+    /// `ClaudeAuthProvider.constructor` with default redirect options — a
+    /// transport's provider.
     pub fn new(
         server_name: &str,
         server_config: &super::types::ScopedMcpServerConfig,
+    ) -> std::sync::Arc<Self> {
+        Self::new_with_redirect(
+            server_name,
+            server_config,
+            super::oauth_port::build_redirect_uri(None),
+            false,
+            None,
+            false,
+        )
+    }
+
+    /// Maps to: CC `services/mcp/auth.ts:1393-1405`
+    /// `ClaudeAuthProvider.constructor` with all its parameters — the
+    /// authorization flow's provider, which handles the redirect.
+    pub fn new_with_redirect(
+        server_name: &str,
+        server_config: &super::types::ScopedMcpServerConfig,
+        redirect_uri: String,
+        handle_redirection: bool,
+        on_authorization_url: Option<McpAuthorizationUrlCallback>,
+        skip_browser_open: bool,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new_cyclic(|this| Self {
             this: this.clone(),
             server_name: server_name.to_string(),
             server_config: server_config.clone(),
-            redirect_uri: super::oauth_port::build_redirect_uri(None),
-            handle_redirection: false,
+            redirect_uri,
+            handle_redirection,
             code_verifier: std::sync::Mutex::new(None),
             state: std::sync::Mutex::new(None),
             scopes: std::sync::Mutex::new(None),
             metadata: std::sync::Mutex::new(None),
             refresh_in_progress: std::sync::Mutex::new(None),
             pending_step_up_scope: std::sync::Mutex::new(None),
-            on_authorization_url_callback: None,
-            skip_browser_open: false,
+            on_authorization_url_callback: on_authorization_url,
+            skip_browser_open,
         })
+    }
+
+    /// Maps to: CC `services/mcp/auth.ts:1454-1458` `setMetadata`.
+    pub(crate) fn set_metadata(
+        &self,
+        metadata: crate::utils::mcp_sdk::shared::auth::AuthorizationServerMetadata,
+    ) {
+        *self
+            .metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(metadata);
     }
 
     /// Maps to: CC `services/mcp/auth.ts:1468-1471` `markStepUpPending`:
@@ -693,10 +730,7 @@ mod runtime {
     use crate::utils::mcp_sdk::shared::transport;
     use crate::utils::process_env::JsTruthy;
     use futures::future::BoxFuture;
-    use rmcp::transport::auth::{
-        AuthError, AuthorizationManager, AuthorizationMetadata, OAuthClientConfig,
-        OAuthTokenResponse,
-    };
+    use rmcp::transport::auth::{AuthError, AuthorizationManager, AuthorizationMetadata};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -861,39 +895,6 @@ mod runtime {
         }
     }
 
-    fn authorization_state_from_url(authorization_url: &str) -> anyhow::Result<String> {
-        let parsed = reqwest::Url::parse(authorization_url)?;
-        parsed
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .map(|(_, value)| value.into_owned())
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("authorization URL did not include OAuth state"))
-    }
-
-    fn scope_from_token_json(value: &Value) -> Option<String> {
-        if let Some(scope) = value.get("scope").and_then(Value::as_str) {
-            let trimmed = scope.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        value
-            .get("scopes")
-            .and_then(Value::as_array)
-            .map(|scopes| {
-                scopes
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|scope| !scope.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|scopes| !scopes.is_empty())
-            .map(|scopes| scopes.join(" "))
-    }
-
     fn read_credentials_json_for_update() -> Value {
         crate::utils::secure_storage::get_secure_storage()
             .read()
@@ -907,128 +908,6 @@ mod runtime {
         } else {
             anyhow::bail!("Failed to update MCP OAuth credentials")
         }
-    }
-
-    fn persist_mcp_oauth_tokens(
-        server_name: &str,
-        server_key: &str,
-        server_url: &str,
-        client_id: &str,
-        client_secret: Option<&str>,
-        metadata: &AuthorizationMetadata,
-        token_response: &OAuthTokenResponse,
-        resource_metadata_url: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        // Maps to: CC `ClaudeAuthProvider.saveTokens` and discovery-state fields.
-        let token_json = serde_json::to_value(token_response)?;
-        let Some(access_token) = token_json
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-        else {
-            anyhow::bail!("OAuth token response did not include an access_token")
-        };
-        let refresh_token = token_json
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(ToOwned::to_owned);
-        let expires_in_secs = token_json
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .unwrap_or(3600);
-        let scope = scope_from_token_json(&token_json);
-
-        let mut credentials = read_credentials_json_for_update();
-        if !credentials.is_object() {
-            credentials = serde_json::json!({});
-        }
-        let root = credentials.as_object_mut().expect("object checked above");
-        let mcp_oauth = root
-            .entry("mcpOAuth".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if !mcp_oauth.is_object() {
-            *mcp_oauth = serde_json::json!({});
-        }
-        let mut entry = mcp_oauth
-            .get(server_key)
-            .cloned()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}));
-        let entry_obj = entry.as_object_mut().expect("entry object");
-        entry_obj.insert(
-            "serverName".to_string(),
-            Value::String(server_name.to_string()),
-        );
-        entry_obj.insert(
-            "serverUrl".to_string(),
-            Value::String(server_url.to_string()),
-        );
-        entry_obj.insert(
-            "accessToken".to_string(),
-            Value::String(access_token.to_string()),
-        );
-        match refresh_token {
-            Some(refresh_token) => {
-                entry_obj.insert("refreshToken".to_string(), Value::String(refresh_token));
-            }
-            None => {
-                entry_obj.remove("refreshToken");
-            }
-        }
-        entry_obj.insert(
-            "expiresAt".to_string(),
-            Value::Number(serde_json::Number::from(
-                now_ms().saturating_add(expires_in_secs.saturating_mul(1000)),
-            )),
-        );
-        if let Some(scope) = scope {
-            entry_obj.insert("scope".to_string(), Value::String(scope));
-        }
-        entry_obj.insert("clientId".to_string(), Value::String(client_id.to_string()));
-        if let Some(client_secret) = client_secret
-            .map(str::trim)
-            .filter(|secret| !secret.is_empty())
-        {
-            entry_obj.insert(
-                "clientSecret".to_string(),
-                Value::String(client_secret.to_string()),
-            );
-        }
-        let resource_metadata_url = resource_metadata_url
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                entry_obj
-                    .get("discoveryState")
-                    .and_then(|state| state.get("resourceMetadataUrl"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|url| !url.is_empty())
-                    .map(ToOwned::to_owned)
-            });
-        let mut discovery_state = serde_json::json!({
-            "authorizationServerUrl": metadata.issuer.clone().unwrap_or_else(|| metadata.authorization_endpoint.clone()),
-        });
-        if let Some(resource_metadata_url) = resource_metadata_url {
-            discovery_state
-                .as_object_mut()
-                .expect("discoveryState object")
-                .insert(
-                    "resourceMetadataUrl".to_string(),
-                    Value::String(resource_metadata_url),
-                );
-        }
-        entry_obj.insert("discoveryState".to_string(), discovery_state);
-        mcp_oauth
-            .as_object_mut()
-            .expect("mcpOAuth object")
-            .insert(server_key.to_string(), entry);
-        write_credentials_json(&credentials)?;
-        Ok(true)
     }
 
     fn persist_mcp_xaa_tokens(
@@ -1278,70 +1157,11 @@ mod runtime {
         fetch_rmcp_auth_server_metadata(server_url, oauth_configured_metadata_url(config)).await
     }
 
-    fn same_origin_resource_metadata_url(server_url: &str, value: &str) -> Option<String> {
-        let base = reqwest::Url::parse(server_url).ok()?;
-        let candidate = reqwest::Url::parse(value)
-            .or_else(|_| base.join(value))
-            .ok()?;
-        let same_origin = matches!(candidate.scheme(), "http" | "https")
-            && base.scheme() == candidate.scheme()
-            && base
-                .host_str()
-                .zip(candidate.host_str())
-                .is_some_and(|(base, candidate)| base.eq_ignore_ascii_case(candidate))
-            && base.port_or_known_default() == candidate.port_or_known_default();
-        same_origin.then(|| candidate.to_string())
-    }
-
-    fn disallowed_metadata_ipv4(addr: std::net::Ipv4Addr) -> bool {
-        let octets = addr.octets();
-        addr.is_private()
-            || addr.is_loopback()
-            || addr.is_link_local()
-            || addr.is_broadcast()
-            || addr.is_unspecified()
-            || addr.is_multicast()
-            || octets[0] == 0
-            || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-            || (octets[0] == 198 && matches!(octets[1], 18 | 19))
-    }
-
-    fn disallowed_metadata_ipv6(addr: std::net::Ipv6Addr) -> bool {
-        if let Some(mapped) = addr.to_ipv4_mapped() {
-            return disallowed_metadata_ipv4(mapped);
-        }
-        let segments = addr.segments();
-        addr.is_loopback()
-            || addr.is_unspecified()
-            || addr.is_multicast()
-            || (segments[0] & 0xffc0) == 0xfe80
-            || (segments[0] & 0xfe00) == 0xfc00
-    }
-
-    fn disallowed_metadata_host(host: &str) -> bool {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if matches!(
-            host.as_str(),
-            "localhost" | "metadata" | "metadata.google.internal" | "metadata.azure.internal"
-        ) || host.ends_with(".localhost")
-        {
-            return true;
-        }
-        match host.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(addr)) => disallowed_metadata_ipv4(addr),
-            Ok(std::net::IpAddr::V6(addr)) => disallowed_metadata_ipv6(addr),
-            Err(_) => false,
-        }
-    }
-
-    pub(super) fn allowed_authorization_server_metadata_url(value: &str) -> Option<String> {
-        // Maps to rmcp/SDK SSRF guards used by CC `discoverOAuthServerInfo`.
-        let url = reqwest::Url::parse(value).ok()?;
-        let allowed = matches!(url.scheme(), "http" | "https")
-            && url
-                .host_str()
-                .is_some_and(|host| !disallowed_metadata_host(host));
-        allowed.then(|| url.to_string())
+    /// Whether `candidate` is on the server's own origin — scheme, host and
+    /// port, as the URL standard compares them (an opaque origin, such as a
+    /// `file:` URL's, is never the same).
+    pub(super) fn is_same_origin(server_url: &str, candidate: &url::Url) -> bool {
+        url::Url::parse(server_url).is_ok_and(|server| server.origin() == candidate.origin())
     }
 
     /// CC `NONSTANDARD_INVALID_GRANT_ALIASES` (`services/mcp/auth.ts:147-151`).
@@ -1432,12 +1252,14 @@ mod runtime {
     /// `createAuthFetch`); else discovery from the MCP server (its failure
     /// logged and passed over); else, for a URL with a path, the path-aware
     /// authorization server discovery at the server's own URL — the SDK's,
-    /// through `fetch` or the global fetch.
+    /// through `fetch` or the global fetch. `resource_metadata_url` is the
+    /// discovery's starting point when the flow has one cached.
     pub(super) async fn fetch_auth_server_metadata(
         server_name: &str,
         server_url: &str,
         configured_metadata_url: Option<&str>,
         fetch: Option<&dyn transport::FetchLike>,
+        resource_metadata_url: Option<&url::Url>,
     ) -> anyhow::Result<Option<SdkAuthorizationServerMetadata>> {
         if let Some(configured_metadata_url) = configured_metadata_url.filter(|url| !url.is_empty())
         {
@@ -1475,7 +1297,7 @@ mod runtime {
 
         let fetch = fetch.unwrap_or(&transport::GlobalFetch);
         let server = reqwest::Url::parse(server_url)?;
-        match sdk::discover_oauth_server_info(&server, None, fetch).await {
+        match sdk::discover_oauth_server_info(&server, resource_metadata_url, fetch).await {
             Ok(sdk::OAuthServerInfo {
                 authorization_server_metadata: Some(metadata),
                 ..
@@ -1894,6 +1716,7 @@ mod runtime {
                     server_url,
                     oauth_configured_metadata_url(&self.server_config),
                     Some(&AuthFetch),
+                    None,
                 )
                 .await
                 .map_err(RefreshAttemptError::from_error)?;
@@ -2224,6 +2047,7 @@ mod runtime {
                         &self.server_name,
                         server_url,
                         Some(metadata_url),
+                        None,
                         None,
                     )
                     .await
@@ -2881,7 +2705,7 @@ mod runtime {
     ) -> anyhow::Result<()> {
         // Maps to: CC `clearServerTokensFromLocalStorage(...)` plus
         // `revokeServerTokens(..., { preserveStepUpState })` rehydrate block.
-        clear_server_tokens_from_local_storage(server_key)?;
+        clear_server_tokens_from_local_storage(server_name, server_key)?;
         if !preserve_step_up_state {
             return Ok(());
         }
@@ -3028,132 +2852,152 @@ mod runtime {
     #[derive(Debug)]
     pub(super) struct OAuthCallback {
         pub(super) code: String,
-        pub(super) state: String,
         pub(super) issuer: Option<String>,
     }
 
     fn html_response(status: &str, body: &str) -> String {
         format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.as_bytes().len()
+            "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
         )
     }
 
-    async fn write_html_response(
-        stream: &mut tokio::net::TcpStream,
-        status: &str,
-        body: &str,
-    ) -> anyhow::Result<()> {
-        stream
+    /// `res.writeHead(...)` and `res.end(...)`: a socket that has gone away
+    /// throws nothing there, so a failed write is dropped.
+    async fn write_html_response(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        let _ = stream
             .write_all(html_response(status, body).as_bytes())
-            .await?;
+            .await;
         let _ = stream.shutdown().await;
-        Ok(())
     }
 
-    // The loopback server's request target. CC reads it with the legacy
-    // `url.parse(req.url, true)` and `querystring` (`auth.ts:1100`), not
-    // `new URL`; this approximation is registered in
-    // `docs/JS_BUILTINS_CONSOLIDATION.md` (J6b).
-    fn parse_callback_url(parsed: &reqwest::Url) -> anyhow::Result<OAuthCallback> {
-        if parsed.path() != "/callback" {
-            anyhow::bail!("ignoring non-callback OAuth request")
+    /// Node's default `--max-http-header-size`; llhttp refuses a longer head.
+    const MAX_CALLBACK_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+
+    /// A request's head, read as Node's parser reads it before the server's
+    /// handler runs: up to the blank line. `None` when the connection ends,
+    /// fails or overflows first — Node destroys that socket and the server
+    /// carries on.
+    async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut head = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            if let Some(end) = head.windows(4).position(|window| window == b"\r\n\r\n") {
+                head.truncate(end);
+                return Some(String::from_utf8_lossy(&head).into_owned());
+            }
+            if head.len() > MAX_CALLBACK_REQUEST_HEAD_BYTES {
+                return None;
+            }
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return None,
+                Ok(read) => head.extend_from_slice(&chunk[..read]),
+            }
         }
-        if let Some(error) = parsed
-            .query_pairs()
-            .find(|(key, _)| key == "error")
-            .map(|(_, value)| value.into_owned())
-        {
-            let description = parsed
-                .query_pairs()
-                .find(|(key, _)| key == "error_description")
-                .map(|(_, value)| value.into_owned())
-                .unwrap_or_default();
-            anyhow::bail!("OAuth error: {error} - {description}")
-        }
-        let code = parsed
-            .query_pairs()
-            .find(|(key, _)| key == "code")
-            .map(|(_, value)| value.into_owned())
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("OAuth callback did not include a code"))?;
-        let state = parsed
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .map(|(_, value)| value.into_owned())
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("OAuth callback did not include a state"))?;
-        let issuer = parsed
-            .query_pairs()
-            .find(|(key, _)| key == "iss")
-            .map(|(_, value)| value.into_owned())
-            .filter(|value| !value.trim().is_empty());
-        Ok(OAuthCallback {
-            code,
-            state,
-            issuer,
-        })
     }
 
-    fn parse_callback_target(target: &str) -> anyhow::Result<OAuthCallback> {
-        let parsed = reqwest::Url::parse(&format!("http://localhost{target}"))?;
-        parse_callback_url(&parsed)
+    /// CC's `xss(String(value))` for the error page. Deviation: js-xss keeps
+    /// its whitelisted tags (with their attributes filtered); here every `<`
+    /// and `>` is escaped, as it escapes the rest.
+    fn sanitize_html(value: &str) -> String {
+        value.replace('<', "&lt;").replace('>', "&gt;")
     }
 
+    /// Maps to: CC `services/mcp/auth.ts:1099-1150`, one request to the
+    /// loopback callback server: `/callback` with a state that is not the
+    /// flow's (and no `error`) gets the invalid-state page and fails the
+    /// flow; an `error` gets the error page and fails it; a `code` gets the
+    /// success page and is the flow's. Any other request CC never answers;
+    /// it is closed here, as is a connection that ends or fails before its
+    /// head is in (`Ok(None)` either way). The target is read as CC's legacy
+    /// `url.parse(req.url, true)` reads it, approximated
+    /// (`docs/JS_BUILTINS_CONSOLIDATION.md` J6b). `iss` is read for the
+    /// issuer check (`DEVIATION(SECURITY)` at the exchange).
     async fn handle_oauth_callback_stream(
         mut stream: tokio::net::TcpStream,
         expected_state: &str,
     ) -> anyhow::Result<Option<OAuthCallback>> {
-        let mut buffer = vec![0_u8; 8192];
-        let read = stream.read(&mut buffer).await?;
-        let request = String::from_utf8_lossy(&buffer[..read]);
-        let Some(request_line) = request.lines().next() else {
+        let Some(request) = read_request_head(&mut stream).await else {
             return Ok(None);
         };
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or_default();
-        let target = parts.next().unwrap_or_default();
-        if method != "GET" {
-            write_html_response(
-                &mut stream,
-                "405 Method Not Allowed",
-                "<h1>Authentication Error</h1><p>Unsupported callback method.</p>",
-            )
-            .await?;
+        let target = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_default();
+        let Ok(parsed) = reqwest::Url::parse(&format!("http://localhost{target}")) else {
+            return Ok(None);
+        };
+        if parsed.path() != "/callback" {
             return Ok(None);
         }
-        match parse_callback_target(target) {
-            Ok(callback) if callback.state == expected_state => {
-                write_html_response(
-                    &mut stream,
-                    "200 OK",
-                    "<h1>Authentication Successful</h1><p>You can close this window. Return to CometixCode.</p>",
-                )
-                .await?;
-                Ok(Some(callback))
-            }
-            Ok(_) => {
-                write_html_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    "<h1>Authentication Error</h1><p>Invalid state parameter. Please try again.</p>",
-                )
-                .await?;
-                anyhow::bail!("OAuth state mismatch - possible CSRF attack")
-            }
-            Err(error) => {
-                write_html_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    &format!("<h1>Authentication Error</h1><p>{error}</p>"),
-                )
-                .await?;
-                if error.to_string().starts_with("ignoring non-callback") {
-                    return Ok(None);
-                }
-                Err(error)
-            }
+        // `parsedUrl.query[key]`: a key given more than once is an array,
+        // which its truthiness, `String()`, the state comparison (a state has
+        // no comma) and the SDK's `URLSearchParams` see as its values joined
+        // with commas.
+        let get = |key: &str| {
+            let values = parsed
+                .query_pairs()
+                .filter(|(name, _)| name == key)
+                .map(|(_, value)| value.into_owned())
+                .collect::<Vec<_>>();
+            (!values.is_empty()).then(|| values.join(","))
+        };
+        let error = get("error").filter(|error| !error.is_empty());
+        let code = get("code");
+        let state = get("state");
+
+        // Validate OAuth state to prevent CSRF attacks
+        if error.is_none() && state.as_deref() != Some(expected_state) {
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                "<h1>Authentication Error</h1><p>Invalid state parameter. Please try again.</p><p>You can close this window.</p>",
+            )
+            .await;
+            anyhow::bail!("OAuth state mismatch - possible CSRF attack");
         }
+
+        if let Some(error) = error {
+            let error_description = get("error_description").filter(|value| !value.is_empty());
+            let error_uri = get("error_uri").filter(|value| !value.is_empty());
+            // Sanitize error messages to prevent XSS
+            write_html_response(
+                &mut stream,
+                "200 OK",
+                &format!(
+                    "<h1>Authentication Error</h1><p>{}: {}</p><p>You can close this window.</p>",
+                    sanitize_html(&error),
+                    error_description
+                        .as_deref()
+                        .map(sanitize_html)
+                        .unwrap_or_default()
+                ),
+            )
+            .await;
+            let mut message = format!("OAuth error: {error}");
+            if let Some(error_description) = error_description {
+                message.push_str(&format!(" - {error_description}"));
+            }
+            if let Some(error_uri) = error_uri {
+                message.push_str(&format!(" (See: {error_uri})"));
+            }
+            anyhow::bail!(message);
+        }
+
+        let Some(code) = code.filter(|code| !code.is_empty()) else {
+            return Ok(None);
+        };
+        write_html_response(
+            &mut stream,
+            "200 OK",
+            "<h1>Authentication Successful</h1><p>You can close this window. Return to Claude Code.</p>",
+        )
+        .await;
+        Ok(Some(OAuthCallback {
+            code,
+            issuer: get("iss").filter(|value| !value.trim().is_empty()),
+        }))
     }
 
     /// Maps to CC `auth.ts:1057-1094`, the `onWaitingForCallback` submit
@@ -3191,254 +3035,152 @@ mod runtime {
         }
         Ok(Some(OAuthCallback {
             code,
-            state: expected_state.to_owned(),
             issuer: get("iss").filter(|value| !value.trim().is_empty()),
         }))
     }
 
+    /// The callback the loopback server or a pasted URL brings: the first
+    /// request or paste that is the flow's, or one that fails it. The
+    /// server's connections are handled side by side, as Node's are, so one
+    /// that never sends its request holds up no other.
     async fn wait_for_oauth_callback(
-        listener: TokioTcpListener,
+        server_name: &str,
+        listener: &TokioTcpListener,
         expected_state: &str,
         mut manual_callback_rx: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
-        abort_signal: Option<McpOAuthAbortSignal>,
     ) -> anyhow::Result<OAuthCallback> {
-        let callback = async {
-            loop {
-                if abort_signal
-                    .as_ref()
-                    .is_some_and(|signal| signal.is_aborted())
-                {
-                    anyhow::bail!(AUTHENTICATION_CANCELLED_MESSAGE);
+        use futures::StreamExt as _;
+        let mut connections = futures::stream::FuturesUnordered::new();
+        loop {
+            let pasted = async {
+                match manual_callback_rx.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
                 }
-
-                match (manual_callback_rx.as_mut(), abort_signal.as_ref()) {
-                    (Some(receiver), Some(signal)) => {
-                        tokio::select! {
-                            _ = signal.cancelled() => {
-                                anyhow::bail!(AUTHENTICATION_CANCELLED_MESSAGE);
-                            }
-                            accepted = listener.accept() => {
-                                let (stream, _) = accepted?;
-                                if let Some(callback) = handle_oauth_callback_stream(stream, expected_state).await? {
-                                    return Ok(callback);
-                                }
-                            }
-                            maybe_url = receiver.recv() => {
-                                let Some(callback_url) = maybe_url else {
-                                    manual_callback_rx = None;
-                                    continue;
-                                };
-                                if let Some(callback) = validate_manual_oauth_callback(&callback_url, expected_state)? {
-                                    return Ok(callback);
-                                }
-                            }
-                        }
+            };
+            tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        connections.push(handle_oauth_callback_stream(stream, expected_state));
                     }
-                    (Some(receiver), None) => {
-                        tokio::select! {
-                            accepted = listener.accept() => {
-                                let (stream, _) = accepted?;
-                                if let Some(callback) = handle_oauth_callback_stream(stream, expected_state).await? {
-                                    return Ok(callback);
-                                }
-                            }
-                            maybe_url = receiver.recv() => {
-                                let Some(callback_url) = maybe_url else {
-                                    manual_callback_rx = None;
-                                    continue;
-                                };
-                                if let Some(callback) = validate_manual_oauth_callback(&callback_url, expected_state)? {
-                                    return Ok(callback);
-                                }
-                            }
-                        }
+                    // libuv skips a connection aborted before it was
+                    // accepted; any other accept failure is the server's
+                    // `error` event (`:1153-1169`).
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => {}
+                    Err(error) => anyhow::bail!("OAuth callback server failed: {error}"),
+                },
+                Some(handled) = connections.next(), if !connections.is_empty() => {
+                    if let Some(callback) = handled? {
+                        return Ok(callback);
                     }
-                    (None, Some(signal)) => {
-                        tokio::select! {
-                            _ = signal.cancelled() => {
-                                anyhow::bail!(AUTHENTICATION_CANCELLED_MESSAGE);
-                            }
-                            accepted = listener.accept() => {
-                                let (stream, _) = accepted?;
-                                if let Some(callback) = handle_oauth_callback_stream(stream, expected_state).await? {
-                                    return Ok(callback);
-                                }
-                            }
-                        }
-                    }
-                    (None, None) => {
-                        let (stream, _) = listener.accept().await?;
-                        if let Some(callback) =
-                            handle_oauth_callback_stream(stream, expected_state).await?
-                        {
-                            return Ok(callback);
-                        }
+                }
+                pasted = pasted => {
+                    let Some(callback_url) = pasted else {
+                        manual_callback_rx = None;
+                        continue;
+                    };
+                    if let Some(callback) = validate_manual_oauth_callback(&callback_url, expected_state)? {
+                        crate::utils::log::log_mcp_debug(
+                            server_name,
+                            "Received auth code via manual callback URL",
+                        );
+                        return Ok(callback);
                     }
                 }
             }
-        };
-        tokio::time::timeout(Duration::from_secs(AUTH_CALLBACK_TIMEOUT_SECS), callback)
-            .await
-            .map_err(|_| anyhow::anyhow!("Authentication timeout"))?
-    }
-
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
-    pub(super) struct CachedReauthState {
-        pub(super) step_up_scope: Option<String>,
-        pub(super) resource_metadata_url: Option<String>,
-    }
-
-    pub(super) fn cached_reauth_state_from_entry(entry: Option<&Value>) -> CachedReauthState {
-        // Maps to: CC `performMCPOAuthFlow` cached `stepUpScope` and
-        // `discoveryState.resourceMetadataUrl` read before clearing tokens.
-        let Some(entry) = entry else {
-            return CachedReauthState::default();
-        };
-        CachedReauthState {
-            step_up_scope: trimmed_entry_string(entry, "stepUpScope"),
-            resource_metadata_url: discovery_state_string(entry, "resourceMetadataUrl"),
         }
     }
 
-    fn clear_server_tokens_from_local_storage(server_key: &str) -> anyhow::Result<()> {
-        // Maps to: CC `services/mcp/auth.ts#clearServerTokensFromLocalStorage`.
-        let mut credentials = read_credentials_json_for_update();
-        let Some(mcp_oauth) = credentials
+    /// Maps to: CC `services/mcp/auth.ts:620-634`
+    /// `clearServerTokensFromLocalStorage`: the server's entry deleted, the
+    /// store updated (its result unread, as CC's).
+    fn clear_server_tokens_from_local_storage(
+        server_name: &str,
+        server_key: &str,
+    ) -> anyhow::Result<()> {
+        let Some(mut existing_data) = crate::utils::secure_storage::get_secure_storage().read()
+        else {
+            return Ok(());
+        };
+        if !existing_data
+            .get("mcpOAuth")
+            .is_some_and(crate::utils::zod::js_to_boolean)
+        {
+            return Ok(());
+        }
+        let Some(mcp_oauth) = existing_data
             .get_mut("mcpOAuth")
             .and_then(Value::as_object_mut)
         else {
             return Ok(());
         };
-        mcp_oauth.remove(server_key);
-        write_credentials_json(&credentials)
-    }
-
-    #[derive(Clone, Debug, Default, serde::Deserialize)]
-    struct ProtectedResourceMetadataSnapshot {
-        resource: Option<String>,
-        authorization_server: Option<String>,
-        authorization_servers: Option<Vec<String>>,
-        scopes_supported: Option<Vec<String>>,
-    }
-
-    fn is_root_resource_identifier(value: &str) -> bool {
-        reqwest::Url::parse(value)
-            .is_ok_and(|url| url.path() == "/" && url.query().is_none() && url.fragment().is_none())
-    }
-
-    pub(super) fn resource_identifiers_match(expected: &str, actual: &str) -> bool {
-        expected == actual
-            || (is_root_resource_identifier(expected) && actual == expected.trim_end_matches('/'))
-            || (is_root_resource_identifier(actual) && expected == actual.trim_end_matches('/'))
-    }
-
-    pub(super) fn preconfigured_oauth_client_config(
-        client_id: &str,
-        redirect_uri: &str,
-        scopes: &[String],
-        server_key: &str,
-    ) -> OAuthClientConfig {
-        // Maps to: CC `ClaudeAuthProvider.clientInformation()` preconfigured
-        // `oauth.clientId` path: read `mcpOAuthClientConfig[serverKey]` and
-        // pass the client_secret to the SDK token exchange without requiring
-        // dynamic client registration.
-        let mut client_config =
-            OAuthClientConfig::new(client_id.to_string(), redirect_uri.to_string())
-                .with_scopes(scopes.to_vec());
-        if let Some(client_secret) = mcp_oauth_client_secret_by_key(server_key) {
-            client_config = client_config.with_client_secret(client_secret);
-        }
-        client_config
-    }
-
-    pub(super) async fn fetch_cached_resource_metadata(
-        server_name: &str,
-        server_url: &str,
-        cached_resource_metadata_url: Option<&str>,
-    ) -> anyhow::Result<Option<(AuthorizationMetadata, Vec<String>, String)>> {
-        // Maps to: CC `fetchAuthServerMetadata(..., resourceMetadataUrl)`
-        // when `performMCPOAuthFlow` consumes cached step-up discovery state.
-        // `if (cachedResourceMetadataUrl)`, then `new URL(...)`; a throw is
-        // logged and discovery goes on without it (`auth.ts:921-930`).
-        let Some(cached_resource_metadata_url) = cached_resource_metadata_url.truthy() else {
-            return Ok(None);
-        };
-        let Ok(cached) = ada_url::Url::parse(cached_resource_metadata_url, None) else {
-            crate::utils::log::log_mcp_debug(
-                server_name,
-                &format!("Invalid cached resourceMetadataUrl: {cached_resource_metadata_url}"),
-            );
-            return Ok(None);
-        };
-        // DEVIATION(SECURITY): CC hands any cached URL to the SDK, which has
-        // no origin check; this keeps rmcp's rule that resource metadata is
-        // read from the server's own origin. Listed under PORTING Honest seams.
-        let Some(resource_metadata_url) =
-            same_origin_resource_metadata_url(server_url, cached.href())
-        else {
-            return Ok(None);
-        };
-        // The SDK's default `fetch`: the global dispatcher.
-        let client = crate::utils::proxy::get_proxy_fetch_options(false)?
-            .timeout(Duration::from_millis(AUTH_REQUEST_TIMEOUT_MS))
-            .build()?;
-        let request = client
-            .get(&resource_metadata_url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-        }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Ok(None);
-        }
-        let resource_metadata = response.json::<ProtectedResourceMetadataSnapshot>().await?;
-        if let Some(resource) = resource_metadata
-            .resource
-            .as_deref()
-            .map(str::trim)
-            .filter(|resource| !resource.is_empty())
+        if mcp_oauth
+            .get(server_key)
+            .is_some_and(crate::utils::zod::js_to_boolean)
         {
-            if !resource_identifiers_match(server_url, resource) {
-                return Ok(None);
-            }
-        } else {
-            return Ok(None);
+            mcp_oauth.remove(server_key);
+            crate::utils::secure_storage::get_secure_storage().update(&existing_data)?;
+            crate::utils::log::log_mcp_debug(server_name, "Cleared stored tokens");
         }
-        let auth_server = resource_metadata
-            .authorization_server
-            .or_else(|| {
-                resource_metadata
-                    .authorization_servers
-                    .and_then(|servers| servers.into_iter().next())
-            })
-            .and_then(|url| allowed_authorization_server_metadata_url(url.trim()));
-        let Some(auth_server) = auth_server else {
-            return Ok(None);
-        };
-        let metadata = fetch_rmcp_auth_server_metadata(&auth_server, None)
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!("cached resource metadata did not resolve OAuth metadata")
-            })?;
-        Ok(Some((
-            metadata,
-            resource_metadata.scopes_supported.unwrap_or_default(),
-            resource_metadata_url,
-        )))
+        Ok(())
     }
 
-    /// Maps to: CC `services/mcp/auth.ts#performMCPOAuthFlow`.
-    ///
-    /// This uses rmcp's official OAuth state machine for discovery, DCR/client
-    /// setup, authorization URL construction, PKCE state storage, and token
-    /// exchange. The local loopback callback server and credentials-json write
-    /// mirror Claude Code's service boundary.
+    /// DEVIATION(SECURITY), by user decision (PORTING Honest seams): the
+    /// callback's `iss` checked as rmcp's `validate_authorization_response_issuer`
+    /// checks it (RFC 9207), against the metadata the flow fetched (CC
+    /// `setMetadata`): an `iss` with no issuer recorded, one that differs,
+    /// and none when the server advertises
+    /// `authorization_response_iss_parameter_supported` are refused. CC hands
+    /// the SDK the code alone, and the SDK does not read `iss`.
+    pub(super) fn check_authorization_response_issuer(
+        metadata: Option<&SdkAuthorizationServerMetadata>,
+        received_issuer: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let expected_issuer = metadata.map(|metadata| metadata.issuer.as_str());
+        let require_issuer = metadata
+            .and_then(|metadata| {
+                metadata
+                    .raw
+                    .get("authorization_response_iss_parameter_supported")
+            })
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(expected_issuer) = expected_issuer else {
+            if received_issuer.is_some() || require_issuer {
+                anyhow::bail!(
+                    "Authorization callback issuer cannot be validated because expected issuer was not recorded"
+                );
+            }
+            return Ok(());
+        };
+        let Some(received_issuer) = received_issuer else {
+            if require_issuer {
+                anyhow::bail!(
+                    "Authorization server response missing required issuer: expected {expected_issuer}"
+                );
+            }
+            return Ok(());
+        };
+        if received_issuer != expected_issuer {
+            anyhow::bail!(
+                "Authorization server issuer mismatch: expected {expected_issuer}, received {received_issuer}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Maps to: CC `services/mcp/auth.ts:847-1351` `performMCPOAuthFlow`: the
+    /// XAA path when the server has `oauth.xaa`; otherwise the server's
+    /// stored credentials cleared (its cached step-up scope and resource
+    /// metadata URL kept for the flow), a provider that handles the
+    /// redirect, the loopback callback server, the SDK's `auth()` to
+    /// redirect, and once the callback brings a code, `auth()` with it —
+    /// with CC's three flow events and their failure reasons.
     pub async fn perform_mcp_oauth_flow(
         server_name: &str,
         config: &ScopedMcpServerConfig,
         options: McpOAuthFlowOptions,
-    ) -> anyhow::Result<McpOAuthFlowResult> {
+    ) -> anyhow::Result<()> {
         let transport_type = oauth_transport_type(config)?;
         let server_url = config
             .url
@@ -3446,6 +3188,13 @@ mod runtime {
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
         let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let flow_event = |name: &str, mut metadata: serde_json::Map<String, Value>| {
+            metadata.insert("transportType".to_string(), transport_type.into());
+            if let Some(url) = crate::services::mcp::utils::get_logging_safe_mcp_base_url(config) {
+                metadata.insert("mcpServerBaseUrl".to_string(), url.into());
+            }
+            crate::services::analytics::log_event(name, Value::Object(metadata));
+        };
         if config
             .oauth
             .as_ref()
@@ -3458,6 +3207,13 @@ mod runtime {
                     "XAA is not enabled (set CLAUDE_CODE_ENABLE_XAA=1). Remove 'oauth.xaa' from server '{server_name}' to use the standard consent flow."
                 );
             }
+            flow_event(
+                "tengu_mcp_oauth_flow_start",
+                serde_json::Map::from_iter([
+                    ("isOAuthFlow".to_string(), true.into()),
+                    ("authMethod".to_string(), "xaa".into()),
+                ]),
+            );
             if crate::services::mcp::xaa_idp_login::get_xaa_idp_settings().is_none() {
                 anyhow::bail!(
                     "XAA: no IdP connection configured. Run 'claude mcp xaa setup --issuer <url> --client-id <id> --client-secret' to configure."
@@ -3473,193 +3229,391 @@ mod runtime {
                     "XAA: AS client secret not found for '{server_name}'. Re-add with --client-secret."
                 );
             }
-            let authorization_url =
-                perform_mcp_xaa_auth(server_name, config, &server_key, server_url, &options)
-                    .await?
-                    .unwrap_or_default();
-            return Ok(McpOAuthFlowResult {
-                authorization_url,
-                redirect_uri: String::new(),
-                port: 0,
-                state: String::new(),
-                server_key,
-                access_token_saved: true,
-            });
+            perform_mcp_xaa_auth(server_name, config, &server_key, server_url, &options).await?;
+            return Ok(());
         }
-        let port = match oauth_configured_callback_port(config) {
-            Some(port) => port,
-            None => find_available_port().await?,
-        };
-        let redirect_uri = build_redirect_uri(Some(port));
 
-        let cached_entry = mcp_oauth_entry_by_key(&server_key);
-        let cached_reauth_state = cached_reauth_state_from_entry(cached_entry.as_ref());
-        clear_server_tokens_from_local_storage(&server_key)?;
-
-        let cached_resource_metadata = fetch_cached_resource_metadata(
-            server_name,
-            server_url,
-            cached_reauth_state.resource_metadata_url.as_deref(),
-        )
-        .await
-        .ok()
-        .flatten();
-        let (metadata, protected_resource_scopes, resource_metadata_url) =
-            if let Some((metadata, scopes, resource_metadata_url)) = cached_resource_metadata {
-                (metadata, scopes, Some(resource_metadata_url))
-            } else {
-                (
-                    fetch_rmcp_auth_server_metadata(
-                        server_url,
-                        oauth_configured_metadata_url(config),
-                    )
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("MCP server did not advertise OAuth metadata")
-                    })?,
-                    Vec::new(),
-                    None,
+        // Check for cached step-up scope and resource metadata URL before
+        // clearing tokens.
+        let cached_entry = crate::utils::secure_storage::get_secure_storage()
+            .read()
+            .and_then(|data| data.get("mcpOAuth")?.get(&server_key).cloned());
+        let cached_string =
+            |value: Option<&Value>| value.and_then(Value::as_str).map(ToOwned::to_owned);
+        let cached_step_up_scope = cached_string(
+            cached_entry
+                .as_ref()
+                .and_then(|entry| entry.get("stepUpScope")),
+        );
+        let cached_resource_metadata_url = cached_string(
+            cached_entry
+                .as_ref()
+                .and_then(|entry| entry.get("discoveryState")?.get("resourceMetadataUrl")),
+        );
+        // Clear any existing stored credentials to ensure fresh client registration.
+        clear_server_tokens_from_local_storage(server_name, &server_key)?;
+        let mut resource_metadata_url = None;
+        if let Some(cached) = cached_resource_metadata_url.filter(|url| !url.is_empty()) {
+            // `new URL(cachedResourceMetadataUrl)`; the carrier takes the
+            // `url` crate's reading of its `href`.
+            let invalid = || {
+                crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!("Invalid cached resourceMetadataUrl: {cached}"),
                 )
             };
-        let mut manager =
-            AuthorizationManager::new_with_oauth_http_client(server_url, oauth_http_client()?)
-                .await?;
-        manager.set_metadata(metadata.clone());
-        let scopes = if let Some(step_up_scope) = cached_reauth_state.step_up_scope.as_deref() {
-            step_up_scope
-                .split(' ')
-                .filter(|scope| !scope.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        } else if !protected_resource_scopes.is_empty() {
-            protected_resource_scopes
-        } else {
-            manager.select_scopes(None, &[])
-        };
-        let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
-        let (client_id, client_secret) = if let Some(client_id) = oauth_configured_client_id(config)
-        {
-            let client_config =
-                preconfigured_oauth_client_config(client_id, &redirect_uri, &scopes, &server_key);
-            manager.configure_client(client_config)?;
-            (client_id.to_string(), None)
-        } else if metadata
-            .additional_fields
-            .get("client_id_metadata_document_supported")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            let client_metadata_url =
-                crate::utils::process_env::var("MCP_OAUTH_CLIENT_METADATA_URL")
-                    .truthy()
-                    .unwrap_or_else(|| {
-                        crate::constants::oauth::MCP_CLIENT_METADATA_URL.to_string()
-                    });
-            let client_config =
-                OAuthClientConfig::new(client_metadata_url.clone(), redirect_uri.clone())
-                    .with_scopes(scopes.clone());
-            manager.configure_client(client_config)?;
-            (client_metadata_url, None)
-        } else {
-            let client_name = format!("Claude Code ({server_name})");
-            // Deviation (L2, user-authorized OAuth safety gate): dynamic
-            // registration can mint a client secret. Metadata, scopes, and the
-            // complete registration inputs remain prepared before the SDK send.
-            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-                return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
+            match ada_url::Url::parse(&cached, None) {
+                Ok(parsed) => match url::Url::parse(parsed.href()) {
+                    // DEVIATION(SECURITY), by user decision (PORTING Honest
+                    // seams): CC hands any cached URL to the SDK, which has
+                    // no origin check; it is used only from the server's own
+                    // origin.
+                    Ok(url) if is_same_origin(server_url, &url) => {
+                        resource_metadata_url = Some(url)
+                    }
+                    Ok(_) => crate::utils::log::log_mcp_debug(
+                        server_name,
+                        &format!("Ignoring cached resourceMetadataUrl on another origin: {cached}"),
+                    ),
+                    // Deviation: a URL only ada reads (an IDNA table
+                    // difference) cannot be handed to the carrier, and is
+                    // left out as invalid.
+                    Err(_) => invalid(),
+                },
+                Err(_) => invalid(),
             }
-            let client_config = manager
-                .register_client(&client_name, &redirect_uri, &scope_refs)
-                .await?;
-            (client_config.client_id, client_config.client_secret)
+        }
+        // The SDK's `new URL(serverUrl)` throws inside `auth()`.
+        let server = url::Url::parse(server_url).map_err(|_| anyhow::anyhow!("Invalid URL"));
+
+        let flow_attempt_id = uuid::Uuid::new_v4().to_string();
+        let attempt = || -> serde_json::Map<String, Value> {
+            serde_json::Map::from_iter([(
+                "flowAttemptId".to_string(),
+                flow_attempt_id.clone().into(),
+            )])
         };
-        // Deviation (L2, user-authorized OAuth safety gate): rmcp couples
-        // authorization-request construction to mutation of its PKCE/state
-        // store in `get_authorization_url`. Guard the SDK method boundary so a
-        // blocked flow leaves that credential state cache unchanged.
-        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-        }
-        let authorization_url = manager.get_authorization_url(&scope_refs).await?;
-        // Deviation (L2, same gate): independently guard the callback listener
-        // bind so this outlet cannot bypass the product switch if SDK behavior
-        // or the switch changes later.
-        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-        }
-        let listener = TokioTcpListener::bind(("127.0.0.1", port))
+        let mut start = attempt();
+        start.insert("isOAuthFlow".to_string(), true.into());
+        flow_event("tengu_mcp_oauth_flow_start", start);
+
+        // Track whether we reached the token-exchange phase so the failure
+        // reason is attributed correctly.
+        let mut authorization_code_obtained = false;
+        let outcome = async {
+            // Use configured callback port for pre-configured OAuth, otherwise find an available port
+            let configured_callback_port = oauth_configured_callback_port(config);
+            let port = match configured_callback_port {
+                Some(port) => port,
+                None => find_available_port().await?,
+            };
+            let redirect_uri = build_redirect_uri(Some(port));
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!(
+                    "Using redirect port: {port}{}",
+                    if configured_callback_port.is_some() {
+                        " (from config)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            let provider = super::ClaudeAuthProvider::new_with_redirect(
+                server_name,
+                config,
+                redirect_uri,
+                true,
+                options.on_authorization_url.clone(),
+                options.skip_browser_open,
+            );
+
+            // Fetch and store OAuth metadata for scope information
+            match fetch_auth_server_metadata(
+                server_name,
+                server_url,
+                oauth_configured_metadata_url(config),
+                None,
+                resource_metadata_url.as_ref(),
+            )
             .await
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AddrInUse {
-                    anyhow::anyhow!("OAuth callback port {port} is already in use")
-                } else {
-                    anyhow::anyhow!("OAuth callback server failed: {error}")
+            {
+                Ok(Some(metadata)) => {
+                    let scope = get_scope_from_metadata(Some(&metadata));
+                    provider.set_metadata(metadata);
+                    crate::utils::log::log_mcp_debug(
+                        server_name,
+                        &format!(
+                            "Fetched OAuth metadata with scope: {}",
+                            scope
+                                .filter(|scope| !scope.is_empty())
+                                .as_deref()
+                                .unwrap_or("NONE")
+                        ),
+                    );
                 }
-            })?;
-        if let Some(on_authorization_url) = &options.on_authorization_url {
-            on_authorization_url(authorization_url.clone());
-        }
-        let state = authorization_state_from_url(&authorization_url)?;
-        let manual_callback_rx = options.on_waiting_for_callback.as_ref().map(|on_waiting| {
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-            on_waiting(McpManualCallbackSubmit { sender });
-            receiver
-        });
-        if !options.skip_browser_open {
-            let _ = crate::utils::browser::open_browser(&authorization_url).await?;
-        }
+                Ok(None) => {}
+                Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+                    return Err(error);
+                }
+                Err(error) => crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!("Failed to fetch OAuth metadata: {error}"),
+                ),
+            }
 
-        if options
-            .abort_signal
-            .as_ref()
-            .is_some_and(McpOAuthAbortSignal::is_aborted)
-        {
-            anyhow::bail!(AUTHENTICATION_CANCELLED_MESSAGE);
-        }
+            // Get the OAuth state from the provider for validation
+            let oauth_state = provider.state().await?;
 
-        let callback = wait_for_oauth_callback(
-            listener,
-            &state,
-            manual_callback_rx,
-            options.abort_signal.clone(),
-        )
-        .await?;
-        // Deviation (L2, user-authorized OAuth safety gate): CC
-        // `services/mcp/auth.ts:1219-1224` performs the final authorization-code
-        // token exchange only after callback/state validation. The SDK request
-        // is fully prepared before this default-closed outlet.
-        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-        }
-        // DEVIATION(SECURITY): CC hands the SDK only the code; MCP SDK 1.29
-        // does not read the callback's `iss`. This passes it to rmcp's RFC
-        // 9207 check against the issuer recorded at discovery. Listed under
-        // PORTING Honest seams.
-        let token_response = manager
-            .exchange_code_for_token_with_issuer(
-                &callback.code,
-                &callback.state,
+            let waiting = async {
+                if options
+                    .abort_signal
+                    .as_ref()
+                    .is_some_and(McpOAuthAbortSignal::is_aborted)
+                {
+                    return Err(AuthenticationCancelledError.into());
+                }
+                // Allow manual callback URL paste for remote/browser-based environments
+                // where localhost is not reachable from the user's browser.
+                let manual_callback_rx = options.on_waiting_for_callback.as_ref().map(|on_waiting| {
+                    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+                    on_waiting(McpManualCallbackSubmit { sender });
+                    receiver
+                });
+                // Deviation (L2, user-authorized OAuth safety gate): the
+                // callback listener is an outlet of its own.
+                if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
+                    return Err(
+                        crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into(),
+                    );
+                }
+                let listener = TokioTcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AddrInUse {
+                            let find_command = if cfg!(windows) {
+                                format!("netstat -ano | findstr :{port}")
+                            } else {
+                                format!("lsof -ti:{port} -sTCP:LISTEN")
+                            };
+                            anyhow::anyhow!(
+                                "OAuth callback port {port} is already in use — another process may be holding it. Run `{find_command}` to find it."
+                            )
+                        } else {
+                            anyhow::anyhow!("OAuth callback server failed: {error}")
+                        }
+                    })?;
+
+                crate::utils::log::log_mcp_debug(server_name, "Starting SDK auth");
+                crate::utils::log::log_mcp_debug(server_name, &format!("Server URL: {server_url}"));
+                // First call to start the auth flow - should redirect
+                let initial = match &server {
+                    Ok(server) => {
+                        sdk::auth(
+                            provider.as_ref(),
+                            sdk::AuthOptions {
+                                server_url: server.clone(),
+                                authorization_code: None,
+                                scope: cached_step_up_scope.clone(),
+                                resource_metadata_url: resource_metadata_url.clone(),
+                                fetch: &transport::GlobalFetch,
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => Err(anyhow::anyhow!("{error}")),
+                };
+                match initial {
+                    Ok(result) => {
+                        crate::utils::log::log_mcp_debug(
+                            server_name,
+                            &format!("Initial auth result: {result}"),
+                        );
+                        if result != sdk::AuthResult::Redirect {
+                            crate::utils::log::log_mcp_debug(
+                                server_name,
+                                &format!("Unexpected auth result, expected REDIRECT: {result}"),
+                            );
+                        }
+                    }
+                    // Deviation (L2): the credential refusals are returned as
+                    // they are, not as an `SDK auth failed` message.
+                    Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        crate::utils::log::log_mcp_debug(
+                            server_name,
+                            &format!("SDK auth error: {error}"),
+                        );
+                        anyhow::bail!("SDK auth failed: {error}");
+                    }
+                }
+                // The callback server closes with `listener` when this returns.
+                wait_for_oauth_callback(server_name, &listener, &oauth_state, manual_callback_rx)
+                    .await
+            };
+            let timed = tokio::time::timeout(Duration::from_secs(AUTH_CALLBACK_TIMEOUT_SECS), waiting);
+            let callback = match options.abort_signal.as_ref() {
+                Some(signal) => tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => Err(AuthenticationCancelledError.into()),
+                    callback = timed => callback.unwrap_or_else(|_| Err(anyhow::anyhow!("Authentication timeout"))),
+                },
+                None => timed
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Authentication timeout"))),
+            };
+            // CC's `cleanup()` runs however the wait settles.
+            crate::utils::log::log_mcp_debug(server_name, "MCP OAuth server cleaned up");
+            let callback = callback?;
+
+            authorization_code_obtained = true;
+
+            check_authorization_response_issuer(
+                provider
+                    .metadata
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref(),
                 callback.issuer.as_deref(),
+            )?;
+
+            // Now complete the auth flow with the received code
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                "Completing auth flow with authorization code",
+            );
+            let result = sdk::auth(
+                provider.as_ref(),
+                sdk::AuthOptions {
+                    // The first call parsed it.
+                    server_url: server
+                        .as_ref()
+                        .map_err(|error| anyhow::anyhow!("{error}"))?
+                        .clone(),
+                    authorization_code: Some(callback.code),
+                    scope: None,
+                    resource_metadata_url: resource_metadata_url.clone(),
+                    fetch: &transport::GlobalFetch,
+                },
             )
             .await?;
-        let access_token_saved = persist_mcp_oauth_tokens(
+            crate::utils::log::log_mcp_debug(server_name, &format!("Auth result: {result}"));
+            if result != sdk::AuthResult::Authorized {
+                anyhow::bail!("Unexpected auth result: {result}");
+            }
+            // Debug: Check if tokens were properly saved
+            let saved_tokens = provider.tokens().await?;
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!(
+                    "Tokens after auth: {}",
+                    if saved_tokens.is_some() {
+                        "Present"
+                    } else {
+                        "Missing"
+                    }
+                ),
+            );
+            if let Some(saved_tokens) = saved_tokens {
+                crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!(
+                        "Token access_token length: {}",
+                        saved_tokens.access_token.as_deref().map_or_else(
+                            || "undefined".to_string(),
+                            |token| token.encode_utf16().count().to_string()
+                        )
+                    ),
+                );
+                crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!(
+                        "Token expires_in: {}",
+                        saved_tokens.expires_in.map_or_else(
+                            || "undefined".to_string(),
+                            crate::utils::zod::javascript_number_to_string
+                        )
+                    ),
+                );
+            }
+            flow_event("tengu_mcp_oauth_flow_success", attempt());
+            Ok(())
+        }
+        .await;
+
+        let Err(error) = &outcome else {
+            return outcome;
+        };
+        crate::utils::log::log_mcp_debug(
             server_name,
-            &server_key,
-            server_url,
-            &client_id,
-            client_secret.as_deref(),
-            &metadata,
-            &token_response,
-            resource_metadata_url.as_deref(),
-        )?;
-        Ok(McpOAuthFlowResult {
-            authorization_url,
-            redirect_uri,
-            port,
-            state,
-            server_key,
-            access_token_saved,
-        })
+            &format!("Error during auth completion: {error}"),
+        );
+        // Determine failure reason for attribution telemetry.
+        let message = error.to_string();
+        let reason = if is_authentication_cancelled_error(error) {
+            "cancelled"
+        } else if authorization_code_obtained {
+            "token_exchange_failed"
+        } else if message.contains("Authentication timeout") {
+            "timeout"
+        } else if message.contains("OAuth state mismatch") {
+            "state_mismatch"
+        } else if message.contains("OAuth error:") {
+            "provider_denied"
+        } else if message.contains("already in use")
+            || message.contains("EADDRINUSE")
+            || message.contains("callback server failed")
+            || message.contains("No available port")
+        {
+            "port_unavailable"
+        } else if message.contains("SDK auth failed") {
+            "sdk_auth_failed"
+        } else {
+            "unknown"
+        };
+        let mut failure = attempt();
+        failure.insert("reason".to_string(), reason.into());
+        // CC's `storage.update` throws nothing; a refusal (L2) is returned
+        // after the event, in place of the flow's error.
+        let mut refusal = None;
+        // The SDK's `OAuthError` classes carry their code; a `ServerError`
+        // for an unparseable body names the status as "HTTP {status}:".
+        if let Some(oauth_error) = error.downcast_ref::<sdk::OAuthError>() {
+            failure.insert("error_code".to_string(), oauth_error.code.clone().into());
+            if let Some(status) = oauth_error
+                .message
+                .strip_prefix("HTTP ")
+                .and_then(|rest| rest.get(..4))
+                .filter(|status| {
+                    status.ends_with(':') && status[..3].bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                failure.insert("http_status".to_string(), status[..3].to_string().into());
+            }
+            // If client not found, clear the stored client ID and suggest retry
+            if oauth_error.code == "invalid_client"
+                && oauth_error.message.contains("Client not found")
+                && let Some(mut existing_data) =
+                    crate::utils::secure_storage::get_secure_storage().read()
+                && let Some(entry) = existing_data
+                    .get_mut("mcpOAuth")
+                    .and_then(|entries| entries.get_mut(&server_key))
+                    .and_then(Value::as_object_mut)
+            {
+                entry.remove("clientId");
+                entry.remove("clientSecret");
+                refusal = crate::utils::secure_storage::get_secure_storage()
+                    .update(&existing_data)
+                    .err();
+            }
+        }
+        flow_event("tengu_mcp_oauth_flow_error", failure);
+        match refusal {
+            Some(refusal) => Err(refusal),
+            None => outcome,
+        }
     }
 }
 
@@ -3833,7 +3787,6 @@ mod tests {
         .unwrap()
         .expect("callback");
         assert_eq!(callback.code, "abc");
-        assert_eq!(callback.state, "state-1");
         assert_eq!(callback.issuer.as_deref(), Some("https://issuer.example"));
 
         assert!(
@@ -3944,8 +3897,12 @@ mod tests {
         handle.abort();
         waiter.await.unwrap();
         assert!(signal.is_aborted());
-        assert!(is_authentication_cancelled_error(&anyhow::anyhow!(
-            AUTHENTICATION_CANCELLED_MESSAGE
+        // `instanceof`: the class, not its message.
+        let cancelled = anyhow::Error::from(AuthenticationCancelledError);
+        assert_eq!(cancelled.to_string(), "Authentication was cancelled");
+        assert!(is_authentication_cancelled_error(&cancelled));
+        assert!(!is_authentication_cancelled_error(&anyhow::anyhow!(
+            "Authentication was cancelled"
         )));
     }
 
@@ -4006,6 +3963,7 @@ mod tests {
             "docs",
             "https://example.com/mcp",
             Some("http://auth.example.com/.well-known/oauth-authorization-server"),
+            None,
             None,
         )
         .await
@@ -4119,33 +4077,6 @@ mod tests {
                     .is_some()
             );
             assert_eq!(std::fs::read(&credentials_path).unwrap(), original);
-        });
-    }
-
-    #[test]
-    fn preconfigured_oauth_client_config_uses_readonly_saved_secret_for_token_exchange() {
-        with_temp_config_home(|home| {
-            let server_key =
-                get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
-            std::fs::write(
-                home.join(get_storage_file_name()),
-                serde_json::json!({
-                    "mcpOAuthClientConfig": {
-                        server_key.clone(): {"clientSecret": "secret-value"}
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap();
-            let client_config = runtime::preconfigured_oauth_client_config(
-                "configured-client",
-                "http://localhost:3118/callback",
-                &["read".to_string(), "write".to_string()],
-                &server_key,
-            );
-            assert_eq!(client_config.client_id, "configured-client");
-            assert_eq!(client_config.client_secret.as_deref(), Some("secret-value"));
-            assert_eq!(client_config.scopes, vec!["read", "write"]);
         });
     }
 
@@ -4270,79 +4201,6 @@ mod tests {
                 original
             );
         });
-    }
-
-    #[test]
-    fn cached_resource_metadata_resource_validation_matches_rmcp_mixup_guard() {
-        assert!(runtime::resource_identifiers_match(
-            "https://example.com/",
-            "https://example.com"
-        ));
-        assert!(!runtime::resource_identifiers_match(
-            "https://example.com/mcp",
-            "https://evil.example/mcp"
-        ));
-    }
-
-    #[tokio::test]
-    async fn cached_resource_metadata_url_is_parsed_like_official_then_kept_same_origin() {
-        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
-        // CC `auth.ts:921-930`: an empty value is skipped and an unparseable
-        // one is logged and skipped. A cross-origin URL is the DEVIATION(SECURITY);
-        // a same-origin one goes on to the default-closed request.
-        let fetch = |cached: Option<&'static str>| {
-            runtime::fetch_cached_resource_metadata("docs", "https://mcp.example.com/mcp", cached)
-        };
-        for cached in [
-            None,
-            Some(""),
-            Some("not a url"),
-            Some("https://evil.example/.well-known/x"),
-        ] {
-            assert!(fetch(cached).await.unwrap().is_none(), "{cached:?}");
-        }
-        let error = fetch(Some(
-            "HTTPS://MCP.example.com:443/.well-known/oauth-protected-resource",
-        ))
-        .await
-        .expect_err("a same-origin URL reaches the closed request outlet");
-        assert!(
-            error
-                .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn cached_resource_metadata_auth_server_url_rejects_private_hosts_like_rmcp() {
-        assert_eq!(
-            runtime::allowed_authorization_server_metadata_url("https://auth.example.com"),
-            Some("https://auth.example.com/".to_string())
-        );
-        assert_eq!(
-            runtime::allowed_authorization_server_metadata_url("http://127.0.0.1:8080"),
-            None
-        );
-        assert_eq!(
-            runtime::allowed_authorization_server_metadata_url("https://metadata.google.internal"),
-            None
-        );
-    }
-
-    #[test]
-    fn cached_reauth_state_reads_step_up_scope_and_resource_metadata_like_official() {
-        let entry = serde_json::json!({
-            "stepUpScope": "admin write",
-            "discoveryState": {
-                "resourceMetadataUrl": "https://example.com/.well-known/oauth-protected-resource/mcp"
-            }
-        });
-        let cached = runtime::cached_reauth_state_from_entry(Some(&entry));
-        assert_eq!(cached.step_up_scope.as_deref(), Some("admin write"));
-        assert_eq!(
-            cached.resource_metadata_url.as_deref(),
-            Some("https://example.com/.well-known/oauth-protected-resource/mcp")
-        );
     }
 
     /// CC `refreshAuthorization`'s lock name (`:2095-2096`): every UTF-16
@@ -5026,5 +4884,1141 @@ mod tests {
             ));
             assert!(!lock.exists());
         });
+    }
+
+    /// The flow's server: `{base}/mcp`, whose RFC 9728 metadata names the
+    /// stand-in as its authorization server, with the RFC 8414 metadata, a
+    /// registration endpoint issuing `dcr-client` and a token endpoint
+    /// issuing `mcp-new`.
+    fn serve_flow_authorization_server(server: &crate::utils::test_env::FakeOAuthServer) {
+        let base = server.base_url();
+        server.respond(
+            "GET /.well-known/oauth-protected-resource/mcp",
+            200,
+            flow_resource_metadata(server).to_string(),
+        );
+        server.respond(
+            "GET /.well-known/oauth-authorization-server",
+            200,
+            serde_json::json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+            })
+            .to_string(),
+        );
+        server.respond(
+            "POST /register",
+            201,
+            serde_json::json!({
+                "client_id": "dcr-client",
+                "redirect_uris": ["http://localhost:3118/callback"],
+            })
+            .to_string(),
+        );
+        server.respond(MCP_TOKEN_ROUTE, 200, flow_tokens().to_string());
+    }
+
+    fn flow_tokens() -> Value {
+        serde_json::json!({
+            "access_token": "mcp-new",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "mcp-refresh-2",
+            "scope": "mcp:read",
+        })
+    }
+
+    fn flow_resource_metadata(server: &crate::utils::test_env::FakeOAuthServer) -> Value {
+        let base = server.base_url();
+        serde_json::json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [base],
+            "scopes_supported": ["mcp:read"],
+        })
+    }
+
+    fn flow_config(
+        server: &crate::utils::test_env::FakeOAuthServer,
+    ) -> crate::services::mcp::types::ScopedMcpServerConfig {
+        crate::services::mcp::types::ScopedMcpServerConfig {
+            url: Some(format!("{}/mcp", server.base_url())),
+            oauth: None,
+            ..test_http_config()
+        }
+    }
+
+    fn flow_server_key(config: &crate::services::mcp::types::ScopedMcpServerConfig) -> String {
+        get_server_key(
+            "docs",
+            "http",
+            config.url.as_deref().unwrap(),
+            &config.headers,
+        )
+    }
+
+    fn write_flow_store(server: &crate::utils::test_env::FakeOAuthServer, store: Value) {
+        std::fs::write(
+            server.config_home().join(get_storage_file_name()),
+            store.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn flow_routes(server: &crate::utils::test_env::FakeOAuthServer) -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect()
+    }
+
+    fn query_param(url: &url::Url, key: &str) -> Option<String> {
+        url.query_pairs()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    fn form_encode(value: &str) -> String {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    }
+
+    fn mcp_flow_events() -> Vec<(String, Value)> {
+        crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("tengu_mcp_oauth_flow"))
+            .collect()
+    }
+
+    /// The MCP debug lines logged from now on.
+    fn capture_mcp_debug() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&lines);
+        crate::utils::log::attach_error_log_sink(crate::utils::log::ErrorLogSink {
+            log_error: std::sync::Arc::new(|_| Ok(())),
+            log_mcp_error: std::sync::Arc::new(|_, _| Ok(())),
+            log_mcp_debug: std::sync::Arc::new(move |_, message| {
+                recorded.lock().unwrap().push(message.to_string());
+                Ok(())
+            }),
+            get_errors_path: std::sync::Arc::new(|| Err(std::io::ErrorKind::Unsupported.into())),
+            get_mcp_logs_path: std::sync::Arc::new(|_| Err(std::io::ErrorKind::Unsupported.into())),
+        })
+        .unwrap();
+        lines
+    }
+
+    /// One run of the flow, with the browser opened by nobody and played by
+    /// `browser`: given the authorization URL it returns the query of the
+    /// redirect it sends to the loopback callback server, or `None` to send
+    /// none.
+    struct FlowRun {
+        result: anyhow::Result<()>,
+        authorization_url: Option<url::Url>,
+        /// The callback server's whole answer to the redirect.
+        page: Option<String>,
+    }
+
+    fn run_flow(
+        config: &crate::services::mcp::types::ScopedMcpServerConfig,
+        options: McpOAuthFlowOptions,
+        browser: impl Fn(&url::Url) -> Option<String> + Send + Sync + 'static,
+    ) -> FlowRun {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<url::Url>));
+        let redirect = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<std::thread::JoinHandle<String>>,
+        ));
+        let on_authorization_url: McpAuthorizationUrlCallback = {
+            let seen = std::sync::Arc::clone(&seen);
+            let redirect = std::sync::Arc::clone(&redirect);
+            std::sync::Arc::new(move |url: String| {
+                let url = url::Url::parse(&url).unwrap();
+                *seen.lock().unwrap() = Some(url.clone());
+                let Some(query) = browser(&url) else {
+                    return;
+                };
+                let port = url::Url::parse(&query_param(&url, "redirect_uri").unwrap())
+                    .unwrap()
+                    .port()
+                    .unwrap();
+                // The listener is bound before the URL is handed over, so
+                // the connection waits in its backlog.
+                *redirect.lock().unwrap() = Some(std::thread::spawn(move || {
+                    use std::io::{Read as _, Write as _};
+                    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    stream
+                        .write_all(
+                            format!(
+                                "GET /callback?{query} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                    let mut page = String::new();
+                    let _ = stream.read_to_string(&mut page);
+                    page
+                }));
+            })
+        };
+        let result = block_on(perform_mcp_oauth_flow(
+            "docs",
+            config,
+            McpOAuthFlowOptions {
+                skip_browser_open: true,
+                on_authorization_url: Some(on_authorization_url),
+                ..options
+            },
+        ));
+        let page = redirect
+            .lock()
+            .unwrap()
+            .take()
+            .map(|thread| thread.join().unwrap());
+        FlowRun {
+            result,
+            authorization_url: seen.lock().unwrap().clone(),
+            page,
+        }
+    }
+
+    /// The query of a redirect bringing `code` with the flow's state.
+    fn redirect_with_code(code: &'static str) -> impl Fn(&url::Url) -> Option<String> {
+        move |url| {
+            Some(format!(
+                "code={code}&state={}",
+                form_encode(&query_param(url, "state").unwrap())
+            ))
+        }
+    }
+
+    /// CC `:847-1351`, the gate open against the loopback stand-in: the
+    /// server's stored entry is cleared, a client registered (RFC 7591), the
+    /// authorization URL handed over with PKCE, the provider's state and the
+    /// scope the protected resource advertises; the redirect is answered with
+    /// the success page and its code exchanged — with the verifier and the
+    /// redirect URI — for the tokens the entry then keeps. The start and
+    /// success events share one attempt ID.
+    #[test]
+    fn the_oauth_flow_registers_redirects_and_exchanges_the_code() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        // Only a code is exchanged: a refresh would mean the stale entry
+        // was not cleared, and is refused so the flow goes on to redirect.
+        server.respond_with(MCP_TOKEN_ROUTE, |request| {
+            if token_form(request)["grant_type"] == "authorization_code" {
+                crate::utils::test_env::FakeOAuthReply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: flow_tokens().to_string(),
+                }
+            } else {
+                crate::utils::test_env::FakeOAuthReply {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: r#"{"error":"invalid_grant"}"#.to_string(),
+                }
+            }
+        });
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        let base = server.base_url();
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {
+                "accessToken": "stale",
+                "refreshToken": "stale-refresh",
+                "expiresAt": 0,
+                "clientId": "old-client",
+            }}}),
+        );
+
+        let issuer = base.clone();
+        let run = run_flow(&config, McpOAuthFlowOptions::default(), move |url| {
+            Some(format!(
+                "code=code-1&state={}&iss={}",
+                form_encode(&query_param(url, "state").unwrap()),
+                form_encode(&issuer)
+            ))
+        });
+
+        run.result.unwrap();
+        let url = run.authorization_url.unwrap();
+        assert_eq!(
+            url.as_str().split('?').next(),
+            Some(&*format!("{base}/authorize"))
+        );
+        assert_eq!(query_param(&url, "response_type").as_deref(), Some("code"));
+        assert_eq!(
+            query_param(&url, "client_id").as_deref(),
+            Some("dcr-client")
+        );
+        assert_eq!(
+            query_param(&url, "code_challenge_method").as_deref(),
+            Some("S256")
+        );
+        assert_eq!(query_param(&url, "scope").as_deref(), Some("mcp:read"));
+        assert_eq!(query_param(&url, "resource"), Some(format!("{base}/mcp")));
+        let redirect_uri = query_param(&url, "redirect_uri").unwrap();
+        assert!(
+            redirect_uri.starts_with("http://localhost:") && redirect_uri.ends_with("/callback"),
+            "{redirect_uri}"
+        );
+        let page = run.page.unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(page.contains("Content-Type: text/html\r\n"), "{page}");
+        assert!(
+            page.ends_with(
+                "<h1>Authentication Successful</h1><p>You can close this window. Return to Claude Code.</p>"
+            ),
+            "{page}"
+        );
+
+        // The metadata for the scope, then the SDK's `auth()` twice: full
+        // discovery and the registration; the discovery the stored URLs
+        // leave to do, and the exchange.
+        assert_eq!(
+            flow_routes(&server),
+            [
+                "GET /.well-known/oauth-protected-resource/mcp",
+                "GET /.well-known/oauth-authorization-server",
+                "GET /.well-known/oauth-protected-resource/mcp",
+                "GET /.well-known/oauth-authorization-server",
+                "POST /register",
+                "GET /.well-known/oauth-authorization-server",
+                "GET /.well-known/oauth-protected-resource/mcp",
+                MCP_TOKEN_ROUTE,
+            ]
+        );
+        let requests = server.requests();
+        let form = token_form(requests.last().unwrap());
+        assert_eq!(form["grant_type"], "authorization_code");
+        assert_eq!(form["code"], "code-1");
+        assert_eq!(form["redirect_uri"], redirect_uri);
+        assert_eq!(form["client_id"], "dcr-client");
+        assert_eq!(form["resource"], format!("{base}/mcp"));
+        assert_eq!(
+            query_param(&url, "code_challenge").unwrap(),
+            crate::utils::mcp_sdk::client::auth::pkce_code_challenge(&form["code_verifier"])
+        );
+
+        let entry = stored_mcp_entry(&server, &key);
+        assert_eq!(entry["accessToken"], "mcp-new");
+        assert_eq!(entry["refreshToken"], "mcp-refresh-2");
+        assert_eq!(entry["scope"], "mcp:read");
+        assert_eq!(entry["clientId"], "dcr-client");
+        assert_eq!(entry.get("stepUpScope"), None);
+
+        let events = mcp_flow_events();
+        let attempt = events[0].1["flowAttemptId"].clone();
+        assert!(attempt.is_string(), "{events:?}");
+        let base_url = crate::services::mcp::utils::get_logging_safe_mcp_base_url(&config);
+        assert_eq!(
+            events,
+            [
+                (
+                    "tengu_mcp_oauth_flow_start".to_string(),
+                    serde_json::json!({
+                        "flowAttemptId": attempt,
+                        "isOAuthFlow": true,
+                        "transportType": "http",
+                        "mcpServerBaseUrl": base_url,
+                    })
+                ),
+                (
+                    "tengu_mcp_oauth_flow_success".to_string(),
+                    serde_json::json!({
+                        "flowAttemptId": attempt,
+                        "transportType": "http",
+                        "mcpServerBaseUrl": base_url,
+                    })
+                ),
+            ]
+        );
+    }
+
+    fn flow_error_reason(events: &[(String, Value)]) -> Value {
+        let (name, metadata) = events.last().unwrap();
+        assert_eq!(name, "tengu_mcp_oauth_flow_error", "{events:?}");
+        assert_eq!(metadata["flowAttemptId"], events[0].1["flowAttemptId"]);
+        metadata["reason"].clone()
+    }
+
+    /// CC `:1108-1117`: a redirect whose state is not the flow's gets the
+    /// invalid-state page and fails the flow before any token request —
+    /// `state_mismatch`.
+    #[test]
+    fn a_redirect_with_another_state_fails_the_flow() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            |_| Some("code=code-1&state=forged".to_string()),
+        );
+
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "OAuth state mismatch - possible CSRF attack"
+        );
+        let page = run.page.unwrap();
+        assert!(page.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{page}");
+        assert!(
+            page.ends_with(
+                "<h1>Authentication Error</h1><p>Invalid state parameter. Please try again.</p><p>You can close this window.</p>"
+            ),
+            "{page}"
+        );
+        assert!(!flow_routes(&server).contains(&MCP_TOKEN_ROUTE.to_string()));
+        let events = mcp_flow_events();
+        assert_eq!(flow_error_reason(&events), "state_mismatch");
+        assert_eq!(events[1].1.get("error_code"), None);
+    }
+
+    /// CC `:1101-1117` reads `parsedUrl.query.state`, an array when the key
+    /// is repeated, so the flow's own state given twice is not the flow's.
+    #[test]
+    fn a_repeated_state_is_not_the_flows() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            |url| {
+                let state = form_encode(&query_param(url, "state").unwrap());
+                Some(format!("code=code-1&state={state}&state={state}"))
+            },
+        );
+
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "OAuth state mismatch - possible CSRF attack"
+        );
+        assert!(
+            run.page
+                .unwrap()
+                .starts_with("HTTP/1.1 400 Bad Request\r\n")
+        );
+        assert_eq!(flow_error_reason(&mcp_flow_events()), "state_mismatch");
+    }
+
+    /// CC `:1119-1140`: an `error` redirect — no state asked of it — gets the
+    /// error page with the values escaped, and fails the flow with the error,
+    /// its description and its URI: `provider_denied`.
+    #[test]
+    fn an_error_redirect_fails_the_flow_with_the_providers_error() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            |_| {
+                Some(format!(
+                    "error=access_denied&error_description={}&error_uri={}",
+                    form_encode("<b>no</b>"),
+                    form_encode("https://docs.example/err")
+                ))
+            },
+        );
+
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "OAuth error: access_denied - <b>no</b> (See: https://docs.example/err)"
+        );
+        let page = run.page.unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+        assert!(
+            page.ends_with(
+                "<h1>Authentication Error</h1><p>access_denied: &lt;b&gt;no&lt;/b&gt;</p><p>You can close this window.</p>"
+            ),
+            "{page}"
+        );
+        assert!(!flow_routes(&server).contains(&MCP_TOKEN_ROUTE.to_string()));
+        assert_eq!(flow_error_reason(&mcp_flow_events()), "provider_denied");
+    }
+
+    /// DEVIATION(SECURITY) (PORTING Honest seams): a redirect whose `iss` is
+    /// not the issuer of the metadata the flow fetched is refused before the
+    /// code is exchanged; the code was obtained, so `token_exchange_failed`.
+    #[test]
+    fn a_redirect_from_another_issuer_is_refused_before_the_exchange() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            |url| {
+                Some(format!(
+                    "code=code-1&state={}&iss={}",
+                    form_encode(&query_param(url, "state").unwrap()),
+                    form_encode("https://evil.example")
+                ))
+            },
+        );
+
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            format!(
+                "Authorization server issuer mismatch: expected {}, received https://evil.example",
+                server.base_url()
+            )
+        );
+        assert!(run.page.unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(!flow_routes(&server).contains(&MCP_TOKEN_ROUTE.to_string()));
+        assert_eq!(
+            flow_error_reason(&mcp_flow_events()),
+            "token_exchange_failed"
+        );
+    }
+
+    /// CC `:899-939`: the step-up scope and the resource metadata URL a
+    /// transport's provider cached are read before the entry is cleared, and
+    /// the flow asks for that scope, discovering at that URL.
+    #[test]
+    fn the_flow_asks_for_the_cached_step_up_scope_at_the_cached_metadata() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        server.respond(
+            "GET /.well-known/oauth-protected-resource/custom",
+            200,
+            flow_resource_metadata(&server).to_string(),
+        );
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        let base = server.base_url();
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {
+                "accessToken": "",
+                "expiresAt": 0,
+                "stepUpScope": "mcp:admin",
+                "discoveryState": {
+                    "authorizationServerUrl": base,
+                    "resourceMetadataUrl": format!("{base}/.well-known/oauth-protected-resource/custom"),
+                },
+            }}}),
+        );
+
+        let run = run_flow(
+            &config,
+            McpOAuthFlowOptions::default(),
+            redirect_with_code("code-1"),
+        );
+
+        run.result.unwrap();
+        assert_eq!(
+            query_param(run.authorization_url.as_ref().unwrap(), "scope").as_deref(),
+            Some("mcp:admin")
+        );
+        let routes = flow_routes(&server);
+        assert_eq!(
+            routes[0],
+            "GET /.well-known/oauth-protected-resource/custom"
+        );
+        assert!(
+            !routes.contains(&"GET /.well-known/oauth-protected-resource/mcp".to_string()),
+            "{routes:?}"
+        );
+        let entry = stored_mcp_entry(&server, &key);
+        assert_eq!(entry["accessToken"], "mcp-new");
+        assert_eq!(entry.get("stepUpScope"), None);
+    }
+
+    /// DEVIATION(SECURITY) (PORTING Honest seams): a cached resource metadata
+    /// URL on another origin than the server's is logged and ignored —
+    /// discovery starts from the server's own well-known URL — while the
+    /// cached scope is still asked for.
+    #[test]
+    fn a_cached_metadata_url_on_another_origin_is_ignored() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        server.respond(
+            "GET /.well-known/oauth-protected-resource/custom",
+            200,
+            flow_resource_metadata(&server).to_string(),
+        );
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        // The stand-in again, by another host name.
+        let elsewhere = format!(
+            "{}/.well-known/oauth-protected-resource/custom",
+            server.base_url().replace("127.0.0.1", "localhost")
+        );
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key: {
+                "accessToken": "",
+                "expiresAt": 0,
+                "stepUpScope": "mcp:admin",
+                "discoveryState": {"resourceMetadataUrl": elsewhere},
+            }}}),
+        );
+
+        let run = run_flow(
+            &config,
+            McpOAuthFlowOptions::default(),
+            redirect_with_code("code-1"),
+        );
+
+        run.result.unwrap();
+        assert_eq!(
+            query_param(run.authorization_url.as_ref().unwrap(), "scope").as_deref(),
+            Some("mcp:admin")
+        );
+        let routes = flow_routes(&server);
+        assert_eq!(routes[0], "GET /.well-known/oauth-protected-resource/mcp");
+        assert!(
+            !routes.contains(&"GET /.well-known/oauth-protected-resource/custom".to_string()),
+            "{routes:?}"
+        );
+        assert!(
+            debug.lock().unwrap().contains(&format!(
+                "Ignoring cached resourceMetadataUrl on another origin: {elsewhere}"
+            )),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+    }
+
+    /// CC `:1042-1052`: aborting once the flow is under way — here as the
+    /// first `auth()` hands over the authorization URL — settles it as an
+    /// `AuthenticationCancelledError` (`cancelled`), with no token request.
+    #[test]
+    fn aborting_the_wait_cancels_the_flow() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        let handle = McpOAuthAbortHandle::new();
+        let aborter = handle.clone();
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions {
+                abort_signal: Some(handle.signal()),
+                ..Default::default()
+            },
+            move |_| {
+                aborter.abort();
+                None
+            },
+        );
+
+        let error = run.result.unwrap_err();
+        assert!(is_authentication_cancelled_error(&error), "{error}");
+        assert!(!flow_routes(&server).contains(&MCP_TOKEN_ROUTE.to_string()));
+        assert_eq!(flow_error_reason(&mcp_flow_events()), "cancelled");
+    }
+
+    /// CC `:1053-1094`: with `onWaitingForCallback`, a pasted callback URL
+    /// carrying the flow's state completes the flow as the redirect would.
+    #[test]
+    fn a_pasted_callback_url_completes_the_flow() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        let config = flow_config(&server);
+        let submit = std::sync::Arc::new(std::sync::Mutex::new(None::<McpManualCallbackSubmit>));
+        let on_waiting_for_callback: McpWaitingForCallbackCallback = {
+            let submit = std::sync::Arc::clone(&submit);
+            std::sync::Arc::new(move |submitter| *submit.lock().unwrap() = Some(submitter))
+        };
+
+        let run = run_flow(
+            &config,
+            McpOAuthFlowOptions {
+                on_waiting_for_callback: Some(on_waiting_for_callback),
+                ..Default::default()
+            },
+            move |url| {
+                submit.lock().unwrap().take().unwrap().submit(format!(
+                    "http://localhost:1/callback?code=pasted&state={}",
+                    form_encode(&query_param(url, "state").unwrap())
+                ));
+                None
+            },
+        );
+
+        run.result.unwrap();
+        assert!(run.page.is_none());
+        let requests = server.requests();
+        assert_eq!(token_form(requests.last().unwrap())["code"], "pasted");
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"Received auth code via manual callback URL".to_string())
+        );
+    }
+
+    /// CC `:1296-1320` and the SDK's `auth()` (`client/auth.js:142-159`): an
+    /// exchange refused as `invalid_client` is retried once after the
+    /// credentials are invalidated, and the second refusal is the flow's —
+    /// `token_exchange_failed` with the OAuth error code.
+    #[test]
+    fn a_refused_exchange_reports_the_oauth_error_code() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        server.respond(
+            MCP_TOKEN_ROUTE,
+            401,
+            r#"{"error":"invalid_client","error_description":"Client not found"}"#,
+        );
+        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+            oauth: Some(serde_json::json!({"clientId": "configured-client"})),
+            ..flow_config(&server)
+        };
+
+        let run = run_flow(
+            &config,
+            McpOAuthFlowOptions::default(),
+            redirect_with_code("code-1"),
+        );
+
+        assert_eq!(run.result.unwrap_err().to_string(), "Client not found");
+        let routes = flow_routes(&server);
+        assert!(
+            !routes.contains(&"POST /register".to_string()),
+            "{routes:?}"
+        );
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|route| *route == MCP_TOKEN_ROUTE)
+                .count(),
+            2
+        );
+        let events = mcp_flow_events();
+        assert_eq!(flow_error_reason(&events), "token_exchange_failed");
+        assert_eq!(events[1].1["error_code"], "invalid_client");
+        assert_eq!(events[1].1.get("http_status"), None);
+    }
+
+    /// CC `:1296-1305`: a refusal whose body is no OAuth error is the SDK's
+    /// `ServerError` naming the status, which the error event reports.
+    #[test]
+    fn an_unparseable_exchange_failure_reports_the_http_status() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        server.respond(MCP_TOKEN_ROUTE, 502, "<html>bad gateway</html>");
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            redirect_with_code("code-1"),
+        );
+
+        assert!(
+            run.result
+                .unwrap_err()
+                .to_string()
+                .starts_with("HTTP 502: ")
+        );
+        let events = mcp_flow_events();
+        assert_eq!(flow_error_reason(&events), "token_exchange_failed");
+        assert_eq!(events[1].1["error_code"], "server_error");
+        assert_eq!(events[1].1["http_status"], "502");
+    }
+
+    /// The gate closed: the flow's first outlet is the deletion of the
+    /// server's stored entry, which refuses before any event, listener or
+    /// request, and the store keeps its bytes.
+    #[test]
+    fn a_closed_gate_refuses_the_flow_at_its_first_outlet() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        with_temp_config_home(|home| {
+            let config = test_http_config();
+            let key = flow_server_key(&config);
+            let store = home.join(get_storage_file_name());
+            std::fs::write(
+                &store,
+                serde_json::json!({"mcpOAuth": {key: {"accessToken": "kept", "expiresAt": 0}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let before = std::fs::read(&store).unwrap();
+
+            let error = block_on(perform_mcp_oauth_flow(
+                "docs",
+                &config,
+                McpOAuthFlowOptions::default(),
+            ))
+            .expect_err("the closed gate refuses the flow");
+
+            assert!(
+                error
+                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
+                    )
+                    .is_some(),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&store).unwrap(), before);
+            assert!(mcp_flow_events().is_empty());
+        });
+    }
+
+    /// CC `:1099`, Node's server: a connection that has sent only part of its
+    /// request head is waited on — not read as a request — and holds up no
+    /// other, so the redirect behind it completes the flow.
+    #[test]
+    fn a_connection_with_half_a_request_holds_up_no_other() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        let stalled = std::sync::Arc::new(std::sync::Mutex::new(None::<std::net::TcpStream>));
+        let held = std::sync::Arc::clone(&stalled);
+
+        let run = run_flow(&flow_config(&server), McpOAuthFlowOptions::default(), {
+            let redirect = redirect_with_code("code-1");
+            move |url| {
+                let port = url::Url::parse(&query_param(url, "redirect_uri").unwrap())
+                    .unwrap()
+                    .port()
+                    .unwrap();
+                // Accepted first: the backlog is served in order.
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                std::io::Write::write_all(&mut stream, b"GET /callback?code=early").unwrap();
+                *held.lock().unwrap() = Some(stream);
+                redirect(url)
+            }
+        });
+
+        run.result.unwrap();
+        assert!(run.page.unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        let requests = server.requests();
+        assert_eq!(token_form(requests.last().unwrap())["code"], "code-1");
+        drop(stalled);
+    }
+
+    /// The SDK's `auth()` parses the server URL (`new URL(serverUrl)`), so a
+    /// server URL that does not parse fails the first `auth()` once the flow
+    /// has started: `SDK auth failed: Invalid URL`, `sdk_auth_failed`.
+    #[test]
+    fn an_unparseable_server_url_fails_the_first_auth() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _server = crate::utils::test_env::FakeOAuthServer::start();
+        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+            url: Some("not a url".to_string()),
+            oauth: None,
+            ..test_http_config()
+        };
+
+        let run = run_flow(&config, McpOAuthFlowOptions::default(), |_| None);
+
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "SDK auth failed: Invalid URL"
+        );
+        let events = mcp_flow_events();
+        assert_eq!(events[0].0, "tengu_mcp_oauth_flow_start");
+        assert_eq!(events[0].1.get("mcpServerBaseUrl"), None);
+        assert_eq!(flow_error_reason(&events), "sdk_auth_failed");
+    }
+
+    /// The gate closed and nothing stored: the flow starts — the start event
+    /// — and its first outlet, the callback port probe, refuses; the refusal
+    /// is returned as it is, after the error event (`unknown`).
+    #[test]
+    fn a_closed_gate_refuses_the_callback_port_probe() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        with_temp_config_home(|_| {
+            let error = block_on(perform_mcp_oauth_flow(
+                "docs",
+                &test_http_config(),
+                McpOAuthFlowOptions::default(),
+            ))
+            .expect_err("the closed gate refuses the flow");
+
+            assert!(
+                error
+                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
+                    )
+                    .is_some(),
+                "{error}"
+            );
+            let events = mcp_flow_events();
+            assert_eq!(events[0].0, "tengu_mcp_oauth_flow_start");
+            assert_eq!(flow_error_reason(&events), "unknown");
+        });
+    }
+
+    /// CC `:921-930`: a cached resource metadata URL that does not parse
+    /// (`new URL`) is logged and left out, and discovery starts from the
+    /// server's own well-known URL.
+    #[test]
+    fn an_unparseable_cached_metadata_url_is_logged_and_left_out() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        let config = flow_config(&server);
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {flow_server_key(&config): {
+                "accessToken": "",
+                "expiresAt": 0,
+                "discoveryState": {"resourceMetadataUrl": "not a url"},
+            }}}),
+        );
+
+        let run = run_flow(
+            &config,
+            McpOAuthFlowOptions::default(),
+            redirect_with_code("code-1"),
+        );
+
+        run.result.unwrap();
+        assert_eq!(
+            flow_routes(&server)[0],
+            "GET /.well-known/oauth-protected-resource/mcp"
+        );
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"Invalid cached resourceMetadataUrl: not a url".to_string()),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+    }
+
+    /// CC `:1153-1169`: a configured callback port another process holds
+    /// fails the flow with the hint to find that process —
+    /// `port_unavailable` — before the first `auth()`.
+    #[test]
+    fn a_callback_port_in_use_fails_the_flow_with_the_hint() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+            oauth: Some(serde_json::json!({ "callbackPort": port })),
+            ..flow_config(&server)
+        };
+
+        let run = run_flow(&config, McpOAuthFlowOptions::default(), |_| None);
+
+        let find_command = if cfg!(windows) {
+            format!("netstat -ano | findstr :{port}")
+        } else {
+            format!("lsof -ti:{port} -sTCP:LISTEN")
+        };
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            format!(
+                "OAuth callback port {port} is already in use — another process may be holding it. Run `{find_command}` to find it."
+            )
+        );
+        assert!(run.authorization_url.is_none());
+        assert!(
+            !flow_routes(&server).contains(&"POST /register".to_string()),
+            "{:?}",
+            flow_routes(&server)
+        );
+        assert_eq!(flow_error_reason(&mcp_flow_events()), "port_unavailable");
+    }
+
+    /// CC `:1190-1196`: a first `auth()` that fails — here the registration
+    /// is refused — is wrapped as `SDK auth failed: …`, which is no longer an
+    /// `OAuthError`: `sdk_auth_failed`, with no `error_code`.
+    #[test]
+    fn a_failed_first_auth_is_wrapped_as_sdk_auth_failed() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        server.respond(
+            "POST /register",
+            400,
+            r#"{"error":"invalid_client_metadata","error_description":"bad redirect"}"#,
+        );
+
+        let run = run_flow(
+            &flow_config(&server),
+            McpOAuthFlowOptions::default(),
+            |_| None,
+        );
+
+        assert_eq!(
+            run.result.unwrap_err().to_string(),
+            "SDK auth failed: bad redirect"
+        );
+        let events = mcp_flow_events();
+        assert_eq!(flow_error_reason(&events), "sdk_auth_failed");
+        assert_eq!(events[1].1.get("error_code"), None);
+    }
+
+    /// CC `:1203-1211`: the wait for the redirect is given five minutes —
+    /// on a paused clock, which runs ahead whenever the flow is idle — and
+    /// then fails the flow as `Authentication timeout`: `timeout`.
+    #[test]
+    fn the_wait_for_the_redirect_times_out_after_five_minutes() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        let config = flow_config(&server);
+
+        let (result, waited) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let started = tokio::time::Instant::now();
+                let result = perform_mcp_oauth_flow(
+                    "docs",
+                    &config,
+                    McpOAuthFlowOptions {
+                        skip_browser_open: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                (result, started.elapsed())
+            });
+
+        assert_eq!(result.unwrap_err().to_string(), "Authentication timeout");
+        assert!(
+            waited >= std::time::Duration::from_secs(5 * 60),
+            "{waited:?}"
+        );
+        assert_eq!(flow_error_reason(&mcp_flow_events()), "timeout");
+    }
+
+    /// DEVIATION(SECURITY) (PORTING Honest seams): rmcp's RFC 9207 rules for
+    /// the redirect's `iss`.
+    #[test]
+    fn the_redirects_issuer_is_checked_as_rmcp_checks_it() {
+        use crate::utils::mcp_sdk::shared::auth::AuthorizationServerMetadata;
+        let metadata = |extra: Value| {
+            let mut value = serde_json::json!({
+                "issuer": "https://as.example",
+                "authorization_endpoint": "https://as.example/authorize",
+                "token_endpoint": "https://as.example/token",
+                "response_types_supported": ["code"],
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            AuthorizationServerMetadata::parse_oauth(&value).unwrap()
+        };
+        let check = |metadata: Option<&AuthorizationServerMetadata>, issuer: Option<&str>| {
+            runtime::check_authorization_response_issuer(metadata, issuer)
+                .map_err(|error| error.to_string())
+        };
+        let optional = metadata(serde_json::json!({}));
+        let required =
+            metadata(serde_json::json!({"authorization_response_iss_parameter_supported": true}));
+
+        assert_eq!(check(None, None), Ok(()));
+        assert_eq!(check(Some(&optional), None), Ok(()));
+        assert_eq!(check(Some(&optional), Some("https://as.example")), Ok(()));
+        assert_eq!(check(Some(&required), Some("https://as.example")), Ok(()));
+        assert_eq!(
+            check(None, Some("https://as.example")),
+            Err("Authorization callback issuer cannot be validated because expected issuer was not recorded".to_string())
+        );
+        assert_eq!(
+            check(Some(&required), None),
+            Err("Authorization server response missing required issuer: expected https://as.example".to_string())
+        );
+        assert_eq!(
+            check(Some(&optional), Some("https://as.example/")),
+            Err("Authorization server issuer mismatch: expected https://as.example, received https://as.example/".to_string())
+        );
+    }
+
+    /// The same-origin rule for a cached resource metadata URL: the URL
+    /// standard's origin — scheme, host, port with its default.
+    #[test]
+    fn a_cached_metadata_url_is_same_origin_by_scheme_host_and_port() {
+        let same = |candidate: &str| {
+            runtime::is_same_origin(
+                "https://mcp.example.com/mcp",
+                &url::Url::parse(candidate).unwrap(),
+            )
+        };
+        assert!(same(
+            "https://mcp.example.com/.well-known/oauth-protected-resource"
+        ));
+        assert!(same("HTTPS://MCP.Example.com:443/other"));
+        assert!(!same(
+            "http://mcp.example.com/.well-known/oauth-protected-resource"
+        ));
+        assert!(!same(
+            "https://mcp.example.com:8443/.well-known/oauth-protected-resource"
+        ));
+        assert!(!same(
+            "https://evil.example/.well-known/oauth-protected-resource"
+        ));
+        assert!(!same("file:///etc/passwd"));
     }
 }
