@@ -694,8 +694,8 @@ mod runtime {
     use crate::utils::process_env::JsTruthy;
     use futures::future::BoxFuture;
     use rmcp::transport::auth::{
-        AuthError, AuthorizationManager, AuthorizationMetadata, CredentialStore,
-        InMemoryCredentialStore, OAuthClientConfig, OAuthTokenResponse, StoredCredentials,
+        AuthError, AuthorizationManager, AuthorizationMetadata, OAuthClientConfig,
+        OAuthTokenResponse,
     };
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1242,40 +1242,6 @@ mod runtime {
         }
     }
 
-    pub(super) fn oauth_token_response_from_snapshot(
-        snapshot: &McpOAuthTokenSnapshot,
-    ) -> Option<OAuthTokenResponse> {
-        if snapshot.access_token.is_none() && snapshot.refresh_token.is_none() {
-            return None;
-        }
-        let mut token = serde_json::json!({
-            "access_token": snapshot.access_token.clone().unwrap_or_default(),
-            "token_type": "Bearer",
-            "expires_in": snapshot.expires_in_secs.max(0) as u64,
-        });
-        let token_obj = token.as_object_mut().expect("token object");
-        if let Some(refresh_token) = &snapshot.refresh_token {
-            token_obj.insert(
-                "refresh_token".to_string(),
-                Value::String(refresh_token.clone()),
-            );
-        }
-        if let Some(scope) = &snapshot.scope {
-            token_obj.insert("scope".to_string(), Value::String(scope.clone()));
-        }
-        serde_json::from_value(token).ok()
-    }
-
-    fn granted_scopes_from_snapshot(snapshot: &McpOAuthTokenSnapshot) -> Vec<String> {
-        snapshot
-            .scope
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect()
-    }
-
     fn discovery_state_value(entry: &Value, key: &str) -> Option<Value> {
         entry.get("discoveryState")?.get(key).cloned()
     }
@@ -1310,76 +1276,6 @@ mod runtime {
             }
         }
         fetch_rmcp_auth_server_metadata(server_url, oauth_configured_metadata_url(config)).await
-    }
-
-    fn invalidate_mcp_oauth_tokens(server_key: &str) -> anyhow::Result<()> {
-        // Maps to: CC `ClaudeAuthProvider.invalidateCredentials('tokens')`,
-        // which, as CC, ignores a store that reports the update unsuccessful.
-        let mut credentials = read_credentials_json_for_update();
-        let Some(entry) = credentials
-            .get_mut("mcpOAuth")
-            .and_then(Value::as_object_mut)
-            .and_then(|mcp_oauth| mcp_oauth.get_mut(server_key))
-            .and_then(Value::as_object_mut)
-        else {
-            return Ok(());
-        };
-        entry.insert("accessToken".to_string(), Value::String(String::new()));
-        entry.remove("refreshToken");
-        entry.insert(
-            "expiresAt".to_string(),
-            Value::Number(serde_json::Number::from(0)),
-        );
-        crate::utils::secure_storage::get_secure_storage().update(&credentials)?;
-        Ok(())
-    }
-
-    /// CC `_doRefresh`'s `error instanceof InvalidGrantError`. rmcp reports a
-    /// server's `invalid_grant` as `TokenRefreshRejected`; the message check
-    /// covers one carried inside another error.
-    fn is_invalid_grant_error(error: &AuthError) -> bool {
-        matches!(error, AuthError::TokenRefreshRejected(_))
-            || error
-                .to_string()
-                .to_ascii_lowercase()
-                .contains("invalid_grant")
-    }
-
-    fn is_retryable_refresh_error(error: &AuthError) -> bool {
-        let message = error.to_string().to_ascii_lowercase();
-        [
-            "timeout",
-            "timed out",
-            "etimedout",
-            "econnreset",
-            "temporarily_unavailable",
-            "temporarily unavailable",
-            "too many requests",
-            "429",
-            "500",
-            "502",
-            "503",
-            "504",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle))
-    }
-
-    fn extract_www_authenticate_param(header: &str, param: &str) -> Option<String> {
-        let lower = header.to_ascii_lowercase();
-        let needle = format!("{}=", param.to_ascii_lowercase());
-        let pos = lower.find(&needle)?;
-        let start = pos + needle.len();
-        let value = header.get(start..)?;
-        if let Some(stripped) = value.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            Some(stripped[..end].to_string())
-        } else {
-            let end = value
-                .find(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
-                .unwrap_or(value.len());
-            (end > 0).then(|| value[..end].to_string())
-        }
     }
 
     fn same_origin_resource_metadata_url(server_url: &str, value: &str) -> Option<String> {
@@ -1446,192 +1342,6 @@ mod runtime {
                 .host_str()
                 .is_some_and(|host| !disallowed_metadata_host(host));
         allowed.then(|| url.to_string())
-    }
-
-    /// Maps to: CC `wrapFetchWithStepUpDetection(...)`,
-    /// `ClaudeAuthProvider.markStepUpPending(...)`, and persisted discovery
-    /// state consumed by `performMCPOAuthFlow(...)` after a 401/403
-    /// WWW-Authenticate challenge.
-    pub fn record_mcp_www_authenticate_challenge(
-        server_name: &str,
-        config: &ScopedMcpServerConfig,
-        transport_type: &str,
-        server_url: &str,
-        www_authenticate_header: &str,
-        required_scope: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        let scope = required_scope
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| extract_www_authenticate_param(www_authenticate_header, "scope"));
-        let resource_metadata_url =
-            extract_www_authenticate_param(www_authenticate_header, "resource_metadata")
-                .and_then(|value| same_origin_resource_metadata_url(server_url, &value));
-
-        if scope.is_none() && resource_metadata_url.is_none() {
-            return Ok(false);
-        }
-
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
-        let mut credentials = read_credentials_json_for_update();
-        if !credentials.is_object() {
-            credentials = serde_json::json!({});
-        }
-        let root = credentials.as_object_mut().expect("object checked above");
-        let mcp_oauth = root
-            .entry("mcpOAuth".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if !mcp_oauth.is_object() {
-            *mcp_oauth = serde_json::json!({});
-        }
-        let mut entry = mcp_oauth
-            .get(&server_key)
-            .cloned()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| serde_json::json!({}));
-        let entry_obj = entry.as_object_mut().expect("entry object");
-        entry_obj.insert(
-            "serverName".to_string(),
-            Value::String(server_name.to_string()),
-        );
-        entry_obj.insert(
-            "serverUrl".to_string(),
-            Value::String(server_url.to_string()),
-        );
-        entry_obj
-            .entry("accessToken".to_string())
-            .or_insert_with(|| Value::String(String::new()));
-        entry_obj
-            .entry("expiresAt".to_string())
-            .or_insert_with(|| Value::Number(serde_json::Number::from(0)));
-        if let Some(scope) = scope {
-            entry_obj.insert("stepUpScope".to_string(), Value::String(scope));
-        }
-        if let Some(resource_metadata_url) = resource_metadata_url {
-            let discovery_state = entry_obj
-                .entry("discoveryState".to_string())
-                .or_insert_with(|| serde_json::json!({}));
-            if !discovery_state.is_object() {
-                *discovery_state = serde_json::json!({});
-            }
-            discovery_state
-                .as_object_mut()
-                .expect("discoveryState object")
-                .insert(
-                    "resourceMetadataUrl".to_string(),
-                    Value::String(resource_metadata_url),
-                );
-        }
-        mcp_oauth
-            .as_object_mut()
-            .expect("mcpOAuth object")
-            .insert(server_key, entry);
-        write_credentials_json(&credentials)?;
-        Ok(true)
-    }
-
-    async fn refresh_mcp_oauth_token(
-        server_name: &str,
-        config: &ScopedMcpServerConfig,
-        server_key: &str,
-        server_url: &str,
-        entry: &Value,
-        snapshot: &McpOAuthTokenSnapshot,
-    ) -> anyhow::Result<Option<String>> {
-        // Maps to: CC `ClaudeAuthProvider.refreshAuthorization()` and
-        // `_doRefresh()`, but delegates token refresh to rmcp's official
-        // `AuthorizationManager::refresh_token()` state machine.
-        let Some(client_id) = snapshot.client_id.clone() else {
-            return Ok(None);
-        };
-        let Some(token_response) = oauth_token_response_from_snapshot(snapshot) else {
-            return Ok(None);
-        };
-        let Some(metadata) = metadata_for_refresh(server_url, config, entry).await? else {
-            return Ok(None);
-        };
-
-        let store = InMemoryCredentialStore::new();
-        let granted_scopes = granted_scopes_from_snapshot(snapshot);
-        let stored_credentials = StoredCredentials::new(
-            client_id.clone(),
-            Some(token_response),
-            granted_scopes.clone(),
-            Some(now_ms() / 1000),
-        );
-        // Deviation (user-authorized): refreshing rotates the refresh token on
-        // the server, so with Claude Code's stores read-only it would spend
-        // Claude Code's token without being able to save the new one.
-        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
-            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
-        )?;
-        // Deviation (L2, user-authorized OAuth safety gate): seeding rmcp's
-        // mutable credential store is a credential-cache outlet. Metadata and
-        // the complete source-shaped stored value are prepared first.
-        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-        }
-        store.save(stored_credentials).await?;
-
-        let mut manager =
-            AuthorizationManager::new_with_oauth_http_client(server_url, oauth_http_client()?)
-                .await?;
-        manager.set_metadata(metadata.clone());
-        manager.set_credential_store(store);
-        let redirect_uri = build_redirect_uri(oauth_configured_callback_port(config));
-        let mut client_config =
-            OAuthClientConfig::new(client_id.clone(), redirect_uri).with_scopes(granted_scopes);
-        if let Some(client_secret) = snapshot.client_secret.clone() {
-            client_config = client_config.with_client_secret(client_secret);
-        }
-        manager.configure_client(client_config)?;
-
-        let mut last_error = None;
-        for attempt in 1..=3 {
-            // Deviation (L2, user-authorized OAuth safety gate): CC
-            // `services/mcp/auth.ts:2222-2240` refreshes with the selected
-            // metadata/client/token state. All preparation above remains live;
-            // only the final SDK credential exchange is default-closed.
-            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-                return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-            }
-            match manager.refresh_token().await {
-                Ok(token_response) => {
-                    persist_mcp_oauth_tokens(
-                        server_name,
-                        server_key,
-                        server_url,
-                        &client_id,
-                        snapshot.client_secret.as_deref(),
-                        &metadata,
-                        &token_response,
-                        None,
-                    )?;
-                    let token_json = serde_json::to_value(&token_response)?;
-                    return Ok(token_json
-                        .get("access_token")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|token| !token.is_empty())
-                        .map(ToOwned::to_owned));
-                }
-                Err(error) if is_invalid_grant_error(&error) => {
-                    invalidate_mcp_oauth_tokens(server_key)?;
-                    return Ok(None);
-                }
-                Err(error) if attempt < 3 && is_retryable_refresh_error(&error) => {
-                    last_error = Some(error);
-                    tokio::time::sleep(Duration::from_millis(1000_u64 << (attempt - 1))).await;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-
-        if let Some(error) = last_error {
-            return Err(error.into());
-        }
-        Ok(None)
     }
 
     /// CC `NONSTANDARD_INVALID_GRANT_ALIASES` (`services/mcp/auth.ts:147-151`).
@@ -2995,39 +2705,6 @@ mod runtime {
         }
     }
 
-    /// Maps to: CC MCP SDK `auth(provider, ...)` 401 retry path when
-    /// `ClaudeAuthProvider.tokens()` exposes a refresh_token.
-    ///
-    /// A transport-level 401 should force a refresh even when the local expiry
-    /// timestamp says the access token is still fresh. This mirrors the JS MCP
-    /// SDK's send/start retry semantics while preserving Cometix's service
-    /// boundary: transports ask for a refreshed bearer; they do not implement
-    /// OAuth protocol logic or open browsers.
-    pub async fn refresh_mcp_oauth_access_token_after_auth_failure(
-        server_name: &str,
-        config: &ScopedMcpServerConfig,
-        transport_type: &str,
-        server_url: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
-        let Some(entry) = mcp_oauth_entry_by_key(&server_key) else {
-            return Ok(None);
-        };
-        let snapshot = token_snapshot_from_entry(&entry, config, &server_key);
-        if snapshot.refresh_token.is_none() {
-            return Ok(None);
-        }
-        refresh_mcp_oauth_token(
-            server_name,
-            config,
-            &server_key,
-            server_url,
-            &entry,
-            &snapshot,
-        )
-        .await
-    }
-
     fn metadata_string_array(metadata: &AuthorizationMetadata, key: &str) -> Vec<String> {
         metadata
             .additional_fields
@@ -3988,9 +3665,8 @@ mod runtime {
 
 pub(crate) use runtime::oauth_http_client;
 pub use runtime::{
-    clear_mcp_client_config, get_mcp_client_config, perform_mcp_oauth_flow,
-    record_mcp_www_authenticate_challenge, refresh_mcp_oauth_access_token_after_auth_failure,
-    revoke_server_tokens, save_mcp_client_secret,
+    clear_mcp_client_config, get_mcp_client_config, perform_mcp_oauth_flow, revoke_server_tokens,
+    save_mcp_client_secret,
 };
 
 #[cfg(test)]
@@ -4553,32 +4229,6 @@ mod tests {
     }
 
     #[test]
-    fn blocked_www_authenticate_cache_write_returns_unavailable_and_preserves_bytes() {
-        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
-        with_temp_config_home(|home| {
-            let credentials_path = home.join(get_storage_file_name());
-            let original = br#"{"other":"preserved"}"#;
-            std::fs::write(&credentials_path, original).unwrap();
-            let error = record_mcp_www_authenticate_challenge(
-                "docs",
-                &test_http_config(),
-                "http",
-                "https://example.com/mcp",
-                r#"Bearer error="insufficient_scope", scope="admin write", resource_metadata="/.well-known/oauth-protected-resource/mcp""#,
-                None,
-            )
-            .expect_err("credential-related challenge cache write must be closed");
-            assert!(
-                error
-                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
-                    )
-                    .is_some()
-            );
-            assert_eq!(std::fs::read(&credentials_path).unwrap(), original);
-        });
-    }
-
-    #[test]
     fn blocked_mcp_token_delete_preserves_step_up_entry_bytes() {
         crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_temp_config_home(|home| {
@@ -4692,29 +4342,6 @@ mod tests {
         assert_eq!(
             cached.resource_metadata_url.as_deref(),
             Some("https://example.com/.well-known/oauth-protected-resource/mcp")
-        );
-    }
-
-    #[test]
-    fn oauth_token_response_from_snapshot_preserves_refresh_token_for_rmcp_refresh() {
-        let snapshot = runtime::McpOAuthTokenSnapshot {
-            access_token: Some(String::new()),
-            refresh_token: Some("refresh-token".to_string()),
-            expires_in_secs: 0,
-            scope: Some("read write".to_string()),
-            client_id: Some("client".to_string()),
-            client_secret: None,
-        };
-        let response = runtime::oauth_token_response_from_snapshot(&snapshot)
-            .expect("refresh-only snapshot should deserialize for rmcp");
-        let value = serde_json::to_value(response).unwrap();
-        assert_eq!(
-            value.get("refresh_token").and_then(Value::as_str),
-            Some("refresh-token")
-        );
-        assert_eq!(
-            value.get("scope").and_then(Value::as_str),
-            Some("read write")
         );
     }
 

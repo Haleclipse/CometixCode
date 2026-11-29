@@ -2,11 +2,14 @@
 //! `package.json:49`; PORTING.md, dependency-library carrier).
 //!
 //! The OAuth client CC's `services/mcp/auth.ts` and its MCP transports call —
-//! `auth()` and what it is built from — ported file by file from the
-//! package's `dist/esm`: `client/auth.rs` ≙ `client/auth.js`,
-//! `shared/auth.rs` ≙ `shared/auth.js`, `shared/auth_utils.rs` ≙
-//! `shared/auth-utils.js`. rmcp carries the rest of the SDK (the protocol and
-//! the transports); this carrier takes its OAuth orchestration's place.
+//! `auth()` and what it is built from — and the transports' authorization,
+//! ported file by file from the package's `dist/esm`: `client/auth.rs` ≙
+//! `client/auth.js`, `client/sse.rs` ≙ `client/sse.js` (the legacy SSE
+//! transport whole), `client/streamable_http.rs` ≙ the authorization part of
+//! `client/streamableHttp.js`, `shared/auth.rs` ≙ `shared/auth.js`,
+//! `shared/auth_utils.rs` ≙ `shared/auth-utils.js`, `shared/transport.rs` ≙
+//! `shared/transport.js`. rmcp carries the rest of the SDK: the protocol, the
+//! Streamable HTTP transport around the authorized client, stdio.
 
 pub(crate) mod client;
 pub(crate) mod shared;

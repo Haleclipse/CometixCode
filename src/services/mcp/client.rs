@@ -831,14 +831,15 @@ mod runtime {
         SdkControlClientTransport, SendMcpMessageCallback,
     };
     use crate::utils::mcp_sdk::client::auth::UnauthorizedError;
+    use crate::utils::mcp_sdk::client::sse::{
+        EventSourceFetch, SseClientTransport, SseTransportError,
+    };
     use crate::utils::mcp_sdk::client::streamable_http::{
         AuthorizedHttpClient, AuthorizedHttpError,
     };
     use crate::utils::mcp_sdk::shared::transport::{
         FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
     };
-    use futures::StreamExt;
-    use futures::stream::{self, BoxStream};
     use http::{HeaderName, HeaderValue};
     use rmcp::handler::client::ClientHandler;
     use rmcp::model::{
@@ -855,14 +856,13 @@ mod runtime {
     use rmcp::model::{ListRootsResult, Root};
     use rmcp::service::{
         ClientInitializeError, NotificationContext, Peer, RequestContext, RunningService,
-        RunningServiceCancellationToken, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage,
+        RunningServiceCancellationToken, ServiceError,
     };
     use rmcp::transport::streamable_http_client::{
         StreamableHttpClientTransportConfig, StreamableHttpError,
     };
     use rmcp::transport::{
         DynamicTransportError, StreamableHttpClientTransport, TokioChildProcess,
-        Transport as RmcpTransport,
     };
     use rmcp::{ErrorData as McpError, RoleClient};
     use serde::{Deserialize, Serialize};
@@ -1552,214 +1552,94 @@ mod runtime {
         }
     }
 
-    #[derive(Debug)]
-    struct McpTransportIoError(anyhow::Error);
-
-    impl fmt::Display for McpTransportIoError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}", self.0)
-        }
+    /// Maps to: CC `client.ts:648-670`, the SSE transport's
+    /// `eventSourceInit.fetch`: the provider's token asked for each connect,
+    /// the user agent and the server's own headers, through the proxy, no
+    /// timeout. The headers the SDK hands it are a `Headers` object, which
+    /// `...init?.headers` spreads to nothing, so they are not sent.
+    struct SseEventSourceFetch {
+        provider: Arc<crate::services::mcp::auth::ClaudeAuthProvider>,
+        combined_headers: BTreeMap<String, String>,
     }
 
-    impl std::error::Error for McpTransportIoError {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            self.0.source()
-        }
-    }
-
-    impl From<anyhow::Error> for McpTransportIoError {
-        fn from(error: anyhow::Error) -> Self {
-            Self(error)
-        }
-    }
-
-    #[derive(Debug)]
-    pub(super) struct McpRemoteAuthHttpError {
-        pub(super) status: u16,
-        pub(super) www_authenticate: Option<String>,
-        pub(super) body: String,
-    }
-
-    impl fmt::Display for McpRemoteAuthHttpError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self.www_authenticate.as_deref() {
-                Some(challenge) => write!(
-                    f,
-                    "remote MCP auth HTTP {}: WWW-Authenticate: {}; {}",
-                    self.status, challenge, self.body
-                ),
-                None => write!(f, "remote MCP auth HTTP {}: {}", self.status, self.body),
-            }
-        }
-    }
-
-    impl std::error::Error for McpRemoteAuthHttpError {}
-
-    async fn ensure_success_or_auth_error(
-        response: reqwest::Response,
-    ) -> anyhow::Result<reqwest::Response> {
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        let www_authenticate = response
-            .headers()
-            .get(reqwest::header::WWW_AUTHENTICATE)
-            .and_then(|value| value.to_str().ok())
-            .map(ToOwned::to_owned);
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "<failed to read response body>".to_string());
-        if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) {
-            return Err(anyhow::Error::new(McpRemoteAuthHttpError {
-                status: status.as_u16(),
-                www_authenticate,
-                body,
-            }));
-        }
-        Err(anyhow::anyhow!("HTTP {status}: {body}"))
-    }
-
-    struct LegacySseTransport {
-        client: reqwest::Client,
-        post_url: String,
-        post_headers: BTreeMap<String, String>,
-        incoming: BoxStream<'static, RxJsonRpcMessage<RoleClient>>,
-    }
-
-    impl RmcpTransport<RoleClient> for LegacySseTransport {
-        type Error = McpTransportIoError;
-
-        fn send(
-            &mut self,
-            item: TxJsonRpcMessage<RoleClient>,
-        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-            let client = self.client.clone();
-            let post_url = self.post_url.clone();
-            let post_headers = self.post_headers.clone();
-            async move {
-                // Maps to: CC `SSEClientTransport.send(...)` POST to the
-                // endpoint advertised by the server's initial SSE event.
-                let mut request = client.post(&post_url).json(&item);
-                for (key, value) in post_headers {
-                    request = request.header(&key, value);
+    impl EventSourceFetch for SseEventSourceFetch {
+        fn fetch(
+            &self,
+            url: reqwest::Url,
+            _headers: Vec<(String, String)>,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<reqwest::Response>> {
+            Box::pin(async move {
+                let mut headers = vec![(
+                    "User-Agent".to_string(),
+                    crate::utils::http::get_mcp_user_agent(),
+                )];
+                if let Some(tokens) = self.provider.tokens().await? {
+                    headers.push((
+                        "Authorization".to_string(),
+                        format!("Bearer {}", tokens.access_token.unwrap_or_default()),
+                    ));
                 }
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|error| McpTransportIoError(anyhow::Error::new(error)))?;
-                ensure_success_or_auth_error(response)
-                    .await
-                    .map_err(McpTransportIoError)?;
-                Ok(())
-            }
-        }
-
-        fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
-            self.incoming.next()
-        }
-
-        async fn close(&mut self) -> Result<(), Self::Error> {
-            Ok(())
+                headers.extend(self.combined_headers.clone());
+                headers.push(("Accept".to_string(), "text/event-stream".to_string()));
+                event_source_get(url, headers).await
+            })
         }
     }
 
-    fn parse_mcp_rx_message(
-        server_name: &str,
-        payload: &str,
-    ) -> Option<RxJsonRpcMessage<RoleClient>> {
-        match serde_json::from_str::<RxJsonRpcMessage<RoleClient>>(payload) {
-            Ok(message) => Some(message),
-            Err(error) => {
-                tracing::warn!(server = server_name, error = %error, "failed to parse MCP transport message");
-                None
-            }
-        }
-    }
+    /// Maps to: CC `client.ts:679-697`, the SSE-IDE transport's event
+    /// stream: with a `getProxyFetchOptions()` dispatcher, a fetch that sends
+    /// the user agent (and, as above, none of the SDK's headers); without
+    /// one, the SDK's default fetch with its own headers. The dispatcher is
+    /// Node's (`proxy.ts:310-318`, `mtls.ts:117-151`) — a proxy URL, or mTLS
+    /// or CA certificates — as the port takes the proxy and TLS branches
+    /// (ENV_REDESIGN §runtime semantics).
+    struct SseIdeEventSourceFetch;
 
-    fn resolve_legacy_sse_endpoint(base_url: &str, endpoint: &str) -> anyhow::Result<String> {
-        // Maps to: CC SDK `SSEClientTransport` endpoint resolution.
-        if endpoint.trim().is_empty() {
-            return Err(anyhow::anyhow!(
-                "SSE MCP server did not advertise a POST endpoint"
-            ));
-        }
-        match reqwest::Url::parse(endpoint) {
-            Ok(url) => Ok(url.to_string()),
-            Err(_) => Ok(reqwest::Url::parse(base_url)?.join(endpoint)?.to_string()),
-        }
-    }
-
-    async fn legacy_sse_transport(
-        name: &str,
-        url: &str,
-        headers: BTreeMap<String, String>,
-    ) -> anyhow::Result<LegacySseTransport> {
-        // Maps to: CC `new SSEClientTransport(new URL(serverRef.url), ...)`.
-        // Its event stream spreads `getProxyFetchOptions()` (`client.ts:657-669`)
-        // and its POSTs take the global `fetch`: the same transport.
-        let client = crate::utils::proxy::get_proxy_fetch_options(false)?.build()?;
-        let mut request = client.get(url).header("Accept", "text/event-stream");
-        for (key, value) in &headers {
-            request = request.header(key, value);
-        }
-        let response = ensure_success_or_auth_error(request.send().await?).await?;
-        let mut sse_stream = sse_stream::SseStream::from_bytes_stream(response.bytes_stream());
-        let mut initial_messages = Vec::new();
-        let post_url = loop {
-            let Some(event) = sse_stream.next().await else {
-                return Err(anyhow::anyhow!(
-                    "SSE MCP server closed before advertising endpoint"
-                ));
-            };
-            let event = event.map_err(|error| anyhow::anyhow!(error))?;
-            let event_name = event.event.as_deref().unwrap_or("message");
-            match event_name {
-                "endpoint" => {
-                    let endpoint = event.data.as_deref().unwrap_or_default();
-                    break resolve_legacy_sse_endpoint(url, endpoint)?;
-                }
-                "message" => {
-                    if let Some(data) = event.data.as_deref() {
-                        if let Some(message) = parse_mcp_rx_message(name, data) {
-                            initial_messages.push(message);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        };
-
-        let server_name = name.to_string();
-        let incoming_tail = sse_stream.filter_map(move |event| {
-            let server_name = server_name.clone();
-            async move {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        tracing::warn!(server = %server_name, error = %error, "legacy SSE MCP stream error");
-                        return None;
-                    }
+    impl EventSourceFetch for SseIdeEventSourceFetch {
+        fn fetch(
+            &self,
+            url: reqwest::Url,
+            headers: Vec<(String, String)>,
+        ) -> futures::future::BoxFuture<'_, anyhow::Result<reqwest::Response>> {
+            Box::pin(async move {
+                let dispatcher =
+                    crate::utils::proxy::get_proxy_url(&crate::utils::process_env::snapshot())
+                        .is_some()
+                        || crate::utils::mtls::get_mtls_config().is_some()
+                        || crate::utils::ca_certs::get_ca_certificates().is_some();
+                let headers = if dispatcher {
+                    vec![(
+                        "User-Agent".to_string(),
+                        crate::utils::http::get_mcp_user_agent(),
+                    )]
+                } else {
+                    headers
                 };
-                let event_name = event.event.as_deref().unwrap_or("message");
-                if event_name != "message" {
-                    return None;
-                }
-                let payload = event.data.as_deref()?;
-                parse_mcp_rx_message(&server_name, payload)
-            }
-        });
+                event_source_get(url, headers).await
+            })
+        }
+    }
 
-        Ok(LegacySseTransport {
-            client,
-            post_url,
-            post_headers: headers,
-            incoming: stream::iter(initial_messages).chain(incoming_tail).boxed(),
-        })
+    /// The event stream's GET with `headers` — a later header replacing an
+    /// earlier one of the same name, as the object literal spreads them —
+    /// following redirects, as `EventSource` asks `fetch` to. Representation
+    /// deviation: names merge case-insensitively, where the spread keeps two
+    /// spellings apart and `fetch` then joins their values.
+    async fn event_source_get(
+        url: reqwest::Url,
+        headers: Vec<(String, String)>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let client = crate::utils::proxy::get_proxy_fetch_options(false)?.build()?;
+        let mut merged: Vec<(String, String)> = Vec::new();
+        for (name, value) in headers {
+            merged.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+            merged.push((name, value));
+        }
+        let mut request = client.get(url);
+        for (name, value) in merged {
+            request = request.header(name, value);
+        }
+        Ok(request.send().await?)
     }
 
     /// Maps to: CC `services/mcp/client.ts:456-458` `getConnectionTimeoutMs`:
@@ -1937,7 +1817,8 @@ mod runtime {
     /// else with the Accept value the Streamable HTTP spec requires and a
     /// fresh 60 s timeout. Deviation: the timeout runs until the body is
     /// read, where CC's ends with the response headers; the requests this
-    /// fetch sends are OAuth's, whose bodies are small JSON.
+    /// fetch sends — OAuth's, and the SSE transport's POSTs, which the SDK
+    /// reads no answer from — have small or empty bodies.
     fn wrap_fetch_with_timeout(base_fetch: Arc<dyn FetchLike>) -> Arc<dyn FetchLike> {
         Arc::new(TimeoutFetch { base_fetch })
     }
@@ -2169,48 +2050,75 @@ mod runtime {
         }
     }
 
+    /// Maps to: CC `services/mcp/client.ts:619-675`, `connectToServer`'s
+    /// `sse` transport: the SDK's `SSEClientTransport` with a
+    /// `ClaudeAuthProvider`, the fetch CC wraps for it, `requestInit` headers
+    /// of the user agent and the server's own (no session ingress token),
+    /// and CC's own event-stream fetch.
     async fn serve_legacy_sse(
         name: &str,
         config: &ScopedMcpServerConfig,
         url: &str,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        let mut headers = BTreeMap::from([(
+        // Create an auth provider for this server
+        let auth_provider = crate::services::mcp::auth::ClaudeAuthProvider::new(name, config);
+        // Get combined headers (static + dynamic)
+        let combined_headers =
+            crate::services::mcp::headers_helper::get_mcp_server_headers(name, config).await;
+        // Use fresh timeout per request to avoid stale AbortSignal bug.
+        // Step-up detection wraps innermost so the 403 is seen before the
+        // SDK's handler calls auth() → tokens().
+        let fetch = wrap_fetch_with_timeout(
+            crate::services::mcp::auth::wrap_fetch_with_step_up_detection(
+                Arc::new(GlobalFetch),
+                Arc::clone(&auth_provider),
+            ),
+        );
+        let mut request_init_headers = vec![(
             "User-Agent".to_string(),
             crate::utils::http::get_mcp_user_agent(),
-        )]);
-        headers.extend(
-            crate::services::mcp::headers_helper::get_mcp_server_headers(name, config).await,
-        );
-        if let Some(token) = crate::services::mcp::auth::ClaudeAuthProvider::new(name, config)
-            .tokens()
-            .await?
-            .and_then(|tokens| tokens.access_token)
-            .filter(|token| !token.is_empty())
-        {
-            headers.insert("Authorization".to_string(), format!("Bearer {token}"));
-        }
+        )];
+        request_init_headers.extend(combined_headers.clone());
+        // IMPORTANT: Always set eventSourceInit with a fetch that does NOT use the
+        // timeout wrapper. The EventSource connection is long-lived.
+        let event_source_fetch = Arc::new(SseEventSourceFetch {
+            provider: Arc::clone(&auth_provider),
+            combined_headers,
+        });
         // CC races `client.connect(transport)`, which starts the transport,
         // against the connection timeout (`client.ts:1048-1080`).
         let timeout = Duration::from_millis(connection_timeout_ms());
         tokio::time::timeout(timeout, async {
-            let transport = legacy_sse_transport(name, url, headers).await?;
+            let transport = SseClientTransport::start(
+                reqwest::Url::parse(url)?,
+                Some(auth_provider),
+                Some(request_init_headers),
+                fetch,
+                event_source_fetch,
+            )
+            .await?;
             let handler = CometixMcpClientHandler::new(name);
             anyhow::Ok(serve_client(handler, transport).await?)
         })
         .await?
     }
 
+    /// Maps to: CC `services/mcp/client.ts:676-700`, the `sse-ide`
+    /// transport: no provider, no `fetch` (the global one), no `requestInit`.
     async fn serve_legacy_sse_ide(
         name: &str,
         url: &str,
     ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        let headers = BTreeMap::from([(
-            "User-Agent".to_string(),
-            crate::utils::http::get_mcp_user_agent(),
-        )]);
         let timeout = Duration::from_millis(connection_timeout_ms());
         tokio::time::timeout(timeout, async {
-            let transport = legacy_sse_transport(name, url, headers).await?;
+            let transport = SseClientTransport::start(
+                reqwest::Url::parse(url)?,
+                None,
+                None,
+                Arc::new(GlobalFetch),
+                Arc::new(SseIdeEventSourceFetch),
+            )
+            .await?;
             let handler = CometixMcpClientHandler::new(name);
             anyhow::Ok(serve_client(handler, transport).await?)
         })
@@ -2349,241 +2257,6 @@ mod runtime {
         }
     }
 
-    fn extract_www_auth_scope_param(header: &str) -> Option<String> {
-        let lower = header.to_ascii_lowercase();
-        let needle = "scope=";
-        let pos = lower.find(needle)?;
-        let start = pos + needle.len();
-        let value = header.get(start..)?;
-        if let Some(stripped) = value.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            Some(stripped[..end].to_string())
-        } else {
-            let end = value
-                .find(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
-                .unwrap_or(value.len());
-            (end > 0).then(|| value[..end].to_string())
-        }
-    }
-
-    fn streamable_http_challenge_from_error(
-        error: &StreamableHttpError<reqwest::Error>,
-    ) -> Option<(String, Option<String>)> {
-        // Maps to: CC `StreamableHTTPClientTransport` 401/403 handling plus
-        // `wrapFetchWithStepUpDetection(...)` WWW-Authenticate extraction.
-        match error {
-            StreamableHttpError::AuthRequired(error) => {
-                Some((error.www_authenticate_header.clone(), None))
-            }
-            StreamableHttpError::InsufficientScope(error) => Some((
-                error.www_authenticate_header.clone(),
-                error.required_scope.clone(),
-            )),
-            _ => None,
-        }
-    }
-
-    fn streamable_http_challenge_from_dynamic_error(
-        error: &DynamicTransportError,
-    ) -> Option<(String, Option<String>)> {
-        error
-            .error
-            .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-            .and_then(streamable_http_challenge_from_error)
-    }
-
-    pub(super) fn streamable_http_challenge_from_anyhow(
-        error: &anyhow::Error,
-    ) -> Option<(String, Option<String>)> {
-        for cause in error.chain() {
-            if let Some(error) = cause.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
-                if let Some(challenge) = streamable_http_challenge_from_error(error) {
-                    return Some(challenge);
-                }
-            }
-            if let Some(error) = cause.downcast_ref::<McpRemoteAuthHttpError>() {
-                if let Some(header) = error.www_authenticate.clone() {
-                    return Some((header.clone(), extract_www_auth_scope_param(&header)));
-                }
-            }
-            if let Some(ClientInitializeError::TransportError { error, .. }) =
-                cause.downcast_ref::<ClientInitializeError>()
-            {
-                if let Some(challenge) = streamable_http_challenge_from_dynamic_error(error) {
-                    return Some(challenge);
-                }
-            }
-            if let Some(ServiceError::TransportSend(error)) = cause.downcast_ref::<ServiceError>() {
-                if let Some(challenge) = streamable_http_challenge_from_dynamic_error(error) {
-                    return Some(challenge);
-                }
-            }
-        }
-        None
-    }
-
-    pub(super) fn is_insufficient_scope_auth_error(error: &anyhow::Error) -> bool {
-        for cause in error.chain() {
-            if let Some(StreamableHttpError::InsufficientScope(_)) =
-                cause.downcast_ref::<StreamableHttpError<reqwest::Error>>()
-            {
-                return true;
-            }
-            if let Some(error) = cause.downcast_ref::<McpRemoteAuthHttpError>() {
-                if error.status == 403
-                    && error
-                        .www_authenticate
-                        .as_deref()
-                        .is_some_and(|header| header.contains("insufficient_scope"))
-                {
-                    return true;
-                }
-            }
-            if let Some(ClientInitializeError::TransportError { error, .. }) =
-                cause.downcast_ref::<ClientInitializeError>()
-            {
-                if let Some(StreamableHttpError::InsufficientScope(_)) =
-                    error
-                        .error
-                        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-                {
-                    return true;
-                }
-            }
-            if let Some(ServiceError::TransportSend(error)) = cause.downcast_ref::<ServiceError>() {
-                if let Some(StreamableHttpError::InsufficientScope(_)) =
-                    error
-                        .error
-                        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn record_mcp_auth_challenge_from_error(
-        name: &str,
-        config: &ScopedMcpServerConfig,
-        transport_type: &str,
-        url: &str,
-        error: &anyhow::Error,
-    ) -> anyhow::Result<()> {
-        if let Some((www_authenticate_header, required_scope)) =
-            streamable_http_challenge_from_anyhow(error)
-        {
-            if let Err(record_error) =
-                crate::services::mcp::auth::record_mcp_www_authenticate_challenge(
-                    name,
-                    config,
-                    transport_type,
-                    url,
-                    &www_authenticate_header,
-                    required_scope.as_deref(),
-                )
-            {
-                if record_error
-                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
-                    )
-                    .is_some()
-                {
-                    return Err(record_error);
-                }
-                tracing::debug!(server = name, error = %record_error, "failed to persist MCP WWW-Authenticate challenge");
-            }
-        }
-        Ok(())
-    }
-
-    /// The legacy SSE transport's server, whose 401 is still refreshed and
-    /// recorded here rather than by the SDK's `auth()` in the transport, as
-    /// the Streamable HTTP transport's is.
-    fn remote_auth_context(config: &ScopedMcpServerConfig) -> Option<(&'static str, &str)> {
-        match config.transport {
-            Transport::Sse => config.url.as_deref().map(|url| ("sse", url)),
-            _ => None,
-        }
-    }
-
-    fn record_remote_auth_challenge(
-        name: &str,
-        config: &ScopedMcpServerConfig,
-        error: &anyhow::Error,
-    ) -> anyhow::Result<()> {
-        if let Some((transport_type, url)) = remote_auth_context(config) {
-            record_mcp_auth_challenge_from_error(name, config, transport_type, url, error)?;
-        }
-        Ok(())
-    }
-
-    async fn refresh_after_remote_auth_failure(
-        name: &str,
-        config: &ScopedMcpServerConfig,
-        error: &anyhow::Error,
-    ) -> anyhow::Result<bool> {
-        // Maps to: CC MCP SDK 401 send/start retry. Do not refresh for
-        // insufficient_scope step-up: CC marks step-up pending and falls
-        // through to a new authorization URL instead of attempting an OAuth
-        // refresh that cannot elevate scope (RFC 6749 §6).
-        if is_insufficient_scope_auth_error(error) {
-            return Ok(false);
-        }
-        let Some((transport_type, url)) = remote_auth_context(config) else {
-            return Ok(false);
-        };
-        match crate::services::mcp::auth::refresh_mcp_oauth_access_token_after_auth_failure(
-            name,
-            config,
-            transport_type,
-            url,
-        )
-        .await
-        {
-            Ok(Some(_)) => Ok(true),
-            Ok(None) => Ok(false),
-            Err(refresh_error)
-                if refresh_error
-                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
-                    )
-                    .is_some() =>
-            {
-                Err(refresh_error)
-            }
-            Err(refresh_error) => {
-                tracing::debug!(server = name, error = %refresh_error, "MCP OAuth refresh-after-401 failed");
-                Ok(false)
-            }
-        }
-    }
-
-    async fn serve_transport_with_auth_retry(
-        name: &str,
-        config: &ScopedMcpServerConfig,
-    ) -> anyhow::Result<RunningService<RoleClient, CometixMcpClientHandler>> {
-        match serve_transport(name, config).await {
-            Ok(service) => Ok(service),
-            // The Streamable HTTP transport authorizes inside itself.
-            Err(error) if config.transport != Transport::Http && is_auth_error(&error) => {
-                record_remote_auth_challenge(name, config, &error)?;
-                if refresh_after_remote_auth_failure(name, config, &error).await? {
-                    match serve_transport(name, config).await {
-                        Ok(service) => return Ok(service),
-                        Err(retry_error) => {
-                            if is_auth_error(&retry_error) {
-                                record_remote_auth_challenge(name, config, &retry_error)?;
-                            }
-                            Err(retry_error)
-                        }
-                    }
-                } else {
-                    Err(error)
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     /// Maps to: CC `services/mcp/client.ts:335-361` `handleRemoteAuthFailure`:
     /// the `tengu_mcp_server_needs_auth` event, the server's needs-auth cache
     /// entry, and the needs-auth connection.
@@ -2615,57 +2288,71 @@ mod runtime {
         McpServerConnection::needs_auth(name, config)
     }
 
-    /// The authorized Streamable HTTP client's own error in `error`, as rmcp
-    /// carries it out of the transport.
-    fn authorized_http_error(error: &anyhow::Error) -> Option<&AuthorizedHttpError> {
-        fn client(transport: &DynamicTransportError) -> Option<&AuthorizedHttpError> {
-            match transport
-                .error
-                .downcast_ref::<StreamableHttpError<AuthorizedHttpError>>()
-            {
-                Some(StreamableHttpError::Client(error)) => Some(error),
-                _ => None,
-            }
-        }
+    /// The transport's own error in `error`, as rmcp carries it out of a
+    /// transport — inside the initialize failure or a failed send.
+    fn transport_error(error: &anyhow::Error) -> Option<&DynamicTransportError> {
         error.chain().find_map(|cause| {
             match (
                 cause.downcast_ref::<ClientInitializeError>(),
                 cause.downcast_ref::<ServiceError>(),
             ) {
-                (Some(ClientInitializeError::TransportError { error, .. }), _) => client(error),
-                (_, Some(ServiceError::TransportSend(error))) => client(error),
+                (Some(ClientInitializeError::TransportError { error, .. }), _) => Some(error),
+                (_, Some(ServiceError::TransportSend(error))) => Some(error),
                 _ => None,
             }
         })
     }
 
-    /// CC `error instanceof UnauthorizedError` for a Streamable HTTP
-    /// connection's error.
+    /// The authorized Streamable HTTP client's own error in `error`.
+    fn authorized_http_error(error: &anyhow::Error) -> Option<&AuthorizedHttpError> {
+        match transport_error(error)?
+            .error
+            .downcast_ref::<StreamableHttpError<AuthorizedHttpError>>()
+        {
+            Some(StreamableHttpError::Client(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The SSE transport's send failure in `error`: the SDK's thrown error.
+    fn sse_transport_error(error: &anyhow::Error) -> Option<&anyhow::Error> {
+        transport_error(error)?
+            .error
+            .downcast_ref::<SseTransportError>()
+            .map(|error| &error.0)
+    }
+
+    /// CC `error instanceof UnauthorizedError` for an `http` or `sse`
+    /// connection's error: thrown by the transport's start, or carried out
+    /// of a send.
     fn is_unauthorized_error(error: &anyhow::Error) -> bool {
-        error
-            .chain()
-            .any(|cause| cause.downcast_ref::<UnauthorizedError>().is_some())
+        let unauthorized = |error: &anyhow::Error| {
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<UnauthorizedError>().is_some())
+        };
+        unauthorized(error)
             || matches!(
                 authorized_http_error(error),
                 Some(AuthorizedHttpError::Unauthorized(_))
             )
+            || sse_transport_error(error).is_some_and(unauthorized)
     }
 
     pub(super) fn is_auth_error(error: &anyhow::Error) -> bool {
         // CC `errorCode === 401 || e instanceof UnauthorizedError`
-        // (`client.ts:3197-3199`) for the authorized client's errors: its
-        // `StreamableHTTPError` code, or the redirect it could not follow.
+        // (`client.ts:3197-3199`) for the authorizing transports' errors: the
+        // Streamable HTTP client's `StreamableHTTPError` code, or the
+        // redirect either transport could not follow.
         match authorized_http_error(error) {
             Some(AuthorizedHttpError::Unauthorized(_)) => return true,
             Some(AuthorizedHttpError::Status { status, .. }) => return *status == 401,
             _ => {}
         }
+        if is_unauthorized_error(error) {
+            return true;
+        }
         for cause in error.chain() {
-            if let Some(error) = cause.downcast_ref::<McpRemoteAuthHttpError>() {
-                if matches!(error.status, 401 | 403) {
-                    return true;
-                }
-            }
             if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
                 if error
                     .status()
@@ -3568,37 +3255,38 @@ mod runtime {
         connection_id: u64,
         memoized: bool,
     ) -> McpServerConnection {
-        let service = match serve_transport_with_auth_retry(&name, &config).await {
+        // CC `connectStartTime` (`client.ts:608`), taken before the transport
+        // is made.
+        let connect_start = std::time::Instant::now();
+        let service = match serve_transport(&name, &config).await {
             Ok(service) => service,
-            // CC `client.ts:1110-1123`: an HTTP server needs authentication
-            // only when the SDK's `auth()` cannot authorize without the user.
-            Err(error) if config.transport == Transport::Http && is_unauthorized_error(&error) => {
-                return handle_remote_auth_failure(name, config, "http");
-            }
+            // CC `client.ts:1094-1123`: an SSE or HTTP server needs
+            // authentication only when the SDK's `auth()` cannot authorize
+            // without the user.
             Err(error)
-                if config.transport != Transport::Http
-                    && remote_transport_uses_auth_cache(config.transport)
-                    && is_auth_error(&error) =>
+                if matches!(config.transport, Transport::Sse | Transport::Http)
+                    && is_unauthorized_error(&error) =>
             {
-                if let Err(gate_error) = record_remote_auth_challenge(&name, &config, &error) {
-                    return McpConnectionDiscovery::failed(name, &config, gate_error.to_string())
-                        .server;
-                }
                 let transport_type = if config.transport == Transport::Sse {
                     "sse"
                 } else {
-                    "claudeai-proxy"
+                    "http"
                 };
                 return handle_remote_auth_failure(name, config, transport_type);
             }
-            Err(error) if config.transport != Transport::Http && is_auth_error(&error) => {
-                if let Err(gate_error) = record_remote_auth_challenge(&name, &config, &error) {
-                    return McpConnectionDiscovery::failed(name, &config, gate_error.to_string())
-                        .server;
-                }
-                return McpServerConnection::needs_auth(name, config);
+            Err(error) if config.transport == Transport::ClaudeAiProxy && is_auth_error(&error) => {
+                return handle_remote_auth_failure(name, config, "claudeai-proxy");
             }
             Err(error) => {
+                // CC `client.ts:1139-1146`: an IDE server's failure counted.
+                if matches!(config.transport, Transport::SseIde | Transport::WsIde) {
+                    crate::services::analytics::log_event(
+                        "tengu_mcp_ide_server_connection_failed",
+                        serde_json::json!({
+                            "connectionDurationMs": connect_start.elapsed().as_millis() as u64,
+                        }),
+                    );
+                }
                 crate::utils::debug::log_for_debugging(&format!(
                     "[MCP] {name} connect error: {error}"
                 ));
@@ -3882,25 +3570,6 @@ mod runtime {
         Ok(serde_json::to_value(result)?)
     }
 
-    /// The connection to retry on after a remote auth failure, once a token
-    /// refresh succeeded and a fresh connection was made with it.
-    async fn handle_remote_call_auth_failure_and_retry_connect(
-        server_name: &str,
-        config: &ScopedMcpServerConfig,
-        error: &anyhow::Error,
-    ) -> anyhow::Result<Option<McpClient>> {
-        record_remote_auth_challenge(server_name, config, error)?;
-        if refresh_after_remote_auth_failure(server_name, config, error).await? {
-            clear_server_cache(server_name, Some(config)).await;
-            let client = connect_to_server(server_name, config).await;
-            return Ok(client
-                .as_connected()
-                .map(|connected| connected.client.clone()));
-        }
-        set_mcp_auth_cache_entry(server_name);
-        Ok(None)
-    }
-
     /// Maps to: CC `client.ts:3224-3230`: the expired session's connection
     /// goes, so the next tool call creates a fresh session, then
     /// `McpSessionExpiredError`. CC clears by key — `clearServerCache(name,
@@ -3916,27 +3585,15 @@ mod runtime {
         super::McpSessionExpiredError::new(client.name())
     }
 
-    fn record_final_remote_call_error(
-        server_name: &str,
-        config: &ScopedMcpServerConfig,
-        error: &anyhow::Error,
-    ) -> anyhow::Result<()> {
-        if is_auth_error(error) {
-            record_remote_auth_challenge(server_name, config, error)?;
-            set_mcp_auth_cache_entry(server_name);
-        }
-        Ok(())
-    }
-
     /// Maps to: CC `callMCPTool` (`client.ts:3029-3245`) on `client`: the
     /// request, then its error handling — an expired session clears the
-    /// connection and throws `McpSessionExpiredError` (`:3210-3231`). A
-    /// legacy SSE server's 401 refreshes the token and retries once on a
-    /// fresh connection, where CC throws `McpAuthError` (`:3198-3208`); an
-    /// `http` server's 401 its transport authorizes, as the SDK's does, and
-    /// one it cannot only sets the needs-auth cache entry. The result is the
-    /// raw `CallToolResult`; `isError` and `processMCPResult` are the
-    /// caller's.
+    /// connection and throws `McpSessionExpiredError` (`:3210-3231`). A 401
+    /// the transport authorizes itself, as the SDK's do. Deviation: one it
+    /// cannot sets the needs-auth cache entry, which CC writes only at
+    /// connect (`:359`) — CC throws `McpAuthError` (`:3198-3208`), which turns
+    /// the AppState client needs-auth (`toolExecution.ts:1601`), not yet
+    /// ported. The result is the raw `CallToolResult`; `isError` and
+    /// `processMCPResult` are the caller's.
     pub async fn call_mcp_tool(
         client: &McpClient,
         tool_name: &str,
@@ -3945,29 +3602,12 @@ mod runtime {
     ) -> anyhow::Result<Value> {
         let server_name = client.name();
         let config = client.config();
-        let error = match call_mcp_tool_once(client, tool_name, args.clone(), meta.clone()).await {
+        let error = match call_mcp_tool_once(client, tool_name, args, meta).await {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
-        if is_auth_error(&error)
-            && let Some(retry_client) =
-                handle_remote_call_auth_failure_and_retry_connect(server_name, config, &error)
-                    .await?
-        {
-            return match call_mcp_tool_once(&retry_client, tool_name, args, meta).await {
-                Ok(value) => Ok(value),
-                Err(retry_error) => {
-                    record_final_remote_call_error(
-                        server_name,
-                        retry_client.config(),
-                        &retry_error,
-                    )?;
-                    if is_tool_call_session_expired_error(&retry_error, retry_client.config()) {
-                        return Err(session_expired(&retry_client).into());
-                    }
-                    Err(retry_error)
-                }
-            };
+        if is_auth_error(&error) {
+            set_mcp_auth_cache_entry(server_name);
         }
         if is_tool_call_session_expired_error(&error, config) {
             return Err(session_expired(client).into());
@@ -4096,25 +3736,7 @@ mod runtime {
     ) -> anyhow::Result<Vec<Value>> {
         let result = async {
             let connected = ensure_connected_client(client).await?;
-            let server_name = connected.name.as_str();
-            match get_mcp_prompt_once(&connected.client, prompt_name, arg_names, args).await {
-                Ok(value) => Ok(value),
-                Err(error) => {
-                    if is_auth_error(&error)
-                        && let Some(retry_client) =
-                            handle_remote_call_auth_failure_and_retry_connect(
-                                server_name,
-                                &connected.config,
-                                &error,
-                            )
-                            .await?
-                    {
-                        get_mcp_prompt_once(&retry_client, prompt_name, arg_names, args).await
-                    } else {
-                        Err(error)
-                    }
-                }
-            }
+            get_mcp_prompt_once(&connected.client, prompt_name, arg_names, args).await
         }
         .await;
         if let Err(error) = &result {
@@ -4128,7 +3750,11 @@ mod runtime {
         result
     }
 
-    async fn read_mcp_resource_once(client: &McpClient, uri: &str) -> anyhow::Result<Value> {
+    /// Maps to: CC `resources/read` on `client` — the connection
+    /// `ensureConnectedClient` returned (`ReadMcpResourceTool.ts:94-101`), or
+    /// the AppState record's own client (`client.client.readResource`,
+    /// `attachments.ts:2032`).
+    pub async fn read_mcp_resource(client: &McpClient, uri: &str) -> anyhow::Result<Value> {
         let peer = client.peer()?;
         // Maps to: CC `ReadMcpResourceTool.call(...)` `client.capabilities?.resources`
         // guard before sending `resources/read`.
@@ -4146,40 +3772,6 @@ mod runtime {
             Err(error) => return Err(request_failed(client, anyhow::Error::new(error))),
         };
         Ok(serde_json::to_value(result)?)
-    }
-
-    /// Maps to: CC `resources/read` on `client` — the connection
-    /// `ensureConnectedClient` returned (`ReadMcpResourceTool.ts:94-101`), or
-    /// the AppState record's own client (`client.client.readResource`,
-    /// `attachments.ts:2032`).
-    pub async fn read_mcp_resource(client: &McpClient, uri: &str) -> anyhow::Result<Value> {
-        let server_name = client.name();
-        match read_mcp_resource_once(client, uri).await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                if is_auth_error(&error)
-                    && let Some(retry_client) = handle_remote_call_auth_failure_and_retry_connect(
-                        server_name,
-                        client.config(),
-                        &error,
-                    )
-                    .await?
-                {
-                    return match read_mcp_resource_once(&retry_client, uri).await {
-                        Ok(value) => Ok(value),
-                        Err(retry_error) => {
-                            record_final_remote_call_error(
-                                server_name,
-                                retry_client.config(),
-                                &retry_error,
-                            )?;
-                            Err(retry_error)
-                        }
-                    };
-                }
-                Err(error)
-            }
-        }
     }
 }
 
@@ -9321,7 +8913,31 @@ rl.on('line', line => {
                 assert_eq!(discovery.tools[0].mcp_description, "Search docs over SSE MCP");
                 assert_eq!(discovery.server.config().transport, Transport::Sse);
                 runtime::clear_server_cache(SERVER, None).await;
-                let _requests = server.await.expect("fixture server task");
+                let requests = server.await.expect("fixture server task");
+                // `_commonHeaders` (`sse.js:50-66`): the protocol version once
+                // the initialize result set it; `wrapFetchWithTimeout` adds the
+                // Streamable HTTP Accept value to a POST without one.
+                let header = |raw: &str, name: &str| {
+                    raw.split("\r\n\r\n").next().unwrap_or_default().lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+                    })
+                };
+                assert_eq!(header(&requests[0], "mcp-protocol-version"), None);
+                assert_eq!(
+                    header(&requests[1], "mcp-protocol-version").as_deref(),
+                    Some("2025-11-25")
+                );
+                for request in &requests {
+                    assert_eq!(
+                        header(request, "content-type").as_deref(),
+                        Some("application/json")
+                    );
+                    assert_eq!(
+                        header(request, "accept").as_deref(),
+                        Some("application/json, text/event-stream")
+                    );
+                }
             });
     }
 
@@ -9763,33 +9379,6 @@ rl.on('line', line => {
     }
 
     #[test]
-    fn runtime_auth_helpers_extract_legacy_sse_www_authenticate_challenges() {
-        let insufficient_scope_header =
-            "Bearer error=\"insufficient_scope\", scope=\"admin write\"".to_string();
-        let insufficient_scope = anyhow::Error::new(runtime::McpRemoteAuthHttpError {
-            status: 403,
-            www_authenticate: Some(insufficient_scope_header.clone()),
-            body: "forbidden".to_string(),
-        });
-        assert!(runtime::is_auth_error(&insufficient_scope));
-        assert!(runtime::is_insufficient_scope_auth_error(
-            &insufficient_scope
-        ));
-        assert_eq!(
-            runtime::streamable_http_challenge_from_anyhow(&insufficient_scope),
-            Some((insufficient_scope_header, Some("admin write".to_string())))
-        );
-
-        let unauthorized = anyhow::Error::new(runtime::McpRemoteAuthHttpError {
-            status: 401,
-            www_authenticate: Some("Bearer realm=\"mcp\"".to_string()),
-            body: "unauthorized".to_string(),
-        });
-        assert!(runtime::is_auth_error(&unauthorized));
-        assert!(!runtime::is_insufficient_scope_auth_error(&unauthorized));
-    }
-
-    #[test]
     fn cached_needs_auth_skips_remote_probe_and_projects_auth_tool() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let temp_dir =
@@ -9996,10 +9585,60 @@ rl.on('line', line => {
             ]
         }
 
+        /// The same server over the legacy SSE transport, at `/sse`, with
+        /// protected resource metadata of its own (the resource must match
+        /// the URL, `selectResourceURL`).
+        pub(super) fn sse_config(server: &FakeOAuthServer) -> ScopedMcpServerConfig {
+            let base = server.base_url();
+            server.respond(
+                "GET /.well-known/oauth-protected-resource/sse",
+                200,
+                serde_json::json!({
+                    "resource": format!("{base}/sse"),
+                    "authorization_servers": [base],
+                    "scopes_supported": ["mcp:read"],
+                })
+                .to_string(),
+            );
+            ScopedMcpServerConfig {
+                transport: Transport::Sse,
+                url: Some(format!("{base}/sse")),
+                ..config(server)
+            }
+        }
+
+        /// A 401 pointing at the SSE server's protected resource metadata.
+        pub(super) fn sse_unauthorized(server: &FakeOAuthServer) -> FakeOAuthReply {
+            FakeOAuthReply {
+                status: 401,
+                headers: vec![(
+                    "WWW-Authenticate".to_string(),
+                    format!(
+                        r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource/sse""#,
+                        server.base_url()
+                    ),
+                )],
+                body: r#"{"error":"invalid_token"}"#.to_string(),
+            }
+        }
+
+        /// An event stream that advertises `endpoint` and then ends.
+        pub(super) fn sse_endpoint(endpoint: &str) -> FakeOAuthReply {
+            FakeOAuthReply {
+                status: 200,
+                headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+                body: format!("event: endpoint\ndata: {endpoint}\n\n"),
+            }
+        }
+
         pub(super) fn server_key(config: &ScopedMcpServerConfig) -> String {
             crate::services::mcp::auth::get_server_key(
                 SERVER,
-                "http",
+                if config.transport == Transport::Sse {
+                    "sse"
+                } else {
+                    "http"
+                },
                 config.url.as_deref().unwrap(),
                 &config.headers,
             )
@@ -10526,5 +10165,274 @@ rl.on('line', line => {
                 .collect::<Vec<_>>(),
             ["Bearer static"]
         );
+    }
+
+    /// The SDK's SSE transport on a 401 to its event stream (`sse.js:79-92`):
+    /// `auth()` registers a client and, with no tokens, redirects, so the
+    /// connection needs authentication (CC `client.ts:1094-1108`). The event
+    /// stream's request is CC's own (`client.ts:648-670`): the user agent,
+    /// the server's headers and `Accept`, no token yet.
+    #[test]
+    fn an_sse_server_without_tokens_registers_a_client_then_needs_auth() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = sse_config(&server);
+        let refusal = sse_unauthorized(&server);
+        server.respond_with("GET /sse", move |_| refusal.clone());
+        serve_authorization_server(&server);
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::NeedsAuth,
+                "{:?}",
+                failed_error(&client)
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(
+            routes(&server),
+            [
+                "GET /sse",
+                "GET /.well-known/oauth-protected-resource/sse",
+                "GET /.well-known/oauth-authorization-server",
+                "POST /register",
+            ]
+        );
+        let stream = &server.requests()[0];
+        assert_eq!(stream.header("authorization"), None);
+        assert_eq!(stream.header("accept"), Some("text/event-stream"));
+        assert_eq!(stream.header("x-docs"), Some("static"));
+        assert!(stream.header("user-agent").is_some(), "{stream:?}");
+        let entry = stored_entry(&server, &config);
+        assert_eq!(entry["clientId"], "dcr-client");
+        assert_eq!(entry["stepUpScope"], "mcp:read");
+        assert!(runtime::is_mcp_auth_cached(SERVER));
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(|(name, metadata)| name == "tengu_mcp_server_needs_auth"
+                    && metadata["transportType"] == "sse")
+        );
+    }
+
+    /// A 401 to the event stream with a stored token: `auth()` refreshes it
+    /// and the transport starts again, the stream's request and then the
+    /// message POSTed to the advertised endpoint carrying the new token.
+    /// The fake's stream ends after the endpoint, so the connection then
+    /// fails waiting for the initialize result.
+    #[test]
+    fn an_sse_stream_401_refreshes_the_token_and_starts_again() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = sse_config(&server);
+        store_tokens(&server, &config);
+        let refusal = sse_unauthorized(&server);
+        server.respond_with("GET /sse", move |request| {
+            if request.header("authorization") == Some("Bearer mcp-new") {
+                sse_endpoint("/messages")
+            } else {
+                refusal.clone()
+            }
+        });
+        server.respond("POST /messages", 202, "");
+        serve_authorization_server(&server);
+
+        block_on_with_process_runtime(async {
+            runtime::connect_to_server(SERVER, &config).await;
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        let requests = server.requests();
+        let streams = requests
+            .iter()
+            .filter(|request| request.path == "/sse")
+            .map(|request| request.header("authorization"))
+            .collect::<Vec<_>>();
+        assert_eq!(streams, [Some("Bearer mcp-old"), Some("Bearer mcp-new")]);
+        let token = requests
+            .iter()
+            .find(|request| request.path == "/token")
+            .expect("a refresh");
+        assert!(
+            token.body.contains("refresh_token=mcp-refresh-1"),
+            "{token:?}"
+        );
+        let post = requests
+            .iter()
+            .find(|request| request.path == "/messages")
+            .expect("the initialize POST");
+        assert_eq!(post.header("authorization"), Some("Bearer mcp-new"));
+        assert_eq!(post.header("content-type"), Some("application/json"));
+        assert_eq!(
+            post.header("accept"),
+            Some("application/json, text/event-stream")
+        );
+        assert_eq!(post.header("x-docs"), Some("static"));
+        assert!(post.body.contains("\"initialize\""), "{post:?}");
+        assert_eq!(stored_entry(&server, &config)["accessToken"], "mcp-new");
+    }
+
+    /// The SDK's SSE `send` on a 401 (`sse.js:176-191`): `auth()` refreshes
+    /// the token and the message is POSTed again with it.
+    #[test]
+    fn an_sse_post_401_refreshes_the_token_and_sends_again() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = sse_config(&server);
+        store_tokens(&server, &config);
+        server.respond_with("GET /sse", |_| sse_endpoint("/messages"));
+        let refusal = sse_unauthorized(&server);
+        server.respond_with("POST /messages", move |request| {
+            if request.header("authorization") == Some("Bearer mcp-new") {
+                crate::utils::test_env::FakeOAuthReply {
+                    status: 202,
+                    headers: Vec::new(),
+                    body: String::new(),
+                }
+            } else {
+                refusal.clone()
+            }
+        });
+        serve_authorization_server(&server);
+
+        block_on_with_process_runtime(async {
+            runtime::connect_to_server(SERVER, &config).await;
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        let requests = server.requests();
+        let posts = requests
+            .iter()
+            .filter(|request| request.path == "/messages")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posts
+                .iter()
+                .map(|post| post.header("authorization"))
+                .collect::<Vec<_>>(),
+            [Some("Bearer mcp-old"), Some("Bearer mcp-new")]
+        );
+        assert_eq!(posts[0].body, posts[1].body);
+        assert!(routes(&server).contains(&"POST /token".to_string()));
+        assert_eq!(stored_entry(&server, &config)["accessToken"], "mcp-new");
+    }
+
+    /// An SSE-IDE server has no provider: its 401 is a failed connection
+    /// (CC `client.ts:1139-1154`: the IDE failure counted, then thrown), not
+    /// needs-auth. The recipe's fence sets a proxy, so `getProxyFetchOptions`
+    /// has a dispatcher and CC's event-stream fetch sends the user agent
+    /// alone — without the SDK's `Accept` (`client.ts:679-697`).
+    #[test]
+    fn an_sse_ide_server_401_fails_and_counts_the_ide_failure() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = ScopedMcpServerConfig {
+            transport: Transport::SseIde,
+            ..sse_config(&server)
+        };
+        let refusal = sse_unauthorized(&server);
+        server.respond_with("GET /sse", move |_| refusal.clone());
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(client.connection_type(), McpServerConnectionType::Failed);
+            assert_eq!(
+                failed_error(&client),
+                Some("SSE error: Non-200 status code (401)")
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(routes(&server), ["GET /sse"]);
+        let stream = &server.requests()[0];
+        assert!(stream.header("user-agent").is_some(), "{stream:?}");
+        // The fetch's own default (undici's too), not `text/event-stream`.
+        assert_eq!(stream.header("accept"), Some("*/*"));
+        assert!(!runtime::is_mcp_auth_cached(SERVER));
+        assert!(
+            crate::services::analytics::queued_events_for_test()
+                .iter()
+                .any(
+                    |(name, metadata)| name == "tengu_mcp_ide_server_connection_failed"
+                        && metadata["connectionDurationMs"].is_u64()
+                )
+        );
+    }
+
+    /// A 401 to the initialize POST with no tokens to refresh: the send's
+    /// `auth()` registers and redirects, its `UnauthorizedError` fails the
+    /// connect from inside the send, and the connection needs
+    /// authentication (CC `client.ts:1105-1107`).
+    #[test]
+    fn an_sse_post_401_without_tokens_needs_auth() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = sse_config(&server);
+        server.respond_with("GET /sse", |_| sse_endpoint("/messages"));
+        let refusal = sse_unauthorized(&server);
+        server.respond_with("POST /messages", move |_| refusal.clone());
+        serve_authorization_server(&server);
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(
+                client.connection_type(),
+                McpServerConnectionType::NeedsAuth,
+                "{:?}",
+                failed_error(&client)
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+
+        assert_eq!(
+            routes(&server),
+            [
+                "GET /sse",
+                "POST /messages",
+                "GET /.well-known/oauth-protected-resource/sse",
+                "GET /.well-known/oauth-authorization-server",
+                "POST /register",
+            ]
+        );
+        assert_eq!(stored_entry(&server, &config)["clientId"], "dcr-client");
+        assert!(runtime::is_mcp_auth_cached(SERVER));
+    }
+
+    /// `sse.js:100-115`: an endpoint on another origin than the connection's
+    /// fails the start, before anything is POSTed.
+    #[test]
+    fn an_sse_endpoint_on_another_origin_fails_the_connection() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let _ingress = without_session_ingress(&server);
+        let config = sse_config(&server);
+        server.respond_with("GET /sse", |_| {
+            sse_endpoint("http://elsewhere.example/messages")
+        });
+
+        block_on_with_process_runtime(async {
+            let client = runtime::connect_to_server(SERVER, &config).await;
+            assert_eq!(client.connection_type(), McpServerConnectionType::Failed);
+            assert_eq!(
+                failed_error(&client),
+                Some("Endpoint origin does not match connection origin: http://elsewhere.example")
+            );
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+        assert_eq!(routes(&server), ["GET /sse"]);
     }
 }
