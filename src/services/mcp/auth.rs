@@ -738,80 +738,6 @@ mod runtime {
     const AUTH_REQUEST_TIMEOUT_MS: u64 = 30_000;
     const AUTH_CALLBACK_TIMEOUT_SECS: u64 = 5 * 60;
 
-    /// rmcp's `ReqwestOAuthHttpClient` limit (`MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES`).
-    const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
-
-    /// The HTTP client rmcp's `AuthorizationManager` sends XAA's discovery
-    /// with (`xaa.rs`; the rest of the MCP OAuth flow's requests go through
-    /// the SDK carrier, and the revocation through axios). CC's MCP auth
-    /// requests run on the global `fetch` (the SDK's
-    /// default `fetchFn`, or `createAuthFetch`, `:198-237`), whose dispatcher
-    /// carries the proxy and TLS options; rmcp builds plain clients unless it
-    /// is handed one. The rest is rmcp's own: one client per redirect policy,
-    /// a 30 s timeout, a 1 MiB body limit.
-    pub(crate) fn oauth_http_client()
-    -> anyhow::Result<Arc<dyn rmcp::transport::auth::OAuthHttpClient>> {
-        let build = |redirect: reqwest::redirect::Policy| -> anyhow::Result<reqwest::Client> {
-            Ok(crate::utils::proxy::get_proxy_fetch_options(false)?
-                .timeout(Duration::from_millis(AUTH_REQUEST_TIMEOUT_MS))
-                .redirect(redirect)
-                .build()?)
-        };
-        Ok(Arc::new(FetchOAuthHttpClient {
-            follow_redirects: build(reqwest::redirect::Policy::default())?,
-            stop_redirects: build(reqwest::redirect::Policy::none())?,
-        }))
-    }
-
-    struct FetchOAuthHttpClient {
-        follow_redirects: reqwest::Client,
-        stop_redirects: reqwest::Client,
-    }
-
-    impl rmcp::transport::auth::OAuthHttpClient for FetchOAuthHttpClient {
-        fn execute(
-            &self,
-            request: rmcp::transport::auth::OAuthHttpRequest,
-        ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
-            use futures::StreamExt as _;
-            use rmcp::transport::auth::{OAuthHttpClientError, OAuthHttpRedirectPolicy};
-            Box::pin(async move {
-                // `non_exhaustive`: a policy added later stops, the safer side.
-                let client = match request.redirect_policy {
-                    OAuthHttpRedirectPolicy::Follow => &self.follow_redirects,
-                    _ => &self.stop_redirects,
-                };
-                let request = reqwest::Request::try_from(request.request)
-                    .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
-                let response = client
-                    .execute(request)
-                    .await
-                    .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
-                let mut builder = http::Response::builder()
-                    .status(response.status())
-                    .version(response.version());
-                for (name, value) in response.headers() {
-                    builder = builder.header(name, value);
-                }
-                let mut body = Vec::new();
-                let mut stream = response.bytes_stream();
-                while let Some(chunk) = stream.next().await {
-                    let chunk =
-                        chunk.map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
-                    if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
-                        return Err(OAuthHttpClientError::from(format!(
-                            "OAuth HTTP response body exceeds {MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES} bytes"
-                        )));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                builder
-                    .body(body)
-                    .map_err(|error| OAuthHttpClientError::from(error.to_string()))
-            })
-        }
-    }
-
     /// `serverConfig.oauth?.<key>` where CC tests it for truth: a non-empty
     /// string, as configured.
     fn oauth_config_string<'a>(config: &'a ScopedMcpServerConfig, key: &str) -> Option<&'a str> {
@@ -912,11 +838,14 @@ mod runtime {
                 Value::String(refresh_token.to_string()),
             );
         }
+        // `(tokens.expires_in || 3600)`: zero and NaN count as absent.
+        let expires_in = tokens
+            .expires_in
+            .filter(|seconds| *seconds != 0.0 && !seconds.is_nan())
+            .unwrap_or(3600.0);
         entry_obj.insert(
             "expiresAt".to_string(),
-            Value::Number(serde_json::Number::from(now_ms().saturating_add(
-                tokens.expires_in.unwrap_or(3600).saturating_mul(1000),
-            ))),
+            crate::utils::zod::js_number_to_json(now_ms() as f64 + expires_in * 1000.0),
         );
         if let Some(scope) = tokens
             .scope
@@ -2374,6 +2303,7 @@ mod runtime {
                 idp_token_endpoint: oidc.token_endpoint,
             },
             server_name,
+            None,
         )
         .await;
         match result {
@@ -3531,7 +3461,6 @@ mod runtime {
     }
 }
 
-pub(crate) use runtime::oauth_http_client;
 pub use runtime::{
     clear_mcp_client_config, get_mcp_client_config, perform_mcp_oauth_flow, revoke_server_tokens,
     save_mcp_client_secret,
@@ -3550,70 +3479,6 @@ mod tests {
             get_server_key("docs", "http", "https://example.com/mcp", &headers),
             "docs|9a364a44ea6c0ebc"
         );
-    }
-
-    /// CC's MCP auth requests run on the global `fetch`: rmcp's OAuth
-    /// discovery goes through the environment's proxy. `HTTPS_PROXY` carries
-    /// an `http://` server too, CC's one proxy for every scheme, where rmcp's
-    /// built-in client would connect direct. Discovery asks for no redirect
-    /// and follows same-origin ones itself, so a cross-origin 302 is never
-    /// followed.
-    #[tokio::test]
-    async fn oauth_discovery_goes_through_the_fetch_proxy() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::utils::tls_provider::install_crypto_provider();
-        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_address = proxy.local_addr().unwrap();
-        let _env: Vec<_> = [
-            "https_proxy",
-            "http_proxy",
-            "HTTP_PROXY",
-            "no_proxy",
-            "NO_PROXY",
-        ]
-        .into_iter()
-        .map(EnvVarGuard::unset)
-        .chain([EnvVarGuard::set(
-            "HTTPS_PROXY",
-            format!("http://{proxy_address}"),
-        )])
-        .collect();
-        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = proxy.accept().await.unwrap();
-                let mut buffer = [0; 4096];
-                let count = stream.read(&mut buffer).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&buffer[..count]).into_owned();
-                let _ = seen_tx.send(head.lines().next().unwrap_or_default().to_owned());
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 302 Found\r\nlocation: http://other.invalid/metadata\r\n\
-                          content-length: 0\r\nconnection: close\r\n\r\n",
-                    )
-                    .await;
-            }
-        });
-
-        let manager = rmcp::transport::auth::AuthorizationManager::new_with_oauth_http_client(
-            "http://mcp.invalid/mcp",
-            oauth_http_client().unwrap(),
-        )
-        .await
-        .unwrap();
-        let _ = manager.resolve_metadata().await;
-        server.abort();
-        let first = seen_rx.recv().await.expect("a request reached the proxy");
-        assert!(first.starts_with("GET http://mcp.invalid/"), "{first}");
-        while let Ok(line) = seen_rx.try_recv() {
-            assert!(
-                !line.contains("other.invalid"),
-                "followed a cross-origin redirect: {line}"
-            );
-        }
     }
 
     #[test]

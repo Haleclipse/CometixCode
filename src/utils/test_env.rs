@@ -714,6 +714,10 @@ enum FakeOAuthResponse {
     Handler(FakeOAuthHandler),
 }
 
+/// `notAfter` of `tests/fixtures/tls/server.pem` (2029-03-03T07:57:41Z), in
+/// seconds since the epoch; see [`FakeOAuthServer::start_tls`].
+pub const TLS_SERVER_CERTIFICATE_NOT_AFTER: u64 = 1_867_219_061;
+
 /// A loopback stand-in for the Anthropic OAuth endpoints, for a test that
 /// opens the L2 gate (PORTING.md, `OAuth credential side-effect closure`):
 /// every endpoint of the OAuth configuration (`constants/oauth.rs`'s test
@@ -740,8 +744,10 @@ pub struct FakeOAuthServer {
     server: Option<std::thread::JoinHandle<()>>,
     config_home: std::path::PathBuf,
     previous_config: Option<crate::constants::oauth::OauthConfig>,
+    tls: bool,
     _config_home_guard: EnvVarGuard,
     _managed_settings_guard: EnvVarGuard,
+    _ca_guard: Option<EnvVarGuard>,
 }
 
 impl FakeOAuthServer {
@@ -750,6 +756,55 @@ impl FakeOAuthServer {
     pub const API_KEY: &'static str = "sk-ant-fake-oauth-key";
 
     pub fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    /// [`Self::start`] over TLS, for the flows that refuse a non-HTTPS
+    /// endpoint (XAA's token endpoints): the stand-in serves
+    /// `tests/fixtures/tls/server.pem` (`127.0.0.1` and `localhost`, signed
+    /// by `server-ca.pem`), and the clients trust that CA through
+    /// `NODE_EXTRA_CA_CERTS`, as CC's would. The process's CA and mTLS
+    /// caches are cleared when it starts and when it is dropped, so clients
+    /// built before it do not stop the next ones trusting the CA, and none
+    /// built after it still trusts it.
+    ///
+    /// The pair was made with `openssl req -x509 -newkey ec -pkeyopt
+    /// ec_paramgen_curve:prime256v1` (CA: `basicConstraints=critical,CA:TRUE`,
+    /// `keyUsage=critical,keyCertSign,cRLSign`) and `openssl x509 -req -days
+    /// 825` with `subjectAltName=IP:127.0.0.1,DNS:localhost`,
+    /// `basicConstraints=critical,CA:FALSE`,
+    /// `keyUsage=critical,digitalSignature`, `extendedKeyUsage=serverAuth`;
+    /// the CA key is not in the repository, so a new pair replaces both
+    /// files. 825 days is the longest validity macOS accepts for a TLS server
+    /// certificate (`errSecCertificateValidityPeriodTooLong`, -67901, through
+    /// the platform verifier), so the certificate expires on
+    /// [`TLS_SERVER_CERTIFICATE_NOT_AFTER`], and a test says so beforehand.
+    pub fn start_tls() -> Self {
+        use rustls::pki_types::pem::PemObject as _;
+        crate::utils::tls_provider::install_crypto_provider();
+        let fixture = |name: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tls")
+                .join(name)
+        };
+        let certs = rustls::pki_types::CertificateDer::pem_file_iter(fixture("server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let ca_guard = EnvVarGuard::set("NODE_EXTRA_CA_CERTS", fixture("server-ca.pem"));
+        crate::utils::ca_certs::clear_ca_certs_cache();
+        crate::utils::mtls::clear_mtls_cache();
+        let mut server = Self::start_with(Some(std::sync::Arc::new(config)));
+        server._ca_guard = Some(ca_guard);
+        server
+    }
+
+    fn start_with(tls: Option<std::sync::Arc<rustls::ServerConfig>>) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         let config_home = crate::utils::node_os::tmpdir()
             .join(format!("cometix-fake-oauth-{}", uuid::Uuid::new_v4()));
@@ -767,6 +822,7 @@ impl FakeOAuthServer {
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let responses = std::sync::Arc::new(std::sync::Mutex::new(Self::default_responses()));
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let scheme = if tls.is_some() { "https" } else { "http" };
         let server = {
             let requests = std::sync::Arc::clone(&requests);
             let responses = std::sync::Arc::clone(&responses);
@@ -779,12 +835,24 @@ impl FakeOAuthServer {
                     let Ok(stream) = stream else { continue };
                     let requests = std::sync::Arc::clone(&requests);
                     let responses = std::sync::Arc::clone(&responses);
-                    std::thread::spawn(move || Self::answer(stream, &requests, &responses));
+                    let tls = tls.clone();
+                    std::thread::spawn(move || match tls {
+                        None => Self::answer(stream, &requests, &responses),
+                        Some(config) => {
+                            let Ok(connection) = rustls::ServerConnection::new(config) else {
+                                return;
+                            };
+                            let mut stream = rustls::StreamOwned::new(connection, stream);
+                            Self::answer(&mut stream, &requests, &responses);
+                            stream.conn.send_close_notify();
+                            let _ = std::io::Write::flush(&mut stream);
+                        }
+                    });
                 }
             })
         };
         let previous_config = crate::constants::oauth::set_oauth_config_for_test(Some(
-            crate::constants::oauth::local_oauth_config_for_test(&format!("http://{address}")),
+            crate::constants::oauth::local_oauth_config_for_test(&format!("{scheme}://{address}")),
         ));
         Self {
             address,
@@ -794,8 +862,10 @@ impl FakeOAuthServer {
             server: Some(server),
             config_home,
             previous_config,
+            tls: scheme == "https",
             _config_home_guard: config_home_guard,
             _managed_settings_guard: managed_settings_guard,
+            _ca_guard: None,
         }
     }
 
@@ -902,21 +972,25 @@ impl FakeOAuthServer {
         &self.config_home
     }
 
-    /// `http://127.0.0.1:<port>`, for a test that points another protocol's
-    /// endpoints (an MCP server's authorization server) here.
+    /// `http://127.0.0.1:<port>` (`https://` from [`Self::start_tls`]), for a
+    /// test that points another protocol's endpoints (an MCP server's
+    /// authorization server) here.
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.address)
+        format!(
+            "{}://{}",
+            if self.tls { "https" } else { "http" },
+            self.address
+        )
     }
 
     /// Reads one request whole (headers, then a `content-length` body) and
     /// answers it, closing the connection; a route without a response is a
     /// 404.
     fn answer(
-        mut stream: std::net::TcpStream,
+        mut stream: impl std::io::Read + std::io::Write,
         requests: &std::sync::Mutex<Vec<FakeOAuthRequest>>,
         responses: &std::sync::Mutex<std::collections::HashMap<String, FakeOAuthResponse>>,
     ) {
-        use std::io::{Read as _, Write as _};
         let mut request = Vec::new();
         let mut chunk = [0u8; 4096];
         let header_end = loop {
@@ -1023,6 +1097,12 @@ impl Drop for FakeOAuthServer {
         // The managed root goes back with the guard after this; the settings
         // read under this one go now.
         crate::utils::settings::settings_cache::reset_settings_cache();
+        // The CA variable goes back with its guard after this; the trust built
+        // on it goes now.
+        if self.tls {
+            crate::utils::ca_certs::clear_ca_certs_cache();
+            crate::utils::mtls::clear_mtls_cache();
+        }
         let _ = std::fs::remove_dir_all(&self.config_home);
     }
 }
@@ -1151,6 +1231,60 @@ impl Default for Latch {
 
 mod tests {
     use super::*;
+
+    /// The TLS stand-in's certificate is good for 825 days only (macOS's
+    /// limit, [`FakeOAuthServer::start_tls`]): this fails 60 days before it
+    /// expires, with what to do, instead of every HTTPS test failing on the
+    /// day with a handshake error. The date is read from the certificate
+    /// too, so a new one without a new constant fails here.
+    #[test]
+    fn the_tls_stand_ins_certificate_is_not_about_to_expire() {
+        use rustls::pki_types::pem::PemObject as _;
+        let der = rustls::pki_types::CertificateDer::from_pem_file(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls/server.pem"),
+        )
+        .unwrap();
+        // The validity's two UTCTimes (tag 0x17, 13 bytes `YYMMDDHHMMSSZ`)
+        // are the certificate's first two.
+        let times = der
+            .windows(15)
+            .filter(|window| {
+                window[0] == 0x17
+                    && window[1] == 13
+                    && window[14] == b'Z'
+                    && window[2..14].iter().all(u8::is_ascii_digit)
+            })
+            .map(|window| &window[2..14])
+            .collect::<Vec<_>>();
+        let not_after = times[1];
+        let pair =
+            |at: usize| i64::from(not_after[at] - b'0') * 10 + i64::from(not_after[at + 1] - b'0');
+        let (year, month, day) = (2000 + pair(0), pair(2), pair(4));
+        // Days since the epoch of a civil date (proleptic Gregorian).
+        let shifted_year = if month <= 2 { year - 1 } else { year };
+        let era = shifted_year.div_euclid(400);
+        let year_of_era = shifted_year - era * 400;
+        let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        let days = era * 146_097 + day_of_era - 719_468;
+        assert_eq!(
+            u64::try_from(days * 86_400 + pair(6) * 3_600 + pair(8) * 60 + pair(10)).unwrap(),
+            TLS_SERVER_CERTIFICATE_NOT_AFTER,
+            "update TLS_SERVER_CERTIFICATE_NOT_AFTER to server.pem's notAfter"
+        );
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            now + 60 * 24 * 60 * 60 < TLS_SERVER_CERTIFICATE_NOT_AFTER,
+            "tests/fixtures/tls/server.pem expires within 60 days: make a new CA and \
+             server pair as FakeOAuthServer::start_tls describes, replace \
+             server-ca.pem, server.pem and server.key, and update \
+             TLS_SERVER_CERTIFICATE_NOT_AFTER"
+        );
+    }
 
     /// The harness invariant project-reading tests depend on, asserted once by
     /// name: the project the recipes pin is outside the home directory and

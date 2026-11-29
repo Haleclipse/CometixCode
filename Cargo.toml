@@ -172,7 +172,6 @@ tracing = "0.1"
 # `@modelcontextprotocol/sdk` dependency in `services/mcp/client.ts`.
 # TLS feature for rmcp's reqwest is selected per-target below.
 rmcp = { version = "3.5.1", default-features = false, features = [
-    "auth",
     "client",
     "elicitation",
     "transport-child-process",
