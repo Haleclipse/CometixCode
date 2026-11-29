@@ -730,7 +730,6 @@ mod runtime {
     use crate::utils::mcp_sdk::shared::transport;
     use crate::utils::process_env::JsTruthy;
     use futures::future::BoxFuture;
-    use rmcp::transport::auth::{AuthError, AuthorizationManager, AuthorizationMetadata};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -742,8 +741,10 @@ mod runtime {
     /// rmcp's `ReqwestOAuthHttpClient` limit (`MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES`).
     const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 
-    /// The HTTP client rmcp's `AuthorizationManager` sends every OAuth request
-    /// with. CC's MCP auth requests run on the global `fetch` (the SDK's
+    /// The HTTP client rmcp's `AuthorizationManager` sends XAA's discovery
+    /// with (`xaa.rs`; the rest of the MCP OAuth flow's requests go through
+    /// the SDK carrier, and the revocation through axios). CC's MCP auth
+    /// requests run on the global `fetch` (the SDK's
     /// default `fetchFn`, or `createAuthFetch`, `:198-237`), whose dispatcher
     /// carries the proxy and TLS options; rmcp builds plain clients unless it
     /// is handed one. The rest is rmcp's own: one client per redirect policy,
@@ -808,55 +809,6 @@ mod runtime {
                     .body(body)
                     .map_err(|error| OAuthHttpClientError::from(error.to_string()))
             })
-        }
-    }
-
-    async fn fetch_rmcp_auth_server_metadata(
-        server_url: &str,
-        configured_metadata_url: Option<&str>,
-    ) -> anyhow::Result<Option<AuthorizationMetadata>> {
-        if let Some(configured_metadata_url) = configured_metadata_url
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-        {
-            if !configured_metadata_url.starts_with("https://") {
-                anyhow::bail!(
-                    "authServerMetadataUrl must use https:// (got: {configured_metadata_url})"
-                );
-            }
-            // CC `createAuthFetch` (`auth.ts:198-237`) wraps the global
-            // `fetch`, whose dispatcher carries the proxy and TLS options.
-            let client = crate::utils::proxy::get_proxy_fetch_options(false)?
-                .timeout(Duration::from_millis(AUTH_REQUEST_TIMEOUT_MS))
-                .build()?;
-            let request = client
-                .get(configured_metadata_url)
-                .header(reqwest::header::ACCEPT, "application/json");
-            if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-                return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-            }
-            let response = request.send().await?;
-            if !response.status().is_success() {
-                anyhow::bail!(
-                    "HTTP {} fetching configured auth server metadata from {}",
-                    response.status(),
-                    configured_metadata_url
-                );
-            }
-            let metadata = response.json::<AuthorizationMetadata>().await?;
-            return Ok(Some(metadata));
-        }
-
-        let manager =
-            AuthorizationManager::new_with_oauth_http_client(server_url, oauth_http_client()?)
-                .await?;
-        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
-        }
-        match manager.resolve_metadata().await {
-            Ok(resolution) => Ok(Some(resolution.metadata)),
-            Err(AuthError::NoAuthorizationSupport) => Ok(None),
-            Err(error) => Err(error.into()),
         }
     }
 
@@ -992,25 +944,6 @@ mod runtime {
         write_credentials_json(&credentials)
     }
 
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
-    pub(super) struct McpOAuthTokenSnapshot {
-        pub(super) access_token: Option<String>,
-        pub(super) refresh_token: Option<String>,
-        pub(super) expires_in_secs: i64,
-        pub(super) scope: Option<String>,
-        pub(super) client_id: Option<String>,
-        pub(super) client_secret: Option<String>,
-    }
-
-    fn trimmed_entry_string(entry: &Value, key: &str) -> Option<String> {
-        entry
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-    }
-
     fn mcp_oauth_entry_by_key(server_key: &str) -> Option<Value> {
         read_credentials_json_for_update()
             .get("mcpOAuth")?
@@ -1100,61 +1033,6 @@ mod runtime {
             write_credentials_json(&credentials)?;
         }
         Ok(())
-    }
-
-    fn token_snapshot_from_entry(
-        entry: &Value,
-        config: &ScopedMcpServerConfig,
-        server_key: &str,
-    ) -> McpOAuthTokenSnapshot {
-        let expires_at = entry.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
-        let expires_in_secs = ((expires_at as i128 - now_ms() as i128) / 1000) as i64;
-        McpOAuthTokenSnapshot {
-            access_token: trimmed_entry_string(entry, "accessToken"),
-            refresh_token: trimmed_entry_string(entry, "refreshToken"),
-            expires_in_secs,
-            scope: trimmed_entry_string(entry, "scope"),
-            client_id: trimmed_entry_string(entry, "clientId")
-                .or_else(|| oauth_configured_client_id(config).map(ToOwned::to_owned)),
-            client_secret: trimmed_entry_string(entry, "clientSecret")
-                .or_else(|| mcp_oauth_client_secret_by_key(server_key)),
-        }
-    }
-
-    fn discovery_state_value(entry: &Value, key: &str) -> Option<Value> {
-        entry.get("discoveryState")?.get(key).cloned()
-    }
-
-    fn discovery_state_string(entry: &Value, key: &str) -> Option<String> {
-        discovery_state_value(entry, key)
-            .and_then(|value| value.as_str().map(ToOwned::to_owned))
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    async fn metadata_for_refresh(
-        server_url: &str,
-        config: &ScopedMcpServerConfig,
-        entry: &Value,
-    ) -> anyhow::Result<Option<AuthorizationMetadata>> {
-        // Maps to: CC `ClaudeAuthProvider.discoveryState()` + `_doRefresh()`
-        // metadata priority: cached metadata, cached authorization server URL,
-        // then normal configured/RFC discovery from the MCP server URL.
-        if let Some(metadata) = discovery_state_value(entry, "authorizationServerMetadata")
-            .and_then(|value| serde_json::from_value::<AuthorizationMetadata>(value).ok())
-        {
-            return Ok(Some(metadata));
-        }
-        if let Some(auth_server_url) = discovery_state_string(entry, "authorizationServerUrl") {
-            match fetch_rmcp_auth_server_metadata(&auth_server_url, None).await {
-                Ok(metadata) if metadata.is_some() => return Ok(metadata),
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::debug!(error = %error, "failed to refresh MCP OAuth metadata from cached auth server URL");
-                }
-            }
-        }
-        fetch_rmcp_auth_server_metadata(server_url, oauth_configured_metadata_url(config)).await
     }
 
     /// Whether `candidate` is on the server's own origin — scheme, host and
@@ -2529,61 +2407,11 @@ mod runtime {
         }
     }
 
-    fn metadata_string_array(metadata: &AuthorizationMetadata, key: &str) -> Vec<String> {
-        metadata
-            .additional_fields
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(ToOwned::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    }
-
-    fn metadata_string(metadata: &AuthorizationMetadata, key: &str) -> Option<String> {
-        metadata
-            .additional_fields
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-    }
-
-    fn form_percent_encode(value: &str) -> String {
-        let mut encoded = String::new();
-        for byte in value.as_bytes() {
-            match *byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                    encoded.push(*byte as char)
-                }
-                b' ' => encoded.push('+'),
-                other => encoded.push_str(&format!("%{other:02X}")),
-            }
-        }
-        encoded
-    }
-
-    fn form_urlencoded_body(params: &[(String, String)]) -> String {
-        params
-            .iter()
-            .map(|(key, value)| {
-                format!(
-                    "{}={}",
-                    form_percent_encode(key),
-                    form_percent_encode(value)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("&")
-    }
-
+    /// Maps to: CC `services/mcp/auth.ts:381-459` `revokeToken`: an RFC 7009
+    /// revocation, the client authenticated as the server advertises (HTTP
+    /// Basic of the URI-encoded pair, or in the body), a client ID alone in
+    /// the body; on a 401 with an access token, once more with Bearer auth
+    /// and no client in the body.
     pub(super) async fn revoke_token(
         server_name: &str,
         endpoint: &str,
@@ -2594,162 +2422,113 @@ mod runtime {
         access_token: Option<&str>,
         auth_method: &str,
     ) -> anyhow::Result<()> {
-        // Maps to: CC `services/mcp/auth.ts#revokeToken`, an `axios.post`
-        // through the global interceptor.
-        let client = crate::utils::proxy::create_axios_instance()?
-            .timeout(Duration::from_millis(AUTH_REQUEST_TIMEOUT_MS))
-            .build()?;
-        let mut params = vec![
-            ("token".to_string(), token.to_string()),
-            ("token_type_hint".to_string(), token_type_hint.to_string()),
-        ];
-        let mut request = client.post(endpoint);
-        if let (Some(client_id), Some(client_secret)) = (client_id, client_secret) {
-            if auth_method == "client_secret_post" {
-                params.push(("client_id".to_string(), client_id.to_string()));
-                params.push(("client_secret".to_string(), client_secret.to_string()));
-            } else {
-                request = request.basic_auth(client_id, Some(client_secret));
+        let mut params = vec![("token", token), ("token_type_hint", token_type_hint)];
+        let mut authorization = None;
+        // RFC 7009 §2.1 requires client auth per RFC 6749 §2.3.
+        match (client_id, client_secret) {
+            (Some(client_id), Some(client_secret)) => {
+                if auth_method == "client_secret_post" {
+                    params.push(("client_id", client_id));
+                    params.push(("client_secret", client_secret));
+                } else {
+                    use base64::Engine as _;
+                    let basic = base64::engine::general_purpose::STANDARD.encode(format!(
+                        "{}:{}",
+                        crate::utils::string_utils::encode_uri_component(client_id),
+                        crate::utils::string_utils::encode_uri_component(client_secret)
+                    ));
+                    authorization = Some(format!("Basic {basic}"));
+                }
             }
-        } else if let Some(client_id) = client_id {
-            params.push(("client_id".to_string(), client_id.to_string()));
+            (Some(client_id), None) => params.push(("client_id", client_id)),
+            (None, _) => crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!(
+                    "No client_id available for {token_type_hint} revocation - server may reject"
+                ),
+            ),
         }
 
-        let request = request
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(form_urlencoded_body(&params));
+        // `axios.post` through the global interceptor: no timeout, and a
+        // status outside 2xx rejects.
+        let client = crate::utils::proxy::create_axios_instance()?.build()?;
+        let post = |params: &[(&str, &str)], authorization: Option<&str>| {
+            let mut request = client
+                .post(endpoint)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                // `URLSearchParams#toString`.
+                .body(
+                    url::form_urlencoded::Serializer::new(String::new())
+                        .extend_pairs(params)
+                        .finish(),
+                );
+            if let Some(authorization) = authorization {
+                request = request.header(reqwest::header::AUTHORIZATION, authorization);
+            }
+            request
+        };
+        let request = post(&params, authorization.as_deref());
         // Deviation (L2, user-authorized OAuth safety gate): CC
-        // `services/mcp/auth.ts:381-456` sends the prepared RFC 7009 request.
+        // `services/mcp/auth.ts:381-459` sends the prepared RFC 7009 request.
         // Cometix rejects at the final credential HTTP outlet.
         if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
-        let response = request.send().await?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(access_token) = access_token {
-                let request = client
-                    .post(endpoint)
-                    .header(
-                        reqwest::header::AUTHORIZATION,
-                        format!("Bearer {access_token}"),
-                    )
-                    .header(
-                        reqwest::header::CONTENT_TYPE,
-                        "application/x-www-form-urlencoded",
-                    )
-                    .body(form_urlencoded_body(&[
-                        ("token".to_string(), token.to_string()),
-                        ("token_type_hint".to_string(), token_type_hint.to_string()),
-                    ]));
-                // Deviation (L2, same OAuth safety gate): the source's
-                // non-compliant Bearer retry is independently guarded so no
-                // alternate revocation send bypasses the product switch.
-                if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
-                    return Err(
-                        crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into(),
-                    );
-                }
-                let response = request.send().await?;
-                if response.status().is_success() {
-                    return Ok(());
-                }
-                anyhow::bail!("HTTP {} revoking {token_type_hint}", response.status());
-            }
-        }
-
-        tracing::debug!(server = server_name, status = %response.status(), token_type_hint, "MCP OAuth token revocation failed");
-        anyhow::bail!("HTTP {} revoking {token_type_hint}", response.status())
-    }
-
-    fn slim_discovery_state_for_preserve(entry: &Value) -> Option<Value> {
-        let state = entry.get("discoveryState")?;
-        let mut slim = serde_json::Map::new();
-        if let Some(url) = state
-            .get("authorizationServerUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-        {
-            slim.insert(
-                "authorizationServerUrl".to_string(),
-                Value::String(url.to_string()),
+        let status = request.send().await?.status();
+        if status.is_success() {
+            crate::utils::log::log_mcp_debug(
+                server_name,
+                &format!("Successfully revoked {token_type_hint}"),
             );
-        }
-        if let Some(url) = state
-            .get("resourceMetadataUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-        {
-            slim.insert(
-                "resourceMetadataUrl".to_string(),
-                Value::String(url.to_string()),
-            );
-        }
-        (!slim.is_empty()).then(|| Value::Object(slim))
-    }
-
-    fn clear_server_tokens_from_local_storage_with_preserved_state(
-        server_name: &str,
-        server_key: &str,
-        server_url: &str,
-        previous_entry: Option<&Value>,
-        preserve_step_up_state: bool,
-    ) -> anyhow::Result<()> {
-        // Maps to: CC `clearServerTokensFromLocalStorage(...)` plus
-        // `revokeServerTokens(..., { preserveStepUpState })` rehydrate block.
-        clear_server_tokens_from_local_storage(server_name, server_key)?;
-        if !preserve_step_up_state {
             return Ok(());
         }
-        let Some(previous_entry) = previous_entry else {
-            return Ok(());
+        // Fallback for non-RFC-7009-compliant servers that require Bearer auth
+        let Some(access_token) =
+            access_token.filter(|_| status == reqwest::StatusCode::UNAUTHORIZED)
+        else {
+            // Not a success, so axios's rejection.
+            return Err(anyhow::anyhow!(
+                "Request failed with status code {}",
+                status.as_u16()
+            ));
         };
-        let step_up_scope = trimmed_entry_string(previous_entry, "stepUpScope");
-        let discovery_state = slim_discovery_state_for_preserve(previous_entry);
-        if step_up_scope.is_none() && discovery_state.is_none() {
-            return Ok(());
+        crate::utils::log::log_mcp_debug(
+            server_name,
+            &format!("Got 401, retrying {token_type_hint} revocation with Bearer auth"),
+        );
+        // RFC 6749 §2.3.1: must not send more than one auth method. The retry
+        // switches to Bearer — clear any client creds from the body.
+        params.retain(|(key, _)| *key != "client_id" && *key != "client_secret");
+        let request = post(&params, Some(&format!("Bearer {access_token}")));
+        // Deviation (L2, same OAuth safety gate): the source's
+        // non-compliant Bearer retry is independently guarded so no
+        // alternate revocation send bypasses the product switch.
+        if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
+            return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
-
-        let mut credentials = read_credentials_json_for_update();
-        if !credentials.is_object() {
-            credentials = serde_json::json!({});
+        let status = request.send().await?.status();
+        if let Some(error) = crate::services::oauth::client::axios_status_error(status) {
+            return Err(error);
         }
-        let root = credentials.as_object_mut().expect("object checked above");
-        let mcp_oauth = root
-            .entry("mcpOAuth".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if !mcp_oauth.is_object() {
-            *mcp_oauth = serde_json::json!({});
-        }
-        let mut entry = serde_json::json!({
-            "serverName": server_name,
-            "serverUrl": server_url,
-            "accessToken": "",
-            "expiresAt": 0,
-        });
-        let entry_obj = entry.as_object_mut().expect("entry object");
-        if let Some(step_up_scope) = step_up_scope {
-            entry_obj.insert("stepUpScope".to_string(), Value::String(step_up_scope));
-        }
-        if let Some(discovery_state) = discovery_state {
-            entry_obj.insert("discoveryState".to_string(), discovery_state);
-        }
-        mcp_oauth
-            .as_object_mut()
-            .expect("mcpOAuth object")
-            .insert(server_key.to_string(), entry);
-        write_credentials_json(&credentials)
+        crate::utils::log::log_mcp_debug(
+            server_name,
+            &format!("Successfully revoked {token_type_hint} with Bearer auth"),
+        );
+        Ok(())
     }
 
-    /// Maps to: CC `services/mcp/auth.ts:467-589` `revokeServerTokens`.
+    /// Maps to: CC `services/mcp/auth.ts:467-618` `revokeServerTokens`:
+    /// nothing when no MCP OAuth is stored; else a best-effort revocation of
+    /// the server's tokens, the server's entry cleared whatever came of it,
+    /// and with `preserve_step_up_state`, the step-up scope and the two
+    /// discovery URLs written back for the next `performMCPOAuthFlow`.
+    ///
+    /// Deviation, as in the outlets it reaches: the two credential refusals
+    /// (the L2 OAuth gate, Claude Code's read-only stores) are returned, not
+    /// logged as a failed revocation, and come before anything changes.
     pub async fn revoke_server_tokens(
         server_name: &str,
         config: &ScopedMcpServerConfig,
@@ -2761,92 +2540,227 @@ mod runtime {
             .as_deref()
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
-        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
-        let entry = mcp_oauth_entry_by_key(&server_key);
-        let Some(entry_value) = entry.as_ref() else {
+        let truthy = crate::utils::zod::js_to_boolean;
+        let storage = crate::utils::secure_storage::get_secure_storage();
+        let Some(mcp_oauth) = storage
+            .read()
+            .and_then(|data| data.get("mcpOAuth").filter(|value| truthy(value)).cloned())
+        else {
             return Ok(());
         };
-        let snapshot = token_snapshot_from_entry(entry_value, config, &server_key);
+        let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let token_data = mcp_oauth.get(&server_key).filter(|value| truthy(value));
+        // Deviation (user-authorized): revoking spends the tokens on the
+        // server, so with Claude Code's stores read-only it would invalidate
+        // Claude Code's tokens without being able to clear them — refused
+        // before anything is sent, as a refresh is.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+        )?;
 
-        if snapshot.access_token.is_some() || snapshot.refresh_token.is_some() {
-            match metadata_for_refresh(server_url, config, entry_value).await {
-                Ok(Some(metadata)) => {
-                    if let Some(revocation_endpoint) =
-                        metadata_string(&metadata, "revocation_endpoint")
+        // Attempt server-side revocation if there are tokens to revoke (best-effort)
+        let has_token = |key: &str| {
+            token_data
+                .and_then(|data| data.get(key))
+                .is_some_and(truthy)
+        };
+        if let Some(token_data) =
+            token_data.filter(|_| has_token("accessToken") || has_token("refreshToken"))
+        {
+            fn string_value(value: Option<&Value>) -> Option<&str> {
+                value.and_then(Value::as_str)
+            }
+            fn truthy_string(value: Option<&str>) -> Option<&str> {
+                value.filter(|value| !value.is_empty())
+            }
+            // CC's `try` (`:481-570`); a refusal (L2) leaves it as it is.
+            let revoked = async {
+                // For XAA (and any PRM-discovered auth), the AS is at a different host
+                // than the MCP URL — use the persisted discoveryState if we have it.
+                let as_url = string_value(
+                    token_data
+                        .get("discoveryState")
+                        .and_then(|state| state.get("authorizationServerUrl")),
+                )
+                .unwrap_or(server_url);
+                let metadata = fetch_auth_server_metadata(
+                    server_name,
+                    as_url,
+                    oauth_configured_metadata_url(config),
+                    None,
+                    None,
+                )
+                .await?;
+                let Some(metadata) = metadata else {
+                    crate::utils::log::log_mcp_debug(server_name, "No OAuth metadata found");
+                    return Ok(());
+                };
+                let Some(revocation_endpoint) = metadata
+                    .revocation_endpoint
+                    .as_deref()
+                    .filter(|endpoint| !endpoint.is_empty())
+                else {
+                    crate::utils::log::log_mcp_debug(
+                        server_name,
+                        "Server does not support token revocation",
+                    );
+                    return Ok(());
+                };
+                // RFC 7009 defines revocation_endpoint_auth_methods_supported
+                // separately from the token endpoint's list; prefer it if present.
+                let methods = |key: &str| {
+                    metadata
+                        .raw
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .map(|methods| methods.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                };
+                let auth_methods = methods("revocation_endpoint_auth_methods_supported")
+                    .or_else(|| methods("token_endpoint_auth_methods_supported"));
+                let auth_method = if auth_methods.is_some_and(|methods| {
+                    !methods.contains(&"client_secret_basic")
+                        && methods.contains(&"client_secret_post")
+                }) {
+                    "client_secret_post"
+                } else {
+                    "client_secret_basic"
+                };
+                crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!("Revoking tokens via {revocation_endpoint} ({auth_method})"),
+                );
+
+                let client_id = truthy_string(string_value(token_data.get("clientId")));
+                let client_secret = truthy_string(string_value(token_data.get("clientSecret")));
+                let access_token = truthy_string(string_value(token_data.get("accessToken")));
+                // Revoke refresh token first (more important - prevents future access
+                // token generation), then the access token (may already be
+                // invalidated by refresh token revocation).
+                for (token, token_type_hint) in [
+                    (
+                        truthy_string(string_value(token_data.get("refreshToken"))),
+                        "refresh_token",
+                    ),
+                    (access_token, "access_token"),
+                ] {
+                    let Some(token) = token else {
+                        continue;
+                    };
+                    match revoke_token(
+                        server_name,
+                        revocation_endpoint,
+                        token,
+                        token_type_hint,
+                        client_id,
+                        client_secret,
+                        access_token,
+                        auth_method,
+                    )
+                    .await
                     {
-                        let auth_methods = {
-                            let revocation = metadata_string_array(
-                                &metadata,
-                                "revocation_endpoint_auth_methods_supported",
-                            );
-                            if revocation.is_empty() {
-                                metadata_string_array(
-                                    &metadata,
-                                    "token_endpoint_auth_methods_supported",
-                                )
-                            } else {
-                                revocation
-                            }
-                        };
-                        let auth_method = if !auth_methods
-                            .iter()
-                            .any(|method| method == "client_secret_basic")
-                            && auth_methods
-                                .iter()
-                                .any(|method| method == "client_secret_post")
-                        {
-                            "client_secret_post"
-                        } else {
-                            "client_secret_basic"
-                        };
-                        if let Some(refresh_token) = snapshot.refresh_token.as_deref() {
-                            if let Err(error) = revoke_token(
-                                server_name,
-                                &revocation_endpoint,
-                                refresh_token,
-                                "refresh_token",
-                                snapshot.client_id.as_deref(),
-                                snapshot.client_secret.as_deref(),
-                                snapshot.access_token.as_deref(),
-                                auth_method,
-                            )
-                            .await
-                            {
-                                tracing::debug!(server = server_name, error = %error, "failed to revoke MCP OAuth refresh token");
-                            }
+                        Ok(()) => {}
+                        Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+                            return Err(error);
                         }
-                        if let Some(access_token) = snapshot.access_token.as_deref() {
-                            if let Err(error) = revoke_token(
-                                server_name,
-                                &revocation_endpoint,
-                                access_token,
-                                "access_token",
-                                snapshot.client_id.as_deref(),
-                                snapshot.client_secret.as_deref(),
-                                snapshot.access_token.as_deref(),
-                                auth_method,
-                            )
-                            .await
-                            {
-                                tracing::debug!(server = server_name, error = %error, "failed to revoke MCP OAuth access token");
-                            }
-                        }
+                        // Log but continue
+                        Err(error) => crate::utils::log::log_mcp_debug(
+                            server_name,
+                            &format!(
+                                "Failed to revoke {}: {error}",
+                                token_type_hint.replace('_', " ")
+                            ),
+                        ),
                     }
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(server = server_name, error = %error, "failed to discover MCP OAuth metadata for revocation");
-                }
+                Ok::<(), anyhow::Error>(())
             }
+            .await;
+            match revoked {
+                Ok(()) => {}
+                Err(error) if crate::utils::auth::is_credential_store_refusal(&error) => {
+                    return Err(error);
+                }
+                // Log error but don't throw - revocation is best-effort
+                Err(error) => crate::utils::log::log_mcp_debug(
+                    server_name,
+                    &format!("Failed to revoke tokens: {error}"),
+                ),
+            }
+        } else {
+            crate::utils::log::log_mcp_debug(server_name, "No tokens to revoke");
         }
 
-        clear_server_tokens_from_local_storage_with_preserved_state(
+        // Always clear local tokens, regardless of server-side revocation result.
+        clear_server_tokens_from_local_storage(server_name, &server_key)?;
+
+        // When re-authenticating, preserve step-up auth state (scope + discovery)
+        // so the next performMCPOAuthFlow can use cached scope instead of
+        // re-probing. For "Clear Auth" (default), wipe everything.
+        let Some(token_data) = token_data.filter(|data| {
+            preserve_step_up_state
+                && (data.get("stepUpScope").is_some_and(truthy)
+                    || data.get("discoveryState").is_some_and(truthy))
+        }) else {
+            return Ok(());
+        };
+        let mut fresh_data = storage
+            .read()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        let root = fresh_data
+            .as_object_mut()
+            .expect("an object, checked above");
+        let mcp_oauth = root
+            .entry("mcpOAuth")
+            .or_insert_with(|| serde_json::json!({}));
+        if !mcp_oauth.is_object() {
+            *mcp_oauth = serde_json::json!({});
+        }
+        let entries = mcp_oauth.as_object_mut().expect("an object, checked above");
+        // `{...freshData.mcpOAuth?.[serverKey], serverName, serverUrl, …}`
+        let mut entry = entries
+            .get(&server_key)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        entry.insert("serverName".to_string(), server_name.into());
+        entry.insert("serverUrl".to_string(), server_url.into());
+        // `?? ''` and `?? 0`: only an absent or null value is replaced.
+        let access_token = entry
+            .get("accessToken")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| "".into());
+        entry.insert("accessToken".to_string(), access_token);
+        let expires_at = entry
+            .get("expiresAt")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or_else(|| 0.into());
+        entry.insert("expiresAt".to_string(), expires_at);
+        if let Some(step_up_scope) = token_data.get("stepUpScope").filter(|value| truthy(value)) {
+            entry.insert("stepUpScope".to_string(), step_up_scope.clone());
+        }
+        if let Some(discovery_state) = token_data
+            .get("discoveryState")
+            .filter(|value| truthy(value))
+        {
+            // Strip legacy bulky metadata fields here too so users with
+            // existing overflowed blobs recover on next re-auth (#30337).
+            // An undefined URL is left out, as `JSON.stringify` leaves it.
+            let slim = ["authorizationServerUrl", "resourceMetadataUrl"]
+                .into_iter()
+                .filter_map(|key| Some((key.to_string(), discovery_state.get(key)?.clone())))
+                .collect::<serde_json::Map<_, _>>();
+            entry.insert("discoveryState".to_string(), Value::Object(slim));
+        }
+        entries.insert(server_key, Value::Object(entry));
+        storage.update(&fresh_data)?;
+        crate::utils::log::log_mcp_debug(
             server_name,
-            &server_key,
-            server_url,
-            entry.as_ref(),
-            preserve_step_up_state,
-        )
+            "Preserved step-up auth state across revocation",
+        );
+        Ok(())
     }
 
     #[derive(Debug)]
@@ -6020,5 +5934,609 @@ mod tests {
             "https://evil.example/.well-known/oauth-protected-resource"
         ));
         assert!(!same("file:///etc/passwd"));
+    }
+
+    /// The stand-in's RFC 8414 metadata with a revocation endpoint at
+    /// `/revoke`, which answers 200, and `extra` merged in.
+    fn serve_revocation(server: &crate::utils::test_env::FakeOAuthServer, extra: Value) {
+        serve_revocation_at(server, "GET /.well-known/oauth-authorization-server", extra);
+    }
+
+    /// [`serve_revocation`] with the metadata at `route` alone.
+    fn serve_revocation_at(
+        server: &crate::utils::test_env::FakeOAuthServer,
+        route: &str,
+        extra: Value,
+    ) {
+        let base = server.base_url();
+        let mut metadata = serde_json::json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "response_types_supported": ["code"],
+            "revocation_endpoint": format!("{base}/revoke"),
+        });
+        metadata
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        server.respond(route, 200, metadata.to_string());
+        server.respond("POST /revoke", 200, "");
+    }
+
+    fn revocation_requests(
+        server: &crate::utils::test_env::FakeOAuthServer,
+    ) -> Vec<crate::utils::test_env::FakeOAuthRequest> {
+        server
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/revoke")
+            .collect()
+    }
+
+    fn stored_flow_store(server: &crate::utils::test_env::FakeOAuthServer) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(server.config_home().join(get_storage_file_name())).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// CC `:467-618` and `:381-459`, the gate open: the tokens are revoked at
+    /// the revocation endpoint of the authorization server the discovery
+    /// state names — the refresh token first, then the access token — with
+    /// HTTP Basic of the URI-encoded client pair and the token in a
+    /// `URLSearchParams` body; the entry is then cleared and the rest of the
+    /// store kept. An empty revocation list is used as it is (`??`), so the
+    /// token endpoint's `client_secret_post` does not count.
+    #[test]
+    fn stored_tokens_are_revoked_with_basic_client_auth_then_cleared() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        // Only at the authorization server's own path-aware URL, so the
+        // server's URL would not find it.
+        serve_revocation_at(
+            &server,
+            "GET /.well-known/oauth-authorization-server/as",
+            serde_json::json!({
+                "revocation_endpoint_auth_methods_supported": [],
+                "token_endpoint_auth_methods_supported": ["client_secret_post"],
+            }),
+        );
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        let base = server.base_url();
+        write_flow_store(
+            &server,
+            serde_json::json!({
+                "mcpOAuth": {key.clone(): {
+                    "accessToken": "at-1",
+                    "refreshToken": "rt~1*",
+                    "expiresAt": now_ms() + 3_600_000,
+                    "clientId": "client id",
+                    "clientSecret": "s3cr:t/~*",
+                    "discoveryState": {"authorizationServerUrl": format!("{base}/as")},
+                }},
+                "other": "kept",
+            }),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+
+        assert!(
+            flow_routes(&server)
+                .contains(&"GET /.well-known/oauth-authorization-server/as".to_string()),
+            "{:?}",
+            flow_routes(&server)
+        );
+        use base64::Engine as _;
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("client%20id:s3cr%3At%2F~*")
+        );
+        let revocations = revocation_requests(&server);
+        assert_eq!(
+            revocations
+                .iter()
+                .map(|request| (
+                    request.header("authorization"),
+                    request.header("content-type"),
+                    request.body.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    Some(basic.as_str()),
+                    Some("application/x-www-form-urlencoded"),
+                    "token=rt%7E1*&token_type_hint=refresh_token"
+                ),
+                (
+                    Some(basic.as_str()),
+                    Some("application/x-www-form-urlencoded"),
+                    "token=at-1&token_type_hint=access_token"
+                ),
+            ]
+        );
+        let store = stored_flow_store(&server);
+        assert_eq!(store["mcpOAuth"].get(&key), None);
+        assert_eq!(store["other"], "kept");
+        let debug = debug.lock().unwrap().clone();
+        for line in [
+            format!("Revoking tokens via {base}/revoke (client_secret_basic)"),
+            "Successfully revoked refresh_token".to_string(),
+            "Successfully revoked access_token".to_string(),
+            "Cleared stored tokens".to_string(),
+        ] {
+            assert!(debug.contains(&line), "{line} in {debug:#?}");
+        }
+    }
+
+    /// CC `:411-458`: with only `client_secret_post` advertised for the
+    /// revocation endpoint, the client goes in the body; a 401 is retried
+    /// once with the access token as Bearer and no client in the body.
+    #[test]
+    fn a_refused_revocation_is_retried_with_bearer_auth() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_revocation(
+            &server,
+            serde_json::json!({
+                "revocation_endpoint_auth_methods_supported": ["client_secret_post"],
+                "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+            }),
+        );
+        server.respond_with("POST /revoke", |request| {
+            crate::utils::test_env::FakeOAuthReply {
+                status: if request.header("authorization").is_some() {
+                    200
+                } else {
+                    401
+                },
+                headers: Vec::new(),
+                body: String::new(),
+            }
+        });
+        let config = flow_config(&server);
+        let base = server.base_url();
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {flow_server_key(&config): {
+                "accessToken": "at-1",
+                "refreshToken": "rt-1",
+                "expiresAt": 0,
+                "clientId": "cid",
+                "clientSecret": "sec",
+                "discoveryState": {"authorizationServerUrl": base},
+            }}}),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+
+        assert_eq!(
+            revocation_requests(&server)
+                .iter()
+                .map(|request| (request.header("authorization"), request.body.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    None,
+                    "token=rt-1&token_type_hint=refresh_token&client_id=cid&client_secret=sec"
+                ),
+                (
+                    Some("Bearer at-1"),
+                    "token=rt-1&token_type_hint=refresh_token"
+                ),
+                (
+                    None,
+                    "token=at-1&token_type_hint=access_token&client_id=cid&client_secret=sec"
+                ),
+                (
+                    Some("Bearer at-1"),
+                    "token=at-1&token_type_hint=access_token"
+                ),
+            ]
+        );
+        let debug = debug.lock().unwrap().clone();
+        for line in [
+            format!("Revoking tokens via {base}/revoke (client_secret_post)"),
+            "Got 401, retrying refresh_token revocation with Bearer auth".to_string(),
+            "Successfully revoked refresh_token with Bearer auth".to_string(),
+            "Successfully revoked access_token with Bearer auth".to_string(),
+        ] {
+            assert!(debug.contains(&line), "{line} in {debug:#?}");
+        }
+    }
+
+    /// CC `:421-458`, `:524-565`: a refused revocation — axios's
+    /// `Request failed with status code N` — is logged and the next token
+    /// still tried; with no client stored, only the token is sent. The
+    /// entry is cleared either way.
+    #[test]
+    fn a_failed_revocation_is_logged_and_the_entry_still_cleared() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_revocation(&server, serde_json::json!({}));
+        server.respond("POST /revoke", 400, r#"{"error":"invalid_request"}"#);
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {
+                "accessToken": "at-1",
+                "refreshToken": "rt-1",
+                "expiresAt": 0,
+                "discoveryState": {"authorizationServerUrl": server.base_url()},
+            }}}),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+
+        assert_eq!(
+            revocation_requests(&server)
+                .iter()
+                .map(|request| request.body.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "token=rt-1&token_type_hint=refresh_token",
+                "token=at-1&token_type_hint=access_token"
+            ]
+        );
+        assert_eq!(stored_flow_store(&server)["mcpOAuth"].get(&key), None);
+        let debug = debug.lock().unwrap().clone();
+        for line in [
+            "No client_id available for refresh_token revocation - server may reject",
+            "Failed to revoke refresh token: Request failed with status code 400",
+            "Failed to revoke access token: Request failed with status code 400",
+        ] {
+            assert!(debug.contains(&line.to_string()), "{line} in {debug:#?}");
+        }
+    }
+
+    /// CC `:583-617`: re-authenticating keeps the step-up scope and the two
+    /// discovery URLs — the bulky legacy metadata stripped — in an entry
+    /// with no tokens; with no tokens stored, nothing is sent.
+    #[test]
+    fn revoking_for_reauthentication_preserves_the_step_up_state() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        let base = server.base_url();
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {
+                "serverName": "docs",
+                "accessToken": "",
+                "expiresAt": 0,
+                "clientId": "dcr-client",
+                "stepUpScope": "mcp:admin",
+                "discoveryState": {
+                    "authorizationServerUrl": base,
+                    "resourceMetadataUrl": format!("{base}/.well-known/oauth-protected-resource/mcp"),
+                    "authorizationServerMetadata": {"large": "legacy blob"},
+                },
+            }}}),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, true)).unwrap();
+
+        assert!(server.requests().is_empty(), "{:#?}", server.requests());
+        // Compared as text: the keys come in the spread's order.
+        assert_eq!(
+            stored_flow_store(&server)["mcpOAuth"][&key].to_string(),
+            serde_json::json!({
+                "serverName": "docs",
+                "serverUrl": format!("{base}/mcp"),
+                "accessToken": "",
+                "expiresAt": 0,
+                "stepUpScope": "mcp:admin",
+                "discoveryState": {
+                    "authorizationServerUrl": base,
+                    "resourceMetadataUrl": format!("{base}/.well-known/oauth-protected-resource/mcp"),
+                },
+            })
+            .to_string()
+        );
+        let debug = debug.lock().unwrap().clone();
+        for line in [
+            "No tokens to revoke",
+            "Preserved step-up auth state across revocation",
+        ] {
+            assert!(debug.contains(&line.to_string()), "{line} in {debug:#?}");
+        }
+    }
+
+    /// CC `:583-617` tests the discovery state for truth: an empty object is
+    /// one, so it is written back (as `{}`) even with no step-up scope.
+    #[test]
+    fn an_empty_discovery_state_is_still_preserved() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {
+                "accessToken": "",
+                "expiresAt": 0,
+                "discoveryState": {},
+            }}}),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, true)).unwrap();
+
+        assert_eq!(
+            stored_flow_store(&server)["mcpOAuth"][&key]["discoveryState"],
+            serde_json::json!({})
+        );
+    }
+
+    /// CC `:472-474`: with no MCP OAuth stored at all, nothing is done — not
+    /// even the "No tokens to revoke" line.
+    #[test]
+    fn revoking_with_no_mcp_oauth_stored_does_nothing() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        write_flow_store(&server, serde_json::json!({"other": "kept"}));
+        let before = std::fs::read(server.config_home().join(get_storage_file_name())).unwrap();
+
+        block_on(revoke_server_tokens("docs", &flow_config(&server), true)).unwrap();
+
+        assert_eq!(
+            std::fs::read(server.config_home().join(get_storage_file_name())).unwrap(),
+            before
+        );
+        assert!(
+            debug.lock().unwrap().is_empty(),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+    }
+
+    /// The gate closed with tokens stored: the metadata discovery — the
+    /// revocation's first outlet — refuses, the refusal is returned instead
+    /// of being logged as a failed revocation, and the store keeps its bytes.
+    #[test]
+    fn a_closed_gate_refuses_the_revocation_discovery() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        let debug = capture_mcp_debug();
+        with_temp_config_home(|home| {
+            let config = test_http_config();
+            let store = home.join(get_storage_file_name());
+            std::fs::write(
+                &store,
+                serde_json::json!({"mcpOAuth": {flow_server_key(&config): {
+                    "accessToken": "at-1",
+                    "refreshToken": "rt-1",
+                    "expiresAt": 0,
+                    "discoveryState": {"authorizationServerUrl": "http://127.0.0.1:9"},
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+            let before = std::fs::read(&store).unwrap();
+
+            let error = block_on(revoke_server_tokens("docs", &config, false))
+                .expect_err("the closed gate refuses the revocation");
+
+            assert!(
+                error
+                    .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>(
+                    )
+                    .is_some(),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&store).unwrap(), before);
+        });
+        // Neither logged as a failed revocation nor past the revocation to
+        // "No tokens to revoke": nothing at all.
+        assert!(
+            debug.lock().unwrap().is_empty(),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+    }
+
+    /// CC `:567-570`: an error inside the best-effort `try` — here the
+    /// configured metadata URL is not HTTPS, which `fetchAuthServerMetadata`
+    /// refuses before discovery — is logged, nothing is sent, and the entry
+    /// is still cleared.
+    #[test]
+    fn a_failed_revocation_attempt_is_logged_and_the_entry_still_cleared() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let base = server.base_url();
+        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+            oauth: Some(serde_json::json!({ "authServerMetadataUrl": format!("{base}/m") })),
+            ..flow_config(&server)
+        };
+        let key = flow_server_key(&config);
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {"accessToken": "at-1", "expiresAt": 0}}}),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+
+        assert!(server.requests().is_empty(), "{:#?}", server.requests());
+        assert_eq!(stored_flow_store(&server)["mcpOAuth"].get(&key), None);
+        assert!(
+            debug.lock().unwrap().contains(&format!(
+                "Failed to revoke tokens: authServerMetadataUrl must use https:// (got: {base}/m)"
+            )),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+    }
+
+    /// CC `:492-500`: no metadata found, then metadata with no revocation
+    /// endpoint — each logged, nothing revoked, the entry cleared.
+    #[test]
+    fn without_a_revocation_endpoint_nothing_is_revoked() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        let base = server.base_url();
+        let entry = serde_json::json!({"mcpOAuth": {key.clone(): {
+            "accessToken": "at-1",
+            "expiresAt": 0,
+            "discoveryState": {"authorizationServerUrl": base},
+        }}});
+
+        write_flow_store(&server, entry.clone());
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"No OAuth metadata found".to_string()),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+        assert_eq!(stored_flow_store(&server)["mcpOAuth"].get(&key), None);
+
+        server.respond(
+            "GET /.well-known/oauth-authorization-server",
+            200,
+            mcp_as_metadata(&base).to_string(),
+        );
+        write_flow_store(&server, entry);
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+        assert!(
+            debug
+                .lock()
+                .unwrap()
+                .contains(&"Server does not support token revocation".to_string()),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+        assert!(revocation_requests(&server).is_empty());
+        assert_eq!(stored_flow_store(&server)["mcpOAuth"].get(&key), None);
+    }
+
+    /// CC `:421-422`: a client ID with no secret goes in the body alone.
+    #[test]
+    fn a_client_id_without_a_secret_goes_in_the_body() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_revocation(&server, serde_json::json!({}));
+        let config = flow_config(&server);
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {flow_server_key(&config): {
+                "accessToken": "at-1",
+                "expiresAt": 0,
+                "clientId": "cid",
+                "discoveryState": {"authorizationServerUrl": server.base_url()},
+            }}}),
+        );
+
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+
+        assert_eq!(
+            revocation_requests(&server)
+                .iter()
+                .map(|request| (request.header("authorization"), request.body.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                None,
+                "token=at-1&token_type_hint=access_token&client_id=cid"
+            )]
+        );
+    }
+
+    /// CC `:435-458`: a 401 is retried with Bearer auth only when there is
+    /// an access token, and a retry that is refused too is the token's
+    /// failure.
+    #[test]
+    fn a_401_is_retried_only_with_an_access_token_and_a_refused_retry_fails() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let debug = capture_mcp_debug();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_revocation(&server, serde_json::json!({}));
+        server.respond("POST /revoke", 401, "");
+        let config = flow_config(&server);
+        let key = flow_server_key(&config);
+        let base = server.base_url();
+
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key.clone(): {
+                "refreshToken": "rt-1",
+                "expiresAt": 0,
+                "discoveryState": {"authorizationServerUrl": base},
+            }}}),
+        );
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+        assert_eq!(revocation_requests(&server).len(), 1);
+        assert!(
+            debug.lock().unwrap().contains(
+                &"Failed to revoke refresh token: Request failed with status code 401".to_string()
+            ),
+            "{:#?}",
+            debug.lock().unwrap()
+        );
+
+        debug.lock().unwrap().clear();
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuth": {key: {
+                "accessToken": "at-1",
+                "expiresAt": 0,
+                "discoveryState": {"authorizationServerUrl": base},
+            }}}),
+        );
+        block_on(revoke_server_tokens("docs", &config, false)).unwrap();
+        let revocations = revocation_requests(&server);
+        assert_eq!(
+            revocations[1..]
+                .iter()
+                .map(|request| request.header("authorization"))
+                .collect::<Vec<_>>(),
+            [None, Some("Bearer at-1")]
+        );
+        let debug = debug.lock().unwrap().clone();
+        for line in [
+            "Got 401, retrying access_token revocation with Bearer auth",
+            "Failed to revoke access token: Request failed with status code 401",
+        ] {
+            assert!(debug.contains(&line.to_string()), "{line} in {debug:#?}");
+        }
     }
 }

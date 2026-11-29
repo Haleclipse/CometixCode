@@ -421,7 +421,7 @@ pub fn MCPRemoteServerMenu<'a>(
                         .await
                         {
                             // Cometix-specific deviation: CC's `revokeServerTokens`
-                            // is best-effort and never throws (`auth.ts:467-570`),
+                            // is best-effort and never throws (`auth.ts:467-618`),
                             // so `handleClearAuth` (`MCPRemoteServerMenu.tsx:428-472`)
                             // has no failure exit. Rust's local token clear can
                             // fail; that is reported, as a system row out of
