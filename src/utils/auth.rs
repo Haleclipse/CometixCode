@@ -466,13 +466,6 @@ pub fn prefetch_api_key_from_api_key_helper_if_safe(is_non_interactive_session: 
     });
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaudeAiCredentialsSnapshot {
-    /// The optional stored subscription type from official secure storage. The
-    /// OAuth access token itself is intentionally not retained in this snapshot.
-    pub subscription_type: Option<String>,
-}
-
 /// Maps to CC `utils/auth.ts` `getClaudeAIOAuthTokens()` read shape for
 /// runtime callers that must attach an existing token to a transport.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -831,17 +824,6 @@ fn credentials_json_tokens(value: &serde_json::Value) -> Option<ClaudeAiOAuthTok
     })
 }
 
-fn credentials_json_snapshot(value: &serde_json::Value) -> Option<ClaudeAiCredentialsSnapshot> {
-    let tokens = credentials_json_tokens(value)?;
-    if !crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes)) {
-        return None;
-    }
-
-    Some(ClaudeAiCredentialsSnapshot {
-        subscription_type: tokens.subscription_type,
-    })
-}
-
 #[cfg(test)]
 static LAST_PREPARED_OAUTH_CREDENTIALS: std::sync::Mutex<Option<serde_json::Value>> =
     std::sync::Mutex::new(None);
@@ -986,15 +968,7 @@ fn saved_oauth_tokens(
     }
 }
 
-pub fn read_claude_ai_credentials_snapshot(
-    _get_env: &impl Fn(&str) -> Option<String>,
-) -> Option<ClaudeAiCredentialsSnapshot> {
-    crate::utils::secure_storage::get_secure_storage()
-        .read()
-        .and_then(|value| credentials_json_snapshot(&value))
-}
-
-/// Maps to: CC `utils/auth.ts:1256-1297` `getClaudeAIOAuthTokens`.
+/// Maps to: CC `utils/auth.ts:1255-1300` `getClaudeAIOAuthTokens`.
 pub fn get_claude_ai_oauth_tokens() -> Option<ClaudeAiOAuthTokensSnapshot> {
     if crate::utils::env_utils::is_bare_mode() {
         return None;
@@ -2583,13 +2557,8 @@ mod tests {
 
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
         crate::utils::config::set_test_global_config(Some(GlobalConfig::default()));
-        let get_env = |key: &str| crate::utils::process_env::var(key);
         assert!(is_claude_ai_subscriber());
-        assert_eq!(
-            read_claude_ai_credentials_snapshot(&get_env)
-                .and_then(|snapshot| snapshot.subscription_type),
-            Some("team".to_string())
-        );
+        assert_eq!(get_subscription_type(), Some("team".to_string()));
         assert_eq!(
             get_auth_token_source(),
             AuthTokenSourceStatus {
@@ -2604,8 +2573,11 @@ mod tests {
         let _ = std::fs::remove_dir(dir);
     }
 
+    /// CC `getClaudeAIOAuthTokens` (`:1289-1295`): the stored entry is
+    /// returned unless its access token is falsy; the scope check is
+    /// `shouldUseClaudeAIAuth`'s, in the subscriber check, not the read's.
     #[test]
-    fn plaintext_credentials_scope_parser_requires_access_token_and_inference_scope() {
+    fn plaintext_credentials_need_an_access_token_and_leave_scopes_to_the_subscriber_check() {
         let valid = serde_json::json!({
             "claudeAiOauth": {
                 "accessToken": "oauth-token",
@@ -2616,11 +2588,11 @@ mod tests {
                 "rateLimitTier": "pro"
             }
         });
-        assert_eq!(
-            credentials_json_snapshot(&valid).and_then(|snapshot| snapshot.subscription_type),
-            Some("pro".to_string())
-        );
         let tokens = credentials_json_tokens(&valid).expect("tokens should parse");
+        assert!(crate::services::oauth::client::should_use_claude_ai_auth(
+            Some(&tokens.scopes)
+        ));
+        assert_eq!(tokens.subscription_type.as_deref(), Some("pro"));
         assert_eq!(tokens.access_token, "oauth-token");
         assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-token"));
 
@@ -2646,14 +2618,17 @@ mod tests {
                 "scopes": ["user:profile"]
             }
         });
-        assert!(credentials_json_snapshot(&api_only).is_none());
+        let api_only_tokens = credentials_json_tokens(&api_only).expect("tokens should parse");
+        assert!(!crate::services::oauth::client::should_use_claude_ai_auth(
+            Some(&api_only_tokens.scopes)
+        ));
 
         let missing_token = serde_json::json!({
             "claudeAiOauth": {
                 "scopes": ["user:inference"]
             }
         });
-        assert!(credentials_json_snapshot(&missing_token).is_none());
+        assert!(credentials_json_tokens(&missing_token).is_none());
     }
 
     #[test]

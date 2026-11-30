@@ -50,7 +50,9 @@ struct FileChangedWatcherState {
     notify_callback: Option<EnvHookNotifier>,
 }
 
-/// Test/debug snapshot of the watcher state.
+/// The watcher state as the tests read it. CC exports no reader of this
+/// module's state.
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileChangedWatcherSnapshot {
     pub current_cwd: String,
@@ -321,6 +323,7 @@ pub fn reset_file_changed_watcher_for_testing() {
     dispose_file_changed_watcher();
 }
 
+#[cfg(test)]
 pub fn file_changed_watcher_snapshot() -> FileChangedWatcherSnapshot {
     let state = FILE_CHANGED_WATCHER_STATE
         .lock()

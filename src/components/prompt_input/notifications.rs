@@ -244,25 +244,6 @@ pub fn token_usage_from_messages(messages: &[crate::types::message::Message]) ->
         as u64
 }
 
-/// P6: overage flag (CC `useClaudeAiLimits().isUsingOverage`).
-pub fn set_overage_mode(store: &AppStore, enabled: bool) {
-    store.replace_with(|state| {
-        let mut limits = (*state.claude_ai_limits).clone();
-        limits.is_using_overage = enabled;
-        state.claude_ai_limits = std::sync::Arc::new(limits);
-    });
-}
-
-/// P6: apply limits service snapshot to AppState overage flag.
-pub fn apply_claude_ai_limits(
-    store: &AppStore,
-    limits: &crate::services::claude_ai_limits::ClaudeAiLimits,
-) {
-    store.replace_with(|state| {
-        state.claude_ai_limits = std::sync::Arc::new(limits.clone());
-    });
-}
-
 fn notification_color(color: Option<NotificationColor>, theme: &Theme) -> Color {
     match color {
         Some(NotificationColor::Error) => theme.error,
@@ -1158,15 +1139,5 @@ mod tests {
             0,
             "post-compact, pre-new-response count must drop pre-boundary usage"
         );
-    }
-
-    #[test]
-    fn set_overage_mode_writes_app_state() {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        set_overage_mode(&store, true);
-        assert!(store.get().claude_ai_limits.is_using_overage);
     }
 }

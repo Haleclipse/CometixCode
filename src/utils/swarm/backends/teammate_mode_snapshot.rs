@@ -99,7 +99,8 @@ pub fn get_teammate_mode_from_snapshot() -> TeammateMode {
         .unwrap_or(TeammateMode::Auto)
 }
 
-/// Test/support reset for the module-level snapshot.
+/// Resets the module-level snapshot between tests. CC's module has no reset.
+#[cfg(test)]
 pub fn reset_teammate_mode_snapshot_for_test() {
     *TEAMMATE_MODE_SNAPSHOT.lock().unwrap() = TeammateModeSnapshotState::default();
 }
