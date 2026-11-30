@@ -14,11 +14,7 @@ use crate::commands::resume::resume::ResumeCommand;
 use crate::commands::skills::skills::SkillsCommand;
 use crate::commands::{doctor, fast, mcp, memory, model, permissions, resume, theme};
 use crate::components::bash_mode_progress::BashModeProgress;
-use crate::components::desktop_handoff::DesktopHandoffState;
-use crate::components::desktop_upsell::{
-    DesktopUpsellDone, DesktopUpsellStartup, DesktopUpsellStartupSnapshot,
-    get_desktop_upsell_config, should_show_desktop_upsell_startup,
-};
+use crate::components::desktop_upsell::{DesktopUpsellStartup, should_show_desktop_upsell_startup};
 use crate::components::effort_picker::EffortPicker;
 use crate::components::exit_flow::{ExitFlow, ExitFlowDone};
 use crate::components::export_dialog::{ExportDialog, ExportDialogResult};
@@ -29,7 +25,7 @@ use crate::components::permissions::{
     PermissionRequest, SandboxPermissionRequest, WorkerPendingPermission,
 };
 use crate::components::prompt_input::{PromptInput, PromptSubmission};
-use crate::components::remote_callout::{RemoteCallout, RemoteCalloutDone};
+use crate::components::remote_callout::{RemoteCallout, RemoteCalloutSelection};
 use crate::components::sandbox::SandboxSettings;
 use crate::components::settings::{Settings, SettingsTab};
 use crate::components::spinner::{SpinnerMode, SpinnerWithVerb};
@@ -54,7 +50,6 @@ use crate::types::message::{
 };
 use crate::types::permissions::{PermissionPromptChoice, PermissionPromptResponse, ToolUseConfirm};
 use crate::utils::classifier_approvals::{ClassifierApprovalsState, ClassifierChecking};
-use crate::utils::config::GlobalConfig;
 use crate::utils::handle_prompt_submit::{HandlePromptSubmit, HandlePromptSubmitResult};
 use crate::utils::messages::{history_model_messages, project_history_rows};
 use crate::utils::process_user_input::process_slash_command::{
@@ -220,39 +215,6 @@ impl ReplProps {
         }
         .into_any()
     }
-}
-
-/// Maps to CC `screens/REPL.tsx` startup dialog state seed
-/// `showDesktopUpsellStartup`.
-///
-/// Safety boundary: official REPL computes it by reading global config and
-/// GrowthBook. Cometix consumes an explicit snapshot context; the read-only
-/// producer below never writes config, initializes GrowthBook, or launches
-/// Desktop.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReplStartupDialogSnapshot {
-    pub desktop_upsell: Option<DesktopUpsellStartupSnapshot>,
-    pub desktop_handoff_state: DesktopHandoffState,
-    pub desktop_handoff_error: Option<String>,
-    pub desktop_handoff_download_message: Option<String>,
-}
-
-fn node_platform_from_rust() -> String {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        "windows" => "win32",
-        other => other,
-    }
-    .to_string()
-}
-
-fn node_arch_from_rust() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        other => other,
-    }
-    .to_string()
 }
 
 /// Maps to: CC `screens/REPL.tsx` `const mainLoopModel = useMainLoopModel()`.
@@ -1152,28 +1114,6 @@ fn apply_repl_query_turn_context(
     params.tool_use_context.on_compact_progress = on_compact_progress;
     // CC `REPL.tsx:3245` `setToolJSX` on the same builder call.
     params.tool_use_context.set_local_ui = set_local_ui;
-}
-
-impl ReplStartupDialogSnapshot {
-    /// Maps to CC `screens/REPL.tsx` startup dialog seed construction for
-    /// `shouldShowDesktopUpsellStartup()` using already-loaded config.
-    ///
-    /// The Remote Callout is not a startup seed: CC shows it only once the
-    /// `/remote-control` command sets `showRemoteCallout` (`bridge.tsx:86-92`).
-    pub fn from_readonly_global_config(global_config: &GlobalConfig) -> Self {
-        Self {
-            desktop_upsell: Some(DesktopUpsellStartupSnapshot {
-                platform: node_platform_from_rust(),
-                arch: node_arch_from_rust(),
-                config: get_desktop_upsell_config(),
-                desktop_upsell_dismissed: global_config.desktop_upsell_dismissed.unwrap_or(false),
-                desktop_upsell_seen_count: global_config.desktop_upsell_seen_count.unwrap_or(0),
-            }),
-            desktop_handoff_state: DesktopHandoffState::Checking,
-            desktop_handoff_error: None,
-            desktop_handoff_download_message: None,
-        }
-    }
 }
 
 /// Maps to: CC `screens/REPL.tsx`:2664-2683, the return type of
@@ -5487,10 +5427,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             scheduler
         }))
     });
-    let startup_dialog_snapshot = hooks
-        .try_use_context::<ReplStartupDialogSnapshot>()
-        .map(|context| (*context).clone())
-        .unwrap_or_default();
     let status_notice_context = hooks
         .try_use_context::<StatusNoticeContext>()
         .map(|context| (*context).clone())
@@ -5498,10 +5434,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let external_editor_runtime = hooks
         .try_use_context::<crate::utils::prompt_editor::ExternalEditorRuntime>()
         .map(|runtime| *runtime);
-    let initial_show_desktop_upsell = startup_dialog_snapshot
-        .desktop_upsell
-        .as_ref()
-        .is_some_and(should_show_desktop_upsell_startup);
 
     let mut active_local_command_ui = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
     // The last member of each payload below is the `done` sender of the
@@ -5904,8 +5836,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // (`bridge.tsx:86-92`); the REPL reads and dismisses it.
     let show_remote_callout =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.show_remote_callout);
-    // Maps to CC `REPL.tsx` `showDesktopUpsellStartup` local state.
-    let mut show_desktop_upsell_startup = hooks.use_state(move || initial_show_desktop_upsell);
+    // Maps to CC `REPL.tsx:1130-1132` `showDesktopUpsellStartup`:
+    // `useState(() => shouldShowDesktopUpsellStartup())`.
+    let mut show_desktop_upsell_startup = hooks.use_state(should_show_desktop_upsell_startup);
     // Maps to CC `REPL.tsx` `exitFlow` state. The Rust path renders
     // `ExitFlow` and lets the app loop exit; CC's `gracefulShutdown(0,
     // 'prompt_input_exit')` runs once the loop is over
@@ -10735,20 +10668,21 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         exit_flow_active.set(false);
     };
     let app_store_for_remote_done = app_store.clone();
-    let on_remote_callout_done = move |done: RemoteCalloutDone| {
-        // Official REPL enables bridge app-state when selection is `enable`.
-        // Safe Cometix only dismisses this startup dialog; bridge runtime work
-        // belongs to the dedicated Remote Control/bridge slice.
-        let _selection = done.selection;
-        let _would_mark_seen = done.would_mark_seen;
-        // B3 flip-audit: CC REPL.tsx:6610-6614 — `if (!prev.showRemoteCallout)
-        // return prev` before the dismissing spread.
+    // Maps to: CC `REPL.tsx:6607-6621`: the callout closes, and `enable`
+    // turns the bridge on for the session in the same update. The bridge
+    // itself (`useReplBridge`) is not ported.
+    let on_remote_callout_done = move |selection: RemoteCalloutSelection| {
         app_store_for_remote_done.set_state(|prev| {
             if !prev.show_remote_callout {
                 return crate::state::store::UpdateDecision::Same(());
             }
             let mut next = (**prev).clone();
             next.show_remote_callout = false;
+            if selection == RemoteCalloutSelection::Enable {
+                next.repl_bridge_enabled = true;
+                next.repl_bridge_explicit = true;
+                next.repl_bridge_outbound_only = false;
+            }
             crate::state::store::UpdateDecision::Replace {
                 next: Arc::new(next),
                 result: (),
@@ -10835,13 +10769,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             }
             hint_recommendation_for_response.set(None);
         };
-    let on_desktop_upsell_done = move |done: DesktopUpsellDone| {
-        // Official startup upsell ignores DesktopHandoff result payloads and
-        // just dismisses. Safe Cometix also avoids config writes and handoff
-        // side effects; the callback keeps would-* metadata internal.
-        let _done = done;
-        show_desktop_upsell_startup.set(false);
-    };
+    // Maps to: CC `REPL.tsx:6649-6650` `<DesktopUpsellStartup onDone={() =>
+    // setShowDesktopUpsellStartup(false)} />`.
+    let on_desktop_upsell_done = move |_| show_desktop_upsell_startup.set(false);
 
     // This is the REPL's only return: every screen state, every dialog and
     // every panel is a child of the one tree below, so a dialog appearing is a
@@ -11466,12 +11396,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     )
                 }.into_any()),
                 Some(FocusedInputDialog::DesktopUpsell) => Some(element! {
-                    DesktopUpsellStartup(
-                        handoff_state: startup_dialog_snapshot.desktop_handoff_state,
-                        handoff_error: startup_dialog_snapshot.desktop_handoff_error.clone(),
-                        handoff_download_message: startup_dialog_snapshot.desktop_handoff_download_message.clone(),
-                        on_done: on_desktop_upsell_done,
-                    )
+                    DesktopUpsellStartup(on_done: on_desktop_upsell_done)
                 }.into_any()),
                 _ => None,
             })
@@ -18058,25 +17983,6 @@ mod tests {
     }
 
     #[derive(Default, Props)]
-    struct ReplStartupDialogHarnessProps {
-        snapshot: ReplStartupDialogSnapshot,
-    }
-
-    #[component]
-    fn ReplStartupDialogHarness(
-        props: &ReplStartupDialogHarnessProps,
-    ) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                ContextProvider(value: Context::owned(props.snapshot.clone())) {
-                    IsolatedRepl
-                }
-            }
-        }
-    }
-
-    #[derive(Default, Props)]
     struct ReplStatusNoticeHarnessProps {
         context: StatusNoticeContext,
     }
@@ -18473,31 +18379,8 @@ mod tests {
             })
     }
 
-    fn repl_startup_dialog_app(snapshot: ReplStartupDialogSnapshot) -> AnyElement<'static> {
-        element!(ReplStartupDialogHarness(snapshot: snapshot)).into_any()
-    }
-
     fn repl_status_notice_app(context: StatusNoticeContext) -> AnyElement<'static> {
         element!(ReplStatusNoticeHarness(context: context)).into_any()
-    }
-
-    /// A startup snapshot that shows the Desktop upsell.
-    fn startup_dialog_snapshot() -> ReplStartupDialogSnapshot {
-        ReplStartupDialogSnapshot {
-            desktop_upsell: Some(DesktopUpsellStartupSnapshot {
-                platform: "darwin".to_string(),
-                arch: "arm64".to_string(),
-                config: crate::components::desktop_upsell::DesktopUpsellConfig {
-                    enable_shortcut_tip: false,
-                    enable_startup_dialog: true,
-                },
-                desktop_upsell_dismissed: false,
-                desktop_upsell_seen_count: 0,
-            }),
-            desktop_handoff_state: DesktopHandoffState::Checking,
-            desktop_handoff_error: None,
-            desktop_handoff_download_message: None,
-        }
     }
 
     #[test]
@@ -18574,27 +18457,6 @@ mod tests {
             "canvas=\n{text}"
         );
         assert!(text.contains("/memory to edit"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn repl_startup_dialog_snapshot_reads_desktop_config_without_remote_autoguess() {
-        let mut config = GlobalConfig::default();
-        config.desktop_upsell_seen_count = Some(1);
-        config.desktop_upsell_dismissed = Some(false);
-        config.cached_growth_book_features = Some(std::collections::HashMap::from([(
-            "tengu_desktop_upsell".to_string(),
-            serde_json::json!({"enable_startup_dialog": true}),
-        )]));
-
-        let snapshot = ReplStartupDialogSnapshot::from_readonly_global_config(&config);
-        let desktop = snapshot.desktop_upsell.expect("desktop snapshot");
-
-        // The seen-count/dismissed fields are ordinary user config and still
-        // come from the snapshot; the upsell gate itself is inert because the
-        // cached GrowthBook payload no longer feeds it.
-        assert!(!desktop.config.enable_startup_dialog);
-        assert_eq!(desktop.desktop_upsell_seen_count, 1);
-        assert!(!desktop.desktop_upsell_dismissed);
     }
 
     #[test]
@@ -19421,67 +19283,52 @@ mod tests {
         );
     }
 
+    /// CC `REPL.tsx:6607-6621`: the callout, shown once `showRemoteCallout`
+    /// is set (CC's `/remote-control` sets it, `bridge.tsx:86-92`; here the
+    /// store starts with it), closes on `onDone`, and `enable` turns the
+    /// bridge on for the session in the same update; `dismiss` leaves the
+    /// bridge fields alone. Its place before the Desktop upsell in the focus
+    /// order is `get_focused_input_dialog`'s test: the upsell's gate reads
+    /// the frozen-off `tengu_desktop_upsell`, so it cannot show here.
     #[test]
-    fn repl_remote_callout_takes_focus_before_desktop_upsell() {
+    fn repl_remote_callout_enable_turns_the_bridge_on_and_dismiss_does_not() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        // The callout shows once `showRemoteCallout` is set, which CC's
-        // `/remote-control` does (`bridge.tsx:86-92`); here the store starts
-        // with it. Waits for the callout's first full frame, then exits:
-        // nothing dismisses the callout, so the priority check covers every
-        // frame.
-        let mut initial = crate::state::app_state_store::AppState::default();
-        initial.show_remote_callout = true;
-        let store = crate::state::store::AppStore::new(initial, None);
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ContextProvider(value: Context::owned(startup_dialog_snapshot())) {
-                    IsolatedRepl(app_store: Some(store))
+        let answer = |keys: Vec<TerminalEvent>| {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            initial.show_remote_callout = true;
+            initial.repl_bridge_outbound_only = true;
+            let store = crate::state::store::AppStore::new(initial, None);
+            let app = element! {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
                 }
             }
-        }
-        .into_any();
-        let final_needles = ["Remote Control", "claude.ai/"];
-        let rendered = script_frame_texts(&run_repl_script_to_exit(
-            app,
-            vec![script_step(&final_needles, Vec::new())],
-        ));
-        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
-
-        assert!(text.contains("Remote Control"), "canvas=\n{text}");
-        assert!(text.contains("claude.ai/"), "canvas=\n{text}");
-        for text in &rendered {
-            assert!(
-                !text.contains("Try Claude Code Desktop"),
-                "desktop upsell should wait behind remote callout:\n{text}"
+            .into_any();
+            run_repl_script(
+                app,
+                vec![
+                    script_step(&["Enable Remote Control for this session"], keys),
+                    script_step(&["? for shortcuts"], Vec::new()),
+                ],
             );
-        }
-    }
+            let state = store.get();
+            (
+                state.show_remote_callout,
+                state.repl_bridge_enabled,
+                state.repl_bridge_explicit,
+                state.repl_bridge_outbound_only,
+            )
+        };
 
-    #[test]
-    fn repl_startup_dialog_desktop_upsell_renders_without_remote_side_effects() {
-        // Mirror the process runtime published by the production entrypoint.
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        // No Remote Callout: the store starts with `showRemoteCallout` off,
-        // as it does until `/remote-control` sets it.
-        //
-        // Waits for the dialog's first full frame, then exits, so the leak
-        // check covers every frame.
-        let final_needles = ["Try Claude Code Desktop", "visual diffs"];
-        let rendered = script_frame_texts(&run_repl_script_to_exit(
-            repl_startup_dialog_app(startup_dialog_snapshot()),
-            vec![script_step(&final_needles, Vec::new())],
-        ));
-        let text = &rendered[first_frame_index_with(&rendered, &final_needles)];
-
-        assert!(text.contains("Try Claude Code Desktop"), "canvas=\n{text}");
-        assert!(text.contains("visual diffs"), "canvas=\n{text}");
-        for text in &rendered {
-            assert!(
-                !text.contains("would_mark_seen"),
-                "safe callback metadata should not leak into UI:\n{text}"
-            );
-        }
+        assert_eq!(
+            answer(vec![key(KeyCode::Enter)]),
+            (false, true, true, false)
+        );
+        assert_eq!(
+            answer(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+            (false, false, false, true)
+        );
     }
 
     fn write_resume_fixture(

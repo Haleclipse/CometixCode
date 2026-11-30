@@ -440,8 +440,9 @@ pub struct AppState {
     /// Maps to: CC AppStateStore.ts:155 `replBridgeInitialName`.
     pub repl_bridge_initial_name: Option<String>,
     /// Maps to: CC AppStateStore.ts:157 `showRemoteCallout` — top-level
-    /// sibling of the replBridge* fields, not nested under them. Seeded from
-    /// the startup RemoteCallout snapshot; dismissed by the callout dialog.
+    /// sibling of the replBridge* fields, not nested under them. Set by
+    /// `/remote-control` (`bridge.tsx:86-92`, not ported); cleared by the
+    /// callout's `onDone` in the REPL (`REPL.tsx:6607-6621`).
     pub show_remote_callout: bool,
     /// Maps to: CC `AppState.standaloneAgentContext` — non-swarm custom
     /// name/color for the swarm banner (resume / agent metadata).

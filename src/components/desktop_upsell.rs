@@ -1,15 +1,18 @@
 //! Maps to: CC `components/DesktopUpsell/DesktopUpsellStartup.tsx`.
 //!
-//! Safety boundary: official startup upsell reads GrowthBook/global config,
-//! increments `desktopUpsellSeenCount`, writes `desktopUpsellDismissed`, logs
-//! analytics, and can enter `DesktopHandoff`. Cometix keeps the official gate
-//! logic pure through `DesktopUpsellStartupSnapshot` and emits callback results
-//! describing intended writes. It does not read/write config, log analytics,
-//! open URLs, flush sessions, launch desktop, or shut down the process.
+//! The startup dialog's gate reads the platform, the dynamic config and the
+//! global config itself (`shouldShowDesktopUpsellStartup`), and the dialog
+//! counts itself seen on mount and writes the dismissal for "Don't ask
+//! again", as CC's does. "Open in Claude Code Desktop" enters
+//! `DesktopHandoff`, whose install probe, download, deep link and exit are
+//! not ported: its state comes through the `handoff_*` props.
 
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
-use crate::components::design_system::dialog::Dialog;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::components::desktop_handoff::{DesktopHandoff, DesktopHandoffDone, DesktopHandoffState};
+use crate::components::permissions::permission_dialog::PermissionDialog;
 use iocraft::prelude::*;
 
 /// Maps to CC `DesktopUpsellConfig`.
@@ -61,38 +64,42 @@ pub fn get_desktop_upsell_config() -> DesktopUpsellConfig {
     desktop_upsell_config_from_value(value.as_ref())
 }
 
-/// Snapshot for CC `shouldShowDesktopUpsellStartup()`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DesktopUpsellStartupSnapshot {
-    /// Maps to `process.platform`.
-    pub platform: String,
-    /// Maps to `process.arch`.
-    pub arch: String,
-    /// Maps to `getDesktopUpsellConfig()`.
-    pub config: DesktopUpsellConfig,
-    /// Maps to `getGlobalConfig().desktopUpsellDismissed`.
-    pub desktop_upsell_dismissed: bool,
-    /// Maps to `getGlobalConfig().desktopUpsellSeenCount`.
-    pub desktop_upsell_seen_count: u32,
+/// `process.platform`.
+fn process_platform() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
 }
 
-/// Maps to CC `isSupportedPlatform()`.
-pub fn is_supported_desktop_upsell_platform(platform: &str, arch: &str) -> bool {
-    platform == "darwin" || (platform == "win32" && arch == "x64")
+/// `process.arch`.
+fn process_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
 }
 
-/// Maps to CC `shouldShowDesktopUpsellStartup()`.
-pub fn should_show_desktop_upsell_startup(snapshot: &DesktopUpsellStartupSnapshot) -> bool {
-    if !is_supported_desktop_upsell_platform(&snapshot.platform, &snapshot.arch) {
+/// Maps to CC `DesktopUpsellStartup.tsx:28-33` `isSupportedPlatform()`.
+fn is_supported_platform() -> bool {
+    process_platform() == "darwin" || (process_platform() == "win32" && process_arch() == "x64")
+}
+
+/// Maps to CC `DesktopUpsellStartup.tsx:35-42` `shouldShowDesktopUpsellStartup()`.
+pub fn should_show_desktop_upsell_startup() -> bool {
+    if !is_supported_platform() {
         return false;
     }
-    if !snapshot.config.enable_startup_dialog {
+    if !get_desktop_upsell_config().enable_startup_dialog {
         return false;
     }
-    if snapshot.desktop_upsell_dismissed {
+    let config = crate::utils::config::load_global_config();
+    if config.desktop_upsell_dismissed == Some(true) {
         return false;
     }
-    if snapshot.desktop_upsell_seen_count >= 3 {
+    if config.desktop_upsell_seen_count.unwrap_or(0) >= 3 {
         return false;
     }
     true
@@ -144,90 +151,76 @@ pub fn desktop_upsell_options() -> Vec<SelectOptionData> {
     ]
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DesktopUpsellDone {
-    pub selection: DesktopUpsellSelection,
-    /// True when official `handleSelect('never')` would write
-    /// `desktopUpsellDismissed: true`.
-    pub would_mark_dismissed: bool,
-    /// Set when the user chose "try" and the nested `DesktopHandoff` completed.
-    pub handoff: Option<DesktopHandoffDone>,
-}
-
+/// Maps to CC `DesktopUpsellStartup.tsx:46-48` `Props`, with the state of the
+/// unported `DesktopHandoff`.
 #[derive(Default, Props)]
 pub struct DesktopUpsellStartupProps<'a> {
-    pub on_done: HandlerMut<'a, DesktopUpsellDone>,
+    pub on_done: HandlerMut<'a, ()>,
     pub handoff_state: DesktopHandoffState,
     pub handoff_error: Option<String>,
     pub handoff_download_message: Option<String>,
 }
 
-/// Maps to CC `DesktopUpsellStartup`.
+/// Maps to CC `DesktopUpsellStartup.tsx:50-108` `DesktopUpsellStartup`.
 #[component]
 pub fn DesktopUpsellStartup<'a>(
     props: &mut DesktopUpsellStartupProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // `:51`.
     let mut show_handoff = hooks.use_state(|| false);
-    let focused_index = hooks.use_state(|| 0usize);
+
+    // `:53-61`: count the dialog seen on mount.
+    hooks.use_effect(
+        || {
+            let new_count = crate::utils::config::load_global_config()
+                .desktop_upsell_seen_count
+                .unwrap_or(0)
+                + 1;
+            let _ = crate::utils::config::save_global_config(|prev| {
+                if prev.desktop_upsell_seen_count.unwrap_or(0) >= new_count {
+                    return;
+                }
+                prev.desktop_upsell_seen_count = Some(new_count);
+            });
+            crate::services::analytics::log_event(
+                "tengu_desktop_upsell_shown",
+                serde_json::json!({ "seen_count": new_count }),
+            );
+        },
+        (),
+    );
+
+    // `handleSelect`'s argument, handed from the Select's handlers to this
+    // body, which holds `onDone`.
     let mut pending_selection = hooks.use_state(|| Option::<DesktopUpsellSelection>::None);
-    let mut pending_done = hooks.use_state(|| Option::<DesktopUpsellDone>::None);
-    let options = desktop_upsell_options();
-    let option_count = options.len().max(1);
+    let mut pending_done = hooks.use_state(|| false);
 
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_selection = pending_selection;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_selection.set(Some(selection_from_value(&option.value)));
-                    }
-                }
-                _ => {}
-            }
-        }
-    });
-
-    let selected = { pending_selection.read().clone() };
+    // `:67-83` `handleSelect`.
+    let selected = { *pending_selection.read() };
     if let Some(selection) = selected {
         pending_selection.set(None);
         match selection {
             DesktopUpsellSelection::Try => show_handoff.set(true),
-            DesktopUpsellSelection::NotNow => pending_done.set(Some(DesktopUpsellDone {
-                selection,
-                would_mark_dismissed: false,
-                handoff: None,
-            })),
-            DesktopUpsellSelection::Never => pending_done.set(Some(DesktopUpsellDone {
-                selection,
-                would_mark_dismissed: true,
-                handoff: None,
-            })),
+            DesktopUpsellSelection::Never => {
+                let _ = crate::utils::config::save_global_config(|prev| {
+                    if prev.desktop_upsell_dismissed == Some(true) {
+                        return;
+                    }
+                    prev.desktop_upsell_dismissed = Some(true);
+                });
+                pending_done.set(true);
+            }
+            DesktopUpsellSelection::NotNow => pending_done.set(true),
         }
     }
 
-    let done = { pending_done.read().clone() };
-    if let Some(done) = done {
-        pending_done.set(None);
-        (props.on_done)(done);
+    if pending_done.get() {
+        pending_done.set(false);
+        (props.on_done)(());
     }
 
+    // `:63-65`: the handoff's `onDone` is the dialog's.
     if show_handoff.get() {
         let mut pending_done_for_handoff = pending_done;
         return element! {
@@ -235,23 +228,15 @@ pub fn DesktopUpsellStartup<'a>(
                 state: props.handoff_state,
                 error: props.handoff_error.clone(),
                 download_message: props.handoff_download_message.clone(),
-                on_done: move |handoff: DesktopHandoffDone| {
-                    pending_done_for_handoff.set(Some(DesktopUpsellDone {
-                        selection: DesktopUpsellSelection::Try,
-                        would_mark_dismissed: false,
-                        handoff: Some(handoff),
-                    }));
-                },
+                on_done: move |_: DesktopHandoffDone| pending_done_for_handoff.set(true),
             )
         }
         .into_any();
     }
 
+    // `:91-107`.
     element! {
-        Dialog(
-            title: "Try Claude Code Desktop".to_string(),
-            on_cancel: move |_| pending_selection.set(Some(DesktopUpsellSelection::NotNow)),
-        ) {
+        PermissionDialog(title: "Try Claude Code Desktop".to_string()) {
             View(flex_direction: FlexDirection::Column, padding_x: 2u32, padding_y: 1u32) {
                 View(margin_bottom: 1u32) {
                     Text(
@@ -259,12 +244,13 @@ pub fn DesktopUpsellStartup<'a>(
                         wrap: TextWrap::Wrap,
                     )
                 }
-                Select(
-                    options: options,
-                    focused_index: focused_index.get().min(option_count - 1),
-                    visible_option_count: option_count,
-                    layout: SelectLayout::CompactVertical,
-                    hide_indexes: true,
+                DesktopUpsellStartupSelect(
+                    on_change: move |value: String| {
+                        pending_selection.set(Some(selection_from_value(&value)));
+                    },
+                    on_cancel: move |_| {
+                        pending_selection.set(Some(DesktopUpsellSelection::NotNow));
+                    },
                 )
             }
         }
@@ -272,11 +258,72 @@ pub fn DesktopUpsellStartup<'a>(
     .into_any()
 }
 
+#[derive(Default, Props)]
+struct DesktopUpsellStartupSelectProps<'a> {
+    on_change: HandlerMut<'a, String>,
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// Maps to CC `DesktopUpsellStartup.tsx:100-104`, the `<Select>`: the
+/// default viewport, indexes and layout, `onChange={handleSelect}` and
+/// `onCancel={() => handleSelect('not-now')}`.
+/// L1 (inline Select state carrier, PORTING.md): the Select is written
+/// inline and unmounts when the dialog turns into `DesktopHandoff`
+/// (`:63-65`), so its hooks live here, where its keybindings and its
+/// `select` overlay go with it. No navigation policy lives here.
+#[component]
+fn DesktopUpsellStartupSelect<'a>(
+    props: &mut DesktopUpsellStartupSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let options = desktop_upsell_options();
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: options.iter().map(|option| option.value.clone()).collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    if let Some(value) = events.take_accepted() {
+        (props.on_change)(value);
+    }
+    if events.take_cancelled() {
+        (props.on_cancel)(());
+    }
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: options,
+            focused_index: navigation.focused_index().unwrap_or(0),
+            selected_value: state.committed_value(),
+            visible_option_count: navigation.visible_option_count,
+            visible_from_index: navigation.visible_from_index,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use crate::utils::test_render::{KeyBatch, play_keys_async};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
 
@@ -294,28 +341,103 @@ mod tests {
         .to_string()
     }
 
-    async fn drive(
-        events: Vec<TerminalEvent>,
-        handoff_state: DesktopHandoffState,
-        results: Arc<Mutex<Vec<DesktopUpsellDone>>>,
-    ) -> String {
-        let results_for_handler = results.clone();
+    /// Writes on, in a config home of its own whose global config starts as
+    /// `initial`, for the life of the guard. Fields drop in order: the
+    /// isolation is undone before the lock goes.
+    struct ConfigHome {
+        _writes: EnvVarGuard,
+        _home: crate::utils::test_env::IsolatedModelOptions,
+        _lock: crate::utils::test_env::TestEnvGuard<'static>,
+    }
+
+    impl ConfigHome {
+        fn with(initial: serde_json::Value) -> Self {
+            let lock = TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let home = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
+            crate::utils::config::set_test_global_config(None);
+            std::fs::write(
+                crate::utils::env::get_global_claude_file(),
+                initial.to_string(),
+            )
+            .expect("global config");
+            crate::utils::config::clear_global_config_cache_for_testing();
+            Self {
+                _writes: EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+                _home: home,
+                _lock: lock,
+            }
+        }
+
+        fn written(&self) -> serde_json::Value {
+            crate::utils::config::clear_global_config_cache_for_testing();
+            serde_json::from_str(
+                &std::fs::read_to_string(crate::utils::env::get_global_claude_file())
+                    .expect("global config"),
+            )
+            .expect("global config JSON")
+        }
+    }
+
+    /// Draws the registered overlays.
+    #[component]
+    fn OverlayProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let overlays = crate::state::app_state::use_app_state(&mut hooks, |state| {
+            state
+                .active_overlays
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        element! { Text(content: format!("overlays=[{overlays}]")) }
+    }
+
+    /// Plays `batches` on the dialog, under the keybinding runtime and the
+    /// store it mounts with in the REPL and above an [`OverlayProbe`], and
+    /// returns the settled frames and how many times it called `onDone`.
+    fn drive(batches: Vec<KeyBatch>, handoff_state: DesktopHandoffState) -> (Vec<String>, usize) {
+        let dones = Arc::new(Mutex::new(0usize));
+        let dones_for_handler = Arc::clone(&dones);
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                DesktopUpsellStartup(
-                    handoff_state: handoff_state,
-                    handoff_download_message: Some("Claude Desktop is not installed.".to_string()),
-                    on_done: move |done: DesktopUpsellDone| results_for_handler.lock().unwrap().push(done),
-                )
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let dones = Arc::clone(&dones_for_handler);
+                            element! {
+                                View(flex_direction: FlexDirection::Column, width: 100pct) {
+                                    View(width: 100pct) {
+                                        DesktopUpsellStartup(
+                                            handoff_state: handoff_state,
+                                            handoff_download_message: Some(
+                                                "Claude Desktop is not installed.".to_string(),
+                                            ),
+                                            on_done: move |_| *dones.lock().unwrap() += 1,
+                                        )
+                                    }
+                                    OverlayProbe
+                                }
+                            }
+                            .into_any()
+                        }),
+                    )
+                }
             }
         }
         .into_any();
-        let played = play_keys_async(app, (100, 24), KeyBatch::all_at_once(events)).await;
-        played
-            .frames
-            .last()
-            .expect("the run drew a frame")
-            .to_string()
+        let played = play_keys(app, (100, 24), batches);
+        let settled = played.settled.iter().map(ToString::to_string).collect();
+        let dones = *dones.lock().unwrap();
+        (settled, dones)
     }
 
     #[test]
@@ -364,104 +486,123 @@ mod tests {
         crate::utils::config::set_test_global_config(None);
     }
 
+    /// CC `:28-33`: macOS on any architecture, Windows on x64 only. The
+    /// expectation is the build target's, so a wrong `process.platform` /
+    /// `process.arch` mapping fails on the host that has it.
     #[test]
-    fn desktop_upsell_startup_gate_matches_official_conditions() {
-        let base = DesktopUpsellStartupSnapshot {
-            platform: "darwin".to_string(),
-            arch: "arm64".to_string(),
-            config: DesktopUpsellConfig {
-                enable_shortcut_tip: false,
-                enable_startup_dialog: true,
-            },
-            desktop_upsell_dismissed: false,
-            desktop_upsell_seen_count: 0,
-        };
-        assert!(should_show_desktop_upsell_startup(&base));
-        assert!(is_supported_desktop_upsell_platform("win32", "x64"));
-        assert!(!is_supported_desktop_upsell_platform("win32", "arm64"));
-        assert!(!is_supported_desktop_upsell_platform("linux", "x64"));
-
-        assert!(!should_show_desktop_upsell_startup(
-            &DesktopUpsellStartupSnapshot {
-                platform: "linux".to_string(),
-                ..base.clone()
-            }
-        ));
-        assert!(!should_show_desktop_upsell_startup(
-            &DesktopUpsellStartupSnapshot {
-                config: DesktopUpsellConfig::default(),
-                ..base.clone()
-            }
-        ));
-        assert!(!should_show_desktop_upsell_startup(
-            &DesktopUpsellStartupSnapshot {
-                desktop_upsell_dismissed: true,
-                ..base.clone()
-            }
-        ));
-        assert!(!should_show_desktop_upsell_startup(
-            &DesktopUpsellStartupSnapshot {
-                desktop_upsell_seen_count: 3,
-                ..base
-            }
-        ));
+    fn desktop_upsell_supported_platform_is_macos_or_x64_windows() {
+        let expected = cfg!(target_os = "macos")
+            || (cfg!(target_os = "windows") && cfg!(target_arch = "x86_64"));
+        assert_eq!(is_supported_platform(), expected);
     }
 
+    /// CC `:35-42`: with `tengu_desktop_upsell` frozen off (the Cometix
+    /// switch table), the dialog does not show, even with a global config
+    /// that would let it. On a supported platform this is the config check.
+    #[test]
+    fn desktop_upsell_startup_gate_is_off_with_the_config_off() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        assert!(!should_show_desktop_upsell_startup());
+        crate::utils::config::set_test_global_config(None);
+    }
+
+    /// CC `:91-107`, with the Select's defaults (`select.tsx:204-215`):
+    /// numbered options.
     #[test]
     fn desktop_upsell_startup_renders_official_copy_and_options() {
         let text = render_dialog();
         assert!(text.contains("Try Claude Code Desktop"), "canvas=\n{text}");
         assert!(text.contains("visual diffs"), "canvas=\n{text}");
         assert!(
-            text.contains("Open in Claude Code Desktop"),
+            text.contains("1. Open in Claude Code Desktop"),
             "canvas=\n{text}"
         );
-        assert!(text.contains("Not now"), "canvas=\n{text}");
-        assert!(text.contains("Don't ask again"), "canvas=\n{text}");
+        assert!(text.contains("2. Not now"), "canvas=\n{text}");
+        assert!(text.contains("3. Don't ask again"), "canvas=\n{text}");
     }
 
+    /// CC `:53-61`: mounting counts the dialog seen once more and logs the
+    /// new count.
     #[test]
-    fn desktop_upsell_startup_not_now_and_never_emit_safe_done_shapes() {
-        let results = Arc::new(Mutex::new(Vec::<DesktopUpsellDone>::new()));
-        futures::executor::block_on(drive(
-            vec![key(KeyCode::Down), key(KeyCode::Enter)],
-            DesktopHandoffState::Checking,
-            results.clone(),
-        ));
-        futures::executor::block_on(drive(
-            vec![key(KeyCode::Down), key(KeyCode::Down), key(KeyCode::Enter)],
-            DesktopHandoffState::Checking,
-            results.clone(),
-        ));
-
-        let results = results.lock().unwrap().clone();
-        assert_eq!(
-            results,
-            vec![
-                DesktopUpsellDone {
-                    selection: DesktopUpsellSelection::NotNow,
-                    would_mark_dismissed: false,
-                    handoff: None,
-                },
-                DesktopUpsellDone {
-                    selection: DesktopUpsellSelection::Never,
-                    would_mark_dismissed: true,
-                    handoff: None,
-                },
-            ]
-        );
+    fn desktop_upsell_startup_counts_itself_seen_on_mount() {
+        let home = ConfigHome::with(serde_json::json!({ "desktopUpsellSeenCount": 1 }));
+        let (_, dones) = drive(Vec::new(), DesktopHandoffState::Checking);
+        assert_eq!(dones, 0);
+        assert_eq!(home.written()["desktopUpsellSeenCount"], 2);
+        let shown: Vec<_> = crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| name == "tengu_desktop_upsell_shown")
+            .map(|(_, metadata)| metadata)
+            .collect();
+        assert_eq!(shown, vec![serde_json::json!({ "seen_count": 2 })]);
     }
 
+    /// CC `:67-83`: "Not now" and the Select's cancel (`:103`) close;
+    /// "Don't ask again" writes the dismissal and closes. The Select is the
+    /// `select` overlay while it is shown (`use-select-input.ts:99-101`).
+    #[test]
+    fn desktop_upsell_startup_not_now_closes_and_never_also_dismisses() {
+        let home = ConfigHome::with(serde_json::json!({}));
+        let (_, dones) = drive(
+            vec![KeyBatch::after(
+                "overlays=[select]",
+                vec![key(KeyCode::Down), key(KeyCode::Enter)],
+            )],
+            DesktopHandoffState::Checking,
+        );
+        assert_eq!(dones, 1);
+        assert_ne!(home.written()["desktopUpsellDismissed"], true);
+        drop(home);
+
+        let home = ConfigHome::with(serde_json::json!({}));
+        let (_, dones) = drive(
+            vec![KeyBatch::after(
+                "overlays=[select]",
+                vec![key(KeyCode::Esc)],
+            )],
+            DesktopHandoffState::Checking,
+        );
+        assert_eq!(dones, 1);
+        assert_ne!(home.written()["desktopUpsellDismissed"], true);
+        drop(home);
+
+        let home = ConfigHome::with(serde_json::json!({}));
+        let (_, dones) = drive(
+            vec![KeyBatch::after(
+                "overlays=[select]",
+                vec![key(KeyCode::Down), key(KeyCode::Down), key(KeyCode::Enter)],
+            )],
+            DesktopHandoffState::Checking,
+        );
+        assert_eq!(dones, 1);
+        assert_eq!(home.written()["desktopUpsellDismissed"], true);
+    }
+
+    /// CC `:63-65`: "Open in Claude Code Desktop" turns the dialog into
+    /// `DesktopHandoff`, and the Select goes with it: the `select` overlay
+    /// is released and Escape, which the handoff ignores
+    /// (`DesktopHandoff.tsx:46-65`), no longer cancels.
     #[test]
     fn desktop_upsell_startup_try_switches_to_desktop_handoff() {
-        let results = Arc::new(Mutex::new(Vec::<DesktopUpsellDone>::new()));
-        let text = futures::executor::block_on(drive(
-            vec![key(KeyCode::Enter)],
+        let (settled, dones) = drive(
+            vec![
+                KeyBatch::after("overlays=[select]", vec![key(KeyCode::Enter)]),
+                KeyBatch::until(
+                    "the handoff without the select overlay",
+                    |text| text.contains("Download now? (y/n)") && text.contains("overlays=[]"),
+                    vec![key(KeyCode::Esc)],
+                ),
+            ],
             DesktopHandoffState::PromptDownload,
-            results.clone(),
-        ));
-
-        assert!(text.contains("Download now? (y/n)"), "canvas=\n{text}");
-        assert!(results.lock().unwrap().is_empty());
+        );
+        assert!(
+            settled[2].contains("Download now? (y/n)"),
+            "canvas=\n{}",
+            settled[2]
+        );
+        assert_eq!(dones, 0);
     }
 }

@@ -1,35 +1,28 @@
 //! Maps to: CC `components/RemoteCallout.tsx`.
 //!
-//! Safety boundary: official `RemoteCallout` reads global config, bridge
-//! entitlement, and Claude.ai OAuth tokens; on mount it writes
-//! `remoteDialogSeen: true`. Cometix keeps `should_show_remote_callout` pure
-//! through an explicit snapshot and emits callback results only. It does not
-//! read auth/config, write settings, open bridge transports, or start network
-//! connections.
+//! The first-time Remote Control dialog: it marks itself seen on mount and
+//! reports the selection, as CC's does. Its gate,
+//! `shouldShowRemoteCallout`, is called only by `/remote-control`
+//! (`commands/bridge/bridge.tsx:86`), not ported.
 
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::components::permissions::permission_dialog::PermissionDialog;
 use iocraft::prelude::*;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RemoteCalloutSnapshot {
-    /// Maps to `getGlobalConfig().remoteDialogSeen`.
-    pub remote_dialog_seen: bool,
-    /// Maps to `isBridgeEnabled()`.
-    pub bridge_enabled: bool,
-    /// Maps to `getClaudeAIOAuthTokens()?.accessToken` presence.
-    pub has_claude_ai_access_token: bool,
-}
-
-/// Maps to CC `shouldShowRemoteCallout()`.
-pub fn should_show_remote_callout(snapshot: &RemoteCalloutSnapshot) -> bool {
-    if snapshot.remote_dialog_seen {
+/// Maps to CC `RemoteCallout.tsx:79-86` `shouldShowRemoteCallout()`.
+pub fn should_show_remote_callout() -> bool {
+    let config = crate::utils::config::load_global_config();
+    if config.remote_dialog_seen == Some(true) {
         return false;
     }
-    if !snapshot.bridge_enabled {
+    if !crate::bridge::bridge_enabled::is_bridge_enabled() {
         return false;
     }
-    if !snapshot.has_claude_ai_access_token {
+    let tokens = crate::utils::auth::get_claude_ai_oauth_tokens();
+    if !tokens.is_some_and(|tokens| !tokens.access_token.is_empty()) {
         return false;
     }
     true
@@ -75,69 +68,67 @@ pub fn remote_callout_options() -> Vec<SelectOptionData> {
     ]
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteCalloutDone {
-    pub selection: RemoteCalloutSelection,
-    /// True because official `useEffect` would mark `remoteDialogSeen` on mount.
-    pub would_mark_seen: bool,
-}
-
+/// Maps to CC `RemoteCallout.tsx:12-14` `Props`.
 #[derive(Default, Props)]
 pub struct RemoteCalloutProps<'a> {
-    pub on_done: HandlerMut<'a, RemoteCalloutDone>,
+    pub on_done: HandlerMut<'a, RemoteCalloutSelection>,
 }
 
-/// Maps to CC `RemoteCallout`.
+/// Maps to CC `RemoteCallout.tsx:16-74` `RemoteCallout`.
 #[component]
 pub fn RemoteCallout<'a>(
     props: &mut RemoteCalloutProps<'a>,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_selection = hooks.use_state(|| Option::<RemoteCalloutSelection>::None);
+    // `:24-30`: permanently mark as seen on mount.
+    hooks.use_effect(
+        || {
+            let _ = crate::utils::config::save_global_config(|current| {
+                if current.remote_dialog_seen == Some(true) {
+                    return;
+                }
+                current.remote_dialog_seen = Some(true);
+            });
+        },
+        (),
+    );
+    // `:65-69` `<Select options onChange={handleSelect}
+    // onCancel={handleCancel} />`: the default viewport, indexes and layout.
+    // The Select is always shown, so its hooks live here.
     let options = remote_callout_options();
-    let option_count = options.len().max(1);
-
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_selection = pending_selection;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_selection.set(Some(selection_from_value(&option.value)));
-                    }
-                }
-                KeyCode::Esc => {
-                    pending_selection.set(Some(RemoteCalloutSelection::Dismiss));
-                }
-                _ => {}
-            }
-        }
-    });
-
-    let selected = { pending_selection.read().clone() };
-    if let Some(selection) = selected {
-        pending_selection.set(None);
-        (props.on_done)(RemoteCalloutDone {
-            selection,
-            would_mark_seen: true,
-        });
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: options.iter().map(|option| option.value.clone()).collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    // `:32-34` `handleSelect`.
+    if let Some(value) = events.take_accepted() {
+        (props.on_done)(selection_from_value(&value));
     }
+    // `:20-22` `handleCancel`.
+    if events.take_cancelled() {
+        (props.on_done)(RemoteCalloutSelection::Dismiss);
+    }
+    let navigation = state.navigation.snapshot();
 
     element! {
         PermissionDialog(title: "Remote Control".to_string()) {
@@ -153,13 +144,15 @@ pub fn RemoteCallout<'a>(
                         wrap: TextWrap::Wrap,
                     )
                 }
-                Select(
-                    options: options,
-                    focused_index: focused_index.get().min(option_count - 1),
-                    visible_option_count: option_count,
-                    layout: SelectLayout::Compact,
-                    hide_indexes: true,
-                )
+                View {
+                    Select(
+                        options: options,
+                        focused_index: navigation.focused_index().unwrap_or(0),
+                        selected_value: state.committed_value(),
+                        visible_option_count: navigation.visible_option_count,
+                        visible_from_index: navigation.visible_from_index,
+                    )
+                }
             }
         }
     }
@@ -168,7 +161,7 @@ pub fn RemoteCallout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys_async};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
 
@@ -186,94 +179,120 @@ mod tests {
         .to_string()
     }
 
-    async fn drive(
-        events: Vec<TerminalEvent>,
-        results: Arc<Mutex<Vec<RemoteCalloutDone>>>,
-    ) -> String {
-        let results_for_handler = results.clone();
+    /// Draws the registered overlays.
+    #[component]
+    fn OverlayProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let overlays = crate::state::app_state::use_app_state(&mut hooks, |state| {
+            state
+                .active_overlays
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        element! { Text(content: format!("overlays=[{overlays}]")) }
+    }
+
+    /// Plays `batches` on the callout, under the keybinding runtime and the
+    /// store it mounts with in the REPL and above an [`OverlayProbe`],
+    /// recording each selection it reports in `results`.
+    fn drive(batches: Vec<KeyBatch>, results: Arc<Mutex<Vec<RemoteCalloutSelection>>>) {
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
         let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                RemoteCallout(
-                    on_done: move |done: RemoteCalloutDone| results_for_handler.lock().unwrap().push(done),
-                )
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let results = Arc::clone(&results);
+                            element! {
+                                View(flex_direction: FlexDirection::Column, width: 100pct) {
+                                    View(width: 100pct) {
+                                        RemoteCallout(
+                                            on_done: move |selection: RemoteCalloutSelection| {
+                                                results.lock().unwrap().push(selection)
+                                            },
+                                        )
+                                    }
+                                    OverlayProbe
+                                }
+                            }
+                            .into_any()
+                        }),
+                    )
+                }
             }
         }
         .into_any();
-        let played = play_keys_async(app, (120, 24), KeyBatch::all_at_once(events)).await;
-        played
-            .frames
-            .last()
-            .expect("the run drew a frame")
-            .to_string()
+        play_keys(app, (120, 24), batches);
     }
 
+    /// CC `:24-30`: mounting marks the dialog seen for good.
     #[test]
-    fn remote_callout_gate_matches_official_conditions() {
-        let shown = RemoteCalloutSnapshot {
-            remote_dialog_seen: false,
-            bridge_enabled: true,
-            has_claude_ai_access_token: true,
-        };
-        assert!(should_show_remote_callout(&shown));
-        assert!(!should_show_remote_callout(&RemoteCalloutSnapshot {
-            remote_dialog_seen: true,
-            ..shown.clone()
-        }));
-        assert!(!should_show_remote_callout(&RemoteCalloutSnapshot {
-            bridge_enabled: false,
-            ..shown.clone()
-        }));
-        assert!(!should_show_remote_callout(&RemoteCalloutSnapshot {
-            has_claude_ai_access_token: false,
-            ..shown
-        }));
+    fn remote_callout_marks_itself_seen_on_mount() {
+        let _env_lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
+        crate::utils::config::set_test_global_config(None);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let _writes = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        drive(Vec::new(), Arc::new(Mutex::new(Vec::new())));
+        crate::utils::config::clear_global_config_cache_for_testing();
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::utils::env::get_global_claude_file())
+                .expect("global config"),
+        )
+        .expect("global config JSON");
+        assert_eq!(written["remoteDialogSeen"], true);
     }
 
+    /// CC `:49-73`, with the Select's defaults (`select.tsx:204-215`):
+    /// numbered options.
     #[test]
     fn remote_callout_renders_official_copy_and_options() {
         let text = render_callout();
         assert!(text.contains("Remote Control"), "canvas=\n{text}");
         assert!(text.contains("claude.ai/code"), "canvas=\n{text}");
         assert!(
-            text.contains("Enable Remote Control for this session"),
+            text.contains("1. Enable Remote Control for this session"),
             "canvas=\n{text}"
         );
         assert!(
             text.contains("Opens a secure connection"),
             "canvas=\n{text}"
         );
-        assert!(text.contains("Never mind"), "canvas=\n{text}");
-        assert!(
-            !text.contains("Enter to confirm · Esc to cancel"),
-            "official RemoteCallout uses PermissionDialog, not design-system Dialog input guide; canvas=\n{text}"
-        );
+        assert!(text.contains("2. Never mind"), "canvas=\n{text}");
     }
 
+    /// CC `:20-34`: Enter reports the focused option, the Select's cancel
+    /// `dismiss`. The Select is the `select` overlay while it is shown
+    /// (`use-select-input.ts:99-101`).
     #[test]
-    fn remote_callout_enter_and_cancel_emit_safe_done_shapes() {
-        let results = Arc::new(Mutex::new(Vec::<RemoteCalloutDone>::new()));
-        futures::executor::block_on(drive(vec![key(KeyCode::Enter)], results.clone()));
-        futures::executor::block_on(drive(
+    fn remote_callout_enter_and_cancel_report_the_selection() {
+        let results = Arc::new(Mutex::new(Vec::<RemoteCalloutSelection>::new()));
+        for keys in [
+            vec![key(KeyCode::Enter)],
             vec![key(KeyCode::Down), key(KeyCode::Enter)],
-            results.clone(),
-        ));
-        futures::executor::block_on(drive(vec![key(KeyCode::Esc)], results.clone()));
+            vec![key(KeyCode::Esc)],
+        ] {
+            drive(
+                vec![KeyBatch::after("overlays=[select]", keys)],
+                results.clone(),
+            );
+        }
 
         assert_eq!(
             *results.lock().unwrap(),
             vec![
-                RemoteCalloutDone {
-                    selection: RemoteCalloutSelection::Enable,
-                    would_mark_seen: true,
-                },
-                RemoteCalloutDone {
-                    selection: RemoteCalloutSelection::Dismiss,
-                    would_mark_seen: true,
-                },
-                RemoteCalloutDone {
-                    selection: RemoteCalloutSelection::Dismiss,
-                    would_mark_seen: true,
-                },
+                RemoteCalloutSelection::Enable,
+                RemoteCalloutSelection::Dismiss,
+                RemoteCalloutSelection::Dismiss,
             ]
         );
     }
