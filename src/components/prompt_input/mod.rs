@@ -66,6 +66,7 @@ use crate::hooks::use_api_key_verification::VerificationStatus;
 use crate::hooks::use_arrow_key_history::use_arrow_key_history;
 use crate::hooks::use_double_press::use_double_press;
 use crate::hooks::use_history_search::{UseHistorySearchOptions, use_history_search};
+use crate::hooks::use_input_buffer::{UseInputBufferProps, UseInputBufferResult, use_input_buffer};
 use crate::hooks::use_text_input::{HistoryDirection, UseTextInputOptions, use_text_input};
 use crate::hooks::use_typeahead::{SuggestionKind, use_typeahead};
 use crate::keybindings::types::ContextName;
@@ -115,13 +116,6 @@ fn delete_vim_logical_line(value: &str, cursor_offset: usize) -> (String, usize)
     next.replace_range(start..end, "");
     let next_offset = start.min(next.len());
     (next, next_offset)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PromptEditSnapshot {
-    text: String,
-    cursor_offset: usize,
-    pasted_contents: std::collections::BTreeMap<usize, input_paste::PastedContent>,
 }
 
 #[derive(Clone, Debug)]
@@ -380,6 +374,23 @@ fn insert_search_dialog_text(
     input.set(current);
 }
 
+/// The search dialogs' `insertWithSpacing` (CC `:2807-2810`) through
+/// `insertTextAtCursor` (`:1653-1661`): the undo push, then the insertion.
+fn insert_search_dialog_text_at_cursor(
+    input: State<String>,
+    cursor_offset: State<usize>,
+    pasted_contents: State<std::collections::BTreeMap<usize, input_paste::PastedContent>>,
+    input_buffer: UseInputBufferResult,
+    text: String,
+) {
+    input_buffer.push_to_buffer(
+        input.read().clone(),
+        cursor_offset.get(),
+        pasted_contents.read().clone(),
+    );
+    insert_search_dialog_text(input, cursor_offset, text);
+}
+
 fn restore_stash_or_clear(
     mut input: State<String>,
     mut cursor_offset: State<usize>,
@@ -409,9 +420,7 @@ fn restore_stash_or_clear(
 fn hand_input_to_agent(
     mut input: State<String>,
     mut cursor_offset: State<usize>,
-    mut undo_stack: Ref<Vec<PromptEditSnapshot>>,
-    mut last_edit_snapshot: Ref<PromptEditSnapshot>,
-    pasted_contents: State<std::collections::BTreeMap<usize, input_paste::PastedContent>>,
+    input_buffer: UseInputBufferResult,
 ) {
     crate::services::analytics::log_event(
         "tengu_transcript_input_to_teammate",
@@ -419,15 +428,47 @@ fn hand_input_to_agent(
     );
     input.set(String::new());
     cursor_offset.set(0);
-    // `clearBuffer()` leaves nothing to undo. The cleared input counts as
-    // seen, or the next render would record the handed-over text as an edit
-    // and put it back on the stack.
-    undo_stack.write().clear();
-    last_edit_snapshot.set(PromptEditSnapshot {
-        text: String::new(),
-        cursor_offset: 0,
-        pasted_contents: pasted_contents.read().clone(),
-    });
+    input_buffer.clear_buffer();
+}
+
+/// The undo push of CC's `onChange` (`PromptInput.tsx:1148-1203`), given the
+/// input, cursor and pasted contents the change was made from (CC's render
+/// values) and the changed value: none for the `?` toggle (`:1150-1154`) or a
+/// mode character typed at the start (`:1170-1173`); the state before the
+/// change when a mode-prefixed value replaces an empty input (`:1175-1181`)
+/// or the processed value differs from the input (`:1188-1193`).
+fn push_on_change(
+    input_buffer: UseInputBufferResult,
+    input: &str,
+    cursor_offset: usize,
+    pasted_contents: &std::collections::BTreeMap<usize, input_paste::PastedContent>,
+    value: &str,
+) {
+    if on_change_pushes(input, cursor_offset, value) {
+        input_buffer.push_to_buffer(input.to_string(), cursor_offset, pasted_contents.clone());
+    }
+}
+
+/// Whether CC's `onChange` reaches a `pushToBuffer` for `value`, changed
+/// from `input` with the cursor at `cursor_offset`.
+fn on_change_pushes(input: &str, cursor_offset: usize, value: &str) -> bool {
+    if value == "?" {
+        return false;
+    }
+    // `value.length === input.length + 1`, in UTF-16 units.
+    let is_single_char_insertion = value.encode_utf16().count() == input.encode_utf16().count() + 1;
+    let inserted_at_start = cursor_offset == 0;
+    if inserted_at_start
+        && input_modes::get_mode_from_input(value) != input_modes::HistoryMode::Prompt
+    {
+        if is_single_char_insertion {
+            return false;
+        }
+        if input.is_empty() {
+            return true;
+        }
+    }
+    input != value.replace('\t', "    ")
 }
 
 /// Maps to CC `PromptInput.tsx:534-542` `setCoordinatorTaskIndex` — the value
@@ -812,11 +853,6 @@ pub fn PromptInput<'a>(
         use_show_fast_icon_hint::use_show_fast_icon_hint(&mut hooks, show_fast_icon);
     let initial_input = props.initial_input.clone().unwrap_or_default();
     let initial_cursor_offset = initial_input.len();
-    let initial_edit_snapshot = PromptEditSnapshot {
-        text: initial_input.clone(),
-        cursor_offset: initial_cursor_offset,
-        pasted_contents: std::collections::BTreeMap::new(),
-    };
     let mut input = hooks.use_state(move || initial_input);
     let mut cursor_offset = hooks.use_state(move || initial_cursor_offset);
     let mut input_mode = hooks.use_state(|| PromptInputMode::Prompt);
@@ -851,11 +887,18 @@ pub fn PromptInput<'a>(
             last_insert_revision.set(Some(update.revision));
         }
     }
-    // Refs, not state: the undo buffer is never rendered, and it is recorded
-    // by diffing snapshots during render — a `State` write there is a
-    // render-phase update that costs the frame a second update pass.
-    let mut undo_stack = hooks.use_ref(Vec::<PromptEditSnapshot>::new);
-    let mut last_edit_snapshot = hooks.use_ref(move || initial_edit_snapshot);
+    // CC `:1128-1132`: the undo buffer.
+    let input_buffer = use_input_buffer(
+        &mut hooks,
+        UseInputBufferProps {
+            max_buffer_size: 50,
+            debounce_ms: 1000,
+        },
+    );
+    // The `cursorOffset` CC's `onChange` closure reads: the text input calls
+    // its change handler after moving the cursor, so the cursor the edit was
+    // made from is kept here — from each render, and after each change.
+    let mut edit_cursor_offset = hooks.use_ref(|| initial_cursor_offset);
     let mut stashed_prompt = hooks.use_state(|| Option::<PromptStash>::None);
     let mut show_model_picker = hooks.use_state(|| false);
     let mut show_fast_mode_picker = hooks.use_state(|| false);
@@ -1011,6 +1054,13 @@ pub fn PromptInput<'a>(
                     source_path: None,
                 },
             );
+            // CC `:1580` → `insertTextAtCursor` (`:1653-1655`): the push takes
+            // the pasted contents the paste was made from.
+            input_buffer.push_to_buffer(
+                input.read().clone(),
+                cursor_offset.get(),
+                pasted_contents.read().clone(),
+            );
             pasted_contents.set(next);
             insert_search_dialog_text(input, cursor_offset, prompt_history::format_image_ref(id));
         } else {
@@ -1053,6 +1103,12 @@ pub fn PromptInput<'a>(
             );
         } else if let Some(content) = result.content {
             if content != *input.read() {
+                // CC `:1761-1763`.
+                input_buffer.push_to_buffer(
+                    input.read().clone(),
+                    cursor_offset.get(),
+                    pasted_contents.read().clone(),
+                );
                 cursor_offset.set(content.len());
                 input.set(content);
             }
@@ -1149,10 +1205,20 @@ pub fn PromptInput<'a>(
         // CC's normal-mode edits reach the input through `VimTextInput`'s
         // `onChange` (`useVimInput.ts:89`, `:120`).
         let before_edit = current.clone();
+        let cursor_before_edit = cursor_offset.get();
+        let pasted_before_edit = pasted_contents.read().clone();
         let app_store_for_edit = app_store_for_vim.as_ref();
         let cancel_if_edited = move || {
-            if *input.read() != before_edit {
+            let edited = input.read().clone();
+            if edited != before_edit {
                 cancel_on_change(app_store_for_edit, help_open);
+                push_on_change(
+                    input_buffer,
+                    &before_edit,
+                    cursor_before_edit,
+                    &pasted_before_edit,
+                    &edited,
+                );
             }
         };
         let cursor =
@@ -1306,7 +1372,9 @@ pub fn PromptInput<'a>(
             // The filtered character still reaches `onChange`
             // (`useTextInput.ts:435`).
             cancel_on_change(app_store_for_chip.as_ref(), help_open);
+            let pasted = pasted_contents.read().clone();
             insert_search_dialog_text(input, cursor_offset, ch.to_string());
+            push_on_change(input_buffer, &value, offset, &pasted, &input.read());
             event.stop_propagation();
         }
     });
@@ -1794,19 +1862,27 @@ pub fn PromptInput<'a>(
                     // The selected row IS the viewed agent: `x` types into
                     // the steering input instead, through CC's `onChange`,
                     // which deselects the footer (`:1194-1199`) and cancels
-                    // as every `onChange` does; the undo snapshot and the
-                    // autocomplete reset follow from the render-body input
-                    // diff, as for the type-to-exit path.
+                    // as every `onChange` does, and pushes the input to the
+                    // undo buffer; the autocomplete reset follows from the
+                    // render-body input diff, as for the type-to-exit path.
                     if view_selection_mode
                         == crate::state::app_state_store::ViewSelectionMode::ViewingAgent
                         && viewing_agent_task_id.as_deref() == Some(task.task_id.as_str())
                     {
                         cancel_on_change(store.as_ref(), help_open);
                         select(None);
-                        let mut current = input.read().clone();
+                        let before = input.read().clone();
+                        let mut current = before.clone();
                         let offset =
                             crate::utils::cursor::clamp_cursor(&current, cursor_offset.get());
                         current.insert(offset, 'x');
+                        push_on_change(
+                            input_buffer,
+                            &before,
+                            offset,
+                            &pasted_contents.read(),
+                            &current,
+                        );
                         input.set(current);
                         cursor_offset.set(offset + 1);
                         return true;
@@ -1870,9 +1946,17 @@ pub fn PromptInput<'a>(
             // CC `:2451`: type-to-exit goes through `onChange`.
             cancel_on_change(store.as_ref(), help_open);
             select(None);
-            let mut current = input.read().clone();
+            let before = input.read().clone();
+            let mut current = before.clone();
             let offset = crate::utils::cursor::clamp_cursor(&current, cursor_offset.get());
             current.insert(offset, *ch);
+            push_on_change(
+                input_buffer,
+                &before,
+                offset,
+                &pasted_contents.read(),
+                &current,
+            );
             input.set(current);
             cursor_offset.set(offset + ch.len_utf8());
             event.stop_propagation();
@@ -2253,23 +2337,9 @@ pub fn PromptInput<'a>(
         pasted_contents.set(pruned_pasted_contents);
     }
 
-    let current_edit_snapshot = PromptEditSnapshot {
-        text: input.read().clone(),
-        cursor_offset: cursor_offset.get(),
-        pasted_contents: pasted_contents.read().clone(),
-    };
-    let observed_edit_snapshot = last_edit_snapshot.read().clone();
-    if current_edit_snapshot != observed_edit_snapshot {
-        if current_edit_snapshot.text != observed_edit_snapshot.text {
-            let mut stack = undo_stack.read().clone();
-            stack.push(observed_edit_snapshot);
-            if stack.len() > 100 {
-                stack.remove(0);
-            }
-            undo_stack.set(stack);
-        }
-        last_edit_snapshot.set(current_edit_snapshot);
-    }
+    // The cursor this render shows, which the change handler below reads as
+    // the edit's starting point.
+    edit_cursor_offset.set(cursor_offset.get());
 
     // Autocomplete/help owns these keys before useTextInput sees them. Hooks are
     // polled in registration order, so stopping propagation here mirrors CC's
@@ -2582,6 +2652,19 @@ pub fn PromptInput<'a>(
                     if prev_input.read().as_str() == text.as_str() {
                         return;
                     }
+                    // CC `:1174-1193`: the undo push, from the input and
+                    // cursor before this change; the cursor is then this
+                    // change's, for a next change before the next render.
+                    let before = prev_input.read().clone();
+                    push_on_change(
+                        input_buffer,
+                        &before,
+                        edit_cursor_offset.get(),
+                        &pasted_contents.read(),
+                        &text,
+                    );
+                    let mut edit_cursor = edit_cursor_offset;
+                    edit_cursor.set(cursor_offset.get());
                     on_input_text_changed(
                         app_store.as_ref(),
                         &text,
@@ -2638,15 +2721,15 @@ pub fn PromptInput<'a>(
     // Deferred actions observe the input state after TextInput has processed
     // the same terminal-event batch. This avoids action handlers racing ahead
     // of character edits on iocraft's independent event subscriptions.
+    // CC `:1716-1725` `handleUndo`: only when `canUndo`.
     if should_undo.get() {
         should_undo.set(false);
-        let mut stack = undo_stack.read().clone();
-        if let Some(snapshot) = stack.pop() {
-            undo_stack.set(stack);
-            last_edit_snapshot.set(snapshot.clone());
-            input.set(snapshot.text);
-            cursor_offset.set(snapshot.cursor_offset);
-            pasted_contents.set(snapshot.pasted_contents);
+        if input_buffer.can_undo() {
+            if let Some(previous_state) = input_buffer.undo() {
+                input.set(previous_state.text);
+                cursor_offset.set(previous_state.cursor_offset);
+                pasted_contents.set(previous_state.pasted_contents);
+            }
         }
     }
     if should_stash.get() {
@@ -2680,6 +2763,12 @@ pub fn PromptInput<'a>(
     }
     if should_insert_newline.get() {
         should_insert_newline.set(false);
+        // CC `:1728-1733` `handleNewline`: push, then insert.
+        input_buffer.push_to_buffer(
+            input.read().clone(),
+            cursor_offset.get(),
+            pasted_contents.read().clone(),
+        );
         let mut current = input.read().clone();
         let offset = crate::utils::cursor::clamp_cursor(&current, cursor_offset.get());
         current.insert(offset, '\n');
@@ -2864,13 +2953,7 @@ pub fn PromptInput<'a>(
 
             // `:1452-1462`: route the input to the agent in view.
             if let Some(task) = active_agent_task(app_store.as_ref()) {
-                hand_input_to_agent(
-                    input,
-                    cursor_offset,
-                    undo_stack,
-                    last_edit_snapshot,
-                    pasted_contents,
-                );
+                hand_input_to_agent(input, cursor_offset, input_buffer);
                 typeahead_selected.set(0);
                 (props.on_agent_submit)(AgentSubmission {
                     input: input_param,
@@ -2925,6 +3008,8 @@ pub fn PromptInput<'a>(
             let _ = direction;
         } else {
             let current_input = input.read().clone();
+            let cursor_before_history = cursor_offset.get();
+            let pasted_before_history = pasted_contents.read().clone();
             let popped_queue = direction == HistoryDirection::Up
                 && crate::utils::message_queue_manager::pop_all_editable(
                     &current_input,
@@ -2988,13 +3073,24 @@ pub fn PromptInput<'a>(
                     input_modes::HistoryMode::Prompt => PromptInputMode::Prompt,
                     input_modes::HistoryMode::Bash => PromptInputMode::Bash,
                 });
+                // CC `:1225-1231`: a history entry is set through `onChange`
+                // — only when navigation moved (`useArrowKeyHistory.tsx:130`),
+                // with the mode character already taken off (`:140-143`).
+                // The queue pop above is `trackAndSetInput` (`:1675`).
+                let navigated = arrow_history.history_index.get() != history_index_before;
+                if navigated {
+                    push_on_change(
+                        input_buffer,
+                        &current_input,
+                        cursor_before_history,
+                        &pasted_before_history,
+                        &value,
+                    );
+                }
                 cursor_offset.set(cursor_offset.get().min(value.len()));
                 input.set(value);
                 typeahead_selected.set(0);
-                // CC `:1225-1231`: a history entry is set through `onChange`
-                // — only when navigation moved (`useArrowKeyHistory.tsx:130`).
-                // The queue pop above is `trackAndSetInput` (`:1675`).
-                if arrow_history.history_index.get() != history_index_before {
+                if navigated {
                     cancel_on_change(app_store.as_ref(), help_open);
                 }
             }
@@ -3353,10 +3449,17 @@ pub fn PromptInput<'a>(
         let mut show_quick_open_for_done = show_quick_open;
         let input_for_insert = input;
         let cursor_for_insert = cursor_offset;
+        let pasted_for_insert = pasted_contents;
         return element! {
             QuickOpenDialog(
                 on_done: move |_| show_quick_open_for_done.set(false),
-                on_insert: move |text: String| insert_search_dialog_text(input_for_insert, cursor_for_insert, text),
+                on_insert: move |text: String| insert_search_dialog_text_at_cursor(
+                    input_for_insert,
+                    cursor_for_insert,
+                    pasted_for_insert,
+                    input_buffer,
+                    text,
+                ),
                 results: Vec::<String>::new(),
                 previews: Vec::new(),
             )
@@ -3368,10 +3471,17 @@ pub fn PromptInput<'a>(
         let mut show_global_search_for_done = show_global_search;
         let input_for_insert = input;
         let cursor_for_insert = cursor_offset;
+        let pasted_for_insert = pasted_contents;
         return element! {
             GlobalSearchDialog(
                 on_done: move |_| show_global_search_for_done.set(false),
-                on_insert: move |text: String| insert_search_dialog_text(input_for_insert, cursor_for_insert, text),
+                on_insert: move |text: String| insert_search_dialog_text_at_cursor(
+                    input_for_insert,
+                    cursor_for_insert,
+                    pasted_for_insert,
+                    input_buffer,
+                    text,
+                ),
                 matches: Vec::new(),
                 previews: Vec::new(),
             )
@@ -4060,6 +4170,9 @@ mod tests {
     /// stash stays stashed, and a suggestion that was on screen is settled.
     #[tokio::test(flavor = "current_thread")]
     async fn input_typed_while_viewing_a_teammate_goes_to_the_teammate_like_official() {
+        // Every typed character a push, so the buffer holds the typed text
+        // until `clearBuffer` empties it.
+        crate::hooks::use_input_buffer::set_debounce_ms_for_test(0);
         let mut initial = crate::state::app_state_store::AppState::default();
         initial.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
             text: Some("run the tests".to_string()),
@@ -4093,19 +4206,26 @@ mod tests {
                             move || {
                                 let leader = leader.clone();
                                 let agent = agent.clone();
+                                // `KeyCountEcho` below the input: the barrier
+                                // for a key that changes nothing on screen.
                                 element! {
-                                    PromptInput(
-                                        on_submit: move |submission: PromptSubmission| {
-                                            leader.lock().unwrap().push(submission.text);
-                                        },
-                                        on_agent_submit: move |submission: AgentSubmission| {
-                                            agent.lock().unwrap().push((
-                                                submission.input,
-                                                submission.task.id().to_string(),
-                                            ));
-                                        },
-                                        on_exit: move |_| {},
-                                    )
+                                    View(flex_direction: FlexDirection::Column, width: 100pct) {
+                                        View(width: 100pct) {
+                                            PromptInput(
+                                                on_submit: move |submission: PromptSubmission| {
+                                                    leader.lock().unwrap().push(submission.text);
+                                                },
+                                                on_agent_submit: move |submission: AgentSubmission| {
+                                                    agent.lock().unwrap().push((
+                                                        submission.input,
+                                                        submission.task.id().to_string(),
+                                                    ));
+                                                },
+                                                on_exit: move |_| {},
+                                            )
+                                        }
+                                        crate::utils::test_render::KeyCountEcho
+                                    }
                                 }
                                 .into_any()
                             }
@@ -4121,14 +4241,27 @@ mod tests {
             ));
         frames.next().await.expect("the prompt ended");
         let ctrl = |ch: char| key_with_modifiers(KeyCode::Char(ch), KeyModifiers::CONTROL);
-        // A draft stashed first, then the input for the teammate.
+        // A draft stashed first, then the input for the teammate, typed a key
+        // at a time as by hand: each a read of its own, each a push.
+        let mut pressed = 0usize;
         for (typed, then) in [("draft", ctrl('s')), ("hello there ", key(KeyCode::Enter))] {
             for ch in typed.chars() {
                 keys.try_send(key(KeyCode::Char(ch))).unwrap();
+                pressed += 1;
+                let echo = format!("keys={pressed} ");
+                eprintln!("waiting for {echo:?} after {ch:?}");
+                while !frames
+                    .next()
+                    .await
+                    .expect("the prompt ended")
+                    .to_string()
+                    .contains(&echo)
+                {}
             }
             let typed = typed.trim_end();
-            while !input_row(&frames.next().await.expect("the prompt ended")).contains(typed) {}
             keys.try_send(then).unwrap();
+            pressed += 1;
+            eprintln!("waiting for {typed:?} to leave the input");
             while input_row(&frames.next().await.expect("the prompt ended")).contains(typed) {}
         }
         assert_eq!(
@@ -4142,15 +4275,27 @@ mod tests {
             "the suggestion on screen is settled"
         );
 
-        // Undo finds nothing to bring back; the stash then fills the input.
+        // Undo finds nothing to bring back — without the clear it would bring
+        // back the input before the last key, `hello ther` — and then, a read
+        // of its own, the stash fills the input. Deferred actions run in
+        // order, so the undo is settled before the stash shows.
         keys.try_send(ctrl('_')).unwrap();
+        pressed += 1;
+        let echo = format!("keys={pressed} ");
+        eprintln!("waiting for {echo:?} after the undo");
+        loop {
+            let frame = frames.next().await.expect("the prompt ended");
+            let row = input_row(&frame);
+            assert!(!row.contains("hello"), "undo brought the input back: {row}");
+            if frame.to_string().contains(&echo) {
+                break;
+            }
+        }
         keys.try_send(ctrl('s')).unwrap();
+        eprintln!("waiting for the stashed draft");
         loop {
             let row = input_row(&frames.next().await.expect("the prompt ended"));
-            assert!(
-                !row.contains("hello there"),
-                "undo brought the input back: {row}"
-            );
+            assert!(!row.contains("hello"), "undo brought the input back: {row}");
             if row.contains("draft") {
                 break;
             }
@@ -5627,25 +5772,45 @@ mod tests {
         assert!(!text.contains("two"), "canvas=\n{text}");
     }
 
+    /// CC `onChange`'s pushes (`PromptInput.tsx:1148-1193`): none for `?`;
+    /// at the start of the input, none for one mode character and one for a
+    /// mode-prefixed value over an empty input, a longer insertion into a
+    /// non-empty input falling through to the general rule; otherwise one
+    /// when the value, tabs made four spaces, differs from the input.
     #[test]
-    fn prompt_input_undo_action_restores_previous_edit_snapshot() {
-        // Undo is a deferred action: it goes once the typed x is on screen,
-        // and the run waits for the edit to go.
-        let batches = vec![
-            KeyBatch::new(vec![key(KeyCode::Char('x'))]),
-            KeyBatch::after(
-                "❯ draftx",
-                vec![key_with_modifiers(
-                    KeyCode::Char('_'),
-                    KeyModifiers::CONTROL,
-                )],
-            ),
-            KeyBatch::until(
-                "the x undone",
-                |text| text.contains("❯ draft") && !text.contains("❯ draftx"),
-                Vec::new(),
-            ),
-        ];
+    fn on_change_pushes_as_official() {
+        assert!(!on_change_pushes("", 0, "?"));
+        assert!(!on_change_pushes("ls", 0, "!ls"));
+        assert!(on_change_pushes("", 0, "! gcloud"));
+        assert!(on_change_pushes("ls", 0, "!!ls"));
+        // Not at the start: the general rule.
+        assert!(on_change_pushes("ls", 2, "ls!"));
+        assert!(on_change_pushes("a", 1, "ab"));
+        assert!(!on_change_pushes("a    b", 1, "a\tb"));
+        assert!(on_change_pushes("a  b", 1, "a\tb"));
+        // One more UTF-16 unit (2 → 3) is a single-character insertion,
+        // where bytes (2 → 5) and characters (2 → 2) are not.
+        assert!(!on_change_pushes("ab", 0, "!😀"));
+    }
+
+    /// CC `handleUndo` (`PromptInput.tsx:1716-1725`) over `useInputBuffer`:
+    /// each typed character pushes the input it was typed into, and undo
+    /// takes the entry before the current one (`useInputBuffer.ts:99-111`) —
+    /// after `x` and `y` that is the input before `x`, the entry pushed for
+    /// `y` being skipped, as in CC. The keys arrive one at a time, a render
+    /// between them, as typed; the debounce is zeroed so the two characters
+    /// are two pushes; undo is a deferred action, waited for on screen.
+    #[test]
+    fn prompt_input_undo_returns_the_entry_before_the_current_one_like_official() {
+        crate::hooks::use_input_buffer::set_debounce_ms_for_test(0);
+        let undo = || key_with_modifiers(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        let mut batches = KeyBatch::each(vec![key(KeyCode::Char('x')), key(KeyCode::Char('y'))]);
+        batches.push(KeyBatch::after("❯ draftxy", vec![undo()]));
+        batches.push(KeyBatch::until(
+            "back to the input before x",
+            |text| text.contains("❯ draft") && !text.contains("❯ draftx"),
+            Vec::new(),
+        ));
         let text = prompt_with_initial_after_batches(
             Some("draft".to_string()),
             None,
@@ -5653,6 +5818,47 @@ mod tests {
             None,
             false,
             batches,
+        );
+        assert!(text.contains("❯ draft"), "canvas=\n{text}");
+        assert!(!text.contains("❯ draftx"), "canvas=\n{text}");
+    }
+
+    /// `canUndo` (`useInputBuffer.ts:124`) wants a second entry: after one
+    /// edit undo does nothing. And a stash is CC's `trackAndSetInput`
+    /// (`:1791-1810`), not a push: after stashing and restoring there is
+    /// still one entry, so undo does nothing again, and a character typed
+    /// then makes the second — undo now goes back to the input before `x`.
+    /// Undo and stash are pressed apart (two reads, as by hand); deferred
+    /// actions run in order, so each undo is settled before the stash after
+    /// it shows.
+    #[test]
+    fn prompt_input_undo_needs_two_entries_and_a_stash_is_not_one_like_official() {
+        crate::hooks::use_input_buffer::set_debounce_ms_for_test(0);
+        const STASHED: &str = "Stashed (auto-restores after submit)";
+        let undo = || key_with_modifiers(KeyCode::Char('_'), KeyModifiers::CONTROL);
+        let stash = || key_with_modifiers(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let text = prompt_with_initial_after_batches(
+            Some("draft".to_string()),
+            None,
+            None,
+            None,
+            false,
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Char('x'))]),
+                KeyBatch::after("❯ draftx", vec![undo()]),
+                KeyBatch::new(vec![stash()]),
+                KeyBatch::after(STASHED, vec![stash()]),
+                KeyBatch::after("❯ draftx", vec![undo()]),
+                KeyBatch::new(vec![stash()]),
+                KeyBatch::after(STASHED, vec![stash()]),
+                KeyBatch::after("❯ draftx", vec![key(KeyCode::Char('z'))]),
+                KeyBatch::after("❯ draftxz", vec![undo()]),
+                KeyBatch::until(
+                    "back to the input before x",
+                    |text| text.contains("❯ draft") && !text.contains("❯ draftx"),
+                    Vec::new(),
+                ),
+            ],
         );
         assert!(text.contains("❯ draft"), "canvas=\n{text}");
         assert!(!text.contains("❯ draftx"), "canvas=\n{text}");

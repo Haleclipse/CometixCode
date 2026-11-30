@@ -9033,9 +9033,13 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     // Maps to: CC `<CommandKeybindingHandlers onSubmit isActive/>` in both
     // REPL render branches (REPL.tsx:5867-5870, :6099-6102), mounted in the
-    // tree below. It records `/<name>` in this State; invoking the normal
-    // submit owner here keeps PromptInput's existing buffer mounted and
-    // therefore preserves it. The component reads the modal overlay itself
+    // tree below. It records `/<name>` in this State and invokes the normal
+    // submit owner here, which remounts PromptInput as every submit does
+    // (the per-submit key seam at the PromptInput element): the text comes
+    // back through `prompt_input_snapshot`, but the cursor, the stash and the
+    // undo buffer start over, where CC's keybinding helpers are no-ops
+    // (`useCommandKeybindings.tsx:32-36`, `:68-70`) and its input keeps all
+    // three. The component reads the modal overlay itself
     // (useCommandKeybindings.tsx:48,76). The rest of this gate is the known
     // focus approximation — CC's is `!toolJSX?.isLocalJSXCommand` alone.
     let mut pending_keybinding_command = hooks.use_state(|| Option::<String>::None);
