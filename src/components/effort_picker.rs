@@ -14,6 +14,7 @@ use crate::components::design_system::keyboard_shortcut_hint::{
     KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
 };
 use crate::components::design_system::pane::Pane;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::hooks::use_main_loop_model::use_main_loop_model;
 use crate::state::app_state::use_app_state_maybe_outside_of_provider;
 use crate::state::store::AppStore;
@@ -494,7 +495,7 @@ pub fn EffortPicker<'a>(
     let mut should_close = hooks.use_state(|| false);
     let mut pending_selection = hooks.use_state(|| Option::<String>::None);
     let tick = hooks.use_state(|| 0u64);
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let values: Vec<String> = geometry
         .levels
         .iter()

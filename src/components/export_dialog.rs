@@ -13,6 +13,7 @@ use crate::components::design_system::byline::Byline;
 use crate::components::design_system::dialog::Dialog;
 use crate::components::design_system::keyboard_shortcut_hint::KeyboardShortcutHint;
 use crate::components::text_input::TextInput;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::ExitState;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -262,7 +263,7 @@ pub fn ExportDialog(
     };
     // Maps to: CC `ExportDialog.tsx#renderInputGuide:103-130`. The filename
     // branch precedes pending exit state; Dialog only delivers that state.
-    let render_input_guide = move |exit_state: crate::hooks::use_exit::ExitKeyState| {
+    let render_input_guide = move |exit_state: ExitState| {
         if show_filename_input.get() {
             element! {
             Byline {

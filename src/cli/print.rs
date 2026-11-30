@@ -1099,13 +1099,12 @@ async fn resolve_headless_mcp_configs(
     for warning in warnings {
         crate::utils::debug::log_for_debugging(&warning);
     }
-    let global = crate::utils::config::load_global_config();
     // CC reads `getCurrentProjectConfig()`: keyed by the project path, not cwd.
     let project = crate::utils::config::get_current_project_config();
     let mut configs = if startup.strict || startup.bare {
         indexmap::IndexMap::new()
     } else {
-        crate::services::mcp::config::get_all_mcp_configs(&global, &project)
+        crate::services::mcp::config::get_all_mcp_configs(&project)
             .await
             .map_err(|error| format!("Error: {error}"))?
             .servers
@@ -4951,7 +4950,7 @@ async fn initialize_control_response(
                 serde_json::json!({
                     "name": crate::commands::get_command_name(command),
                     "description": crate::commands::format_description_with_source(command),
-                    "argumentHint": command.argument_hint.as_deref().unwrap_or(""),
+                    "argumentHint": crate::commands::command_argument_hint(command).unwrap_or_default(),
                 })
             })
             .collect::<Vec<_>>();

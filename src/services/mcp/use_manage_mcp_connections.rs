@@ -1272,30 +1272,17 @@ impl Drop for McpDiscoveryEffect {
     }
 }
 
-// Captures the existing native config getters off the render frame. This is
-// the source's implicit getGlobalConfig/getProjectConfig environment, not a
-// separate configuration-loading policy.
-fn mcp_discovery_config_context() -> (
-    crate::utils::config::GlobalConfig,
-    crate::utils::config::ProjectConfig,
-) {
-    let global = crate::utils::config::load_global_config();
-    let project = crate::utils::config::get_current_project_config();
-    (global, project)
-}
-
 /// Maps to: CC useManageMCPConnections.ts:773 local initializeServersAsPending.
 async fn initialize_discovered_servers_as_pending(
     dependencies: McpDiscoveryDependencies,
 ) -> anyhow::Result<()> {
     #[cfg(test)]
     record_mcp_discovery_start(&dependencies.session_id, None);
-    let (global, project) = mcp_discovery_config_context();
+    let project = crate::utils::config::get_current_project_config();
     let loaded = if dependencies.startup.strict || dependencies.startup.bare {
         super::config::McpConfigs::default()
     } else {
         super::config::get_claude_code_mcp_configs(
-            &global,
             &project,
             &dependencies.startup.dynamic,
             futures::future::ready(Default::default()),
@@ -1318,7 +1305,7 @@ async fn load_and_connect_mcp_configs(
 ) -> anyhow::Result<()> {
     #[cfg(test)]
     record_mcp_discovery_start(&dependencies.session_id, dependencies.auth_version);
-    let (global, project) = mcp_discovery_config_context();
+    let project = crate::utils::config::get_current_project_config();
     let strict = dependencies.startup.strict || dependencies.startup.bare;
     // User-authorized L2 (2026-09-15): retain the source two-phase flow with an
     // empty remote result; claudeai.rs stays implemented but is not wired here.
@@ -1344,7 +1331,6 @@ async fn load_and_connect_mcp_configs(
         super::config::McpConfigs::default()
     } else {
         super::config::get_claude_code_mcp_configs(
-            &global,
             &project,
             &dependencies.startup.dynamic,
             claudeai_promise.clone(),

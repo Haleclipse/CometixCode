@@ -4,7 +4,7 @@
 //! legacy UI consumers bridge to the same canonical asynchronous aggregate.
 
 use super::types::{ConfigScope, ScopedMcpServerConfig, Transport};
-use crate::utils::config::{GlobalConfig, McpServerConfig, ProjectConfig};
+use crate::utils::config::{McpServerConfig, ProjectConfig};
 use crate::utils::settings::constants::SettingSource;
 use crate::utils::settings::types::SettingsJson;
 use crate::utils::zod::js_to_boolean;
@@ -749,20 +749,6 @@ pub fn parse_mcp_config_from_file_path_readonly(
     parse_mcp_config_value_readonly(&parsed, expand_vars, scope, Some(file_path))
 }
 
-fn mcp_configs_from_snapshot(scope: ConfigScope, source: Option<&Value>) -> McpConfigsByScope {
-    // Source getMcpConfigsByScope returns empty before parsing when the slot
-    // is absent or falsy; otherwise it passes the original object unchanged.
-    let Some(servers) = source.filter(|value| js_to_boolean(value)) else {
-        return McpConfigsByScope::default();
-    };
-    parse_mcp_config_value_readonly(
-        &serde_json::json!({ "mcpServers": servers }),
-        true,
-        scope,
-        None,
-    )
-}
-
 fn current_project_mcp_dirs() -> Vec<PathBuf> {
     // CC `config.ts:915` `let currentDir = getCwd()`.
     let mut current = crate::utils::cwd::get_cwd();
@@ -785,13 +771,37 @@ fn current_project_mcp_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Maps to: CC `getMcpConfigsByScope(...)` for the config sources Cometix
-/// already has in memory plus read-only `.mcp.json`/enterprise file parsing.
-pub fn get_mcp_configs_by_scope_readonly(
-    scope: ConfigScope,
-    global_config: &GlobalConfig,
-    project_config: &ProjectConfig,
-) -> McpConfigsByScope {
+/// The `logForDebugging(..., { level: 'error' })` CC writes for a config
+/// file's errors other than its being missing (`config.ts:937-943`,
+/// `:1010-1016`).
+fn log_mcp_config_file_errors(
+    label: &str,
+    path: &std::path::Path,
+    errors: &[McpConfigValidationError],
+) {
+    if errors.is_empty() {
+        return;
+    }
+    let messages = Value::Array(
+        errors
+            .iter()
+            .map(|error| Value::String(error.message.clone()))
+            .collect(),
+    );
+    crate::utils::debug::log_for_debugging_with_level(
+        &format!(
+            "{label} errors for {}: {}",
+            path.display(),
+            crate::utils::slow_operations::json_stringify(&messages, 0)
+        ),
+        crate::utils::debug::DebugLogLevel::Error,
+    );
+}
+
+/// Maps to: CC `services/mcp/config.ts:888-1026` `getMcpConfigsByScope(scope)`:
+/// the user and local scopes read `getGlobalConfig()` and
+/// `getCurrentProjectConfig()` themselves.
+pub fn get_mcp_configs_by_scope(scope: ConfigScope) -> McpConfigsByScope {
     // CC `config.ts:894-906`: a setting source turned off (`--setting-sources`)
     // contributes no servers and no errors for its scope.
     let source = match scope {
@@ -804,8 +814,37 @@ pub fn get_mcp_configs_by_scope_readonly(
         return McpConfigsByScope::default();
     }
     match scope {
-        ConfigScope::User => mcp_configs_from_snapshot(scope, global_config.mcp_servers.as_ref()),
-        ConfigScope::Local => mcp_configs_from_snapshot(scope, project_config.mcp_servers.as_ref()),
+        // `:962-978`: an absent or falsy slot is empty before parsing;
+        // otherwise the object is parsed as it is.
+        ConfigScope::User => {
+            let Some(mcp_servers) = crate::utils::config::load_global_config()
+                .mcp_servers
+                .filter(js_to_boolean)
+            else {
+                return McpConfigsByScope::default();
+            };
+            parse_mcp_config_value_readonly(
+                &serde_json::json!({ "mcpServers": mcp_servers }),
+                true,
+                scope,
+                None,
+            )
+        }
+        // `:979-995`.
+        ConfigScope::Local => {
+            let Some(mcp_servers) = crate::utils::config::get_current_project_config()
+                .mcp_servers
+                .filter(js_to_boolean)
+            else {
+                return McpConfigsByScope::default();
+            };
+            parse_mcp_config_value_readonly(
+                &serde_json::json!({ "mcpServers": mcp_servers }),
+                true,
+                scope,
+                None,
+            )
+        }
         ConfigScope::Project => {
             let mut result = McpConfigsByScope::default();
             for dir in current_project_mcp_dirs() {
@@ -816,22 +855,25 @@ pub fn get_mcp_configs_by_scope_readonly(
                     .into_iter()
                     .filter(|error| !error.is_missing_file())
                     .collect::<Vec<_>>();
+                if parsed.servers.is_empty() {
+                    log_mcp_config_file_errors("MCP config", &file_path, &non_missing_errors);
+                }
                 result.errors.extend(non_missing_errors);
                 result.servers.extend(parsed.servers);
             }
             result
         }
         ConfigScope::Enterprise => {
-            let parsed = parse_mcp_config_from_file_path_readonly(
-                &super::utils::get_enterprise_mcp_file_path_readonly(),
-                true,
-                scope,
-            );
+            let path = super::utils::get_enterprise_mcp_file_path_readonly();
+            let parsed = parse_mcp_config_from_file_path_readonly(&path, true, scope);
             let errors = parsed
                 .errors
                 .into_iter()
                 .filter(|error| !error.is_missing_file())
                 .collect::<Vec<_>>();
+            if parsed.servers.is_empty() {
+                log_mcp_config_file_errors("Enterprise MCP config", &path, &errors);
+            }
             McpConfigsByScope {
                 servers: parsed.servers,
                 errors,
@@ -954,20 +996,17 @@ pub(super) fn start_mcp_config_promise(
 /// Existing synchronous caller bridge; the aggregation algorithm remains in
 /// the source-owned asynchronous getClaudeCodeMcpConfigs below.
 pub fn get_claude_code_mcp_configs_readonly(
-    global_config: &GlobalConfig,
     project_config: &ProjectConfig,
     dynamic_servers: &indexmap::IndexMap<String, ScopedMcpServerConfig>,
     extra_dedup_targets: &indexmap::IndexMap<String, ScopedMcpServerConfig>,
 ) -> McpConfigs {
-    let (global, project, dynamic, extra) = (
-        global_config.clone(),
+    let (project, dynamic, extra) = (
         project_config.clone(),
         dynamic_servers.clone(),
         extra_dedup_targets.clone(),
     );
     match crate::utils::process_runtime::block_on_from_sync(async move {
-        get_claude_code_mcp_configs(&global, &project, &dynamic, futures::future::ready(extra))
-            .await
+        get_claude_code_mcp_configs(&project, &dynamic, futures::future::ready(extra)).await
     }) {
         Some(Ok(result)) => result,
         result => McpConfigs {
@@ -986,16 +1025,13 @@ pub fn get_claude_code_mcp_configs_readonly(
 
 /// Maps to: CC `services/mcp/config.ts:1070#getClaudeCodeMcpConfigs`.
 pub async fn get_claude_code_mcp_configs(
-    global_config: &GlobalConfig,
     project_config: &ProjectConfig,
     dynamic_servers: &indexmap::IndexMap<String, ScopedMcpServerConfig>,
     extra_dedup_targets: impl std::future::Future<
         Output = indexmap::IndexMap<String, ScopedMcpServerConfig>,
     >,
 ) -> anyhow::Result<McpConfigs> {
-    let enterprise_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::Enterprise, global_config, project_config)
-            .servers;
+    let enterprise_servers = get_mcp_configs_by_scope(ConfigScope::Enterprise).servers;
     if does_enterprise_mcp_config_exist_readonly() {
         return Ok(McpConfigs {
             servers: enterprise_servers
@@ -1013,18 +1049,17 @@ pub async fn get_claude_code_mcp_configs(
     let user_servers = if mcp_locked {
         indexmap::IndexMap::new()
     } else {
-        get_mcp_configs_by_scope_readonly(ConfigScope::User, global_config, project_config).servers
+        get_mcp_configs_by_scope(ConfigScope::User).servers
     };
     let project_servers = if mcp_locked {
         indexmap::IndexMap::new()
     } else {
-        get_mcp_configs_by_scope_readonly(ConfigScope::Project, global_config, project_config)
-            .servers
+        get_mcp_configs_by_scope(ConfigScope::Project).servers
     };
     let local_servers = if mcp_locked {
         indexmap::IndexMap::new()
     } else {
-        get_mcp_configs_by_scope_readonly(ConfigScope::Local, global_config, project_config).servers
+        get_mcp_configs_by_scope(ConfigScope::Local).servers
     };
 
     let plugin_result = plugin_mcp_servers().await?;
@@ -1096,13 +1131,9 @@ pub async fn get_claude_code_mcp_configs(
 }
 
 /// Maps to: CC `services/mcp/config.ts#getAllMcpConfigs`.
-pub async fn get_all_mcp_configs(
-    global_config: &GlobalConfig,
-    project_config: &ProjectConfig,
-) -> anyhow::Result<McpConfigs> {
+pub async fn get_all_mcp_configs(project_config: &ProjectConfig) -> anyhow::Result<McpConfigs> {
     if does_enterprise_mcp_config_exist_readonly() {
         return get_claude_code_mcp_configs(
-            global_config,
             project_config,
             &Default::default(),
             futures::future::ready(Default::default()),
@@ -1116,7 +1147,6 @@ pub async fn get_all_mcp_configs(
     //     start_mcp_config_promise(super::claudeai::fetch_claude_ai_mcp_configs_if_eligible());
     let claudeai_promise = start_mcp_config_promise(futures::future::ready(Default::default()));
     let claude_code = get_claude_code_mcp_configs(
-        global_config,
         project_config,
         &Default::default(),
         claudeai_promise.clone(),
@@ -1145,26 +1175,15 @@ pub async fn get_all_mcp_configs(
 /// project overrides user. It does not consult plugin/dynamic/claude.ai
 /// sources, approval state, disabled state, policy filters, or signature dedup.
 pub fn get_mcp_config_by_name_readonly(name: &str) -> Option<ScopedMcpServerConfig> {
-    let global_config = crate::utils::config::load_global_config();
-    let project_config = crate::utils::config::get_current_project_config();
-
-    let enterprise_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::Enterprise, &global_config, &project_config)
-            .servers;
+    let enterprise_servers = get_mcp_configs_by_scope(ConfigScope::Enterprise).servers;
 
     if crate::utils::settings::plugin_only_policy::is_restricted_to_plugin_only("mcp") {
         return enterprise_servers.get(name).cloned();
     }
 
-    let user_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::User, &global_config, &project_config)
-            .servers;
-    let project_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::Project, &global_config, &project_config)
-            .servers;
-    let local_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::Local, &global_config, &project_config)
-            .servers;
+    let user_servers = get_mcp_configs_by_scope(ConfigScope::User).servers;
+    let project_servers = get_mcp_configs_by_scope(ConfigScope::Project).servers;
+    let local_servers = get_mcp_configs_by_scope(ConfigScope::Local).servers;
 
     enterprise_servers
         .get(name)
@@ -1251,8 +1270,29 @@ pub fn set_mcp_server_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::config::McpServerConfig;
+    use crate::utils::config::{GlobalConfig, McpServerConfig};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// Installs `global`, with `project` as the current project's entry, as
+    /// the global config `getGlobalConfig()` and `getCurrentProjectConfig()`
+    /// read, until the guard drops.
+    struct ConfigsInUse;
+
+    impl ConfigsInUse {
+        fn install(mut global: GlobalConfig, project: ProjectConfig) -> Self {
+            global
+                .projects
+                .insert(crate::utils::config::get_project_path_for_config(), project);
+            crate::utils::config::set_test_global_config(Some(global));
+            Self
+        }
+    }
+
+    impl Drop for ConfigsInUse {
+        fn drop(&mut self) {
+            crate::utils::config::set_test_global_config(None);
+        }
+    }
 
     /// CC `config.ts:915-920`: the `.mcp.json` walk starts at `getCwd()` and
     /// lists every directory above the root, nearest last.
@@ -1363,16 +1403,17 @@ mod tests {
             ..Default::default()
         };
         let project = ProjectConfig::default();
+        let _configs = ConfigsInUse::install(global, project.clone());
         let dynamic = indexmap::IndexMap::new();
         assert!(
-            get_mcp_configs_by_scope_readonly(ConfigScope::User, &global, &project)
+            get_mcp_configs_by_scope(ConfigScope::User)
                 .servers
                 .contains_key("sdk"),
             "fixture must reach policy rather than fail schema"
         );
         let (resolve, extra) = futures::channel::oneshot::channel();
         let (reached_sender, reached) = futures::channel::oneshot::channel();
-        let load = get_claude_code_mcp_configs(&global, &project, &dynamic, async move {
+        let load = get_claude_code_mcp_configs(&project, &dynamic, async move {
             reached_sender.send(()).unwrap();
             extra.await.unwrap()
         });
@@ -1411,14 +1452,10 @@ mod tests {
                 r#"{"mcpServers":{"sdk":{"type":"sdk","name":"fixture"}}}"#,
             )
             .unwrap();
-            let result = get_claude_code_mcp_configs(
-                &global,
-                &project,
-                &dynamic,
-                futures::future::pending(),
-            )
-            .await
-            .unwrap();
+            let result =
+                get_claude_code_mcp_configs(&project, &dynamic, futures::future::pending())
+                    .await
+                    .unwrap();
             assert!(
                 result.servers.is_empty(),
                 "enterprise policy loop also has no SDK exception"
@@ -1782,9 +1819,10 @@ mod tests {
             ),
             ..GlobalConfig::default()
         };
+        let _configs = ConfigsInUse::install(global, ProjectConfig::default());
         let result = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(get_all_mcp_configs(&global, &ProjectConfig::default()))
+            .block_on(get_all_mcp_configs(&ProjectConfig::default()))
             .unwrap();
 
         assert_eq!(
@@ -2006,7 +2044,9 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"mcpServers":raw})).unwrap();
             let project: ProjectConfig =
                 serde_json::from_value(serde_json::json!({"mcpServers":raw})).unwrap();
-            let result = get_mcp_configs_by_scope_readonly(scope, &global, &project);
+            let configs = ConfigsInUse::install(global, project);
+            let result = get_mcp_configs_by_scope(scope);
+            drop(configs);
             assert!(result.errors.is_empty(), "{:?}", result.errors);
             assert_eq!(result.servers.len(), 3);
             assert_eq!(result.servers["stdio"].command.as_deref(), Some("g"));
@@ -2030,7 +2070,9 @@ mod tests {
                 let project: ProjectConfig = serde_json::from_str(&raw.to_string()).unwrap();
                 assert_eq!(global.mcp_servers.as_ref().unwrap()["bad"], bad);
                 assert_eq!(project.mcp_servers.as_ref().unwrap()["bad"], bad);
-                let result = get_mcp_configs_by_scope_readonly(scope, &global, &project);
+                let configs = ConfigsInUse::install(global, project);
+                let result = get_mcp_configs_by_scope(scope);
+                drop(configs);
                 assert!(
                     result.servers.is_empty(),
                     "canonical gate remains whole-config"
@@ -2061,11 +2103,17 @@ mod tests {
                     serde_json::from_value(serde_json::json!({"mcpServers":raw})).unwrap();
                 assert_eq!(global.mcp_servers, Some(raw.clone()));
                 assert_eq!(project.mcp_servers, Some(raw.clone()));
-                let result = get_mcp_configs_by_scope_readonly(scope, &global, &project);
+                let configs = ConfigsInUse::install(global, project);
+                let result = get_mcp_configs_by_scope(scope);
+                drop(configs);
                 assert!(result.servers.is_empty());
                 assert_eq!(result.errors.is_empty(), !js_to_boolean(&raw));
             }
-            assert!(mcp_configs_from_snapshot(scope, None).errors.is_empty());
+            // An absent slot.
+            let configs = ConfigsInUse::install(GlobalConfig::default(), ProjectConfig::default());
+            let result = get_mcp_configs_by_scope(scope);
+            drop(configs);
+            assert!(result.servers.is_empty() && result.errors.is_empty());
         }
     }
 
@@ -2098,20 +2146,20 @@ mod tests {
             ),
             ..ProjectConfig::default()
         };
+        let _configs = ConfigsInUse::install(global, project);
 
-        let user = get_mcp_configs_by_scope_readonly(ConfigScope::User, &global, &project);
+        let user = get_mcp_configs_by_scope(ConfigScope::User);
         assert_eq!(user.servers["global"].scope, ConfigScope::User);
         assert_eq!(user.servers["global"].command.as_deref(), Some("g"));
 
-        let project_scope =
-            get_mcp_configs_by_scope_readonly(ConfigScope::Project, &global, &project);
+        let project_scope = get_mcp_configs_by_scope(ConfigScope::Project);
         assert_eq!(project_scope.servers["project"].scope, ConfigScope::Project);
         assert_eq!(
             project_scope.servers["project"].url.as_deref(),
             Some("https://project.example/mcp")
         );
 
-        let local = get_mcp_configs_by_scope_readonly(ConfigScope::Local, &global, &project);
+        let local = get_mcp_configs_by_scope(ConfigScope::Local);
         assert_eq!(local.servers["local"].scope, ConfigScope::Local);
         assert_eq!(
             local.servers["local"].url.as_deref(),
@@ -2149,10 +2197,9 @@ mod tests {
         crate::bootstrap::state::set_is_interactive(true);
         let _project_root = ProjectRootGuard::pin(&project_dir);
 
-        let global = GlobalConfig::default();
         let project = ProjectConfig::default();
         let none = indexmap::IndexMap::new();
-        let unapproved = get_claude_code_mcp_configs_readonly(&global, &project, &none, &none);
+        let unapproved = get_claude_code_mcp_configs_readonly(&project, &none, &none);
         assert!(!unapproved.servers.contains_key("docs"));
 
         std::fs::write(
@@ -2164,7 +2211,7 @@ mod tests {
         // which is what normally invalidates the merged-settings cache
         // (settings.ts:505-506). The read above already populated it.
         crate::utils::settings::settings_cache::reset_settings_cache();
-        let approved = get_claude_code_mcp_configs_readonly(&global, &project, &none, &none);
+        let approved = get_claude_code_mcp_configs_readonly(&project, &none, &none);
         assert_eq!(approved.servers["docs"].scope, ConfigScope::Project);
 
         crate::bootstrap::state::set_is_interactive(previous_interactive);
@@ -2218,19 +2265,20 @@ mod tests {
         global.mcp_servers = Some(serde_json::json!({"user-docs": {"command": "user"}}));
         let mut project = ProjectConfig::default();
         project.mcp_servers = Some(serde_json::json!({"local-docs": {"command": "local"}}));
+        let _configs = ConfigsInUse::install(global, project);
 
         crate::bootstrap::state::set_allowed_setting_sources(vec![
             "userSettings".to_string(),
             "projectSettings".to_string(),
         ]);
-        let local = get_mcp_configs_by_scope_readonly(ConfigScope::Local, &global, &project);
-        let user = get_mcp_configs_by_scope_readonly(ConfigScope::User, &global, &project);
+        let local = get_mcp_configs_by_scope(ConfigScope::Local);
+        let user = get_mcp_configs_by_scope(ConfigScope::User);
         assert!(local.servers.is_empty() && local.errors.is_empty());
         assert!(user.servers.contains_key("user-docs"));
 
         crate::bootstrap::state::set_allowed_setting_sources(vec!["localSettings".to_string()]);
-        let local = get_mcp_configs_by_scope_readonly(ConfigScope::Local, &global, &project);
-        let user = get_mcp_configs_by_scope_readonly(ConfigScope::User, &global, &project);
+        let local = get_mcp_configs_by_scope(ConfigScope::Local);
+        let user = get_mcp_configs_by_scope(ConfigScope::User);
         assert!(local.servers.contains_key("local-docs"));
         assert!(user.servers.is_empty());
 
@@ -2600,10 +2648,15 @@ mod tests {
         crate::bootstrap::state::set_inline_plugins(vec![plugin]);
         crate::utils::plugins::plugin_loader::clear_plugin_cache(None);
         crate::utils::settings::settings_cache::reset_settings_cache();
-        let global = GlobalConfig {
-            mcp_servers: Some(serde_json::json!({"manual":{"command":"echo","args":["same"]}})),
-            ..Default::default()
-        };
+        // The user scope's servers, in the global config file
+        // `getGlobalConfig()` reads; the load may run off this thread.
+        std::fs::write(
+            crate::utils::env::get_global_claude_file(),
+            serde_json::json!({"mcpServers":{"manual":{"command":"echo","args":["same"]}}})
+                .to_string(),
+        )
+        .unwrap();
+        crate::utils::config::clear_global_config_cache_for_testing();
         let loaded = crate::utils::plugins::plugin_loader::load_all_plugins_cache_only_from_sync();
         assert_eq!(
             loaded
@@ -2616,7 +2669,6 @@ mod tests {
             loaded.errors
         );
         let result = get_claude_code_mcp_configs_readonly(
-            &global,
             &ProjectConfig::default(),
             &indexmap::IndexMap::new(),
             &indexmap::IndexMap::new(),

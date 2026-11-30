@@ -30,6 +30,7 @@ use crate::components::design_system::tabs::{Tab, Tabs};
 use crate::components::help_v2::commands::Commands;
 use crate::components::help_v2::general::General;
 use crate::constants::product;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
@@ -75,11 +76,7 @@ pub fn HelpV2<'a>(props: &mut HelpV2Props<'a>, mut hooks: Hooks) -> impl Into<An
             true
         },
     );
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings_on_exit(
-        &mut hooks,
-        true,
-        Some(Arc::new(close)),
-    );
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, Some(Arc::new(close)), true);
     // CC :38 `useShortcutDisplay('help:dismiss', 'Help', 'esc')`.
     let dismiss_shortcut = crate::keybindings::use_shortcut_display::use_shortcut_display(
         &mut hooks,

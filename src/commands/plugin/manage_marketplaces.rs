@@ -6,7 +6,7 @@ use crate::components::{
     configurable_shortcut_hint::ConfigurableShortcutHint,
     design_system::{byline::Byline, keyboard_shortcut_hint::KeyboardShortcutHint},
 };
-use crate::hooks::use_exit::ExitKeyState;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::ExitState;
 use crate::keybindings::{
     types::ContextName,
     use_keybinding::{use_keybinding, use_keybindings},
@@ -27,7 +27,7 @@ pub struct ManageMarketplacesProps {
     pub error: Option<String>,
     pub set_error: Handler<Option<String>>,
     pub set_result: Handler<Option<String>>,
-    pub exit_state: Option<ExitKeyState>,
+    pub exit_state: Option<ExitState>,
     pub on_manage_complete: Handler<()>,
     pub target_marketplace: Option<String>,
     pub action: Option<String>,
@@ -582,7 +582,7 @@ pub fn ManageMarketplaces(
 /// Maps to: CC `commands/plugin/ManageMarketplaces.tsx:937-940#ManageMarketplacesKeyHintsProps`.
 #[derive(Default, Props)]
 struct ManageMarketplacesKeyHintsProps {
-    exit_state: ExitKeyState,
+    exit_state: ExitState,
     has_pending_actions: bool,
 }
 /// Maps to: CC `commands/plugin/ManageMarketplaces.tsx:942-992#ManageMarketplacesKeyHints`.

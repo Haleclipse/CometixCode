@@ -15,6 +15,7 @@ use crate::components::design_system::keyboard_shortcut_hint::{
     KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
 };
 use crate::components::design_system::pane::Pane;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::utils::theme::Theme;
@@ -89,7 +90,7 @@ pub fn ThinkingToggle<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let theme = *hooks.use_context::<Theme>();
     // CC :25.
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     // CC :26-28.
     let confirmation_pending = hooks.use_state(|| None::<bool>);
     let outcome = hooks.use_state(|| None::<Outcome>);

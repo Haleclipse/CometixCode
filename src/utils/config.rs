@@ -3365,7 +3365,7 @@ mod tests {
 
     #[test]
     fn mcp_raw_snapshot_survives_disk_cache_save_and_live_replacement() {
-        use crate::services::mcp::config::get_mcp_configs_by_scope_readonly;
+        use crate::services::mcp::config::get_mcp_configs_by_scope;
         use crate::services::mcp::types::ConfigScope;
         let _env = TEST_ENV_LOCK.lock().unwrap();
         let root = unique_temp_dir("mcp-raw-snapshot");
@@ -3388,8 +3388,7 @@ mod tests {
         let cached = load_global_config();
         assert_eq!(cached.mcp_servers, loaded.mcp_servers);
         for scope in [ConfigScope::User, ConfigScope::Local] {
-            let result =
-                get_mcp_configs_by_scope_readonly(scope, &cached, &cached.projects[&project_key]);
+            let result = get_mcp_configs_by_scope(scope);
             assert!(result.servers.is_empty());
             assert_eq!(result.errors.len(), 2);
         }
@@ -3422,18 +3421,10 @@ mod tests {
             cached.projects[&project_key].mcp_servers,
             Some(project_replacement.clone())
         );
-        let user = get_mcp_configs_by_scope_readonly(
-            ConfigScope::User,
-            &cached,
-            &cached.projects[&project_key],
-        );
+        let user = get_mcp_configs_by_scope(ConfigScope::User);
         assert!(user.errors.is_empty());
         assert_eq!(user.servers["changed"].name.as_deref(), Some("new-host"));
-        let local = get_mcp_configs_by_scope_readonly(
-            ConfigScope::Local,
-            &cached,
-            &cached.projects[&project_key],
-        );
+        let local = get_mcp_configs_by_scope(ConfigScope::Local);
         assert!(local.errors.is_empty());
         assert_eq!(
             local.servers["changed"].command.as_deref(),

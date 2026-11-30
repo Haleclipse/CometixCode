@@ -21,6 +21,7 @@ pub mod usage;
 
 use crate::components::design_system::pane::Pane;
 use crate::components::design_system::tabs::{TabItem, TabsHeader};
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -99,7 +100,7 @@ pub struct SettingsProps<'a> {
 /// descendants first; a zero-size first child of the pane restores that order.
 #[component]
 fn SettingsExitBinding(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let _ = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let _ = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     element! { View(width: 0u32, height: 0u32) }
 }
 

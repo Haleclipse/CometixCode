@@ -14,7 +14,7 @@ use crate::components::design_system::keyboard_shortcut_hint::{
 };
 use crate::components::spinner::Spinner;
 use crate::constants::figures;
-use crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::services::mcp::types::McpServerConnectionType;
 use crate::services::mcp::utils::describe_mcp_config_file_path;
 use iocraft::prelude::*;
@@ -105,7 +105,7 @@ pub fn MCPStdioServerMenu<'a>(
         return element! { View {} }.into_any();
     };
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
-    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let mut focused_index = hooks.use_state(|| 0usize);
     let actions = menu_actions_for_stdio_server(&server);
     let action_count = actions.len().max(1);

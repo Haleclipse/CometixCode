@@ -38,8 +38,11 @@ fn get_command_description(command: &crate::commands::Command) -> String {
         .as_deref()
         .filter(|value| !value.is_empty())
     {
-        Some(when_to_use) => format!("{} - {when_to_use}", command.description),
-        None => command.description.to_string(),
+        Some(when_to_use) => format!(
+            "{} - {when_to_use}",
+            crate::commands::command_description(command)
+        ),
+        None => crate::commands::command_description(command).into_owned(),
     };
     if description.encode_utf16().count() <= MAX_LISTING_DESC_CHARS {
         return description;

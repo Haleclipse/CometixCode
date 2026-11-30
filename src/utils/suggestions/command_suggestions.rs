@@ -151,8 +151,7 @@ impl CommandSuggestionIndex {
                         .iter()
                         .map(|alias| alias.to_lowercase())
                         .collect(),
-                    description_words: command
-                        .description
+                    description_words: crate::commands::command_description(command)
                         .split_whitespace()
                         .map(clean_word)
                         .filter(|word| !word.is_empty())
@@ -483,7 +482,7 @@ fn create_command_suggestion_item(
                 .iter()
                 .map(std::borrow::Cow::as_ref)
                 .collect::<Vec<_>>(),
-            "argumentHint": command.argument_hint.as_deref(),
+            "argumentHint": crate::commands::command_argument_hint(command),
         })),
         color: None,
         description: format!(

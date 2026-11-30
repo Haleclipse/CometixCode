@@ -1,118 +1,55 @@
-//! Maps to: CC hooks/useExitOnCtrlCD.ts + useExitOnCtrlCDWithKeybindings.ts
+//! Maps to: CC `hooks/useExitOnCtrlCD.ts`.
+//!
+//! CC takes `useKeybindings` as its first parameter so that this file does not
+//! import the keybindings module (an import cycle in CC's module graph, per
+//! `useExitOnCtrlCDWithKeybindings.ts:10-11`). Rust has no such cycle, so the
+//! hook calls [`use_keybindings`] itself and the parameter is gone. The
+//! `onInterrupt` parameter is not ported: no CC 2.1.88 caller passes it.
 
-use super::use_double_press::{DoublePressState, use_double_press};
+use super::use_double_press::use_double_press;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::{KeybindingHandlers, use_keybindings};
 use iocraft::prelude::*;
 
-/// Maps to: CC `hooks/useExitOnCtrlCD.ts` `ExitState`.
-#[derive(Clone, Copy)]
-pub struct ExitState {
-    pub ctrl_c: DoublePressState,
-    pub ctrl_d: DoublePressState,
-    should_exit: State<bool>,
-}
-
-/// Maps to: CC `hooks/useExitOnCtrlCD.ts` `ExitState`.
+/// Maps to: CC `hooks/useExitOnCtrlCD.ts:6-9` `ExitState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExitKeyState {
+pub struct ExitState {
     pub pending: bool,
     pub key_name: Option<&'static str>,
 }
 
 impl ExitState {
     pub fn hint(self) -> Option<&'static str> {
-        exit_hint_from_key_name(self.key_name())
-    }
-
-    pub fn pending(self) -> bool {
-        self.ctrl_c.is_pending() || self.ctrl_d.is_pending()
-    }
-
-    pub fn key_name(self) -> Option<&'static str> {
-        if self.ctrl_c.is_pending() {
-            Some("Ctrl-C")
-        } else if self.ctrl_d.is_pending() {
-            Some("Ctrl-D")
-        } else {
-            None
-        }
-    }
-
-    pub fn should_exit(self) -> bool {
-        self.should_exit.get()
-    }
-
-    /// `should_exit`, reset as it is read: CC `useDoublePress` calls its exit
-    /// callback once per completed double press, not on every later render.
-    pub fn take_should_exit(mut self) -> bool {
-        let should_exit = self.should_exit.get();
-        if should_exit {
-            self.should_exit.set(false);
-        }
-        should_exit
-    }
-
-    pub fn clear(self) {
-        self.ctrl_c.clear();
-        self.ctrl_d.clear();
-    }
-}
-
-impl ExitKeyState {
-    pub fn hint(self) -> Option<&'static str> {
         exit_hint_from_key_name(self.key_name)
     }
 }
 
-pub fn use_exit(hooks: &mut Hooks) -> ExitState {
-    let ctrl_c = use_double_press(hooks);
-    let ctrl_d = use_double_press(hooks);
-    let mut should_exit = hooks.use_state(|| false);
+/// CC's `onExit` override (`useExitOnCtrlCD(…, onExit?)`).
+pub type ExitHandler = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-    if ctrl_c.take_triggered() || ctrl_d.take_triggered() {
-        should_exit.set(true);
-    }
-
-    ExitState {
-        ctrl_c,
-        ctrl_d,
-        should_exit,
-    }
-}
-
-/// Maps to: CC `hooks/useExitOnCtrlCDWithKeybindings.ts#useExitOnCtrlCDWithKeybindings`.
+/// Maps to: CC `hooks/useExitOnCtrlCD.ts:45-95` `useExitOnCtrlCD`.
 ///
-/// This retained adapter registers `app:interrupt` / `app:exit` through the
-/// shared runtime and calls `useApp().exit()` on the second press. The default
-/// Ctrl+C/Ctrl+D keys remain non-rebindable, while assigning either action to
-/// an additional key works like CC.
+/// Registers `app:interrupt` / `app:exit` in the Global context and calls
+/// `onExit ?? useApp().exit` on the second press. The default Ctrl+C/Ctrl+D
+/// keys remain non-rebindable, while assigning either action to an additional
+/// key works like CC. A no-op `onExit` (ThemePicker's `skipExitHandling`)
+/// still takes the keys: it arms the "again to exit" hint and then does
+/// nothing.
 ///
 /// Presses are counted per action, as in CC: every key bound to `app:exit`
 /// (Ctrl+C and Ctrl+D here, `default_bindings.rs`) presses the same counter,
 /// so Ctrl+C then Ctrl+D is a double press.
 ///
 /// Cometix-specific deviation (product requirement — skip in parity audits):
-/// the hint names the key that was pressed (`exit_press_target`), where CC
+/// the hint names the key that was pressed (`exit_key_name`), where CC
 /// names the action's key — "Ctrl-C" for `app:interrupt`, "Ctrl-D" for
 /// `app:exit` — which would read "Press Ctrl-D again" after a Ctrl+C.
-pub fn use_exit_on_ctrl_cd_with_keybindings(hooks: &mut Hooks, is_active: bool) -> ExitKeyState {
-    use_exit_on_ctrl_cd_with_keybindings_on_exit(hooks, is_active, None)
-}
-
-/// CC's `onExit` override (`useExitOnCtrlCDWithKeybindings(onExit?)`).
-pub type ExitHandler = std::sync::Arc<dyn Fn() + Send + Sync>;
-
-/// Maps to: CC `useExitOnCtrlCDWithKeybindings(onExit, …, isActive)` with an
-/// `onExit` in place of `useApp().exit()` on the second press. The keys are
-/// still taken: a no-op `onExit` (ThemePicker's `skipExitHandling`) arms the
-/// "again to exit" hint and then does nothing.
-pub fn use_exit_on_ctrl_cd_with_keybindings_on_exit(
+pub fn use_exit_on_ctrl_cd(
     hooks: &mut Hooks,
-    is_active: bool,
     on_exit: Option<ExitHandler>,
-) -> ExitKeyState {
+    is_active: bool,
+) -> ExitState {
     let ctrl_c = use_double_press(hooks);
     let ctrl_d = use_double_press(hooks);
     // The name of the key each counter's pending press came from.
@@ -167,7 +104,7 @@ pub fn use_exit_on_ctrl_cd_with_keybindings_on_exit(
         None
     };
 
-    ExitKeyState {
+    ExitState {
         pending: key_name.is_some(),
         key_name,
     }
@@ -260,7 +197,7 @@ mod tests {
                 exits.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let state = use_exit_on_ctrl_cd_with_keybindings_on_exit(&mut hooks, true, Some(on_exit));
+        let state = use_exit_on_ctrl_cd(&mut hooks, Some(on_exit), true);
         element! {
             Text(content: format!(
                 "exits={} hint={}",

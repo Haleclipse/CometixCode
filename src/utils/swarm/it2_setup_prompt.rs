@@ -10,7 +10,7 @@
 use crate::components::custom_select::select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::pane::Pane;
 use crate::components::spinner::Spinner;
-use crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::utils::swarm::backends::it2_setup::{
     PythonPackageManager, detect_python_package_manager, get_python_api_instructions, install_it2,
     mark_it2_setup_complete, set_prefer_tmux_over_iterm2, verify_it2_setup,
@@ -434,6 +434,7 @@ pub fn It2SetupPrompt<'a>(
     let mut pending_done = hooks.use_state(|| Option::<It2SetupPromptResult>::None);
     let exit_state = use_exit_on_ctrl_cd_with_keybindings(
         &mut hooks,
+        None,
         !matches!(
             step.get(),
             It2SetupStep::Installing | It2SetupStep::Verifying

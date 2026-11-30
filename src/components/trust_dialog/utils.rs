@@ -6,7 +6,9 @@
 
 use crate::tools::bash_tool::tool_name::BASH_TOOL_NAME;
 use crate::utils::managed_env::is_safe_managed_env_var;
-use crate::utils::settings::{SettingsJson, types::PermissionsSettings};
+use crate::utils::settings::{
+    SettingSource, SettingsJson, get_settings_for_source, types::PermissionsSettings,
+};
 
 const PROJECT_SETTINGS_LABEL: &str = ".claude/settings.json";
 const LOCAL_SETTINGS_LABEL: &str = ".claude/settings.local.json";
@@ -33,25 +35,23 @@ fn has_hooks(settings: Option<&SettingsJson>) -> bool {
     })
 }
 
-fn source_pair<'a>(
-    project_settings: Option<&'a SettingsJson>,
-    local_settings: Option<&'a SettingsJson>,
-) -> [(Option<&'a SettingsJson>, &'static str); 2] {
+/// The body every getter below shares in CC: `getSettingsForSource` of
+/// `projectSettings`, then of `localSettings`, each pushing its file's label
+/// when `has` holds for it.
+fn sources_where(has: impl Fn(Option<&SettingsJson>) -> bool) -> Vec<String> {
     [
-        (project_settings, PROJECT_SETTINGS_LABEL),
-        (local_settings, LOCAL_SETTINGS_LABEL),
+        (SettingSource::Project, PROJECT_SETTINGS_LABEL),
+        (SettingSource::Local, LOCAL_SETTINGS_LABEL),
     ]
+    .into_iter()
+    .filter(|(source, _)| has(get_settings_for_source(*source).as_ref()))
+    .map(|(_, label)| label.to_string())
+    .collect()
 }
 
-/// Maps to: CC `utils.ts#getHooksSources()`.
-pub fn get_hooks_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| has_hooks(settings).then(|| label.to_string()))
-        .collect()
+/// Maps to: CC `utils.ts:29-43` `getHooksSources()`.
+pub fn get_hooks_sources() -> Vec<String> {
+    sources_where(has_hooks)
 }
 
 fn has_bash_permission_settings(settings: Option<&PermissionsSettings>) -> bool {
@@ -64,20 +64,11 @@ fn has_bash_permission_settings(settings: Option<&PermissionsSettings>) -> bool 
         })
 }
 
-/// Maps to: CC `utils.ts#getBashPermissionSources()`.
-pub fn get_bash_permission_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| {
-            has_bash_permission_settings(
-                settings.and_then(|settings| settings.permissions.as_ref()),
-            )
-            .then(|| label.to_string())
-        })
-        .collect()
+/// Maps to: CC `utils.ts:58-72` `getBashPermissionSources()`.
+pub fn get_bash_permission_sources() -> Vec<String> {
+    sources_where(|settings| {
+        has_bash_permission_settings(settings.and_then(|settings| settings.permissions.as_ref()))
+    })
 }
 
 fn has_otel_headers_helper(settings: Option<&SettingsJson>) -> bool {
@@ -86,17 +77,9 @@ fn has_otel_headers_helper(settings: Option<&SettingsJson>) -> bool {
         .is_some_and(|value| !value.is_empty())
 }
 
-/// Maps to: CC `utils.ts#getOtelHeadersHelperSources()`.
-pub fn get_otel_headers_helper_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| {
-            has_otel_headers_helper(settings).then(|| label.to_string())
-        })
-        .collect()
+/// Maps to: CC `utils.ts:117-131` `getOtelHeadersHelperSources()`.
+pub fn get_otel_headers_helper_sources() -> Vec<String> {
+    sources_where(has_otel_headers_helper)
 }
 
 fn has_api_key_helper(settings: Option<&SettingsJson>) -> bool {
@@ -105,15 +88,9 @@ fn has_api_key_helper(settings: Option<&SettingsJson>) -> bool {
         .is_some_and(|value| !value.is_empty())
 }
 
-/// Maps to: CC `utils.ts#getApiKeyHelperSources()`.
-pub fn get_api_key_helper_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| has_api_key_helper(settings).then(|| label.to_string()))
-        .collect()
+/// Maps to: CC `utils.ts:144-158` `getApiKeyHelperSources()`.
+pub fn get_api_key_helper_sources() -> Vec<String> {
+    sources_where(has_api_key_helper)
 }
 
 fn has_aws_commands(settings: Option<&SettingsJson>) -> bool {
@@ -129,15 +106,9 @@ fn has_aws_commands(settings: Option<&SettingsJson>) -> bool {
     })
 }
 
-/// Maps to: CC `utils.ts#getAwsCommandsSources()`.
-pub fn get_aws_commands_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| has_aws_commands(settings).then(|| label.to_string()))
-        .collect()
+/// Maps to: CC `utils.ts:171-185` `getAwsCommandsSources()`.
+pub fn get_aws_commands_sources() -> Vec<String> {
+    sources_where(has_aws_commands)
 }
 
 fn has_gcp_commands(settings: Option<&SettingsJson>) -> bool {
@@ -146,15 +117,9 @@ fn has_gcp_commands(settings: Option<&SettingsJson>) -> bool {
         .is_some_and(|value| !value.is_empty())
 }
 
-/// Maps to: CC `utils.ts#getGcpCommandsSources()`.
-pub fn get_gcp_commands_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| has_gcp_commands(settings).then(|| label.to_string()))
-        .collect()
+/// Maps to: CC `utils.ts:198-212` `getGcpCommandsSources()`.
+pub fn get_gcp_commands_sources() -> Vec<String> {
+    sources_where(has_gcp_commands)
 }
 
 fn has_dangerous_env_vars(settings: Option<&SettingsJson>) -> bool {
@@ -163,15 +128,9 @@ fn has_dangerous_env_vars(settings: Option<&SettingsJson>) -> bool {
         .is_some_and(|env| env.keys().any(|key| !is_safe_managed_env_var(key)))
 }
 
-/// Maps to: CC `utils.ts#getDangerousEnvVarsSources()`.
-pub fn get_dangerous_env_vars_sources_from_settings(
-    project_settings: Option<&SettingsJson>,
-    local_settings: Option<&SettingsJson>,
-) -> Vec<String> {
-    source_pair(project_settings, local_settings)
-        .into_iter()
-        .filter_map(|(settings, label)| has_dangerous_env_vars(settings).then(|| label.to_string()))
-        .collect()
+/// Maps to: CC `utils.ts:231-245` `getDangerousEnvVarsSources()`.
+pub fn get_dangerous_env_vars_sources() -> Vec<String> {
+    sources_where(has_dangerous_env_vars)
 }
 
 /// Maps to: CC `utils.ts#formatListWithAnd(...)`.
@@ -207,59 +166,45 @@ mod tests {
     use super::*;
 
     #[test]
+    /// Each getter reads the project's two settings files itself; each file
+    /// here sets the fields of half the getters.
     fn trust_sources_match_official_project_local_scopes() {
-        let project = SettingsJson {
-            hooks: Some(serde_json::json!({ "PreToolUse": [{ "command": "echo" }] })),
-            permissions: Some(PermissionsSettings {
-                allow: Some(vec!["Bash(git status)".to_string()]),
-                ..PermissionsSettings::default()
-            }),
-            api_key_helper: Some("helper".to_string()),
-            env: Some(std::sync::Arc::new(indexmap::IndexMap::from([(
-                "ANTHROPIC_BASE_URL".to_string(),
-                "https://proxy".to_string(),
-            )]))),
-            ..SettingsJson::default()
-        };
-        let local = SettingsJson {
-            aws_credential_export: Some("aws export".to_string()),
-            gcp_auth_refresh: Some("gcloud auth".to_string()),
-            otel_headers_helper: Some("otel".to_string()),
-            env: Some(std::sync::Arc::new(indexmap::IndexMap::from([(
-                "ANTHROPIC_MODEL".to_string(),
-                "sonnet".to_string(),
-            )]))),
-            ..SettingsJson::default()
-        };
+        let project = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [
+                    { "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo" }] }
+                ]
+            },
+            "permissions": { "allow": ["Bash(git status)"] },
+            "apiKeyHelper": "helper",
+            "env": { "ANTHROPIC_BASE_URL": "https://proxy" },
+        });
+        let local = serde_json::json!({
+            "awsCredentialExport": "aws export",
+            "gcpAuthRefresh": "gcloud auth",
+            "otelHeadersHelper": "otel",
+            "env": { "ANTHROPIC_MODEL": "sonnet" },
+        });
+        let _project = crate::utils::test_env::TempProjectDir::with_files(&[
+            (".claude/settings.json", &project.to_string()),
+            (".claude/settings.local.json", &local.to_string()),
+        ]);
+        crate::utils::settings::settings_cache::reset_settings_cache();
 
+        assert_eq!(get_hooks_sources(), vec![PROJECT_SETTINGS_LABEL]);
+        assert_eq!(get_bash_permission_sources(), vec![PROJECT_SETTINGS_LABEL]);
+        assert_eq!(get_api_key_helper_sources(), vec![PROJECT_SETTINGS_LABEL]);
+        assert_eq!(get_aws_commands_sources(), vec![LOCAL_SETTINGS_LABEL]);
+        assert_eq!(get_gcp_commands_sources(), vec![LOCAL_SETTINGS_LABEL]);
         assert_eq!(
-            get_hooks_sources_from_settings(Some(&project), Some(&local)),
-            vec![PROJECT_SETTINGS_LABEL]
-        );
-        assert_eq!(
-            get_bash_permission_sources_from_settings(Some(&project), Some(&local)),
-            vec![PROJECT_SETTINGS_LABEL]
-        );
-        assert_eq!(
-            get_api_key_helper_sources_from_settings(Some(&project), Some(&local)),
-            vec![PROJECT_SETTINGS_LABEL]
-        );
-        assert_eq!(
-            get_aws_commands_sources_from_settings(Some(&project), Some(&local)),
+            get_otel_headers_helper_sources(),
             vec![LOCAL_SETTINGS_LABEL]
         );
         assert_eq!(
-            get_gcp_commands_sources_from_settings(Some(&project), Some(&local)),
-            vec![LOCAL_SETTINGS_LABEL]
-        );
-        assert_eq!(
-            get_otel_headers_helper_sources_from_settings(Some(&project), Some(&local)),
-            vec![LOCAL_SETTINGS_LABEL]
-        );
-        assert_eq!(
-            get_dangerous_env_vars_sources_from_settings(Some(&project), Some(&local)),
+            get_dangerous_env_vars_sources(),
             vec![PROJECT_SETTINGS_LABEL]
         );
+        crate::utils::settings::settings_cache::reset_settings_cache();
     }
 
     #[test]

@@ -21,6 +21,9 @@ use crate::components::structured_diff;
 use crate::components::structured_diff::color_diff::{
     get_syntax_theme, syntax_highlighting_disabled_by_env,
 };
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::{
+    ExitHandler, use_exit_on_ctrl_cd_with_keybindings,
+};
 use crate::keybindings::types::ContextName;
 use crate::types::message::StructuredDiffHunk;
 use crate::utils::theme::{THEME_PICKER_ORDER, Theme, ThemeName, ThemeSetting};
@@ -232,12 +235,12 @@ pub fn ThemePicker<'a>(
     // leading siblings), while /theme has no other owner — the prompt is
     // unmounted and REPL's cancel is idle — so there the second press does
     // nothing, as in CC.
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings_on_exit(
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(
         &mut hooks,
-        true,
         props
             .skip_exit_handling
-            .then(|| std::sync::Arc::new(|| {}) as crate::hooks::use_exit::ExitHandler),
+            .then(|| std::sync::Arc::new(|| {}) as ExitHandler),
+        true,
     );
     let mut app = hooks.use_app();
 

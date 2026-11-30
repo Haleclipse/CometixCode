@@ -1,24 +1,15 @@
 //! Maps to: CC `interactiveHelpers.tsx` (single file).
 //!
-//! Owns `showSetupScreens` gate order, snapshot derivation, Trust /
+//! Owns `showSetupScreens` gate order, snapshot derivation,
 //! ClaudeMdExternalIncludes persistence, and the setup-screen UI host
-//! ([`SetupScreensHost`]) — matching official JSX in the same file.
+//! ([`SetupScreensHost`]) — matching official JSX in the same file. The trust
+//! dialog writes its own trust, as CC's does.
 
 use crate::commands::terminal_setup::terminal_setup::should_offer_terminal_setup_for;
 use crate::components::claude_md_external_includes_dialog::{
     ClaudeMdExternalIncludesChoice, ClaudeMdExternalIncludesDialog,
 };
-use crate::components::trust_dialog::utils::{
-    get_api_key_helper_sources_from_settings, get_aws_commands_sources_from_settings,
-    get_bash_permission_sources_from_settings, get_dangerous_env_vars_sources_from_settings,
-    get_gcp_commands_sources_from_settings, get_hooks_sources_from_settings,
-    get_otel_headers_helper_sources_from_settings,
-};
-use crate::components::trust_dialog::{
-    TrustDialog, TrustDialogAcceptResult, TrustDialogRiskSnapshot, has_any_bash_execution,
-};
-use crate::services::mcp::config::get_mcp_configs_by_scope_readonly;
-use crate::services::mcp::types::ConfigScope;
+use crate::components::trust_dialog::TrustDialog;
 use crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides;
 use crate::utils::auth::{
     GetAnthropicApiKeyOptions, get_anthropic_api_key_with_source,
@@ -35,17 +26,12 @@ use crate::utils::claudemd::{
 use crate::utils::config::{
     CustomApiKeyStatus, GlobalConfig, get_custom_api_key_status, load_global_config,
 };
-use crate::utils::config::{
-    check_has_trust_dialog_accepted, get_current_project_config,
-    reset_trust_dialog_accepted_cache_for_testing, save_current_project_config,
-};
+use crate::utils::config::{check_has_trust_dialog_accepted, save_current_project_config};
 use crate::utils::env as runtime_env;
 use crate::utils::env_utils::is_running_on_homespace;
 use crate::utils::ide::IDEExtensionInstallationStatus;
 use crate::utils::ide::{is_jetbrains_ide, to_ide_display_name};
 use crate::utils::process_env::JsTruthy;
-use crate::utils::settings::SettingSource;
-use crate::utils::settings::get_settings_for_source;
 use crate::utils::status_notice_definitions::{MemoryFileInfo, StatusNoticeContext};
 use std::path::Path;
 #[cfg(test)]
@@ -227,6 +213,9 @@ struct SetupScreensHostProps<'a> {
     /// source (disk snapshot resolved before mount), never from the main
     /// AppStore. Contract B clause 4b: no pre-mount store reads.
     pub startup_settings: Arc<SettingsWithErrors>,
+    /// CC `showSetupScreens`' `commands` parameter (`:151`), passed on to
+    /// TrustDialog (`:200`).
+    pub commands: Arc<Vec<crate::commands::Command>>,
     /// CC `showSetupScreens`' resolution, `onboardingShown`
     /// (`interactiveHelpers.tsx:164-169`, `:403`).
     pub on_done: HandlerMut<'a, bool>,
@@ -275,12 +264,14 @@ fn ExitMessage(props: &ExitMessageProps, hooks: Hooks) -> impl Into<AnyElement<'
 pub fn show_setup_screens(
     snapshot: SetupScreensSnapshot,
     startup_settings: Arc<SettingsWithErrors>,
+    commands: Arc<Vec<crate::commands::Command>>,
     on_done: impl FnMut(bool) + Send + Sync + 'static,
 ) -> AnyElement<'static> {
     element! {
         SetupScreensHost(
             snapshot: snapshot,
             startup_settings: startup_settings,
+            commands: commands,
             on_done: on_done,
         )
     }
@@ -307,7 +298,6 @@ fn SetupScreensHost<'a>(
     let mut chrome_dismissed = hooks.use_state(|| false);
     let mut trust_dismissed = hooks.use_state(|| false);
     let mut claude_md_dismissed = hooks.use_state(|| false);
-    let trust_risk_snapshot = hooks.use_const(build_trust_dialog_risk_snapshot);
     // `None` until the CLAUDE.md step is reached; see below.
     let mut claude_md_external_includes = hooks.use_state(|| None::<Vec<ExternalClaudeMdInclude>>);
     // The Onboarding store's settings seed, built once (see the Onboarding
@@ -460,22 +450,14 @@ fn SetupScreensHost<'a>(
             }
             .into_any()
         }
-        SetupScreenGate::Trust => {
-            let snapshot = trust_risk_snapshot.clone();
-            element! {
-                TrustDialog(
-                    snapshot: snapshot,
-                    on_done: move |result| {
-                        apply_trust_dialog_accept(&result);
-                        trust_dismissed.set(true);
-                    },
-                    on_reject: move |_| {
-                        reject_trust_dialog_and_exit();
-                    },
-                )
-            }
-            .into_any()
+        // CC `:195-202` `<TrustDialog commands={commands} onDone={done} />`.
+        SetupScreenGate::Trust => element! {
+            TrustDialog(
+                commands: Some(props.commands.clone()),
+                on_done: move |_| trust_dismissed.set(true),
+            )
         }
+        .into_any(),
         SetupScreenGate::Mcpjson => {
             if pending_mcpjson_servers.len() == 1 {
                 let server_name = pending_mcpjson_servers[0].clone();
@@ -998,92 +980,6 @@ pub fn load_claude_md_external_includes() -> Vec<ExternalClaudeMdInclude> {
     get_external_claude_md_includes(&discover_claude_md_files_force_include_external())
 }
 
-/// Build the risk snapshot TrustDialog renders (settings + project MCP).
-pub fn build_trust_dialog_risk_snapshot() -> TrustDialogRiskSnapshot {
-    // CC `TrustDialog.tsx:193` shows `getFsImplementation().cwd()`.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let cwd_display = cwd.display().to_string();
-    // CC `:98`/`:127`: `homedir() === getCwd()`, string equality.
-    // DEVIATION(SECURITY): home-dir trust stays in memory only, while any
-    // other accept is saved and then covers every directory below it through
-    // the trust parent walk. With a symlinked home or `HOME=/home/u/`, CC's
-    // string test misses the home directory and saves trust for all of it.
-    // Both sides are compared as on-disk realpaths instead (`fs/promises`
-    // `realpath`: links resolved and the volume's own spelling, so a case
-    // variant, a short name or a mapped drive meets its long form; no Windows
-    // `\\?\`, no trailing separator), which can only find the home directory
-    // where CC does not. Listed under PORTING Honest seams.
-    let resolve = |path: std::path::PathBuf| {
-        crate::utils::fs_operations::native::realpath(&path).unwrap_or(path)
-    };
-    let is_home_dir =
-        resolve(crate::utils::node_os::homedir()) == resolve(crate::utils::cwd::get_cwd());
-
-    let project_settings = get_settings_for_source(SettingSource::Project);
-    let local_settings = get_settings_for_source(SettingSource::Local);
-
-    let hooks = get_hooks_sources_from_settings(project_settings.as_ref(), local_settings.as_ref());
-    let bash = get_bash_permission_sources_from_settings(
-        project_settings.as_ref(),
-        local_settings.as_ref(),
-    );
-    let api_key = get_api_key_helper_sources_from_settings(
-        project_settings.as_ref(),
-        local_settings.as_ref(),
-    );
-    let aws =
-        get_aws_commands_sources_from_settings(project_settings.as_ref(), local_settings.as_ref());
-    let gcp =
-        get_gcp_commands_sources_from_settings(project_settings.as_ref(), local_settings.as_ref());
-    let otel = get_otel_headers_helper_sources_from_settings(
-        project_settings.as_ref(),
-        local_settings.as_ref(),
-    );
-    let dangerous = get_dangerous_env_vars_sources_from_settings(
-        project_settings.as_ref(),
-        local_settings.as_ref(),
-    );
-
-    let global_config = load_global_config();
-    let project_config = get_current_project_config();
-    let project_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::Project, &global_config, &project_config);
-    let has_mcp_servers = !project_servers.servers.is_empty();
-
-    let has_bash = has_any_bash_execution(&bash, &[]);
-
-    TrustDialogRiskSnapshot {
-        cwd: cwd_display,
-        is_home_dir,
-        has_trust_dialog_accepted: check_has_trust_dialog_accepted(),
-        has_mcp_servers,
-        has_hooks: !hooks.is_empty(),
-        has_bash_execution: has_bash,
-        has_slash_command_bash: false,
-        has_skills_bash: false,
-        has_api_key_helper: !api_key.is_empty(),
-        has_aws_commands: !aws.is_empty(),
-        has_gcp_commands: !gcp.is_empty(),
-        has_otel_headers_helper: !otel.is_empty(),
-        has_dangerous_env_vars: !dangerous.is_empty(),
-    }
-}
-
-/// Apply TrustDialog accept — maps to CC `onChange('enable_all')` side effects.
-pub fn apply_trust_dialog_accept(result: &TrustDialogAcceptResult) {
-    if result.would_set_session_trust_accepted {
-        crate::bootstrap::state::set_session_trust_accepted(true);
-    }
-    if result.would_persist_project_trust {
-        let _ = save_current_project_config(|project| {
-            project.has_trust_dialog_accepted = Some(true);
-        });
-    }
-    // Allow check_has_trust_dialog_accepted to re-latch after mid-session accept.
-    reset_trust_dialog_accepted_cache_for_testing();
-    let _ = check_has_trust_dialog_accepted();
-}
-
 /// Maps to: CC `ClaudeMdExternalIncludesDialog` `handleSelection` config writes.
 pub fn apply_claude_md_external_includes_choice(choice: ClaudeMdExternalIncludesChoice) {
     let approved = matches!(choice, ClaudeMdExternalIncludesChoice::Yes);
@@ -1091,11 +987,6 @@ pub fn apply_claude_md_external_includes_choice(choice: ClaudeMdExternalIncludes
         project.has_claude_md_external_includes_approved = Some(approved);
         project.has_claude_md_external_includes_warning_shown = Some(true);
     });
-}
-
-/// Maps to: CC `gracefulShutdownSync(1)` on TrustDialog reject.
-pub fn reject_trust_dialog_and_exit() -> ! {
-    crate::utils::cleanup_registry::exit_process(1)
 }
 
 /// Resolve the next setup gate given live flags (CC showSetupScreens order).
@@ -1124,6 +1015,7 @@ pub fn resolve_setup_screen_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::config::reset_trust_dialog_accepted_cache_for_testing;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
@@ -1152,22 +1044,6 @@ mod tests {
             resolve_setup_screen_gate(false, false, false, false, false),
             SetupScreenGate::Ready
         );
-    }
-
-    #[test]
-    fn apply_trust_dialog_accept_sets_session_trust_for_home_dir() {
-        crate::bootstrap::state::set_session_trust_accepted(false);
-        reset_trust_dialog_accepted_cache_for_testing();
-        apply_trust_dialog_accept(&TrustDialogAcceptResult {
-            is_home_dir: true,
-            would_set_session_trust_accepted: true,
-            would_persist_project_trust: false,
-            risk_snapshot: TrustDialogRiskSnapshot::default(),
-        });
-        assert!(crate::bootstrap::state::get_session_trust_accepted());
-        assert!(check_has_trust_dialog_accepted());
-        crate::bootstrap::state::set_session_trust_accepted(false);
-        reset_trust_dialog_accepted_cache_for_testing();
     }
 
     /// Moves both cwds the setup phase reads: the process cwd
@@ -1230,6 +1106,7 @@ mod tests {
             show_setup_screens(
                 SetupScreensSnapshot::default(),
                 Arc::new(SettingsWithErrors::default()),
+                Arc::new(Vec::new()),
                 |_| {},
             )
             .mock_terminal_render_loop(MockTerminalConfig::default())
@@ -1253,44 +1130,57 @@ mod tests {
         assert!(!render_setup_with_persisted_trust(true));
     }
 
-    /// DEVIATION(SECURITY) on CC `TrustDialog.tsx:98/127`
-    /// (`homedir() === getCwd()`): a home directory spelled through a link or
-    /// with a trailing slash is still the home directory, so its trust stays
-    /// in memory instead of being saved for everything below it.
-    #[cfg(unix)]
+    /// CC `interactiveHelpers.tsx:151`, `:200`: the commands `showSetupScreens`
+    /// is given reach the trust dialog, whose shown event counts a project
+    /// command that allows Bash.
     #[test]
-    fn trust_dialog_recognizes_the_home_directory_through_a_link() {
+    fn setup_hands_its_commands_to_the_trust_dialog() {
+        use futures::StreamExt as _;
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!(
-            "cometix-trust-home-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let real_home = root.join("real-home");
-        std::fs::create_dir_all(&real_home).unwrap();
-        std::os::unix::fs::symlink(&real_home, root.join("home-link")).unwrap();
-        let real_home = real_home.canonicalize().unwrap();
-        let _cwd = crate::utils::test_env::PinnedProjectDir::at(&real_home);
+        let _claubbit = EnvVarGuard::unset("CLAUBBIT");
+        let _demo = EnvVarGuard::unset("IS_DEMO");
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[(
+            ".claude/commands/deploy.md",
+            "---\ndescription: Deploy\nallowed-tools: Bash(git push)\n---\nDeploy.",
+        )]);
+        crate::bootstrap::state::set_session_trust_accepted(false);
+        crate::commands::clear_commands_cache();
+        let commands = Arc::new(crate::commands::get_commands(project.path()));
 
-        let mut homes = vec![
-            root.join("home-link").to_string_lossy().into_owned(),
-            format!("{}/", real_home.display()),
-            real_home.display().to_string(),
-        ];
-        // A case variant on a case-insensitive volume is the same directory;
-        // the spelling-keeping `realpath_sync` would not see that.
-        let case_variant = real_home.with_file_name("REAL-HOME");
-        if case_variant.exists() {
-            homes.push(case_variant.display().to_string());
-        }
-        for home in homes {
-            let _home = EnvVarGuard::set("HOME", &home);
-            assert!(build_trust_dialog_risk_snapshot().is_home_dir, "{home}");
-        }
-        let _home = EnvVarGuard::set("HOME", root.join("elsewhere"));
-        assert!(!build_trust_dialog_risk_snapshot().is_home_dir);
-        let _ = std::fs::remove_dir_all(&root);
+        futures::executor::block_on(async move {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                    #(show_setup_screens(
+                        SetupScreensSnapshot::default(),
+                        Arc::new(SettingsWithErrors::default()),
+                        commands,
+                        |_| {},
+                    ))
+                }
+            };
+            let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+            eprintln!("setup: waiting for the trust dialog");
+            loop {
+                let frame = frames
+                    .next()
+                    .await
+                    .expect("the setup phase ended")
+                    .to_string();
+                if frame.contains("Accessing workspace:") {
+                    break;
+                }
+            }
+        });
+
+        let shown = crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| name == "tengu_trust_dialog_shown")
+            .map(|(_, metadata)| metadata)
+            .collect::<Vec<_>>();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0]["hasBashExecution"], true, "{shown:?}");
     }
 
     /// Renders the setup phase with no step to show. Returns whether `on_done`
@@ -1332,6 +1222,7 @@ mod tests {
             show_setup_screens(
                 SetupScreensSnapshot::default(),
                 Arc::new(SettingsWithErrors::default()),
+                Arc::new(Vec::new()),
                 move |_| done_in_callback.store(true, Ordering::SeqCst),
             )
             .mock_terminal_render_loop(MockTerminalConfig::default())

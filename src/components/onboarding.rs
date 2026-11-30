@@ -22,6 +22,9 @@ use crate::components::press_enter_to_continue::PressEnterToContinue;
 use crate::components::theme_picker::ThemePicker;
 use crate::components::ui::{OrderedList, OrderedListItem};
 use crate::constants::product;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::{
+    ExitState, use_exit_on_ctrl_cd_with_keybindings,
+};
 use crate::utils::env;
 use crate::utils::preflight_checks::PreflightStep;
 use crate::utils::theme::Theme;
@@ -173,7 +176,7 @@ pub(crate) fn Onboarding<'a>(
     // render calls it.
     let mut should_done = hooks.use_state(|| false);
     // CC :77 `exitState`, relayed from `OnboardingExitBinding`.
-    let exit_state = hooks.use_state(crate::hooks::use_exit::ExitKeyState::default);
+    let exit_state = hooks.use_state(ExitState::default);
 
     let config = OnboardingFlowConfig {
         oauth_enabled: props.oauth_enabled,
@@ -353,7 +356,7 @@ pub(crate) fn Onboarding<'a>(
 
 #[derive(Default, Props)]
 struct OnboardingExitBindingProps {
-    exit_state: Option<State<crate::hooks::use_exit::ExitKeyState>>,
+    exit_state: Option<State<ExitState>>,
 }
 
 /// Native placement carrier for CC `Onboarding.tsx:77`
@@ -370,7 +373,7 @@ fn OnboardingExitBinding(
     props: &OnboardingExitBindingProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     if let Some(mut target) = props.exit_state {
         if target.get() != state {
             target.set(state);

@@ -7,6 +7,7 @@
 
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
 use crate::components::design_system::list_item::ListItem;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -391,7 +392,7 @@ pub fn MemoryFileSelector<'a>(
     }
 
     // Maps to the component-local useExitOnCtrlCDWithKeybindings call.
-    let _ = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let _ = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let runtime = hooks
         .try_use_context::<KeybindingRuntime>()
         .map(|runtime| runtime.clone());

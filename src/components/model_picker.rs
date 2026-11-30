@@ -20,6 +20,9 @@ use crate::components::design_system::keyboard_shortcut_hint::{
 };
 use crate::components::design_system::pane::Pane;
 use crate::constants::figures::EFFORT_LOW;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::{
+    ExitState, use_exit_on_ctrl_cd_with_keybindings,
+};
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::{KeybindingHandlers, use_keybindings};
@@ -316,7 +319,7 @@ struct ModelPickerView {
     session_model: Option<String>,
     is_standalone_command: bool,
     show_fast_mode_notice: bool,
-    exit_state: crate::hooks::use_exit::ExitKeyState,
+    exit_state: ExitState,
 }
 
 impl Default for ModelEffortLevel {
@@ -558,7 +561,7 @@ pub(crate) fn ModelPicker<'a>(
     );
 
     // CC `:76`.
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
 
     // CC `:164-177` `handleCycleEffort`, bound at `:179-185`.
     let handle_cycle_effort = move |direction: KeyCode| {

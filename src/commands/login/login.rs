@@ -4,6 +4,7 @@ use crate::commands::Command;
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
 use crate::components::console_oauth_flow::ConsoleOAuthFlow;
 use crate::components::design_system::dialog::Dialog;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::ExitState;
 use crate::tool::ToolUseContext;
 use crate::utils::process_user_input::ProcessUserInputBaseResult;
 use crate::utils::process_user_input::process_slash_command::{
@@ -160,7 +161,7 @@ pub fn LoginCommand<'a>(
         }
     };
     // CC :94-105.
-    let render_input_guide = |exit_state: crate::hooks::use_exit::ExitKeyState| {
+    let render_input_guide = |exit_state: ExitState| {
         if exit_state.pending {
             element! {
                 Text(content: format!("Press {} again to exit", exit_state.key_name.unwrap_or("")))

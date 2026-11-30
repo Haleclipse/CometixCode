@@ -2,7 +2,7 @@
 
 use crate::components::design_system::themed_text::ThemedText;
 use crate::components::text_input::TextInput;
-use crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::types::permissions::{PermissionBehavior, PermissionRuleValue};
 use crate::utils::permissions::permission_rule_parser::{
     permission_rule_value_from_string, permission_rule_value_to_string,
@@ -59,7 +59,7 @@ pub fn PermissionRuleInput<'a>(
     let cursor_offset = hooks.use_state(|| 0usize);
     let mut pending_submit = hooks.use_state(|| None::<String>);
     let mut pending_cancel = hooks.use_state(|| false);
-    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());

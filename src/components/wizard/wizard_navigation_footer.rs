@@ -5,6 +5,7 @@ use crate::components::design_system::byline::Byline;
 use crate::components::design_system::keyboard_shortcut_hint::{
     KeyboardShortcutHint, KeyboardShortcutHintStyleContext,
 };
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
@@ -21,7 +22,7 @@ pub fn WizardNavigationFooter(
     props: &mut WizardNavigationFooterProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let custom = props.instructions.drain(..).collect::<Vec<_>>();
     let instruction_text = props.instruction_text.clone();
 

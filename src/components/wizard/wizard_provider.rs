@@ -3,6 +3,7 @@
 use super::types::{
     WizardAction, WizardContextValue, WizardMachine, WizardProviderProps, WizardTransition,
 };
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use iocraft::prelude::*;
 use std::sync::Arc;
 
@@ -49,7 +50,7 @@ pub fn WizardProvider<'a>(
         }
     });
 
-    let _ = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let _ = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
 
     let completion = { pending_complete.read().clone() };
     if let Some(data) = completion {

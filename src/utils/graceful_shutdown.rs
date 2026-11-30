@@ -23,11 +23,11 @@
 //!   `tengu_cache_eviction_hint` event (no `lastMainRequestId` here) and the
 //!   analytics flush (analytics is out of scope);
 //! - `gracefulShutdownSync` as a function of its own (its callers that are
-//!   ported, `/logout` among them, call [`graceful_shutdown`], whose start is
-//!   already synchronous; `process.exitCode` has no counterpart to observe),
-//!   and the remaining callers that are neither signal handlers nor the
-//!   interactive UI's exit (print's error exits, the trust dialog's decline,
-//!   …): they still leave through
+//!   ported, `/logout` and the trust dialog among them, call
+//!   [`graceful_shutdown`], whose start is already synchronous;
+//!   `process.exitCode` has no counterpart to observe), and the remaining
+//!   callers that are neither signal handlers nor the interactive UI's exit
+//!   (print's error exits, …): they still leave through
 //!   `cleanup_registry::exit_process`, which runs the cleanup registry and
 //!   the `'exit'` listeners without the rest of this sequence;
 //! - the Ink instance steps of `cleanupTerminalModes` other than its render

@@ -157,14 +157,15 @@ pub struct Command {
     pub aliases: Vec<Cow<'static, str>>,
     pub description: Cow<'static, str>,
     /// Maps to CC commands that declare `get description()` instead of a
-    /// literal: the getter is re-read per access, so the resolver stays live
-    /// past the memoized `load_all_commands` catalog.
+    /// literal: the getter is re-read per access ([`command_description`]),
+    /// so the resolver stays live past the memoized `load_all_commands`
+    /// catalog and the `get_commands` list.
     description_resolver: Option<fn() -> String>,
     pub has_user_specified_description: bool,
     pub argument_hint: Option<Cow<'static, str>>,
     /// Maps to CC commands that declare `get argumentHint()` instead of a
-    /// literal. The resolver is evaluated when `get_commands` projects the
-    /// cached catalog, so runtime model changes remain visible.
+    /// literal: re-read per access ([`command_argument_hint`]), so runtime
+    /// model changes remain visible.
     argument_hint_resolver: Option<fn() -> String>,
     pub arg_names: Vec<Cow<'static, str>>,
     pub when_to_use: Option<Cow<'static, str>>,
@@ -963,6 +964,15 @@ pub fn command_description(command: &Command) -> Cow<'_, str> {
     }
 }
 
+/// Reads CC's `argumentHint` property, evaluating the getter when the
+/// command declares one.
+pub fn command_argument_hint(command: &Command) -> Option<Cow<'_, str>> {
+    match command.argument_hint_resolver {
+        Some(resolver) => Some(Cow::Owned(resolver())),
+        None => command.argument_hint.as_deref().map(Cow::Borrowed),
+    }
+}
+
 /// Maps to: CC `commands.ts::meetsAvailabilityRequirement`.
 pub fn meets_availability_requirement(command: &Command) -> bool {
     meets_availability_requirement_with(command, is_claude_ai_subscriber(), is_console_user())
@@ -1074,30 +1084,21 @@ pub fn clear_commands_cache() {
 
 /// Maps to: CC `commands.ts::getCommands(cwd)`.
 ///
-/// Availability and enablement are reevaluated for each launch snapshot, just
-/// as CC does after the memoized expensive source load.
+/// Availability and enablement are reevaluated for each call, just as CC
+/// does after the memoized expensive source load. The `description`,
+/// `argumentHint` and `isHidden` getters stay getters: readers go through
+/// [`command_description`], [`command_argument_hint`] and
+/// [`is_command_hidden`], which evaluate them at each read, as CC's property
+/// reads do.
 pub fn get_commands(cwd: &Path) -> Vec<Command> {
     let claude_ai = is_claude_ai_subscriber();
     let console = !claude_ai
         && !is_using_3p_services()
         && crate::utils::model::providers::is_first_party_anthropic_base_url();
-    let resolve = |mut command: Command| {
-        if let Some(resolver) = command.description_resolver.take() {
-            command.description = Cow::Owned(resolver());
-        }
-        if let Some(resolver) = command.argument_hint_resolver.take() {
-            command.argument_hint = Some(Cow::Owned(resolver()));
-        }
-        command.is_hidden =
-            command.is_hidden || command.hidden_resolver.is_some_and(|predicate| predicate());
-        command.hidden_resolver = None;
-        command
-    };
     let base_commands = load_all_commands(cwd)
         .into_iter()
         .filter(|command| meets_availability_requirement_with(command, claude_ai, console))
         .filter(is_command_enabled)
-        .map(resolve)
         .collect::<Vec<_>>();
 
     // Maps to: CC `commands.ts:479-516`. Dynamic skills are merged HERE, not
@@ -1119,7 +1120,6 @@ pub fn get_commands(cwd: &Path) -> Vec<Command> {
         .filter(|command| !base_command_names.contains(command.name.as_ref()))
         .filter(|command| meets_availability_requirement_with(command, claude_ai, console))
         .filter(is_command_enabled)
-        .map(resolve)
         .collect::<Vec<_>>();
     if unique_dynamic_skills.is_empty() {
         return base_commands;
@@ -1292,7 +1292,7 @@ pub fn filter_commands<'a>(commands: &'a [Command], query: &str) -> Vec<&'a Comm
                     .aliases
                     .iter()
                     .any(|alias| alias.starts_with(&query))
-                || command.description.to_lowercase().contains(&query)
+                || command_description(command).to_lowercase().contains(&query)
         })
         .collect()
 }

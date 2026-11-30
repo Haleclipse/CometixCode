@@ -20,7 +20,7 @@ use crate::interactive_helpers::{
 use crate::plugins;
 use crate::repl_launcher::launch_repl;
 use crate::screens::repl::ReplProps;
-use crate::services::mcp::config::get_mcp_configs_by_scope_readonly;
+use crate::services::mcp::config::get_mcp_configs_by_scope;
 use crate::services::mcp::types::ConfigScope;
 use crate::state::app_state_store::AppState;
 use crate::state::store::AppStore;
@@ -642,11 +642,7 @@ pub fn build_startup_diagnostics_snapshot(
 pub fn pending_mcpjson_approval_servers(
     settings: &crate::utils::settings::SettingsJson,
 ) -> Vec<String> {
-    let global_config = load_global_config();
-    let project_config = crate::utils::config::get_current_project_config();
-    let project_servers =
-        get_mcp_configs_by_scope_readonly(ConfigScope::Project, &global_config, &project_config)
-            .servers;
+    let project_servers = get_mcp_configs_by_scope(ConfigScope::Project).servers;
     crate::services::mcp_server_approval::pending_project_mcp_server_names_from_configs(
         &project_servers,
         settings,
@@ -957,6 +953,10 @@ struct MainProps {
     /// `useState(() => isAnthropicAuthEnabled())`: startup/keychain IO is
     /// resolved before the retained root mounts, never from `Main::update`.
     setup_snapshot: Arc<SetupScreensSnapshot>,
+    /// CC `main.tsx:2949-2961` `commands`: loaded before `showSetupScreens`,
+    /// which hands them to TrustDialog (`:3250-3254`), and the same list
+    /// `launchRepl` gets.
+    commands: Arc<Vec<crate::commands::Command>>,
     repl_props: ReplProps,
     /// CC `main.tsx:3069-3071` `resolvedInitialModel`, computed with the
     /// launch: the SessionStart('startup') hooks' model.
@@ -978,6 +978,7 @@ impl Default for MainProps {
                 policy_settings: None,
             }),
             setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
+            commands: Arc::new(Vec::new()),
             repl_props: ReplProps::default(),
             resolved_initial_model: None,
             session_launch: commands::resume::CliSessionLaunch::None,
@@ -1083,8 +1084,6 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut session_start_hooks = hooks.use_state(|| {
         Option::<Option<crate::hooks::use_deferred_hook_messages::PendingHookMessages>>::None
     });
-    let mut resolved_commands =
-        hooks.use_state(|| Option::<Arc<Vec<crate::commands::Command>>>::None);
     let mut resolved_initial_tools =
         hooks.use_state(|| Option::<Arc<Vec<crate::types::tools::Tool>>>::None);
     let mut resume_started = hooks.use_state(|| false);
@@ -1221,15 +1220,14 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         session_start_hooks.set(Some(pending));
     }
 
-    // Maps to CC `getCommands(currentCwd)` after setup/plugin registration and
-    // before `launchRepl(..., { commands })`.
-    if setup_complete.get() && plugin_hooks_loaded.get() && resolved_commands.read().is_none() {
-        let cwd = crate::bootstrap::state::get_original_cwd();
-        // Interactive startup intentionally does not wait for MCP discovery.
-        // `initialTools` stays the launcher-provided array (normally empty);
-        // connection updates populate flat AppState.mcp.tools/commands later.
+    // The commands came with the props (loaded before setup, CC
+    // `main.tsx:2949-2961`). Interactive startup intentionally does not wait
+    // for MCP discovery: `initialTools` stays the launcher-provided array
+    // (normally empty); connection updates populate flat
+    // AppState.mcp.tools/commands later.
+    if setup_complete.get() && plugin_hooks_loaded.get() && resolved_initial_tools.read().is_none()
+    {
         resolved_initial_tools.set(Some(props.repl_props.initial_tools.clone()));
-        resolved_commands.set(Some(Arc::new(crate::commands::get_commands(&cwd))));
     }
 
     // Maps to CC `main.tsx:3307-3338`, after setup. Skipping a `/login`
@@ -1279,7 +1277,8 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         // Contract B clause 4b: the setup phase runs before the provider mounts,
         // so it receives settings as an explicit input instead of reading the
         // store from an ambient context.
-        show_setup_screens(setup_snapshot, props.startup_settings.clone(), {
+        let commands = props.commands.clone();
+        show_setup_screens(setup_snapshot, props.startup_settings.clone(), commands, {
             let store = props.app_store.clone();
             // CC `main.tsx:3250` `onboardingShown`: what CC does with it — the
             // `/login` prompt skip and the auth refreshes (`:3307-3330`) —
@@ -1318,10 +1317,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     } else if let Some(message) = org_validation_failure(org_validation.read().as_ref()) {
         // Maps to CC `main.tsx:3336-3338` `exitWithError(root, message)`.
         exit_with_error(&mut hooks.use_context_mut::<SystemContext>(), message)
-    } else if resolved_commands.read().is_none()
-        || resolved_initial_tools.read().is_none()
-        || org_validation.read().is_none()
-    {
+    } else if resolved_initial_tools.read().is_none() || org_validation.read().is_none() {
         element! {
             View(flex_direction: FlexDirection::Row) {
                 Spinner
@@ -1330,10 +1326,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         }
         .into_any()
     } else {
-        let commands = resolved_commands
-            .read()
-            .clone()
-            .expect("commands resolved before launcher phase");
+        let commands = props.commands.clone();
         let initial_tools = resolved_initial_tools
             .read()
             .clone()
@@ -1952,6 +1945,10 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         setup_started.elapsed().as_millis()
     ));
 
+    // Maps to CC `main.tsx:2837`, `:2949-2961`: the commands are loaded
+    // before `showSetupScreens`, for TrustDialog (`:3250-3254`) and the REPL.
+    let commands = Arc::new(crate::commands::get_commands(&crate::utils::cwd::get_cwd()));
+
     let exit_code = Arc::new(AtomicI32::new(0));
     let mount = || {
         element! {
@@ -1959,6 +1956,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
                 app_store: store.clone(),
                 startup_settings: startup_settings.clone(),
                 setup_snapshot: setup_snapshot.clone(),
+                commands: commands.clone(),
                 repl_props: repl_props.clone(),
                 resolved_initial_model: Some(resolved_initial_model.clone()),
                 session_launch: session_launch.clone(),

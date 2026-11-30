@@ -4,11 +4,10 @@
 //! This component does not mutate config, approve MCP servers, or start clients.
 
 use crate::services::mcp::config::{
-    McpConfigErrorSeverity, McpConfigValidationError, get_mcp_configs_by_scope_readonly,
+    McpConfigErrorSeverity, McpConfigValidationError, get_mcp_configs_by_scope,
 };
 use crate::services::mcp::types::ConfigScope;
 use crate::services::mcp::utils::{describe_mcp_config_file_path, get_scope_label};
-use crate::utils::config::{GlobalConfig, ProjectConfig};
 use iocraft::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,10 +30,7 @@ pub fn filter_mcp_config_errors(
 }
 
 /// Maps to: CC `McpParsingWarnings.tsx` `scopes = useMemo(...)`.
-pub fn mcp_config_diagnostic_sections(
-    global_config: &GlobalConfig,
-    project_config: &ProjectConfig,
-) -> Vec<McpConfigDiagnosticSection> {
+pub fn mcp_config_diagnostic_sections() -> Vec<McpConfigDiagnosticSection> {
     [
         ConfigScope::User,
         ConfigScope::Project,
@@ -43,7 +39,7 @@ pub fn mcp_config_diagnostic_sections(
     ]
     .into_iter()
     .map(|scope| {
-        let config = get_mcp_configs_by_scope_readonly(scope, global_config, project_config);
+        let config = get_mcp_configs_by_scope(scope);
         McpConfigDiagnosticSection {
             scope,
             parsing_errors: filter_mcp_config_errors(&config.errors, McpConfigErrorSeverity::Fatal),
@@ -128,17 +124,7 @@ fn render_section(
 #[component]
 pub fn McpParsingWarnings(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = *hooks.use_context::<crate::utils::theme::Theme>();
-    // Maps to: CC reading `getGlobalConfig()` directly — cached read;
-    // globalConfig is not part of CC AppState.
-    let global_config = crate::utils::config::load_global_config();
-    let sections = hooks.use_memo(
-        move || {
-            // `getMcpConfigsByScope` reads `getCurrentProjectConfig()`.
-            let project_config = crate::utils::config::get_current_project_config();
-            mcp_config_diagnostic_sections(&global_config, &project_config)
-        },
-        (),
-    );
+    let sections = hooks.use_memo(mcp_config_diagnostic_sections, ());
     let has_diagnostics = sections
         .iter()
         .any(|section| !section.parsing_errors.is_empty() || !section.warnings.is_empty());

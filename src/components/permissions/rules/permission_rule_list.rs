@@ -27,7 +27,7 @@ use crate::components::design_system::tabs::{
     TabItem, TabsHeader, next_tab_index, previous_tab_index,
 };
 use crate::components::search_box::SearchBox;
-use crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::hooks::use_search_input::use_search_input;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -167,7 +167,7 @@ pub fn RuleDetails<'a>(
             event.stop_propagation();
         }
     });
-    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, details_active);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, details_active);
     let mut pending_managed_cancel = hooks.use_state(|| false);
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
@@ -793,7 +793,7 @@ pub fn PermissionRuleList<'a>(
         .clone()
         .unwrap_or_else(get_auto_mode_denials)
         .is_empty();
-    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     let initial_tab = props.initial_tab.unwrap_or(if has_denials {
         RulesTabType::Recent
     } else {

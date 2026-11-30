@@ -22,7 +22,7 @@ use crate::constants::xml::{
     LOCAL_COMMAND_STDERR_TAG, LOCAL_COMMAND_STDOUT_TAG, TASK_NOTIFICATION_TAG,
     TEAMMATE_MESSAGE_TAG, TICK_TAG,
 };
-use crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings;
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
 use crate::keybindings::use_keybinding::use_keybinding;
@@ -905,7 +905,7 @@ pub fn MessageSelector<'a>(
     }
 
     // CC :336 useExitOnCtrlCDWithKeybindings — double Ctrl-C/D exits.
-    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     // CC UserMessageOption reads `columns` from useTerminalSize().
     let (terminal_width, _terminal_rows) = hooks.use_terminal_size();
 

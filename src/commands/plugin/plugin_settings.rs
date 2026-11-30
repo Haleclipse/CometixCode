@@ -11,6 +11,7 @@ use crate::components::design_system::{
     pane::Pane,
     tabs::{Tab, Tabs},
 };
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::use_exit_on_ctrl_cd_with_keybindings;
 use crate::utils::plugins::marketplace_manager::load_known_marketplaces_config;
 use iocraft::prelude::*;
 
@@ -312,7 +313,7 @@ pub fn PluginSettings(
     } else {
         "Errors".to_string()
     };
-    let exit_state = crate::hooks::use_exit::use_exit_on_ctrl_cd_with_keybindings(&mut hooks, true);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, true);
     // Source setState/useCallback identities are stable across child effects.
     let set_view_state = hooks.use_memo(
         move || {

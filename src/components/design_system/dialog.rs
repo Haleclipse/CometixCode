@@ -6,14 +6,15 @@ use super::byline::Byline;
 use super::keyboard_shortcut_hint::{KeyboardShortcutHint, KeyboardShortcutHintStyleContext};
 use super::pane::Pane;
 use crate::components::configurable_shortcut_hint::ConfigurableShortcutHint;
-use crate::hooks::use_exit::{ExitKeyState, use_exit_on_ctrl_cd_with_keybindings};
+use crate::hooks::use_exit_on_ctrl_cd_with_keybindings::{
+    ExitState, use_exit_on_ctrl_cd_with_keybindings,
+};
 use iocraft::prelude::*;
 
 /// Maps to: CC `design-system/Dialog.tsx:22-23` `inputGuide` function prop.
 /// L1 React callback/children carrier: the caller owns the ExitState decision
 /// and returns the corresponding iocraft element instead of a React node.
-pub type DialogInputGuide =
-    std::sync::Arc<dyn Fn(ExitKeyState) -> AnyElement<'static> + Send + Sync>;
+pub type DialogInputGuide = std::sync::Arc<dyn Fn(ExitState) -> AnyElement<'static> + Send + Sync>;
 
 #[derive(Default, Props)]
 pub struct DialogProps<'a> {
@@ -43,7 +44,7 @@ pub struct DialogProps<'a> {
 pub fn Dialog<'a>(props: &mut DialogProps<'a>, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let mut should_cancel = hooks.use_state(|| false);
     let is_cancel_active = props.is_cancel_active.unwrap_or(true);
-    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, is_cancel_active);
+    let exit_state = use_exit_on_ctrl_cd_with_keybindings(&mut hooks, None, is_cancel_active);
 
     // Maps to: CC `design-system/Dialog.tsx:55` —
     // `useKeybinding('confirm:no', ...)`. `escape` and `n` both resolve to

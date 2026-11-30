@@ -657,7 +657,7 @@ pub fn analyze_context_usage(input: AnalyzeContextUsageInput<'_>) -> ContextData
             tokens: (crate::services::token_estimation::rough_token_count_estimation(&format!(
                 "{} {} {}",
                 command.name,
-                command.description,
+                crate::commands::command_description(command),
                 command.when_to_use.as_deref().unwrap_or_default()
             )) as u64),
         })

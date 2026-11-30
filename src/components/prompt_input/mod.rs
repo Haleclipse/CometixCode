@@ -7,7 +7,7 @@
 //!     → BaseTextInput: inputState, invert, focus
 //! Hooks extracted to crate::hooks/:
 //!   use_double_press — time-based double-tap (CC useDoublePress)
-//!   use_exit         — Ctrl-C/D exit flow (CC useExitOnCtrlCD)
+//!   use_exit_on_ctrl_cd_with_keybindings — Ctrl-C/D exit flow (CC useExitOnCtrlCDWithKeybindings)
 //!   use_text_input        — readline editing + cursor model (CC useTextInput)
 //!   use_arrow_key_history — Up/Down prompt history (CC useArrowKeyHistory)
 //!   use_history_search    — Ctrl-R reverse search (CC useHistorySearch)

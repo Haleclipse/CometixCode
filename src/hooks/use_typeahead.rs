@@ -1071,9 +1071,7 @@ pub fn command_argument_hint_for_input(
         && value
             .strip_suffix(' ')
             .is_some_and(|prefix| !prefix.ends_with(' '));
-    if let Some(hint) = command
-        .argument_hint
-        .as_deref()
+    if let Some(hint) = crate::commands::command_argument_hint(command)
         .filter(|hint| !hint.is_empty())
         .filter(|_| has_exactly_one_trailing_space)
     {

@@ -4,13 +4,61 @@
 //! paste normalization, double Ctrl-C/D exit, and double-Esc clear.
 
 use crate::hooks::use_double_press::{DoublePressState, use_double_press};
-use crate::hooks::use_exit::{ExitState, use_exit};
 use crate::keybindings::types::{ChordResolveResult, ContextName};
 use crate::utils::cursor::{Cursor, RenderedLine, clamp_cursor};
 use crate::utils::kill_ring::{reset_kill_accumulation, reset_yank_state};
 use crate::utils::string_utils::JsTrim;
 use iocraft::prelude::*;
 use std::collections::HashSet;
+
+/// `useTextInput`'s two exit double presses, `handleCtrlC` and
+/// `handleEmptyCtrlD` (`useTextInput.ts:108-120`, `:155-168`), and their
+/// `onExit`: CC calls `onExit` from the double press, a callback this hook's
+/// key handler cannot hold here, so the second press sets `should_exit` and
+/// the input component takes it in its render body. CC has no type for it.
+#[derive(Clone, Copy)]
+pub struct TextInputExit {
+    pub ctrl_c: DoublePressState,
+    pub ctrl_d: DoublePressState,
+    should_exit: State<bool>,
+}
+
+impl TextInputExit {
+    pub fn should_exit(self) -> bool {
+        self.should_exit.get()
+    }
+
+    /// `should_exit`, reset as it is read: CC `useDoublePress` calls its exit
+    /// callback once per completed double press, not on every later render.
+    pub fn take_should_exit(mut self) -> bool {
+        let should_exit = self.should_exit.get();
+        if should_exit {
+            self.should_exit.set(false);
+        }
+        should_exit
+    }
+
+    pub fn clear(self) {
+        self.ctrl_c.clear();
+        self.ctrl_d.clear();
+    }
+}
+
+fn use_text_input_exit(hooks: &mut Hooks) -> TextInputExit {
+    let ctrl_c = use_double_press(hooks);
+    let ctrl_d = use_double_press(hooks);
+    let mut should_exit = hooks.use_state(|| false);
+
+    if ctrl_c.take_triggered() || ctrl_d.take_triggered() {
+        should_exit.set(true);
+    }
+
+    TextInputExit {
+        ctrl_c,
+        ctrl_d,
+        should_exit,
+    }
+}
 
 #[derive(Clone)]
 pub struct UseTextInputOptions {
@@ -59,7 +107,7 @@ pub struct TextInputState {
     pub cursor_offset: State<usize>,
     pub pending_submit: State<Option<String>>,
     pub pending_history: State<Option<HistoryDirection>>,
-    pub exit: ExitState,
+    pub exit: TextInputExit,
     pub escape: DoublePressState,
     pub rendered_lines: Vec<RenderedLine>,
     pub cursor_line: usize,
@@ -106,7 +154,7 @@ impl TextInputState {
 /// Maps to: `useTextInput({...})`.
 pub fn use_text_input(hooks: &mut Hooks, options: UseTextInputOptions) -> TextInputState {
     let mut notifications = crate::context::notifications::use_notifications(hooks);
-    let exit = use_exit(hooks);
+    let exit = use_text_input_exit(hooks);
     let escape = use_double_press(hooks);
     let keybinding_runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
