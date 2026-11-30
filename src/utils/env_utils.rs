@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::utils::build_profile::{InternalCapability, has_internal_capability};
 use crate::utils::process_env::{self, JsTruthy};
 use crate::utils::string_utils::{JsTrim, is_js_whitespace};
 
@@ -144,23 +145,11 @@ pub fn get_teams_dir() -> PathBuf {
     get_claude_config_home_dir().join("teams")
 }
 
-/// Pure audience-injected form of CC `utils/envUtils.ts#isRunningOnHomespace`.
-pub fn is_running_on_homespace_for_audience(
-    get_env: &impl Fn(&str) -> Option<String>,
-    audience: crate::utils::build_profile::BuildAudience,
-) -> bool {
-    crate::utils::build_profile::audience_has_internal_capability(
-        audience,
-        crate::utils::build_profile::InternalCapability::ManagedConfiguration,
-    ) && is_env_truthy(get_env("COO_RUNNING_ON_HOMESPACE").as_deref())
-}
-
-/// Maps to: CC `utils/envUtils.ts:114-123` `isRunningOnHomespace`.
+/// Maps to: CC `utils/envUtils.ts:115-123` `isRunningOnHomespace`;
+/// `USER_TYPE === 'ant'` is the build's internal capability.
 pub fn is_running_on_homespace() -> bool {
-    is_running_on_homespace_for_audience(
-        &|key| process_env::var(key),
-        crate::utils::build_profile::build_audience(),
-    )
+    has_internal_capability(InternalCapability::ManagedConfiguration)
+        && is_env_truthy(process_env::var("COO_RUNNING_ON_HOMESPACE").as_deref())
 }
 
 #[cfg(test)]
@@ -208,24 +197,6 @@ mod tests {
         assert_eq!(super::get_claude_config_home_dir(), first);
         let _later = EnvVarGuard::set(HOME_VAR, "/home/later");
         assert_eq!(super::get_claude_config_home_dir(), first);
-    }
-
-    #[test]
-    fn homespace_detection_matches_official_internal_build_and_env_gate() {
-        use crate::utils::build_profile::BuildAudience;
-
-        assert!(!super::is_running_on_homespace_for_audience(
-            &|_| None,
-            BuildAudience::AnthropicInternal,
-        ));
-        assert!(!super::is_running_on_homespace_for_audience(
-            &|key| (key == "COO_RUNNING_ON_HOMESPACE").then(|| "1".to_string()),
-            BuildAudience::External,
-        ));
-        assert!(super::is_running_on_homespace_for_audience(
-            &|key| (key == "COO_RUNNING_ON_HOMESPACE").then(|| "true".to_string()),
-            BuildAudience::AnthropicInternal,
-        ));
     }
 
     #[test]

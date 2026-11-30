@@ -491,11 +491,9 @@ pub enum CustomApiKeyStatus {
     New,
 }
 
-/// Maps to: CC `utils/config.ts` `getCustomApiKeyStatus`.
-pub fn get_custom_api_key_status(
-    config: &GlobalConfig,
-    truncated_api_key: &str,
-) -> CustomApiKeyStatus {
+/// Maps to: CC `utils/config.ts:1103-1114` `getCustomApiKeyStatus`.
+pub fn get_custom_api_key_status(truncated_api_key: &str) -> CustomApiKeyStatus {
+    let config = load_global_config();
     if config
         .custom_api_key_responses
         .as_ref()
@@ -2494,28 +2492,25 @@ mod tests {
             "sk-ant-abcdefghijklmnopqrstuvwxyz",
         );
         assert_eq!(truncated, "ghijklmnopqrstuvwxyz");
-        assert_eq!(
-            get_custom_api_key_status(&config, &truncated),
-            CustomApiKeyStatus::New
-        );
+        let status = |config: &GlobalConfig| {
+            let previous = replace_test_global_config(Some(config.clone()));
+            let status = get_custom_api_key_status(&truncated);
+            replace_test_global_config(previous);
+            status
+        };
+        assert_eq!(status(&config), CustomApiKeyStatus::New);
 
         config.custom_api_key_responses = Some(CustomApiKeyResponses {
             approved: Some(vec![truncated.clone()]),
             rejected: None,
         });
-        assert_eq!(
-            get_custom_api_key_status(&config, &truncated),
-            CustomApiKeyStatus::Approved
-        );
+        assert_eq!(status(&config), CustomApiKeyStatus::Approved);
 
         config.custom_api_key_responses = Some(CustomApiKeyResponses {
             approved: None,
             rejected: Some(vec![truncated.clone()]),
         });
-        assert_eq!(
-            get_custom_api_key_status(&config, &truncated),
-            CustomApiKeyStatus::Rejected
-        );
+        assert_eq!(status(&config), CustomApiKeyStatus::Rejected);
     }
 
     #[test]

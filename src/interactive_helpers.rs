@@ -5,7 +5,6 @@
 //! ([`SetupScreensHost`]) — matching official JSX in the same file. The trust
 //! dialog writes its own trust, as CC's does.
 
-use crate::commands::terminal_setup::terminal_setup::should_offer_terminal_setup_for;
 use crate::components::claude_md_external_includes_dialog::{
     ClaudeMdExternalIncludesChoice, ClaudeMdExternalIncludesDialog,
 };
@@ -13,22 +12,16 @@ use crate::components::trust_dialog::TrustDialog;
 use crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides;
 use crate::utils::auth::{
     GetAnthropicApiKeyOptions, get_anthropic_api_key_with_source,
-    get_api_key_from_config_or_macos_keychain, get_auth_token_source, is_anthropic_auth_enabled,
-    is_claude_ai_subscriber,
+    get_api_key_from_config_or_macos_keychain, get_auth_token_source, is_claude_ai_subscriber,
 };
-use crate::utils::auth_portable::normalize_api_key_for_config;
 use crate::utils::claude_in_chrome::setup::should_enable_claude_in_chrome_from_readonly_runtime;
 use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
 use crate::utils::claudemd::{
     ExternalClaudeMdInclude, discover_claude_md_files_force_include_external,
     get_external_claude_md_includes, should_show_claude_md_external_includes_warning,
 };
-use crate::utils::config::{
-    CustomApiKeyStatus, GlobalConfig, get_custom_api_key_status, load_global_config,
-};
+use crate::utils::config::{GlobalConfig, load_global_config};
 use crate::utils::config::{check_has_trust_dialog_accepted, save_current_project_config};
-use crate::utils::env as runtime_env;
-use crate::utils::env_utils::is_running_on_homespace;
 use crate::utils::ide::IDEExtensionInstallationStatus;
 use crate::utils::ide::{is_jetbrains_ide, to_ide_display_name};
 use crate::utils::process_env::JsTruthy;
@@ -53,36 +46,14 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SetupScreensSnapshot {
     pub show_onboarding: bool,
-    pub oauth_enabled: bool,
-    pub api_key_needing_approval: Option<String>,
-    pub offer_terminal_setup: bool,
-    pub terminal_name: Option<String>,
     pub show_claude_in_chrome_onboarding: bool,
     pub claude_in_chrome_extension_installed: bool,
-}
-
-fn api_key_needing_onboarding_approval(
-    global_config: &GlobalConfig,
-    get_env: &impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if is_running_on_homespace() {
-        return None;
-    }
-    // CC Onboarding.tsx:132-138: only an empty value is absent, and the
-    // suffix is taken from the value as set; auth matches the same
-    // untrimmed bytes, so a trimmed suffix would never be found approved.
-    let api_key = get_env("ANTHROPIC_API_KEY").truthy()?;
-    let truncated = normalize_api_key_for_config(&api_key);
-    (get_custom_api_key_status(global_config, &truncated) == CustomApiKeyStatus::New)
-        .then_some(truncated)
 }
 
 pub fn setup_screens_snapshot_from_readonly_runtime(
     global_config: &GlobalConfig,
     get_env: &impl Fn(&str) -> Option<String>,
     args: impl IntoIterator<Item = String>,
-    terminal_name: Option<String>,
-    platform: runtime_env::Platform,
 ) -> SetupScreensSnapshot {
     // CC `:157` tests `process.env.IS_DEMO` for plain truthiness: any
     // non-empty value, `0` included.
@@ -102,10 +73,6 @@ pub fn setup_screens_snapshot_from_readonly_runtime(
 
     SetupScreensSnapshot {
         show_onboarding,
-        oauth_enabled: is_anthropic_auth_enabled(),
-        api_key_needing_approval: api_key_needing_onboarding_approval(global_config, get_env),
-        offer_terminal_setup: should_offer_terminal_setup_for(terminal_name.as_deref(), platform),
-        terminal_name,
         show_claude_in_chrome_onboarding: enable_claude_in_chrome
             && global_config.has_completed_claude_in_chrome_onboarding != Some(true),
         claude_in_chrome_extension_installed: false,
@@ -180,13 +147,10 @@ pub fn default_setup_screens_snapshot() -> SetupScreensSnapshot {
     #[cfg(test)]
     DEFAULT_SETUP_SNAPSHOT_CALLS.with(|calls| calls.set(calls.get() + 1));
 
-    let detected = runtime_env::get();
     setup_screens_snapshot_from_readonly_runtime(
         &load_global_config(),
         &|key| crate::utils::process_env::var(key),
         std::env::args(),
-        detected.terminal.clone(),
-        detected.platform,
     )
 }
 
@@ -414,7 +378,6 @@ fn SetupScreensHost<'a>(
             // `<AppStateProvider><KeybindingSetup>` (:127-128), which the theme
             // step's ThemePicker reads. The other setup dialogs read no
             // AppState yet and keep only the KeybindingSetup below (seam).
-            let snapshot = setup_screens_snapshot.clone();
             let keybinding_key = format!("{setup_gate:?}");
             // CC's `getDefaultAppState()` seeds `settings: getInitialSettings()`
             // (AppStateStore.ts:469), which the picker's syntax toggle reads.
@@ -429,7 +392,6 @@ fn SetupScreensHost<'a>(
                     initial_state: Some(seed),
                     on_change_app_state: Some(crate::state::on_change_app_state::default_on_change()),
                     children: crate::state::app_state::ProviderChildren::new(move || {
-                        let snapshot = snapshot.clone();
                         let mut dismissed = onboarding_dismissed;
                         element! {
                             crate::keybindings::keybinding_provider_setup::KeybindingSetup(key: keybinding_key.clone()) {
@@ -437,10 +399,6 @@ fn SetupScreensHost<'a>(
                                     on_done: move |_| {
                                         dismissed.set(true);
                                     },
-                                    oauth_enabled: snapshot.oauth_enabled,
-                                    api_key_needing_approval: snapshot.api_key_needing_approval.clone(),
-                                    offer_terminal_setup: snapshot.offer_terminal_setup,
-                                    terminal_name: snapshot.terminal_name.clone(),
                                 )
                             }
                         }
@@ -591,90 +549,22 @@ mod setup_screens_snapshot_tests {
     use std::path::Path;
 
     #[test]
-    fn api_key_needing_approval_keeps_the_key_as_set() {
-        // CC Onboarding.tsx:132-138: `normalizeApiKeyForConfig` of the raw
-        // value, as auth later matches it; only an empty value is absent.
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _homespace = EnvVarGuard::unset("COO_RUNNING_ON_HOMESPACE");
-        let config = GlobalConfig::default();
-        let with_key = |value: &'static str| {
-            move |key: &str| (key == "ANTHROPIC_API_KEY").then(|| value.to_string())
-        };
-        assert_eq!(
-            api_key_needing_onboarding_approval(&config, &with_key("sk-ant-test-key\r")),
-            Some(normalize_api_key_for_config("sk-ant-test-key\r"))
-        );
-        assert_eq!(
-            api_key_needing_onboarding_approval(&config, &with_key("")),
-            None
-        );
-    }
-
-    #[test]
-    fn setup_screens_snapshot_matches_official_onboarding_gate_and_api_key_step() {
+    fn setup_screens_snapshot_matches_official_onboarding_gate() {
         let mut config = GlobalConfig::default();
-        let snapshot = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|_| None,
-            Vec::<String>::new(),
-            Some("vscode".to_string()),
-            runtime_env::Platform::MacOS,
-        );
+        let snapshot =
+            setup_screens_snapshot_from_readonly_runtime(&config, &|_| None, Vec::<String>::new());
         assert!(snapshot.show_onboarding);
-        assert!(snapshot.oauth_enabled);
-        assert!(snapshot.offer_terminal_setup);
 
         config.theme = Some("dark".to_string());
         config.has_completed_onboarding = Some(true);
-        let completed = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|_| None,
-            Vec::<String>::new(),
-            Some("kitty".to_string()),
-            runtime_env::Platform::MacOS,
-        );
+        let completed =
+            setup_screens_snapshot_from_readonly_runtime(&config, &|_| None, Vec::<String>::new());
         assert!(!completed.show_onboarding);
-        assert!(!completed.offer_terminal_setup);
-
-        let with_new_key = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|key| {
-                (key == "ANTHROPIC_API_KEY")
-                    .then(|| "sk-ant-abcdefghijklmnopqrstuvwxyz".to_string())
-            },
-            Vec::<String>::new(),
-            None,
-            runtime_env::Platform::Linux,
-        );
-        assert_eq!(
-            with_new_key.api_key_needing_approval.as_deref(),
-            Some("ghijklmnopqrstuvwxyz")
-        );
-
-        config.custom_api_key_responses = Some(CustomApiKeyResponses {
-            approved: Some(vec!["ghijklmnopqrstuvwxyz".to_string()]),
-            rejected: None,
-        });
-        let approved_key = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|key| {
-                (key == "ANTHROPIC_API_KEY")
-                    .then(|| "sk-ant-abcdefghijklmnopqrstuvwxyz".to_string())
-            },
-            Vec::<String>::new(),
-            None,
-            runtime_env::Platform::Linux,
-        );
-        assert!(approved_key.api_key_needing_approval.is_none());
 
         let demo = setup_screens_snapshot_from_readonly_runtime(
             &GlobalConfig::default(),
             &|key| (key == "IS_DEMO").then(|| "1".to_string()),
             Vec::<String>::new(),
-            None,
-            runtime_env::Platform::Linux,
         );
         assert!(!demo.show_onboarding);
     }
@@ -689,8 +579,6 @@ mod setup_screens_snapshot_tests {
             &config,
             &|_| None,
             vec!["cometix".to_string(), "--chrome".to_string()],
-            None,
-            runtime_env::Platform::Linux,
         );
         assert!(by_flag.show_claude_in_chrome_onboarding);
 
@@ -698,8 +586,6 @@ mod setup_screens_snapshot_tests {
             &config,
             &|_| None,
             vec!["cometix".to_string(), "--no-chrome".to_string()],
-            None,
-            runtime_env::Platform::Linux,
         );
         assert!(!by_no_flag.show_claude_in_chrome_onboarding);
 
@@ -707,8 +593,6 @@ mod setup_screens_snapshot_tests {
             &config,
             &|key| (key == "CLAUDE_CODE_ENABLE_CFC").then(|| "true".to_string()),
             Vec::<String>::new(),
-            None,
-            runtime_env::Platform::Linux,
         );
         assert!(by_env.show_claude_in_chrome_onboarding);
 
@@ -717,18 +601,11 @@ mod setup_screens_snapshot_tests {
             &config,
             &|key| (key == "CLAUDE_CODE_ENABLE_CFC").then(|| "false".to_string()),
             Vec::<String>::new(),
-            None,
-            runtime_env::Platform::Linux,
         );
         assert!(!env_falsy_wins.show_claude_in_chrome_onboarding);
 
-        let by_config = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|_| None,
-            Vec::<String>::new(),
-            None,
-            runtime_env::Platform::Linux,
-        );
+        let by_config =
+            setup_screens_snapshot_from_readonly_runtime(&config, &|_| None, Vec::<String>::new());
         assert!(by_config.show_claude_in_chrome_onboarding);
 
         config.has_completed_claude_in_chrome_onboarding = Some(true);
@@ -736,8 +613,6 @@ mod setup_screens_snapshot_tests {
             &config,
             &|_| None,
             vec!["cometix".to_string(), "--chrome".to_string()],
-            None,
-            runtime_env::Platform::Linux,
         );
         assert!(!completed.show_claude_in_chrome_onboarding);
     }
@@ -849,7 +724,9 @@ mod setup_screens_snapshot_tests {
         assert_eq!(unapproved.api_key_source, "/login managed key");
 
         global_config.custom_api_key_responses = Some(CustomApiKeyResponses {
-            approved: Some(vec![normalize_api_key_for_config("sk-ant-test")]),
+            approved: Some(vec![
+                crate::utils::auth_portable::normalize_api_key_for_config("sk-ant-test"),
+            ]),
             rejected: None,
         });
         // Re-inject: the approval list is what the lookup consults, and it also

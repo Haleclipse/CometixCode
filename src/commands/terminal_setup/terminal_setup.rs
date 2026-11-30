@@ -8,6 +8,9 @@ use serde_json::json;
 
 use crate::utils::config::{load_global_config, save_global_config};
 use crate::utils::env::{self, Platform};
+use crate::utils::node_os::homedir;
+use crate::utils::platform::{self, get_platform};
+use crate::utils::process_env;
 
 /// Maps to: CC `commands/terminalSetup/terminalSetup.tsx` `EOL`.
 pub const EOL: &str = "\n";
@@ -74,107 +77,38 @@ impl VSCodeFamilyEditor {
 pub const ALACRITTY_KEYBINDING: &str =
     "[[keyboard.bindings]]\nkey = \"Return\"\nmods = \"Shift\"\nchars = \"\\u001B\\r\"";
 
-fn native_csiu_display_name_from_table(
-    terminal: Option<&str>,
-    table: &[(&'static str, &'static str)],
-) -> Option<&'static str> {
-    terminal.and_then(|term| {
-        table
-            .iter()
-            .find_map(|(key, display)| (*key == term).then_some(*display))
-    })
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
+/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx:64-69`
 /// `getNativeCSIuTerminalDisplayName`.
-pub fn get_native_csiu_terminal_display_name_for(terminal: Option<&str>) -> Option<&'static str> {
-    native_csiu_display_name_from_table(terminal, NATIVE_CSIU_TERMINALS)
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `getNativeCSIuTerminalDisplayName`.
+/// CC's `env.terminal in NATIVE_CSIU_TERMINALS` also matches the object's
+/// inherited keys (`TERM_PROGRAM=constructor` would print a function); only
+/// the table's own entries are matched here.
 pub fn get_native_csiu_terminal_display_name() -> Option<&'static str> {
-    get_native_csiu_terminal_display_name_for(env::get().terminal.as_deref())
+    let terminal = env::get().terminal.as_deref()?;
+    NATIVE_CSIU_TERMINALS
+        .iter()
+        .find_map(|(key, display)| (*key == terminal).then_some(*display))
 }
 
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `shouldOfferTerminalSetup`.
-pub fn should_offer_terminal_setup_for(terminal: Option<&str>, platform: Platform) -> bool {
-    matches!(
-        (terminal, platform),
-        (Some("Apple_Terminal"), Platform::MacOS)
-    ) || matches!(
-        terminal,
-        Some("vscode" | "cursor" | "windsurf" | "alacritty" | "zed")
-    )
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
+/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx:91-103`
 /// `shouldOfferTerminalSetup`.
 pub fn should_offer_terminal_setup() -> bool {
     let detected = env::get();
-    should_offer_terminal_setup_for(detected.terminal.as_deref(), detected.platform)
+    let terminal = detected.terminal.as_deref();
+    (detected.platform == Platform::MacOS && terminal == Some("Apple_Terminal"))
+        || matches!(
+            terminal,
+            Some("vscode" | "cursor" | "windsurf" | "alacritty" | "zed")
+        )
 }
 
-fn platform_terminal_suggestions(platform: Platform) -> Vec<&'static str> {
-    match platform {
-        Platform::MacOS => vec!["   • macOS: Apple Terminal"],
-        Platform::Windows => vec!["   • Windows: Windows Terminal"],
-        Platform::Linux => Vec::new(),
-    }
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `installBindingsForVSCodeTerminal` terminal-to-editor call sites.
-pub fn vscode_family_editor_for_terminal(terminal: Option<&str>) -> Option<VSCodeFamilyEditor> {
-    match terminal {
-        Some("vscode") => Some(VSCodeFamilyEditor::VSCode),
-        Some("cursor") => Some(VSCodeFamilyEditor::Cursor),
-        Some("windsurf") => Some(VSCodeFamilyEditor::Windsurf),
-        _ => None,
-    }
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
+/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx:48-62`
 /// `isVSCodeRemoteSSH`.
-pub fn is_vscode_remote_ssh_for_env(askpass_main: &str, path_env: &str) -> bool {
+fn is_vscode_remote_ssh() -> bool {
+    let askpass_main = process_env::var("VSCODE_GIT_ASKPASS_MAIN").unwrap_or_default();
+    let path = process_env::var("PATH").unwrap_or_default();
     [".vscode-server", ".cursor-server", ".windsurf-server"]
         .iter()
-        .any(|marker| askpass_main.contains(marker) || path_env.contains(marker))
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `installBindingsForVSCodeTerminal` `userDirPath`.
-pub fn vscode_user_dir_path_for(
-    home: impl AsRef<Path>,
-    platform: Platform,
-    editor: VSCodeFamilyEditor,
-) -> PathBuf {
-    let home = home.as_ref();
-    let editor_dir = editor.user_dir_name();
-    match platform {
-        Platform::Windows => home
-            .join("AppData")
-            .join("Roaming")
-            .join(editor_dir)
-            .join("User"),
-        Platform::MacOS => home
-            .join("Library")
-            .join("Application Support")
-            .join(editor_dir)
-            .join("User"),
-        Platform::Linux => home.join(".config").join(editor_dir).join("User"),
-    }
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `installBindingsForVSCodeTerminal` `keybindingsPath`.
-pub fn vscode_keybindings_path_for(
-    home: impl AsRef<Path>,
-    platform: Platform,
-    editor: VSCodeFamilyEditor,
-) -> PathBuf {
-    vscode_user_dir_path_for(home, platform, editor).join("keybindings.json")
+        .any(|marker| askpass_main.contains(marker) || path.contains(marker))
 }
 
 /// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
@@ -188,34 +122,6 @@ pub fn vscode_shift_enter_keybinding() -> VSCodeKeybinding {
         },
         when: "terminalFocus".to_string(),
     }
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `installBindingsForAlacritty` `configPaths` construction.
-pub fn alacritty_config_paths_for(
-    home: impl AsRef<Path>,
-    xdg_config_home: Option<&Path>,
-    app_data: Option<&Path>,
-    platform: Platform,
-) -> Vec<PathBuf> {
-    let home = home.as_ref();
-    let mut config_paths = Vec::new();
-    if let Some(xdg_config_home) = xdg_config_home {
-        config_paths.push(xdg_config_home.join("alacritty").join("alacritty.toml"));
-    } else {
-        config_paths.push(
-            home.join(".config")
-                .join("alacritty")
-                .join("alacritty.toml"),
-        );
-    }
-
-    if platform == Platform::Windows {
-        if let Some(app_data) = app_data {
-            config_paths.push(app_data.join("alacritty").join("alacritty.toml"));
-        }
-    }
-    config_paths
 }
 
 /// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
@@ -235,15 +141,6 @@ pub fn append_alacritty_keybinding(config_content: &str) -> String {
     updated_content.push_str(ALACRITTY_KEYBINDING);
     updated_content.push('\n');
     updated_content
-}
-
-/// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
-/// `installBindingsForZed` `keymapPath`.
-pub fn zed_keymap_path_for(home: impl AsRef<Path>) -> PathBuf {
-    home.as_ref()
-        .join(".config")
-        .join("zed")
-        .join("keymap.json")
 }
 
 /// Maps to: CC `commands/terminalSetup/terminalSetup.tsx`
@@ -306,41 +203,36 @@ fn format_path_link(path: &Path) -> String {
 /// through the existing typed command executable pointer.
 pub async fn call(theme: crate::utils::theme::ThemeName) -> anyhow::Result<String> {
     let detected = env::get();
-    if let Some(message) =
-        terminal_setup_output_for(detected.terminal.as_deref(), detected.platform)
-    {
-        return Ok(message);
-    }
-    setup_terminal(theme).await
-}
-
-// Pure projection of call's two early onDone branches; supported terminals
-// return None and continue into the real installer.
-pub fn terminal_setup_output_for(terminal: Option<&str>, platform: Platform) -> Option<String> {
-    if let Some(display) = get_native_csiu_terminal_display_name_for(terminal) {
-        return Some(format!(
+    // `:179-185`.
+    if let Some(display) = get_native_csiu_terminal_display_name() {
+        return Ok(format!(
             "Shift+Enter is natively supported in {display}.\n\nNo configuration needed. Just use Shift+Enter to add newlines."
         ));
     }
-    if should_offer_terminal_setup_for(terminal, platform) {
-        return None;
+    // `:187-215`.
+    if !should_offer_terminal_setup() {
+        let name = detected
+            .terminal
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("your current terminal");
+        // `:190-199`: `getPlatform()`; Linux and the others get no line.
+        let terminals = match get_platform() {
+            platform::Platform::MacOS => "   • macOS: Apple Terminal\n",
+            platform::Platform::Windows => "   • Windows: Windows Terminal\n",
+            _ => "",
+        };
+        let note = chalk::Chalk::new()
+            .dim()
+            .apply("Note: You can already use backslash (\\\\) + return to add newlines.");
+        let native_note = chalk::Chalk::new()
+            .dim()
+            .apply("Note: iTerm2, WezTerm, Ghostty, Kitty, and Warp support Shift+Enter natively.");
+        return Ok(format!(
+            "Terminal setup cannot be run from {name}.\n\nThis command configures a convenient Shift+Enter shortcut for multi-line prompts.\n{note}\n\nTo set up the shortcut (optional):\n1. Exit tmux/screen temporarily\n2. Run /terminal-setup directly in one of these terminals:\n{terminals}   • IDE: VSCode, Cursor, Windsurf, Zed\n   • Other: Alacritty\n3. Return to tmux/screen - settings will persist\n\n{native_note}"
+        ));
     }
-    let name = terminal
-        .filter(|value| !value.is_empty())
-        .unwrap_or("your current terminal");
-    let terminals = platform_terminal_suggestions(platform)
-        .into_iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-    let note = chalk::Chalk::new()
-        .dim()
-        .apply("Note: You can already use backslash (\\\\) + return to add newlines.");
-    let native_note = chalk::Chalk::new()
-        .dim()
-        .apply("Note: iTerm2, WezTerm, Ghostty, Kitty, and Warp support Shift+Enter natively.");
-    Some(format!(
-        "Terminal setup cannot be run from {name}.\n\nThis command configures a convenient Shift+Enter shortcut for multi-line prompts.\n{note}\n\nTo set up the shortcut (optional):\n1. Exit tmux/screen temporarily\n2. Run /terminal-setup directly in one of these terminals:\n{terminals}   • IDE: VSCode, Cursor, Windsurf, Zed\n   • Other: Alacritty\n3. Return to tmux/screen - settings will persist\n\n{native_note}"
-    ))
+    setup_terminal(theme).await
 }
 
 /// Maps to: CC `commands/terminalSetup/terminalSetup.tsx#setupTerminal:105-154`.
@@ -381,10 +273,7 @@ pub async fn install_bindings_for_vscode_terminal(
 ) -> anyhow::Result<String> {
     let theme = crate::utils::theme::get_theme(theme);
     let editor_name = editor.display_name();
-    if is_vscode_remote_ssh_for_env(
-        &crate::utils::process_env::var("VSCODE_GIT_ASKPASS_MAIN").unwrap_or_default(),
-        &crate::utils::process_env::var("PATH").unwrap_or_default(),
-    ) {
+    if is_vscode_remote_ssh() {
         let warning = color(Some(theme.warning), ColorType::Foreground)(&format!(
             "Cannot install keybindings from a remote {editor_name} session."
         ));
@@ -393,8 +282,22 @@ pub async fn install_bindings_for_vscode_terminal(
             "{warning}\n\n{editor_name} keybindings must be installed on your local machine, not the remote server.\n\nTo install the Shift+Enter keybinding:\n1. Open {editor_name} on your local machine (not connected to remote)\n2. Open the Command Palette (Cmd/Ctrl+Shift+P) → \"Preferences: Open Keyboard Shortcuts (JSON)\"\n3. Add this keybinding (the file must be a JSON array):\n\n{snippet}\n"
         ));
     }
-    let home = crate::utils::node_os::homedir();
-    let user_dir = vscode_user_dir_path_for(home, env::get().platform, editor);
+    // `:253-262`.
+    let editor_dir = editor.user_dir_name();
+    let home = homedir();
+    let user_dir = match env::get().platform {
+        Platform::Windows => home
+            .join("AppData")
+            .join("Roaming")
+            .join(editor_dir)
+            .join("User"),
+        Platform::MacOS => home
+            .join("Library")
+            .join("Application Support")
+            .join(editor_dir)
+            .join("User"),
+        Platform::Linux => home.join(".config").join(editor_dir).join("User"),
+    };
     let path = user_dir.join("keybindings.json");
     let result: anyhow::Result<String> = async {
         tokio::fs::create_dir_all(&user_dir).await?;
@@ -604,19 +507,32 @@ pub async fn install_bindings_for_alacritty(
     theme: crate::utils::theme::ThemeName,
 ) -> anyhow::Result<String> {
     let theme = crate::utils::theme::get_theme(theme);
-    let home = crate::utils::node_os::homedir();
-    let xdg = crate::utils::process_env::var_os("XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let app_data = crate::utils::process_env::var_os("APPDATA")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let paths = alacritty_config_paths_for(
-        home,
-        xdg.as_deref(),
-        app_data.as_deref(),
-        env::get().platform,
-    );
+    // `:507-524`: the config paths in order of preference.
+    let mut paths = Vec::new();
+    match process_env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        Some(xdg_config_home) => {
+            paths.push(
+                PathBuf::from(xdg_config_home)
+                    .join("alacritty")
+                    .join("alacritty.toml"),
+            );
+        }
+        None => paths.push(
+            homedir()
+                .join(".config")
+                .join("alacritty")
+                .join("alacritty.toml"),
+        ),
+    }
+    if env::get().platform == Platform::Windows {
+        if let Some(app_data) = process_env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+            paths.push(
+                PathBuf::from(app_data)
+                    .join("alacritty")
+                    .join("alacritty.toml"),
+            );
+        }
+    }
     let mut selected = None;
     let mut content = String::new();
     let mut exists = false;
@@ -698,8 +614,8 @@ pub async fn install_bindings_for_zed(
     theme: crate::utils::theme::ThemeName,
 ) -> anyhow::Result<String> {
     let theme = crate::utils::theme::get_theme(theme);
-    let home = crate::utils::node_os::homedir();
-    let path = zed_keymap_path_for(home);
+    // `:612-613`.
+    let path = homedir().join(".config").join("zed").join("keymap.json");
     let result: anyhow::Result<String> = async {
         tokio::fs::create_dir_all(path.parent().expect("configuration parent")).await?;
         let mut content = "[]".to_string();
@@ -787,130 +703,142 @@ mod tests {
     use crate::utils::config::GlobalConfig;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
 
-    #[test]
-    fn terminal_setup_native_terminal_matches_official_on_done_output() {
-        let output = terminal_setup_output_for(Some("kitty"), Platform::Linux).unwrap();
-
-        assert!(output.contains("Shift+Enter is natively supported in Kitty"));
-        assert!(output.contains("No configuration needed"));
-        assert!(!output.contains("Esc to close"));
-        assert!(!output.contains("UI-only CometixCode build"));
+    /// The environment `env.terminal` (`utils/env.ts`) takes `terminal`
+    /// from: `TERM` as given, `TERM_PROGRAM` set or removed, and the
+    /// variables detected ahead of them removed, so the host terminal
+    /// running the tests does not leak in. `env` takes its value once, so
+    /// this is set before anything in the test's process reads it (nextest
+    /// runs each test in a process of its own).
+    fn terminal_env(term: &'static str, program: Option<&'static str>) -> Vec<EnvVarGuard> {
+        vec![
+            EnvVarGuard::set("TERM", term),
+            match program {
+                Some(program) => EnvVarGuard::set("TERM_PROGRAM", program),
+                None => EnvVarGuard::unset("TERM_PROGRAM"),
+            },
+            EnvVarGuard::unset("CURSOR_TRACE_ID"),
+            EnvVarGuard::unset("VSCODE_GIT_ASKPASS_MAIN"),
+            EnvVarGuard::unset("__CFBundleIdentifier"),
+            EnvVarGuard::unset("VisualStudioVersion"),
+            EnvVarGuard::unset("TERMINAL_EMULATOR"),
+        ]
     }
 
+    fn run_call() -> String {
+        futures::executor::block_on(call(crate::utils::theme::ThemeName::Dark))
+            .expect("terminal setup message")
+    }
+
+    /// CC `terminalSetup.tsx:179-185`.
+    #[test]
+    fn terminal_setup_native_terminal_matches_official_on_done_output() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = terminal_env("xterm-kitty", None);
+        assert_eq!(get_native_csiu_terminal_display_name(), Some("Kitty"));
+        let output = run_call();
+        assert!(output.contains("Shift+Enter is natively supported in Kitty"));
+        assert!(output.contains("No configuration needed"));
+    }
+
+    /// CC `terminalSetup.tsx:187-215`, with this host's platform line
+    /// (`getPlatform()`; Windows is `docs/WINDOWS_TEST_CHECKLIST.md` W37).
     #[test]
     fn terminal_setup_unsupported_terminal_uses_official_guidance_shape() {
-        let output = terminal_setup_output_for(Some("tmux"), Platform::MacOS).unwrap();
-
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = terminal_env("xterm-256color", Some("tmux"));
+        assert!(!should_offer_terminal_setup());
+        let output = run_call();
         assert!(output.contains("Terminal setup cannot be run from tmux"));
         assert!(output.contains("This command configures a convenient Shift+Enter shortcut"));
         assert!(output.contains("Exit tmux/screen temporarily"));
-        assert!(output.contains("macOS: Apple Terminal"));
+        assert_eq!(
+            output.contains("   • macOS: Apple Terminal\n"),
+            cfg!(target_os = "macos")
+        );
         assert!(output.contains("iTerm2, WezTerm, Ghostty, Kitty, and Warp"));
-        assert!(!output.contains("normally configures"));
-        assert!(!output.contains("UI-only CometixCode build"));
+    }
+
+    /// CC `terminalSetup.tsx:91-103`: each editor terminal is offered setup,
+    /// and none of them is a native CSI u terminal.
+    fn assert_offered_in(program: &'static str) {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = terminal_env("xterm-256color", Some(program));
+        assert!(should_offer_terminal_setup(), "{program}");
+        assert_eq!(get_native_csiu_terminal_display_name(), None, "{program}");
     }
 
     #[test]
-    fn terminal_setup_detection_helpers_match_official_supported_terminal_sets() {
-        assert_eq!(
-            get_native_csiu_terminal_display_name_for(Some("WarpTerminal")),
-            Some("Warp")
-        );
-        assert_eq!(
-            get_native_csiu_terminal_display_name_for(Some("Apple_Terminal")),
-            None
-        );
-        assert!(should_offer_terminal_setup_for(
-            Some("Apple_Terminal"),
-            Platform::MacOS
-        ));
-        assert!(!should_offer_terminal_setup_for(
-            Some("Apple_Terminal"),
-            Platform::Linux
-        ));
-        for terminal in ["vscode", "cursor", "windsurf", "alacritty", "zed"] {
-            assert!(should_offer_terminal_setup_for(
-                Some(terminal),
-                Platform::Linux
-            ));
-        }
-        assert!(!should_offer_terminal_setup_for(
-            Some("kitty"),
-            Platform::Linux
-        ));
+    fn terminal_setup_is_offered_in_vscode() {
+        assert_offered_in("vscode");
     }
 
+    #[test]
+    fn terminal_setup_is_offered_in_cursor() {
+        assert_offered_in("cursor");
+    }
+
+    #[test]
+    fn terminal_setup_is_offered_in_windsurf() {
+        assert_offered_in("windsurf");
+    }
+
+    #[test]
+    fn terminal_setup_is_offered_in_alacritty() {
+        assert_offered_in("alacritty");
+    }
+
+    #[test]
+    fn terminal_setup_is_offered_in_zed() {
+        assert_offered_in("zed");
+    }
+
+    /// CC `terminalSetup.tsx:91-103`: Apple Terminal only on macOS.
+    #[test]
+    fn terminal_setup_is_offered_in_apple_terminal_on_macos_only() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = terminal_env("xterm-256color", Some("Apple_Terminal"));
+        assert_eq!(should_offer_terminal_setup(), cfg!(target_os = "macos"));
+        assert_eq!(get_native_csiu_terminal_display_name(), None);
+    }
+
+    /// CC `terminalSetup.tsx:64-69`: a native CSI u terminal by its
+    /// `TERM_PROGRAM` name.
+    #[test]
+    fn terminal_setup_names_a_native_csiu_terminal() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = terminal_env("xterm-256color", Some("WarpTerminal"));
+        assert_eq!(get_native_csiu_terminal_display_name(), Some("Warp"));
+        assert!(!should_offer_terminal_setup());
+    }
+
+    /// CC `terminalSetup.tsx:48-62`: either variable naming a remote server
+    /// directory is a remote SSH session.
     #[test]
     fn terminal_setup_remote_ssh_detection_matches_official_markers() {
-        assert!(is_vscode_remote_ssh_for_env(
-            "/home/me/.vscode-server/bin/askpass.sh",
-            ""
-        ));
-        assert!(is_vscode_remote_ssh_for_env(
-            "",
-            "/tmp/.windsurf-server/bin:/usr/bin"
-        ));
-        assert!(!is_vscode_remote_ssh_for_env(
-            "/usr/bin/askpass",
-            "/usr/bin"
-        ));
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let detected = |askpass: &str, path: &str| {
+            let _askpass = EnvVarGuard::set("VSCODE_GIT_ASKPASS_MAIN", askpass);
+            let _path = EnvVarGuard::set("PATH", path);
+            is_vscode_remote_ssh()
+        };
+        assert!(detected("/home/me/.vscode-server/bin/askpass.sh", ""));
+        assert!(detected("", "/tmp/.windsurf-server/bin:/usr/bin"));
+        assert!(detected("/home/me/.cursor-server/askpass", "/usr/bin"));
+        assert!(!detected("/usr/bin/askpass", "/usr/bin"));
     }
 
     #[test]
-    fn terminal_setup_vscode_paths_and_keybinding_match_official_shape() {
-        assert_eq!(
-            vscode_family_editor_for_terminal(Some("windsurf")),
-            Some(VSCodeFamilyEditor::Windsurf)
-        );
-        assert_eq!(
-            vscode_keybindings_path_for(
-                "/Users/alice",
-                Platform::MacOS,
-                VSCodeFamilyEditor::VSCode
-            ),
-            PathBuf::from("/Users/alice/Library/Application Support/Code/User/keybindings.json")
-        );
-        assert_eq!(
-            vscode_keybindings_path_for("/home/alice", Platform::Linux, VSCodeFamilyEditor::Cursor),
-            PathBuf::from("/home/alice/.config/Cursor/User/keybindings.json")
-        );
-        assert_eq!(
-            vscode_keybindings_path_for(
-                "C:/Users/Alice",
-                Platform::Windows,
-                VSCodeFamilyEditor::Windsurf
-            ),
-            PathBuf::from("C:/Users/Alice/AppData/Roaming/Windsurf/User/keybindings.json")
-        );
-
+    fn terminal_setup_vscode_keybinding_matches_official_shape() {
         let binding = vscode_shift_enter_keybinding();
         assert_eq!(binding.args.text, "\u{1b}\r");
+        // CC :253 `editor === 'VSCode' ? 'Code' : editor`.
+        assert_eq!(VSCodeFamilyEditor::VSCode.user_dir_name(), "Code");
+        assert_eq!(VSCodeFamilyEditor::Cursor.user_dir_name(), "Cursor");
+        assert_eq!(VSCodeFamilyEditor::Windsurf.user_dir_name(), "Windsurf");
     }
 
     #[test]
-    fn terminal_setup_alacritty_paths_detection_and_append_match_official_shape() {
-        assert_eq!(
-            alacritty_config_paths_for(
-                "/home/alice",
-                Some(Path::new("/xdg")),
-                None,
-                Platform::Linux
-            ),
-            vec![PathBuf::from("/xdg/alacritty/alacritty.toml")]
-        );
-        assert_eq!(
-            alacritty_config_paths_for(
-                "C:/Users/Alice",
-                None,
-                Some(Path::new("C:/Users/Alice/AppData/Roaming")),
-                Platform::Windows
-            ),
-            vec![
-                PathBuf::from("C:/Users/Alice/.config/alacritty/alacritty.toml"),
-                PathBuf::from("C:/Users/Alice/AppData/Roaming/alacritty/alacritty.toml"),
-            ]
-        );
-
+    fn terminal_setup_alacritty_detection_and_append_match_official_shape() {
         assert!(alacritty_config_has_shift_enter_binding(
             "key = \"Return\"\nmods = \"Shift\""
         ));
@@ -924,10 +852,6 @@ mod tests {
 
     #[test]
     fn terminal_setup_zed_keymap_boundary_matches_official_shape() {
-        assert_eq!(
-            zed_keymap_path_for("/Users/alice"),
-            PathBuf::from("/Users/alice/.config/zed/keymap.json")
-        );
         assert!(zed_keymap_has_shift_enter_binding(
             r#"[{"context":"Terminal","bindings":{"shift-enter":["terminal::SendText",""]}}]"#
         ));
@@ -961,10 +885,11 @@ mod tests {
     // Real files below are isolated import fixtures for os.homedir/XDG, not
     // user terminal preferences. nextest gives each test its own process.
     /// Points the home directory (`HOME`, and `USERPROFILE`/`APPDATA` for
-    /// Windows), the XDG config root and PATH at a scratch directory. The
-    /// writes go through the carrier, which the installers read, under the
-    /// env lock. Fields drop in order: the variables are restored before
-    /// the lock is released.
+    /// Windows), the XDG config root and PATH at a scratch directory, the
+    /// XDG root apart from the home's `.config`, so a path taken from one
+    /// cannot pass for the other. The writes go through the carrier, which
+    /// the installers read, under the env lock. Fields drop in order: the
+    /// variables are restored before the lock is released.
     struct InstallerFixture {
         root: PathBuf,
         _vars: Vec<EnvVarGuard>,
@@ -980,7 +905,7 @@ mod tests {
                 EnvVarGuard::set("HOME", &root),
                 EnvVarGuard::set("USERPROFILE", &root),
                 EnvVarGuard::set("APPDATA", root.join("AppData").join("Roaming")),
-                EnvVarGuard::set("XDG_CONFIG_HOME", root.join(".config")),
+                EnvVarGuard::set("XDG_CONFIG_HOME", root.join("xdg")),
                 EnvVarGuard::unset("VSCODE_GIT_ASKPASS_MAIN"),
                 EnvVarGuard::set("PATH", "/usr/bin:/bin"),
             ];
@@ -990,6 +915,29 @@ mod tests {
                 _vars: vars,
                 _lock: lock,
             }
+        }
+        /// CC `terminalSetup.tsx:253-262` for this host's platform.
+        fn vscode_keybindings(&self) -> PathBuf {
+            let user_dir = if cfg!(windows) {
+                self.root.join("AppData").join("Roaming")
+            } else if cfg!(target_os = "macos") {
+                self.root.join("Library").join("Application Support")
+            } else {
+                self.root.join(".config")
+            };
+            user_dir.join("Code").join("User").join("keybindings.json")
+        }
+        /// CC `terminalSetup.tsx:612-613`.
+        fn zed_keymap(&self) -> PathBuf {
+            self.root.join(".config").join("zed").join("keymap.json")
+        }
+        /// CC `terminalSetup.tsx:511-516`, under the home directory or the
+        /// XDG config root.
+        fn alacritty_config(&self, under: &str) -> PathBuf {
+            self.root
+                .join(under)
+                .join("alacritty")
+                .join("alacritty.toml")
         }
         fn put(&self, path: &Path, value: &str) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1012,7 +960,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_alacritty_installer_matches_official_write_backup_and_duplicate() {
         let fixture = InstallerFixture::new();
-        let path = fixture.root.join(".config/alacritty/alacritty.toml");
+        let path = fixture.alacritty_config("xdg");
         fixture.put(&path, "[window]\nopacity = 1");
         let output = install_bindings_for_alacritty(crate::utils::theme::ThemeName::Dark)
             .await
@@ -1055,9 +1003,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_setup_alacritty_installer_falls_back_to_the_home_config_without_xdg() {
+        // CC terminalSetup.tsx:511-516: an unset or empty XDG_CONFIG_HOME
+        // (`if (xdgConfigHome)`) leaves the home directory's `.config`.
+        let fixture = InstallerFixture::new();
+        let home_config = fixture.alacritty_config(".config");
+        for xdg in [None, Some("")] {
+            let _xdg = match xdg {
+                Some(value) => EnvVarGuard::set("XDG_CONFIG_HOME", value),
+                None => EnvVarGuard::unset("XDG_CONFIG_HOME"),
+            };
+            let output = install_bindings_for_alacritty(crate::utils::theme::ThemeName::Dark)
+                .await
+                .unwrap();
+            assert!(
+                output.starts_with("Installed Alacritty Shift+Enter key binding\n"),
+                "{xdg:?}: {output}"
+            );
+            assert!(home_config.exists(), "{xdg:?}");
+            assert!(!fixture.root.join("xdg").exists(), "{xdg:?}");
+            std::fs::remove_file(&home_config).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn terminal_setup_zed_installer_matches_official_strict_json_and_duplicate() {
         let fixture = InstallerFixture::new();
-        let path = zed_keymap_path_for(&fixture.root);
+        let path = fixture.zed_keymap();
         fixture.put(&path, "[//comment\n{}]");
         let output = install_bindings_for_zed(crate::utils::theme::ThemeName::Dark)
             .await
@@ -1087,7 +1059,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_zed_installer_matches_official_js_numbers_and_key_order() {
         let fixture = InstallerFixture::new();
-        let path = zed_keymap_path_for(&fixture.root);
+        let path = fixture.zed_keymap();
         fixture.put(
             &path,
             r#"[{"value":1.0,"negative":-0,"large":9007199254740993,"10":10,"2":2}]"#,
@@ -1105,11 +1077,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_vscode_installer_matches_official_jsonc_and_backup_before_duplicate() {
         let fixture = InstallerFixture::new();
-        let path = vscode_keybindings_path_for(
-            &fixture.root,
-            env::get().platform,
-            VSCodeFamilyEditor::VSCode,
-        );
+        let path = fixture.vscode_keybindings();
         fixture.put(&path, "[\n // keep\n {\"key\":\"a\"}\n]");
         install_bindings_for_vscode_terminal(
             VSCodeFamilyEditor::VSCode,
@@ -1144,11 +1112,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_vscode_installer_matches_official_invalid_array_failure() {
         let fixture = InstallerFixture::new();
-        let path = vscode_keybindings_path_for(
-            &fixture.root,
-            env::get().platform,
-            VSCodeFamilyEditor::VSCode,
-        );
+        let path = fixture.vscode_keybindings();
         for content in ["{}", "[null]"] {
             fixture.put(&path, content);
             // CC terminalSetup.tsx:297 find/property access throws AFTER
@@ -1171,11 +1135,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_vscode_installer_matches_official_number_and_inherited_properties() {
         let fixture = InstallerFixture::new();
-        let path = vscode_keybindings_path_for(
-            &fixture.root,
-            env::get().platform,
-            VSCodeFamilyEditor::VSCode,
-        );
+        let path = fixture.vscode_keybindings();
         fixture.put(&path, "[1e999]");
         // CC terminalSetup.tsx:297-303 reads ordinary JS properties: an
         // Infinity primitive is not null and simply has no matching key.
@@ -1205,7 +1165,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_zed_installer_matches_official_lossless_js_parse_and_stringify() {
         let fixture = InstallerFixture::new();
-        let path = zed_keymap_path_for(&fixture.root);
+        let path = fixture.zed_keymap();
         let content = r#"[1e999,"\ud800",{"__proto__":{"keep":1},"\udc00":2}]"#;
         fixture.put(&path, content);
         install_bindings_for_zed(crate::utils::theme::ThemeName::Dark)
@@ -1226,11 +1186,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_setup_vscode_installer_matches_official_find_receiver_and_holes() {
         let fixture = InstallerFixture::new();
-        let path = vscode_keybindings_path_for(
-            &fixture.root,
-            env::get().platform,
-            VSCodeFamilyEditor::VSCode,
-        );
+        let path = fixture.vscode_keybindings();
         let inherited = r#"{"__proto__":[{"key":"shift+enter","command":"workbench.action.terminal.sendSequence","when":"terminalFocus"}]}"#;
         fixture.put(&path, inherited);
         // CC terminalSetup.tsx:297 invokes keybindings.find, rather than

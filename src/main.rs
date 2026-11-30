@@ -2473,12 +2473,40 @@ mod tests {
         ));
         fs::create_dir_all(&cwd).unwrap();
         let cwd = fs::canonicalize(&cwd).unwrap();
-        let _process_state =
-            MainProcessStateGuard::enter(&cwd, &["CLAUDE_CODE_SIMPLE", "CLAUBBIT"]);
+        let _process_state = MainProcessStateGuard::enter(
+            &cwd,
+            &[
+                "CLAUDE_CODE_SIMPLE",
+                "CLAUBBIT",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "TERM",
+                "TERM_PROGRAM",
+                "CURSOR_TRACE_ID",
+                "VSCODE_GIT_ASKPASS_MAIN",
+                "__CFBundleIdentifier",
+                "VisualStudioVersion",
+                "TERMINAL_EMULATOR",
+            ],
+        );
         let _projects_guard =
             utils::session_storage::set_test_projects_dir_override(cwd.join("projects"));
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
         crate::utils::process_env::set("CLAUBBIT", "1");
+        // The onboarding reads its steps itself (CC `Onboarding.tsx:48`,
+        // `:128-141`, `:181`): OAuth off (an external auth token), no API key
+        // to approve, and a terminal not offered setup, so its steps are
+        // theme and security. `env` takes the terminal once, before this
+        // test's first read of it.
+        crate::utils::process_env::set("ANTHROPIC_AUTH_TOKEN", "test-token");
+        crate::utils::process_env::remove("ANTHROPIC_API_KEY");
+        crate::utils::process_env::set("TERM", "xterm-256color");
+        crate::utils::process_env::set("TERM_PROGRAM", "WezTerm");
+        crate::utils::process_env::remove("CURSOR_TRACE_ID");
+        crate::utils::process_env::remove("VSCODE_GIT_ASKPASS_MAIN");
+        crate::utils::process_env::remove("__CFBundleIdentifier");
+        crate::utils::process_env::remove("VisualStudioVersion");
+        crate::utils::process_env::remove("TERMINAL_EMULATOR");
         utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
         utils::config::reset_trust_dialog_accepted_cache_for_testing();
         // This test is about ORDER — setup finishes before the resume
@@ -2545,10 +2573,6 @@ mod tests {
         .unwrap();
         let snapshot = SetupScreensSnapshot {
             show_onboarding: true,
-            oauth_enabled: false,
-            api_key_needing_approval: None,
-            offer_terminal_setup: false,
-            terminal_name: Some("kitty".to_string()),
             show_claude_in_chrome_onboarding: false,
             claude_in_chrome_extension_installed: false,
         };
