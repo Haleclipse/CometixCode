@@ -812,15 +812,6 @@ mod runtime {
             .unwrap_or_else(|| serde_json::json!({}))
     }
 
-    fn write_credentials_json(value: &Value) -> anyhow::Result<()> {
-        let status = crate::utils::secure_storage::get_secure_storage().update(value)?;
-        if status.success {
-            Ok(())
-        } else {
-            anyhow::bail!("Failed to update MCP OAuth credentials")
-        }
-    }
-
     fn persist_mcp_xaa_tokens(
         server_name: &str,
         server_key: &str,
@@ -908,7 +899,9 @@ mod runtime {
             .map(ToOwned::to_owned)
     }
 
-    /// Maps to: CC `services/mcp/auth.ts#saveMcpClientSecret`.
+    /// Maps to: CC `services/mcp/auth.ts:2399-2414` `saveMcpClientSecret`:
+    /// `{...existing, mcpOAuthClientConfig: {...existing.mcpOAuthClientConfig,
+    /// [serverKey]: {clientSecret}}}`, the update's result unread.
     pub fn save_mcp_client_secret(
         server_name: &str,
         config: &ScopedMcpServerConfig,
@@ -939,7 +932,8 @@ mod runtime {
                 server_key,
                 serde_json::json!({ "clientSecret": client_secret }),
             );
-        write_credentials_json(&credentials)
+        crate::utils::secure_storage::get_secure_storage().update(&credentials)?;
+        Ok(())
     }
 
     /// Maps to: CC `services/mcp/auth.ts:2430-2437` `getMcpClientConfig`, read
@@ -960,7 +954,10 @@ mod runtime {
         Ok(mcp_oauth_client_secret_by_key(&server_key))
     }
 
-    /// Maps to: CC `services/mcp/auth.ts#clearMcpClientConfig`.
+    /// Maps to: CC `services/mcp/auth.ts:2416-2428` `clearMcpClientConfig`:
+    /// nothing without a client config map; the server's entry, when there
+    /// is one (truthy), deleted with the other entries left in order, and
+    /// only then the store updated.
     pub fn clear_mcp_client_config(
         server_name: &str,
         config: &ScopedMcpServerConfig,
@@ -972,13 +969,22 @@ mod runtime {
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
         let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
-        let mut credentials = read_credentials_json_for_update();
-        if let Some(client_config) = credentials
+        let storage = crate::utils::secure_storage::get_secure_storage();
+        let Some(mut existing) = storage.read() else {
+            return Ok(());
+        };
+        let Some(client_config) = existing
             .get_mut("mcpOAuthClientConfig")
             .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        if client_config
+            .get(&server_key)
+            .is_some_and(crate::utils::zod::js_to_boolean)
         {
-            client_config.remove(&server_key);
-            write_credentials_json(&credentials)?;
+            client_config.shift_remove(&server_key);
+            storage.update(&existing)?;
         }
         Ok(())
     }
@@ -4103,6 +4109,17 @@ mod tests {
             );
             assert_eq!(std::fs::read(&credentials_path).unwrap(), original);
 
+            // CC `:2416-2428`: no entry for the server, nothing written.
+            clear_mcp_client_config("docs", &test_http_config()).unwrap();
+            assert_eq!(std::fs::read(&credentials_path).unwrap(), original);
+
+            let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+            let with_entry = serde_json::json!({
+                "mcpOAuthClientConfig": {key: {"clientSecret": "s"}},
+                "other": "preserved",
+            })
+            .to_string();
+            std::fs::write(&credentials_path, &with_entry).unwrap();
             let error = clear_mcp_client_config("docs", &test_http_config())
                 .expect_err("MCP OAuth client-secret delete must be default-closed");
             assert!(
@@ -4111,8 +4128,50 @@ mod tests {
                     )
                     .is_some()
             );
-            assert_eq!(std::fs::read(&credentials_path).unwrap(), original);
+            assert_eq!(
+                std::fs::read_to_string(&credentials_path).unwrap(),
+                with_entry
+            );
         });
+    }
+
+    /// CC `:2399-2428`, the gate open: a saved secret keeps the other
+    /// servers' entries where they were, and a clear deletes the server's
+    /// entry as `delete` does, the rest in order.
+    #[test]
+    fn mcp_client_secret_helpers_keep_the_other_entries_in_order() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+        write_flow_store(
+            &server,
+            serde_json::json!({"mcpOAuthClientConfig": {
+                "a": {"clientSecret": "1"},
+                key.clone(): {"clientSecret": "old"},
+                "m": {"clientSecret": "2"},
+                "z": {"clientSecret": "3"},
+            }}),
+        );
+        let keys = || {
+            stored_flow_store(&server)["mcpOAuthClientConfig"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        save_mcp_client_secret("docs", &test_http_config(), "new").unwrap();
+        assert_eq!(keys(), ["a", key.as_str(), "m", "z"]);
+        assert_eq!(
+            stored_flow_store(&server)["mcpOAuthClientConfig"][&key]["clientSecret"],
+            "new"
+        );
+
+        clear_mcp_client_config("docs", &test_http_config()).unwrap();
+        assert_eq!(keys(), ["a", "m", "z"]);
     }
 
     #[test]
