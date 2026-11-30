@@ -28,9 +28,8 @@ use crate::utils::process_env::JsTruthy as _;
 /// 6. The auth-related caches are cleared.
 ///
 /// With the L2 OAuth gate closed, or Claude Code's stores read-only, the
-/// logout refuses before anything changes and that refusal is returned; so,
-/// until SL-4 opens the gate, nothing past the logout runs in tests (the
-/// account mapping is `account_info`, tested on its own).
+/// logout refuses before anything changes and that refusal is returned (the
+/// account mapping is `account_info`, also tested on its own).
 ///
 /// CC's promise runs to its end whoever awaits it; dropped after the logout,
 /// this future would leave the user logged out with nothing saved. Callers

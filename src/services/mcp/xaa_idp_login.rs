@@ -628,11 +628,13 @@ mod runtime {
                     );
                     // `void openBrowser(...)`: its body runs to the spawn
                     // within `onListening`, nothing awaited before it, and
-                    // its result is unread. `open_browser` likewise finishes
-                    // without suspending (the open-gate test pins the
-                    // launch). Its one `Err`, the L2 refusal, is the
-                    // listener's failure (`rejectOnce(toError(e))`), not
-                    // swallowed.
+                    // its result is unread. One poll of `open_browser` does
+                    // the same: its gate check and the spawn come before its
+                    // first await (the child's exit, left to tokio when the
+                    // future is dropped; the open-gate test pins the
+                    // launch). Its one `Err`, the L2 refusal, comes before
+                    // the spawn and is the listener's failure
+                    // (`rejectOnce(toError(e))`), not swallowed.
                     let url = authorization_url.to_string();
                     let opened = crate::utils::browser::open_browser(&url);
                     if let Some(Err(error)) = futures::FutureExt::now_or_never(opened) {

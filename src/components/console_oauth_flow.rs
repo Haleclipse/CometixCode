@@ -1160,7 +1160,7 @@ mod tests {
     }
 
     /// A callback socket the flow's listener takes instead of binding one
-    /// itself (the bind is the L2 gate's closed outlet).
+    /// itself (the bind is an outlet of the L2 gate).
     fn queue_listener_socket() {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         crate::services::oauth::queue_listener_socket_for_test(socket);
@@ -1619,8 +1619,8 @@ mod tests {
 
     /// CC `:106-117`, `:598-615`: a login that succeeded shows CC's
     /// continue line, and Enter logs `tengu_oauth_success` and calls onDone
-    /// once. The closed gate keeps the flow from succeeding, so the success
-    /// is sent to the screen as the flow would send it.
+    /// once. No flow runs: the success is sent to the screen as the flow
+    /// would send it.
     #[test]
     fn a_successful_login_continues_on_enter() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -1742,7 +1742,8 @@ mod tests {
         .to_string()
     }
 
-    /// CC `:581-633`: the states the flow cannot reach with the gate closed.
+    /// CC `:581-633`: each state's copy, rendered directly rather than
+    /// reached through a flow.
     #[test]
     fn the_status_message_renders_cc_copy_for_each_state() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();

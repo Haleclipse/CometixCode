@@ -87,7 +87,7 @@ fn profile_from_oauth_token_request(
 }
 
 /// Sends a prepared profile request as CC's `axios.get` does: a response
-/// outside 2xx is axios's error. The send is a closed outlet of the
+/// outside 2xx is axios's error. The send is an outlet of the
 /// user-authorized L2 OAuth gate.
 async fn fetch_profile(
     client: &reqwest::Client,
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(empty, OAuthProfileResponse::default());
     }
 
-    /// The send is a closed outlet of the OAuth gate (asserted directly: the
+    /// The send is an outlet of the OAuth gate (asserted directly: the
     /// test network fence would also yield none without it), and the public
     /// function logs the failure and yields none, as CC's catch does.
     #[tokio::test]

@@ -5,10 +5,12 @@
 //! `crypto.ts`, `getOauthProfile.ts` and `auth-code-listener.ts` are ported
 //! beside it: the authorize URL, the code exchange, the token refresh with
 //! its profile enrichment, the profile, roles and stored account, and the
-//! API key. The CLI handlers' token installation remains an explicit seam.
-//! Source-shaped preparation stays available while the single
-//! user-authorized L2 constant in `constants/oauth.rs` keeps final OAuth
-//! credential side effects default-closed at their source-owned outlets.
+//! API key. The CLI handlers' token installation is
+//! `cli/handlers/auth.rs` (`installOAuthTokens`).
+//! The final OAuth credential side effects sit behind the single
+//! user-authorized L2 constant in `constants/oauth.rs`, checked at their
+//! source-owned outlets: open in the builds that ship, and closing every one
+//! of them when set to `false`.
 
 pub mod auth_code_listener;
 pub mod client;
@@ -366,8 +368,8 @@ pub(crate) fn queue_listener_socket_for_test(socket: std::net::TcpListener) {
         .push_back(socket);
 }
 
-/// `this.authCodeListener.start()` (`:52`). The bind is a closed outlet of
-/// the L2 OAuth gate, so a test hands the flow a socket it bound itself.
+/// `this.authCodeListener.start()` (`:52`). The bind is an outlet of the L2
+/// OAuth gate; a test may hand the flow a socket it bound itself.
 fn start_listener(listener: &AuthCodeListener) -> anyhow::Result<u16> {
     #[cfg(test)]
     if let Some(socket) = TEST_LISTENER_SOCKETS

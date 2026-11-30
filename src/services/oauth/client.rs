@@ -541,7 +541,7 @@ pub(crate) static LAST_EXCHANGE_BODY: std::sync::Mutex<Option<Value>> = std::syn
 
 /// Maps to: CC `services/oauth/client.ts:107-144` `exchangeCodeForTokens`.
 /// Axios rejects a status outside 2xx before CC's own check, which therefore
-/// only sees another 2xx; the send is a closed outlet of the L2 OAuth gate.
+/// only sees another 2xx; the send is an outlet of the L2 OAuth gate.
 pub async fn exchange_code_for_tokens(
     authorization_code: &str,
     state: &str,
@@ -678,8 +678,8 @@ fn store_user_roles(data: &UserRolesResponse) -> anyhow::Result<()> {
 /// Maps to: CC `services/oauth/client.ts:311-342` `createAndStoreApiKey`: an
 /// API key minted with the access token and saved with
 /// [`crate::utils::auth::save_api_key`]; a response without one is `None`.
-/// Every failure, the save's included, is logged and returned. The send is a
-/// closed outlet of the L2 OAuth gate.
+/// Every failure, the save's included, is logged and returned. The send is
+/// an outlet of the L2 OAuth gate.
 pub async fn create_and_store_api_key(access_token: &str) -> anyhow::Result<Option<String>> {
     let result: anyhow::Result<Option<String>> = async {
         let config = get_oauth_config()?;
@@ -1715,7 +1715,7 @@ mod tests {
 
     /// CC `getOrganizationUUID` (`:435-438`): without a stored organization,
     /// none unless the token has the profile scope; with it, the profile's
-    /// (none here, the fetch being closed by the OAuth gate).
+    /// (not fetched here: only the scope is checked).
     #[test]
     fn without_a_stored_organization_the_profile_scope_is_needed() {
         with_isolated_config(|root| {
@@ -1871,11 +1871,14 @@ mod tests {
     }
 
     /// CC `:477-488`: an expired token whose refresh fails (here the closed
-    /// OAuth gate) does not stop populate, which goes on to the profile
-    /// fetch for a subscriber with the profile scope and settles false when it
-    /// yields none — no error, as CC's refresh absorbs its errors.
+    /// OAuth gate, pinned: open, the refresh and the profile fetch would go
+    /// to the real endpoints) does not stop populate, which goes on to the
+    /// profile fetch for a subscriber with the profile scope and settles
+    /// false when it yields none — no error, as CC's refresh absorbs its
+    /// errors.
     #[test]
     fn a_failed_refresh_does_not_fail_populate() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         with_isolated_config(|root| {
             store_tokens(root, 0, &["user:inference", "user:profile"]);
             let runtime = tokio::runtime::Runtime::new().unwrap();

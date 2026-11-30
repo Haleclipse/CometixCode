@@ -68,7 +68,7 @@ impl AuthCodeListener {
     }
 
     /// Maps to: CC `:37-52` `start`: listens on `localhost` at `port`, or at
-    /// one the OS assigns, and returns it. The bind is a closed outlet of the
+    /// one the OS assigns, and returns it. The bind is an outlet of the
     /// user-authorized L2 OAuth gate.
     pub fn start(&self, port: Option<u16>) -> anyhow::Result<u16> {
         if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
@@ -534,7 +534,7 @@ mod tests {
         format!("Location: {url}\r\n")
     }
 
-    /// CC `start` binds a callback listener: a closed outlet of the OAuth gate.
+    /// CC `start` binds a callback listener: an outlet of the OAuth gate.
     #[test]
     fn starting_is_closed_by_the_oauth_gate() {
         crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);

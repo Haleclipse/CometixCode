@@ -262,11 +262,9 @@ pub(crate) async fn upload_brief_attachment(
         .header(reqwest::header::CONTENT_LENGTH, body.len().to_string())
         .body(body);
 
-    // TODO(parity): CC `upload.ts:140-149` sends the prepared request with
-    // `validateStatus: () => true`. This port stops at the credential-bearing
-    // HTTP outlet, which fails closed exactly like every other OAuth egress in
-    // this build; everything above and `parse_upload_response` below is the
-    // official logic and is exercised directly by tests.
+    // CC `upload.ts:140-149` sends the prepared request with
+    // `validateStatus: () => true`. The credential-bearing send is an outlet
+    // of the L2 OAuth gate: closed, the upload fails as one that threw.
     if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
         debug(&format!(
             "upload threw for {full_path}: {}",

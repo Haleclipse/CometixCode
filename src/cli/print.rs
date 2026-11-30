@@ -5986,12 +5986,14 @@ mod tests {
     /// CC `main.tsx:3683-3689`: with the policy's forceLoginOrgUUID set and
     /// a token the closed OAuth gate keeps from being checked, the headless
     /// organization check fails with its message; without the policy
-    /// setting it passes.
+    /// setting it passes. The gate is pinned closed: open, the check would
+    /// send the token to the real profile endpoint.
     #[test]
     fn the_headless_org_check_fails_closed_under_the_policy() {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
         let managed = crate::utils::node_os::tmpdir()
             .join(format!("cometix-print-org-check-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&managed).unwrap();

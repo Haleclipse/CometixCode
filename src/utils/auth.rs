@@ -1440,6 +1440,19 @@ fn check_and_refresh_oauth_token_if_needed_impl(
             return Ok(false);
         }
 
+        // Deviation (user-decided): reading Claude Code's stores, this port
+        // refuses the refresh itself (`refresh_oauth_token`, before its
+        // request); the refusal comes here instead, before Claude Code's own
+        // lock (`<config home>.lock`) is taken. CC's order is mkdir → lock →
+        // re-read → refresh. The cost: a refresh Claude Code is running at
+        // that moment is not waited for — the lock's retries re-read the
+        // stores every 1–2 s and would have found its tokens — and the
+        // lock and refresh events are not logged.
+        crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+            crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+        )
+        .map_err(|_| RefreshFailure::ReadOnly)?;
+
         // Tokens are still expired, try to acquire lock and refresh
         let claude_dir = crate::utils::env_utils::get_claude_config_home_dir();
         tokio::fs::create_dir_all(&claude_dir)

@@ -54,23 +54,62 @@ pub const MCP_CLIENT_METADATA_URL: &str = "https://claude.ai/oauth/claude-code-c
 /// No CC counterpart. This is the sole user-authorized L2 product switch for
 /// OAuth network, process/listener, credential-storage, revocation, and
 /// credential-cache side effects. It is intentionally compile-time only in
-/// every build that ships. Outlets read it through
-/// [`oauth_credential_side_effects_enabled`].
-pub const OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED: bool = false;
+/// every build that ships, and open: the OAuth flows run as CC's do, and
+/// `false` closes every outlet again with the typed refusal. Outlets read it
+/// through [`oauth_credential_side_effects_enabled`].
+pub const OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED: bool = true;
 
 /// The L2 switch at an outlet: [`OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED`],
 /// compile-time in every build that ships. A test build may set it for its
 /// own process ([`set_oauth_credential_side_effects_for_test`]) to drive an
 /// outlet against local mocks; the setting is the whole process's, which
-/// nextest's process per test keeps to that one test.
+/// nextest's process per test keeps to that one test. A test that has not
+/// set it reads the constant only inside the justfile recipes' fence
+/// (`recipe_fence_holds`); outside it (`cargo test`, a bare `cargo nextest
+/// run`) every outlet is closed, so one the test did not mean to reach
+/// cannot leave the host.
 pub fn oauth_credential_side_effects_enabled() -> bool {
     #[cfg(test)]
     match OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) {
         1 => return false,
         2 => return true,
+        _ if !recipe_fence_holds() => return false,
         _ => {}
     }
     OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED
+}
+
+/// The justfile recipes' fence around a test process: nextest's process per
+/// test, every proxy variable at the refusing `127.0.0.1:9`, and a config
+/// home of the run's own.
+#[cfg(test)]
+fn recipe_fence_holds() -> bool {
+    recipe_fence_failure().is_none()
+}
+
+/// What of [`recipe_fence_holds`] is missing, if anything.
+#[cfg(test)]
+fn recipe_fence_failure() -> Option<String> {
+    let var = |key: &str| crate::utils::process_env::var(key);
+    if var("NEXTEST_EXECUTION_MODE").as_deref() != Some("process-per-test") {
+        return Some(
+            "the OAuth switch is set for a whole process: run the tests through `just`".to_string(),
+        );
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if var(key).as_deref() != Some("http://127.0.0.1:9") {
+            return Some(format!(
+                "{key} is not the test network fence: run the tests through `just`"
+            ));
+        }
+    }
+    if !var("CLAUDE_CONFIG_DIR").is_some_and(|dir| !dir.is_empty()) {
+        return Some(
+            "no CLAUDE_CONFIG_DIR: an opened outlet would write to the host's config home"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// 0: the constant; 1: closed; 2: open.
@@ -96,30 +135,16 @@ pub(crate) fn set_oauth_credential_side_effects_for_test(enabled: bool) {
         OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST.store(1, std::sync::atomic::Ordering::SeqCst);
         return;
     }
-    let var = |key: &str| crate::utils::process_env::var(key);
-    assert_eq!(
-        var("NEXTEST_EXECUTION_MODE").as_deref(),
-        Some("process-per-test"),
-        "the OAuth switch is set for a whole process: run the tests through `just`"
-    );
-    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-        assert_eq!(
-            var(key).as_deref(),
-            Some("http://127.0.0.1:9"),
-            "{key} is not the test network fence: run the tests through `just`"
-        );
+    if let Some(failure) = recipe_fence_failure() {
+        panic!("{failure}");
     }
-    assert!(
-        var("CLAUDE_CONFIG_DIR").is_some_and(|dir| !dir.is_empty()),
-        "no CLAUDE_CONFIG_DIR: an opened outlet would write to the host's config home"
-    );
     OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST.store(
         if enabled { 2 } else { 1 },
         std::sync::atomic::Ordering::SeqCst,
     );
 }
 
-/// Stable message for the user-authorized default-closed OAuth outlet gate.
+/// Stable message of an OAuth outlet the user-authorized gate has closed.
 pub const OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE: &str =
     "OAuth credential side effects are unavailable in this product build";
 
@@ -432,11 +457,12 @@ mod tests {
         );
     }
 
-    /// The setting refuses a process the justfile has not fenced — a proxy
-    /// that is not the fence, no `process-per-test` — before it sets
+    /// A process the justfile has not fenced — a proxy that is not the
+    /// fence, no `process-per-test`, no config home — has every outlet
+    /// closed, and the setting refuses it either way before it sets
     /// anything.
     #[test]
-    fn the_switch_is_not_set_outside_the_recipes_fence() {
+    fn outside_the_recipes_fence_the_switch_is_closed_and_not_set() {
         let _lock = crate::utils::test_env::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -449,15 +475,21 @@ mod tests {
                 Some(value) => crate::utils::test_env::EnvVarGuard::set(key, value),
                 None => crate::utils::test_env::EnvVarGuard::unset(key),
             };
-            let attempt =
-                std::panic::catch_unwind(|| set_oauth_credential_side_effects_for_test(true));
-            assert!(attempt.is_err(), "{key}");
-            assert_eq!(
-                oauth_credential_side_effects_enabled(),
-                OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED,
-                "{key}"
-            );
+            assert!(!oauth_credential_side_effects_enabled(), "{key}");
+            for enabled in [true, false] {
+                let attempt = std::panic::catch_unwind(|| {
+                    set_oauth_credential_side_effects_for_test(enabled)
+                });
+                assert!(attempt.is_err(), "{key} {enabled}");
+                assert_eq!(
+                    OAUTH_CREDENTIAL_SIDE_EFFECTS_FOR_TEST
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "{key} {enabled}"
+                );
+            }
         }
+        assert!(recipe_fence_holds());
     }
 
     /// The outlets' read is the constant until a test sets it for its own
@@ -468,15 +500,17 @@ mod tests {
             oauth_credential_side_effects_enabled(),
             OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED
         );
-        set_oauth_credential_side_effects_for_test(true);
-        assert!(oauth_credential_side_effects_enabled());
         set_oauth_credential_side_effects_for_test(false);
         assert!(!oauth_credential_side_effects_enabled());
+        set_oauth_credential_side_effects_for_test(true);
+        assert!(oauth_credential_side_effects_enabled());
     }
 
+    /// The builds that ship have the OAuth outlets open; a closed one fails
+    /// with the single typed refusal.
     #[test]
-    fn oauth_side_effect_switch_is_single_typed_and_default_closed() {
-        assert!(!OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
+    fn oauth_side_effect_switch_is_single_typed_and_open() {
+        assert!(OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
         let error = anyhow::Error::new(OAuthCredentialSideEffectsUnavailable);
         assert_eq!(
             error.root_cause().to_string(),

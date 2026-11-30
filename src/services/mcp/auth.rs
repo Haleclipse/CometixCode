@@ -1368,6 +1368,17 @@ mod runtime {
             let Some(server_key) = self.server_key() else {
                 return Ok(None);
             };
+            // Deviation (user-decided): reading Claude Code's stores, this
+            // port refuses the refresh itself (the SDK's
+            // `refreshAuthorization`, before its request); the refusal comes
+            // here instead, before Claude Code's own lock file is taken. CC's
+            // order is lock → re-read → refresh. The cost: tokens Claude Code
+            // has just refreshed, which the re-read under the lock would have
+            // returned, are not picked up until a later `tokens()` reads past
+            // the keychain cache (up to 30 s).
+            crate::constants::oauth::refuse_write_to_claude_code_credential_stores(
+                crate::constants::oauth::USE_CLAUDE_CODE_CREDENTIAL_STORES,
+            )?;
             let claude_dir = crate::utils::env_utils::get_claude_config_home_dir();
             tokio::fs::create_dir_all(&claude_dir).await?;
             let lockfile_path = claude_dir.join(format!(

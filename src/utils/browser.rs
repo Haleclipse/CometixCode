@@ -9,10 +9,11 @@ use std::process::{Command, Stdio};
 ///
 /// Deviation (L2, user-authorized OAuth safety gate): URL, environment,
 /// platform, executable, arguments, and stdio are fully prepared before the
-/// canonical product gate rejects the final process spawn. The gate closes
-/// every caller, the OAuth authorization URLs and the plugin homepages
-/// (`browse_marketplace.rs`, `discover_plugins.rs`, `manage_plugins.rs`)
-/// alike. `openPath` remains available for unrelated local-path launches.
+/// canonical product gate is checked before the final process spawn. The
+/// gate covers every caller, the OAuth authorization URLs and the plugin
+/// homepages (`browse_marketplace.rs`, `discover_plugins.rs`,
+/// `manage_plugins.rs`) alike. `openPath` remains available for unrelated
+/// local-path launches.
 pub async fn open_browser(url: &str) -> anyhow::Result<bool> {
     // `validateUrl` (`:3-18`): `new URL(url)`, then `http:` or `https:` only.
     let Ok(parsed_url) = ada_url::Url::parse(url, None) else {
@@ -62,8 +63,14 @@ pub async fn open_browser(url: &str) -> anyhow::Result<bool> {
         record_launch_for_test(&command);
         Ok(true)
     }
+    // `execFileNoThrow` resolves when the child exits: `code === 0`. A
+    // caller that drops this future after the spawn leaves the child to
+    // tokio, which reaps it.
     #[cfg(not(test))]
-    Ok(command.spawn().is_ok())
+    Ok(tokio::process::Command::from(command)
+        .status()
+        .await
+        .is_ok_and(|status| status.success()))
 }
 
 /// What test builds would have launched: they never start a host
