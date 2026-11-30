@@ -745,10 +745,7 @@ fn commands() -> Vec<Command> {
         .enabled_when(install_github_app_enabled),
         Command::local("install-slack-app", "Install the Claude Slack app")
             .availability(&[ClaudeAi]),
-        Command::local_ui("mcp", "Manage MCP servers")
-            .argument_hint("[enable|disable [server-name]]")
-            .immediate()
-            .executable(execution::call_mcp),
+        mcp::command(),
         Command::local_ui("memory", "Edit Claude memory files")
             .executable(execution::call_memory),
         Command::local_ui("mobile", "Show QR code to download the Claude mobile app")

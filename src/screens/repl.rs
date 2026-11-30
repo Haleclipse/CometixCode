@@ -11134,7 +11134,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         CopyPicker(command_stdout: Some(command_stdout.clone()), data: Some(data), on_done: clipboard_result.clone())
                     }.into_any()),
                     LocalCommandPanel::Mcp { args } => Some(element! {
-                        mcp::McpCommand(
+                        mcp::mcp::McpCommand(
                             args: args,
                             on_done: on_local_command_ui_done.clone(),
                         )
@@ -11369,7 +11369,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         CopyPicker(command_stdout: Some(command_stdout.clone()), data: Some(data), on_done: clipboard_result.clone())
                     }.into_any()),
                     LocalCommandPanel::Mcp { args } => Some(element! {
-                        mcp::McpCommand(
+                        mcp::mcp::McpCommand(
                             args: args,
                             on_done: on_local_command_ui_done.clone(),
                         )

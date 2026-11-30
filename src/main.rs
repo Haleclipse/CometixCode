@@ -1761,7 +1761,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // `query.rs#spawn_query` builds and drops a private per-turn runtime.
     utils::process_runtime::set_process_runtime_handle(rt.handle().clone());
     start_oauth_account_info_populate(rt.handle());
-    if let Some(exit_code) = commands::mcp::maybe_run_mcp_xaa_cli(&argv, &rt) {
+    if let Some(exit_code) = commands::mcp::xaa_idp_command::maybe_run_mcp_xaa_cli(&argv, &rt) {
         utils::cleanup_registry::exit_process(exit_code);
     }
 
