@@ -1188,6 +1188,11 @@ mod tests {
         };
         assert!(!without_token(|tokens| tokens.subscription_type = None));
         assert!(!without_token(|tokens| tokens.rate_limit_tier = None));
+        // `!= null`: an empty stored value is still a value.
+        assert!(without_token(|tokens| {
+            tokens.subscription_type = Some(String::new());
+            tokens.rate_limit_tier = Some(String::new());
+        }));
     }
 
     /// The profile's fields stored on the account (`:213-239`): each one

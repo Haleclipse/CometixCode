@@ -776,6 +776,11 @@ pub(crate) fn is_credential_store_refusal(error: &anyhow::Error) -> bool {
         || error.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>()
 }
 
+/// Maps to: CC `utils/auth.ts:1289-1295` (and the async read's `:1411-1416`),
+/// the stored `claudeAiOauth` entry, none when its access token is falsy. An
+/// empty refresh token reads as none, which every CC read of it (falsy
+/// checks) cannot tell apart; `expiresAt` must be a non-negative integer and
+/// `scopes` keeps its strings, shapes only a malformed entry would break.
 fn credentials_json_tokens(value: &serde_json::Value) -> Option<OAuthTokens> {
     let oauth = value.get("claudeAiOauth")?;
     let access_token = oauth
@@ -800,18 +805,15 @@ fn credentials_json_tokens(value: &serde_json::Value) -> Option<OAuthTokens> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // CC returns the stored entry as it is: these two are read untrimmed, and
+    // an empty one stays a value (`?? null` and `=== null` keep it).
     let subscription_type = oauth
         .get("subscriptionType")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
-
     let rate_limit_tier = oauth
         .get("rateLimitTier")
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
 
     Some(OAuthTokens {
@@ -1576,30 +1578,21 @@ pub(crate) fn math_random() -> f64 {
     (u64::from_le_bytes(bytes) >> 11) as f64 / (1_u64 << 53) as f64
 }
 
+/// Maps to: CC `utils/auth.ts:1717-1728`, `getSubscriptionName`'s switch on
+/// a given subscription type: exact, case-sensitive matches.
 pub fn claude_ai_subscription_name(subscription_type: Option<&str>) -> &'static str {
-    match subscription_type
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "enterprise" => "Claude Enterprise",
-        "team" => "Claude Team",
-        "max" => "Claude Max",
-        "pro" => "Claude Pro",
-        _ => "Claude API",
-    }
-}
-
-/// Maps to: CC `utils/auth.ts:1714-1728` `getSubscriptionName`.
-pub fn get_subscription_name() -> &'static str {
-    match get_subscription_type().as_deref() {
+    match subscription_type {
         Some("enterprise") => "Claude Enterprise",
         Some("team") => "Claude Team",
         Some("max") => "Claude Max",
         Some("pro") => "Claude Pro",
         _ => "Claude API",
     }
+}
+
+/// Maps to: CC `utils/auth.ts:1714-1729` `getSubscriptionName`.
+pub fn get_subscription_name() -> &'static str {
+    claude_ai_subscription_name(get_subscription_type().as_deref())
 }
 
 /// Maps to: CC `utils/auth.ts:1863-1905` `getAccountInformation`.
@@ -2614,6 +2607,33 @@ mod tests {
         assert_eq!(tokens.expires_at, Some(123456));
         assert_eq!(tokens.rate_limit_tier.as_deref(), Some("pro"));
 
+        // The subscription fields are the entry's own: not trimmed, and an
+        // empty one is a value, not none.
+        let unnormalized = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "oauth-token",
+                "scopes": ["user:inference"],
+                "subscriptionType": " pro ",
+                "rateLimitTier": ""
+            }
+        });
+        let unnormalized = credentials_json_tokens(&unnormalized).expect("tokens should parse");
+        assert_eq!(unnormalized.subscription_type.as_deref(), Some(" pro "));
+        assert_eq!(unnormalized.rate_limit_tier.as_deref(), Some(""));
+        // The mirror, so each field is pinned against both a trim and an
+        // empty-string filter.
+        let mirrored = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "oauth-token",
+                "scopes": ["user:inference"],
+                "subscriptionType": "",
+                "rateLimitTier": " t "
+            }
+        });
+        let mirrored = credentials_json_tokens(&mirrored).expect("tokens should parse");
+        assert_eq!(mirrored.subscription_type.as_deref(), Some(""));
+        assert_eq!(mirrored.rate_limit_tier.as_deref(), Some(" t "));
+
         let api_only = serde_json::json!({
             "claudeAiOauth": {
                 "accessToken": "oauth-token",
@@ -2672,7 +2692,7 @@ mod tests {
             profile: None,
             token_account: None,
         })
-        .expect_err("the final credential update outlet is default-closed");
+        .expect_err("the final credential update outlet is pinned closed");
         let prepared = LAST_PREPARED_OAUTH_CREDENTIALS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2707,7 +2727,7 @@ mod tests {
             profile: None,
             token_account: None,
         })
-        .expect_err("the final credential update outlet is default-closed");
+        .expect_err("the final credential update outlet is pinned closed");
         let prepared = LAST_PREPARED_OAUTH_CREDENTIALS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2718,6 +2738,26 @@ mod tests {
             prepared["claudeAiOauth"]["rateLimitTier"],
             "default_claude_max_20x"
         );
+
+        // `??` falls back only on a missing value: an empty one is kept.
+        save_oauth_tokens_if_needed(&OAuthTokens {
+            access_token: "new-access".to_string(),
+            refresh_token: Some("new-refresh".to_string()),
+            expires_at: Some(1_900_000_000_000),
+            scopes: vec!["user:inference".to_string()],
+            subscription_type: Some(String::new()),
+            rate_limit_tier: Some(String::new()),
+            profile: None,
+            token_account: None,
+        })
+        .expect_err("the final credential update outlet is pinned closed");
+        let prepared = LAST_PREPARED_OAUTH_CREDENTIALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap();
+        assert_eq!(prepared["claudeAiOauth"]["subscriptionType"], "");
+        assert_eq!(prepared["claudeAiOauth"]["rateLimitTier"], "");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2947,7 +2987,7 @@ mod tests {
             profile: None,
             token_account: None,
         })
-        .expect_err("OAuth credential persistence must be default-closed");
+        .expect_err("OAuth credential persistence is pinned closed");
         assert!(
             error
                 .downcast_ref::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>()
@@ -3243,7 +3283,9 @@ mod tests {
         crate::utils::config::set_test_global_config(Some(GlobalConfig::default()));
 
         assert_eq!(claude_ai_subscription_name(Some("max")), "Claude Max");
-        assert_eq!(claude_ai_subscription_name(Some("MAX")), "Claude Max");
+        // CC's switch is exact: no case folding, no trimming.
+        assert_eq!(claude_ai_subscription_name(Some("MAX")), "Claude API");
+        assert_eq!(claude_ai_subscription_name(Some(" max")), "Claude API");
         assert_eq!(claude_ai_subscription_name(Some("pro")), "Claude Pro");
         assert_eq!(claude_ai_subscription_name(Some("team")), "Claude Team");
         assert_eq!(
