@@ -414,7 +414,7 @@ pub struct AppState {
     // production even when both live gates pass. `repl_bridge_outbound_only` / `repl_bridge_initial_name` are
     // additionally read-never here (CC readers live in the unported bridge
     // runtime); the URL/id/error fields are write-never but read by
-    // BridgeDialogSnapshot.
+    // BridgeDialog.
     /// Maps to: CC AppStateStore.ts:134 `replBridgeEnabled`.
     pub repl_bridge_enabled: bool,
     /// Maps to: CC AppStateStore.ts:136 `replBridgeExplicit`.

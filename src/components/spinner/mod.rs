@@ -627,10 +627,11 @@ pub fn SpinnerWithVerb(
     let settings_reduced_motion = crate::state::app_state::use_app_state(&mut hooks, |state| {
         state.settings.prefers_reduced_motion.unwrap_or(false)
     });
-    // Maps to: CC settings via `useAppState(s => s.settings)` and
-    // `getGlobalConfig()` cached direct reads.
+    // Maps to: CC settings via `useAppState(s => s.settings)` — the slice
+    // itself (an `Arc`), not a copy — and `getGlobalConfig()` cached direct
+    // reads.
     let runtime_settings_snapshot =
-        crate::state::app_state::use_app_state(&mut hooks, |state| (*state.settings).clone());
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.settings.clone());
     let runtime_effort_value =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.effort_value.clone());
     let time_based_tips_enabled = runtime_settings_snapshot
@@ -642,8 +643,8 @@ pub fn SpinnerWithVerb(
         .and_then(|config| config.btw_use_count)
         .unwrap_or(0);
     let runtime_settings_for_spinner_verb = runtime_settings_snapshot.clone();
-    let spinner_verb =
-        hooks.use_state(move || choose_spinner_verb(Some(&runtime_settings_for_spinner_verb)));
+    let spinner_verb = hooks
+        .use_state(move || choose_spinner_verb(Some(runtime_settings_for_spinner_verb.as_ref())));
     // CC `Spinner.tsx:138` `useAppState(s => s.tasks)`; everything teammate
     // below is derived from it at render, as CC's spinner, tree and lines do.
     let tasks = crate::state::app_state::use_app_state(&mut hooks, |state| state.tasks.clone());

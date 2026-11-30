@@ -41,7 +41,7 @@ pub mod voice_indicator;
 use crate::commands::Command;
 use crate::commands::fast::FastModePicker;
 use crate::components::base_text_input::{BaseInputState, BaseTextInput};
-use crate::components::bridge_dialog::{BridgeDialog, BridgeDialogSnapshot};
+use crate::components::bridge_dialog::BridgeDialog;
 use crate::components::global_search_dialog::GlobalSearchDialog;
 use crate::components::history_search_dialog::HistorySearchDialog;
 use crate::components::model_picker::{ModelEffortLevel, ModelPicker};
@@ -952,38 +952,6 @@ pub fn PromptInput<'a>(
         state.repl_bridge_connected
             && (state.repl_bridge_explicit || state.repl_bridge_reconnecting)
     });
-    // CC `AppState.tsx:138-148`: "Do NOT return new objects from the selector
-    // -- Object.is will always see them as changed. … For multiple independent
-    // fields, call the hook multiple times." One selector per field, and the
-    // snapshot is assembled OUTSIDE the selectors so `BridgeDialog` keeps
-    // taking it as a pure input.
-    let bridge_connected = use_app_state(&mut hooks, |state| state.repl_bridge_connected);
-    let bridge_session_active = use_app_state(&mut hooks, |state| state.repl_bridge_session_active);
-    let bridge_reconnecting = use_app_state(&mut hooks, |state| state.repl_bridge_reconnecting);
-    let bridge_connect_url =
-        use_app_state(&mut hooks, |state| state.repl_bridge_connect_url.clone());
-    let bridge_session_url =
-        use_app_state(&mut hooks, |state| state.repl_bridge_session_url.clone());
-    let bridge_error = use_app_state(&mut hooks, |state| state.repl_bridge_error.clone());
-    let bridge_explicit = use_app_state(&mut hooks, |state| state.repl_bridge_explicit);
-    let bridge_environment_id =
-        use_app_state(&mut hooks, |state| state.repl_bridge_environment_id.clone());
-    let bridge_session_id = use_app_state(&mut hooks, |state| state.repl_bridge_session_id.clone());
-    let bridge_verbose = use_app_state(&mut hooks, |state| state.verbose);
-    let bridge_dialog_snapshot = BridgeDialogSnapshot {
-        connected: bridge_connected,
-        session_active: bridge_session_active,
-        reconnecting: bridge_reconnecting,
-        connect_url: bridge_connect_url,
-        session_url: bridge_session_url,
-        error: bridge_error,
-        explicit: bridge_explicit,
-        environment_id: bridge_environment_id,
-        session_id: bridge_session_id,
-        verbose: bridge_verbose,
-        repo_name: None,
-        branch_name: None,
-    };
     let external_editor_hint_signature = hooks.use_state(|| Option::<String>::None);
     let editor_runtime = hooks
         .try_use_context::<ExternalEditorRuntime>()
@@ -3525,46 +3493,13 @@ pub fn PromptInput<'a>(
     if show_bridge_dialog.get() {
         let mut show_for_done = show_bridge_dialog;
         let select_for_done = select_footer_item.clone();
-        let bridge_store = app_store.clone();
         return element! {
             BridgeDialog(
-                snapshot: bridge_dialog_snapshot,
                 // CC `PromptInput.tsx:2862-2866`: `setShowBridgeDialog(false);
                 // selectFooterItem(null)`.
                 on_done: move |_| {
                     show_for_done.set(false);
                     select_for_done(None);
-                },
-                // Maps to: CC `BridgeDialog.tsx:85-103`, the `d` key: an
-                // explicitly activated bridge persists the opt-out, then
-                // only `replBridgeEnabled` turns off; the dialog calls
-                // `onDone` next. CC's useReplBridge clears the connection
-                // flags when `replBridgeEnabled` changes
-                // (`useReplBridge.tsx:781-813`); it is not ported, so they
-                // stay until it is.
-                on_disconnect: move |explicit: bool| {
-                    if explicit {
-                        // CC `:91-96`.
-                        let _ = crate::utils::config::save_global_config(|current| {
-                            if current.remote_control_at_startup != Some(false) {
-                                current.remote_control_at_startup = Some(false);
-                            }
-                        });
-                    }
-                    if let Some(store) = bridge_store.as_ref() {
-                        // CC `:97-100`.
-                        store.set_state(|prev| {
-                            if !prev.repl_bridge_enabled {
-                                return crate::state::store::UpdateDecision::Same(());
-                            }
-                            let mut next = (**prev).clone();
-                            next.repl_bridge_enabled = false;
-                            crate::state::store::UpdateDecision::Replace {
-                                next: std::sync::Arc::new(next),
-                                result: (),
-                            }
-                        });
-                    }
                 },
             )
         }
