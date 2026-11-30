@@ -466,10 +466,12 @@ pub fn prefetch_api_key_from_api_key_helper_if_safe(is_non_interactive_session: 
     });
 }
 
-/// Maps to CC `utils/auth.ts` `getClaudeAIOAuthTokens()` read shape for
-/// runtime callers that must attach an existing token to a transport.
+/// Maps to: CC `OAuthTokens`, whose `services/oauth/types.ts` the 2.1.88
+/// tree carries only as a generated stub; the fields are the ones its users
+/// read (`utils/auth.ts` `getClaudeAIOAuthTokens`, `services/oauth/client.ts`
+/// `refreshOAuthToken`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaudeAiOAuthTokensSnapshot {
+pub struct OAuthTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: Option<u64>,
@@ -774,7 +776,7 @@ pub(crate) fn is_credential_store_refusal(error: &anyhow::Error) -> bool {
         || error.is::<crate::constants::oauth::ClaudeCodeCredentialStoresReadOnly>()
 }
 
-fn credentials_json_tokens(value: &serde_json::Value) -> Option<ClaudeAiOAuthTokensSnapshot> {
+fn credentials_json_tokens(value: &serde_json::Value) -> Option<OAuthTokens> {
     let oauth = value.get("claudeAiOauth")?;
     let access_token = oauth
         .get("accessToken")
@@ -812,7 +814,7 @@ fn credentials_json_tokens(value: &serde_json::Value) -> Option<ClaudeAiOAuthTok
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
 
-    Some(ClaudeAiOAuthTokensSnapshot {
+    Some(OAuthTokens {
         access_token,
         refresh_token,
         expires_at,
@@ -846,7 +848,7 @@ static LAST_PREPARED_OAUTH_CREDENTIALS: std::sync::Mutex<Option<serde_json::Valu
 /// the `getClaudeAIOAuthTokens` memo has no counterpart, the port reading
 /// every time.
 pub(crate) fn save_oauth_tokens_if_needed(
-    tokens: &ClaudeAiOAuthTokensSnapshot,
+    tokens: &OAuthTokens,
 ) -> anyhow::Result<crate::utils::secure_storage::SecureStorageUpdate> {
     use crate::utils::secure_storage::SecureStorageUpdate;
     if !crate::services::oauth::client::should_use_claude_ai_auth(Some(&tokens.scopes)) {
@@ -969,12 +971,12 @@ fn saved_oauth_tokens(
 }
 
 /// Maps to: CC `utils/auth.ts:1255-1300` `getClaudeAIOAuthTokens`.
-pub fn get_claude_ai_oauth_tokens() -> Option<ClaudeAiOAuthTokensSnapshot> {
+pub fn get_claude_ai_oauth_tokens() -> Option<OAuthTokens> {
     if crate::utils::env_utils::is_bare_mode() {
         return None;
     }
     if let Some(access_token) = crate::utils::process_env::var("CLAUDE_CODE_OAUTH_TOKEN").truthy() {
-        return Some(ClaudeAiOAuthTokensSnapshot {
+        return Some(OAuthTokens {
             access_token,
             refresh_token: None,
             expires_at: None,
@@ -986,7 +988,7 @@ pub fn get_claude_ai_oauth_tokens() -> Option<ClaudeAiOAuthTokensSnapshot> {
         });
     }
     if let Some(access_token) = get_oauth_token_from_file_descriptor() {
-        return Some(ClaudeAiOAuthTokensSnapshot {
+        return Some(OAuthTokens {
             access_token,
             refresh_token: None,
             expires_at: None,
@@ -1013,7 +1015,7 @@ pub fn clear_oauth_token_cache() {
 /// Maps to: CC `utils/auth.ts:1398-1422` `getClaudeAIOAuthTokensAsync`: the
 /// environment and file-descriptor tokens as [`get_claude_ai_oauth_tokens`]
 /// gives them, otherwise secure storage read without blocking.
-pub async fn get_claude_ai_oauth_tokens_async() -> Option<ClaudeAiOAuthTokensSnapshot> {
+pub async fn get_claude_ai_oauth_tokens_async() -> Option<OAuthTokens> {
     if crate::utils::env_utils::is_bare_mode() {
         return None;
     }
@@ -1386,7 +1388,7 @@ fn check_and_refresh_oauth_token_if_needed_impl(
         // First check if token is expired with cached value
         // Skip this check if force=true (server already told us token is bad)
         let tokens = get_claude_ai_oauth_tokens();
-        let expired = |tokens: &ClaudeAiOAuthTokensSnapshot| {
+        let expired = |tokens: &OAuthTokens| {
             crate::services::oauth::client::is_oauth_token_expired(tokens.expires_at)
         };
         if !force
@@ -2660,7 +2662,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
-        save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+        save_oauth_tokens_if_needed(&OAuthTokens {
             access_token: "new-access".to_string(),
             refresh_token: Some("new-refresh".to_string()),
             expires_at: Some(1_900_000_000_000),
@@ -2695,7 +2697,7 @@ mod tests {
 
         // The tokens' own subscription and tier win over the stored ones
         // (`tokens.subscriptionType ?? existing ?? null`).
-        save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+        save_oauth_tokens_if_needed(&OAuthTokens {
             access_token: "new-access".to_string(),
             refresh_token: Some("new-refresh".to_string()),
             expires_at: Some(1_900_000_000_000),
@@ -2743,7 +2745,7 @@ mod tests {
             warning: None,
         };
         let from = crate::services::analytics::queued_events_for_test().len();
-        let status = save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+        let status = save_oauth_tokens_if_needed(&OAuthTokens {
             access_token: "api-only".to_string(),
             refresh_token: Some("refresh".to_string()),
             expires_at: Some(20),
@@ -2778,7 +2780,7 @@ mod tests {
             (Some("refresh"), Some(0)),
         ] {
             let from = crate::services::analytics::queued_events_for_test().len();
-            let status = save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+            let status = save_oauth_tokens_if_needed(&OAuthTokens {
                 access_token: "inference-only".to_string(),
                 refresh_token: refresh_token.map(str::to_string),
                 expires_at,
@@ -2935,7 +2937,7 @@ mod tests {
             },
         );
 
-        let error = save_oauth_tokens_if_needed(&ClaudeAiOAuthTokensSnapshot {
+        let error = save_oauth_tokens_if_needed(&OAuthTokens {
             access_token: "new-access".to_string(),
             refresh_token: Some("new-refresh".to_string()),
             expires_at: Some(1_900_000_000_000),

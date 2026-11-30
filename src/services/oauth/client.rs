@@ -8,7 +8,7 @@
 use crate::constants::oauth::{
     ALL_OAUTH_SCOPES, CLAUDE_AI_INFERENCE_SCOPE, CLAUDE_AI_OAUTH_SCOPES, get_oauth_config,
 };
-use crate::utils::auth::ClaudeAiOAuthTokensSnapshot;
+use crate::utils::auth::OAuthTokens;
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -136,7 +136,7 @@ pub(crate) static LAST_PREPARED_REFRESH_REQUEST: std::sync::Mutex<Option<(String
 pub async fn refresh_oauth_token(
     refresh_token: &str,
     requested_scopes: Option<&[String]>,
-) -> anyhow::Result<ClaudeAiOAuthTokensSnapshot> {
+) -> anyhow::Result<OAuthTokens> {
     let config = get_oauth_config()?;
     let scope = requested_scopes
         .filter(|scopes| !scopes.is_empty())
@@ -180,7 +180,7 @@ async fn refresh(
     config: &crate::constants::oauth::OauthConfig,
     body: &Value,
     refresh_token: &str,
-) -> anyhow::Result<ClaudeAiOAuthTokensSnapshot> {
+) -> anyhow::Result<OAuthTokens> {
     // CC `axios.post` (`client.ts:166-169`), through the global interceptor;
     // `create_axios_instance` resolves the same proxy, NO_PROXY, mTLS and CA.
     let client = crate::utils::proxy::create_axios_instance()?.build()?;
@@ -272,14 +272,14 @@ fn refresh_status_error(status: reqwest::StatusCode, error_body: &str) -> Option
 /// rate-limit tier, else the stored tokens' — which keeps a paying user's
 /// subscription when the profile fetch fails — and the raw profile.
 fn refreshed_with_profile(
-    refreshed: ClaudeAiOAuthTokensSnapshot,
+    refreshed: OAuthTokens,
     profile_info: Option<ProfileInfo>,
-    existing: Option<ClaudeAiOAuthTokensSnapshot>,
-) -> ClaudeAiOAuthTokensSnapshot {
+    existing: Option<OAuthTokens>,
+) -> OAuthTokens {
     let (stored_subscription_type, stored_rate_limit_tier) = existing
         .map(|tokens| (tokens.subscription_type, tokens.rate_limit_tier))
         .unwrap_or_default();
-    ClaudeAiOAuthTokensSnapshot {
+    OAuthTokens {
         subscription_type: profile_info
             .as_ref()
             .and_then(|info| info.subscription_type.clone())
@@ -356,7 +356,7 @@ pub(super) fn now_ms() -> f64 {
 ///   saves as already expired, has no unsigned form here and is not saved
 ///   either.
 /// - A missing `scope` gives none.
-fn refreshed_tokens(data: &Value, refresh_token: &str, now: f64) -> ClaudeAiOAuthTokensSnapshot {
+fn refreshed_tokens(data: &Value, refresh_token: &str, now: f64) -> OAuthTokens {
     let access_token = data
         .get("access_token")
         .and_then(Value::as_str)
@@ -383,7 +383,7 @@ fn refreshed_tokens(data: &Value, refresh_token: &str, now: f64) -> ClaudeAiOAut
                 organization_uuid: text(data.get("organization").and_then(|org| org.get("uuid"))),
             }
         });
-    ClaudeAiOAuthTokensSnapshot {
+    OAuthTokens {
         access_token,
         refresh_token,
         expires_at,
@@ -399,7 +399,7 @@ fn refreshed_tokens(data: &Value, refresh_token: &str, now: f64) -> ClaudeAiOAut
 /// both dates, and the stored tokens' subscription and rate-limit tier.
 fn have_profile_already(
     account: Option<&crate::utils::config::AccountInfo>,
-    existing: Option<&ClaudeAiOAuthTokensSnapshot>,
+    existing: Option<&OAuthTokens>,
 ) -> bool {
     account.is_some_and(|account| {
         account.billing_type.is_some()
@@ -1152,8 +1152,8 @@ mod tests {
         }
     }
 
-    fn stored_tokens() -> ClaudeAiOAuthTokensSnapshot {
-        ClaudeAiOAuthTokensSnapshot {
+    fn stored_tokens() -> OAuthTokens {
+        OAuthTokens {
             access_token: "a".to_string(),
             refresh_token: None,
             expires_at: None,
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(!without(|account| account.billing_type = None));
         assert!(!without(|account| account.account_created_at = None));
         assert!(!without(|account| account.subscription_created_at = None));
-        let without_token = |change: fn(&mut ClaudeAiOAuthTokensSnapshot)| {
+        let without_token = |change: fn(&mut OAuthTokens)| {
             let mut tokens = stored_tokens();
             change(&mut tokens);
             have_profile_already(Some(&profile_account()), Some(&tokens))

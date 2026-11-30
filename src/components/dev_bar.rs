@@ -7,8 +7,10 @@
 
 use iocraft::prelude::*;
 
+/// Maps to: CC `bootstrap/state.ts:189-193`, an element of
+/// `STATE.slowOperations`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct SlowOperationSnapshot {
+pub struct SlowOperation {
     pub operation: String,
     pub duration_ms: f64,
     pub timestamp: u64,
@@ -16,7 +18,7 @@ pub struct SlowOperationSnapshot {
 
 #[derive(Default, Props)]
 pub struct DevBarProps {
-    pub slow_ops: Vec<SlowOperationSnapshot>,
+    pub slow_ops: Vec<SlowOperation>,
     pub show_dev_bar: bool,
 }
 
@@ -33,7 +35,7 @@ pub fn should_show_dev_bar(
 }
 
 /// Maps to: CC `components/DevBar.tsx` `recentOps` formatting.
-pub fn dev_bar_recent_ops(slow_ops: &[SlowOperationSnapshot]) -> Option<String> {
+pub fn dev_bar_recent_ops(slow_ops: &[SlowOperation]) -> Option<String> {
     if slow_ops.is_empty() {
         return None;
     }
@@ -92,7 +94,7 @@ mod tests {
     #[test]
     fn dev_bar_recent_ops_keeps_last_three_and_rounds_durations() {
         let ops = (1..=4)
-            .map(|i| SlowOperationSnapshot {
+            .map(|i| SlowOperation {
                 operation: format!("op{i}"),
                 duration_ms: 10.4 + i as f64,
                 timestamp: i,
@@ -111,7 +113,7 @@ mod tests {
             ContextProvider(value: Context::owned(*theme::current())) {
                 DevBar(
                     show_dev_bar: true,
-                    slow_ops: vec![SlowOperationSnapshot {
+                    slow_ops: vec![SlowOperation {
                         operation: "load config".to_string(),
                         duration_ms: 42.2,
                         timestamp: 1,

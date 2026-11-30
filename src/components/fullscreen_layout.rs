@@ -24,12 +24,13 @@ pub struct UnseenDivider {
     pub count: usize,
 }
 
-/// Snapshot of the sticky prompt header chrome.
+/// The sticky prompt header's prompt.
 ///
-/// Maps to: CC `components/FullscreenLayout.tsx#StickyPromptHeader` props via
-/// `VirtualMessageList.tsx#StickyPrompt`.
+/// Maps to: CC `components/VirtualMessageList.tsx:48-53` `StickyPrompt`, the
+/// `{text}` variant only (no `scrollTo`, no `'clicked'`), as
+/// `FullscreenLayout.tsx#StickyPromptHeader` reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StickyPromptSnapshot {
+pub struct StickyPrompt {
     pub text: String,
 }
 
@@ -56,7 +57,7 @@ pub struct FullscreenLayoutProps {
     pub divider_y: Option<i32>,
     pub hide_pill: bool,
     pub hide_sticky: bool,
-    pub sticky_prompt: Option<StickyPromptSnapshot>,
+    pub sticky_prompt: Option<StickyPrompt>,
     pub new_message_count: usize,
     /// Enables the official action-driven transcript scroll handler.
     pub scroll_keybindings_active: Option<bool>,
@@ -173,7 +174,7 @@ pub fn FullscreenLayout(
     };
     let bottom_max_height = (rows / 2).max(1);
     let modal_max_height = rows.saturating_sub(MODAL_TRANSCRIPT_PEEK as u16).max(1);
-    let modal_context = crate::context::modal_context::ModalContextSnapshot {
+    let modal_context = crate::context::modal_context::ModalCtx {
         rows: rows
             .saturating_sub(MODAL_TRANSCRIPT_PEEK as u16)
             .saturating_sub(1),
@@ -514,7 +515,7 @@ mod tests {
                     fullscreen: Some(false),
                     scroll_handle: Some(handle),
                     hide_pill: false,
-                    sticky_prompt: Some(StickyPromptSnapshot { text: "previous question".to_string() }),
+                    sticky_prompt: Some(StickyPrompt { text: "previous question".to_string() }),
                     new_message_count: 3usize,
                     scrollable: vec![element!(Text(content: "transcript row")).into_any()],
                     bottom: vec![element!(Text(content: "prompt row")).into_any()],
@@ -534,7 +535,7 @@ mod tests {
                     fullscreen: Some(true),
                     scroll_handle: Some(handle),
                     hide_pill: true,
-                    sticky_prompt: Some(StickyPromptSnapshot { text: "previous question".to_string() }),
+                    sticky_prompt: Some(StickyPrompt { text: "previous question".to_string() }),
                     scrollable: vec![element!(Text(content: "transcript row")).into_any()],
                     bottom: vec![element!(Text(content: "prompt row")).into_any()],
                 )

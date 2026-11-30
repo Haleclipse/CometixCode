@@ -11,7 +11,7 @@
 
 use crate::services::oauth::client::StoreOAuthAccountInfo;
 use crate::services::oauth::get_oauth_profile::OAuthProfileResponse;
-use crate::utils::auth::{ClaudeAiOAuthTokensSnapshot, TokenAccount};
+use crate::utils::auth::{OAuthTokens, TokenAccount};
 use crate::utils::process_env::JsTruthy as _;
 
 /// Maps to: CC `cli/handlers/auth.ts:46-110` `installOAuthTokens`: the shared
@@ -35,7 +35,7 @@ use crate::utils::process_env::JsTruthy as _;
 /// this future would leave the user logged out with nothing saved. Callers
 /// drive it to completion on the process runtime, in their stores
 /// (PORTING.md A3/A5).
-pub async fn install_oauth_tokens(tokens: &ClaudeAiOAuthTokensSnapshot) -> anyhow::Result<()> {
+pub async fn install_oauth_tokens(tokens: &OAuthTokens) -> anyhow::Result<()> {
     // Clear old state before saving new credentials
     crate::commands::logout::logout::perform_logout(false).await?;
 
@@ -749,7 +749,7 @@ mod tests {
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let server = crate::utils::test_env::FakeOAuthServer::start();
         crate::utils::config::clear_global_config_cache_for_testing();
-        let tokens = ClaudeAiOAuthTokensSnapshot {
+        let tokens = OAuthTokens {
             access_token: "console-access".to_string(),
             refresh_token: Some("console-refresh".to_string()),
             expires_at: Some(4_102_444_800_000),
@@ -1714,7 +1714,7 @@ mod tests {
         let path = crate::utils::env::get_global_claude_file();
         let before = std::fs::read(&path).unwrap();
 
-        let tokens = ClaudeAiOAuthTokensSnapshot {
+        let tokens = OAuthTokens {
             access_token: "new-access".to_string(),
             refresh_token: Some("new-refresh".to_string()),
             expires_at: Some(1_900_000_000_000),

@@ -6,18 +6,19 @@
 
 use iocraft::hooks::UseContext;
 
-/// Maps to: CC `context/modalContext.tsx` `ModalContext`.
+/// Maps to: CC `context/modalContext.tsx:21-25` `ModalCtx`, the value of
+/// `ModalContext`.
 ///
 /// Provided by `FullscreenLayout` when rendering the modal slot. The scrollRef
 /// field is transported alongside this value through ModalScrollRefContext,
-/// preserving the existing Copy/Eq size snapshot used by layout consumers.
+/// preserving the existing Copy/Eq size value used by layout consumers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ModalContextSnapshot {
+pub struct ModalCtx {
     pub rows: u16,
     pub columns: u16,
 }
 
-impl ModalContextSnapshot {
+impl ModalCtx {
     /// Maps to: CC `context/modalContext.tsx#useModalOrTerminalSize`.
     pub fn size_or(self, fallback: (u16, u16)) -> (u16, u16) {
         let rows = if self.rows == 0 {
@@ -34,8 +35,8 @@ impl ModalContextSnapshot {
     }
 }
 
-/// Rust context carrier for CC `context/modalContext.tsx:27#ModalCtx.scrollRef`.
-/// Kept next to the existing size snapshot because a live ref is not a size value.
+/// Rust context carrier for CC `context/modalContext.tsx:24#ModalCtx.scrollRef`.
+/// Kept next to [`ModalCtx`] because a live ref is not a size value.
 #[derive(Clone, Copy, Default)]
 pub struct ModalScrollRefContext(
     pub Option<iocraft::prelude::Ref<iocraft::prelude::ScrollBoxHandle>>,
@@ -43,7 +44,7 @@ pub struct ModalScrollRefContext(
 
 /// Maps to: CC `context/modalContext.tsx:32-34#useIsInsideModal`.
 pub fn use_is_inside_modal(hooks: &iocraft::prelude::Hooks) -> bool {
-    hooks.try_use_context::<ModalContextSnapshot>().is_some()
+    hooks.try_use_context::<ModalCtx>().is_some()
 }
 
 /// Maps to: CC `context/modalContext.tsx:55-57#useModalScrollRef`.

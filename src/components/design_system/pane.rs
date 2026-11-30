@@ -9,7 +9,7 @@
 //! because `FullscreenLayout` already draws the modal divider.
 
 use super::divider::Divider;
-use crate::context::modal_context::ModalContextSnapshot;
+use crate::context::modal_context::ModalCtx;
 use iocraft::prelude::*;
 
 #[derive(Default, Props)]
@@ -21,7 +21,7 @@ pub struct PaneProps {
 #[component]
 pub fn Pane(props: &mut PaneProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let color = props.color;
-    let inside_modal = hooks.try_use_context::<ModalContextSnapshot>().is_some();
+    let inside_modal = hooks.try_use_context::<ModalCtx>().is_some();
 
     if inside_modal {
         return element! {
@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn pane_inside_modal_skips_own_divider_like_official_modal_context() {
         let canvas = element! {
-            ContextProvider(value: Context::owned(ModalContextSnapshot { rows: 10, columns: 20 })) {
+            ContextProvider(value: Context::owned(ModalCtx { rows: 10, columns: 20 })) {
                 Pane(color: Some(Color::Blue)) {
                     Text(content: "Pane body".to_string())
                 }

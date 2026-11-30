@@ -17,7 +17,7 @@ pub mod client;
 pub mod crypto;
 pub mod get_oauth_profile;
 
-use crate::utils::auth::{ClaudeAiOAuthTokensSnapshot, TokenAccount};
+use crate::utils::auth::{OAuthTokens, TokenAccount};
 use auth_code_listener::AuthCodeListener;
 use std::sync::{Arc, Mutex};
 
@@ -105,7 +105,7 @@ impl OAuthService {
         &self,
         auth_url_handler: H,
         options: StartOAuthFlowOptions,
-    ) -> anyhow::Result<ClaudeAiOAuthTokensSnapshot>
+    ) -> anyhow::Result<OAuthTokens>
     where
         H: FnOnce(String, Option<String>) -> F + Send + 'static,
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -160,7 +160,7 @@ impl OAuthService {
             serde_json::json!({ "automatic": is_automatic_flow }),
         );
 
-        let result: anyhow::Result<ClaudeAiOAuthTokensSnapshot> = async {
+        let result: anyhow::Result<OAuthTokens> = async {
             // Exchange authorization code for tokens
             let port = self.lock().port.unwrap_or_default(); // CC `this.port!`
             let token_response = client::exchange_code_for_tokens(
@@ -318,8 +318,8 @@ fn format_tokens(
     rate_limit_tier: Option<String>,
     profile: Option<get_oauth_profile::OAuthProfileResponse>,
     now: f64,
-) -> ClaudeAiOAuthTokensSnapshot {
-    ClaudeAiOAuthTokensSnapshot {
+) -> OAuthTokens {
+    OAuthTokens {
         access_token: response.access_token.clone().unwrap_or_default(),
         refresh_token: response.refresh_token.clone(),
         expires_at: response
@@ -466,7 +466,7 @@ mod tests {
         service: &Arc<OAuthService>,
         options: StartOAuthFlowOptions,
     ) -> (
-        tokio::task::JoinHandle<anyhow::Result<ClaudeAiOAuthTokensSnapshot>>,
+        tokio::task::JoinHandle<anyhow::Result<OAuthTokens>>,
         tokio::sync::oneshot::Receiver<Urls>,
     ) {
         let (sent, received) = tokio::sync::oneshot::channel();
