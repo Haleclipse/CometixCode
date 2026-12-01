@@ -341,20 +341,13 @@ mod tests {
             None,
             ReplProps::default(),
         );
-        let snapshot = crate::interactive_helpers::SetupScreensSnapshot {
-            show_onboarding: false,
-            show_claude_in_chrome_onboarding: false,
-            ..crate::interactive_helpers::SetupScreensSnapshot::default()
-        };
         let keybinding_runtime =
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
         let current_theme = *crate::utils::theme::current();
         let mut app = element! {
-            ContextProvider(value: Context::owned(snapshot)) {
-                ContextProvider(value: Context::owned(keybinding_runtime)) {
-                    ContextProvider(value: Context::owned(current_theme)) {
-                        #(launch)
-                    }
+            ContextProvider(value: Context::owned(keybinding_runtime)) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    #(launch)
                 }
             }
         };

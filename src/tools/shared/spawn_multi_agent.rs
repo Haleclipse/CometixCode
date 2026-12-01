@@ -12,7 +12,12 @@
 //! [`handle_spawn_pane`] for why they do not route through
 //! `PaneBackendExecutor`.
 
+use crate::bootstrap::state::{
+    get_chrome_flag_override, get_flag_settings_path, get_inline_plugins,
+    get_main_loop_model_override,
+};
 use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
+use crate::types::permissions::PermissionMode;
 use crate::utils::agent_id::format_agent_id;
 use crate::utils::bash::shell_quote::quote;
 use crate::utils::debug::log_for_debugging;
@@ -27,9 +32,7 @@ use crate::utils::swarm::backends::types::{BackendType, is_pane_backend};
 use crate::utils::swarm::constants::{
     SWARM_SESSION_NAME, SWARM_VIEW_WINDOW_NAME, TEAM_LEAD_NAME, TMUX_COMMAND,
 };
-use crate::utils::swarm::spawn_utils::{
-    BuildInheritedCliFlagsOptions, build_inherited_env_vars, get_teammate_command,
-};
+use crate::utils::swarm::spawn_utils::{build_inherited_env_vars, get_teammate_command};
 use crate::utils::swarm::team_helpers::{
     TeamMemberRecord, generate_unique_teammate_name, sanitize_agent_name,
 };
@@ -158,22 +161,23 @@ pub fn resolve_teammate_model(input_model: Option<&str>, leader_model: Option<&s
 ///     to `default` and blocking on prompts in a pane nobody watches;
 ///   * it emits NO `--teammate-mode`.
 /// `spawnMultiAgent.ts:52` imports only `buildInheritedEnvVars` from spawnUtils,
-/// so these handlers never see the other copy.
-fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOptions) -> String {
+/// so these handlers never see the other copy. The CLI overrides are read
+/// from the session state, as CC's are; `getSessionBypassPermissionsMode()`
+/// has no Rust state yet, so only the `permissionMode` argument gives
+/// `--dangerously-skip-permissions`.
+fn build_inherited_cli_flags(
+    plan_mode_required: bool,
+    permission_mode: Option<PermissionMode>,
+) -> String {
     let mut flags: Vec<String> = Vec::new();
 
     // CC `:217-231` — plan mode takes precedence over bypass for safety.
-    if !options.plan_mode_required {
-        if options.permission_mode
-            == Some(crate::types::permissions::PermissionMode::BypassPermissions)
-            || options.session_bypass_permissions_mode
-        {
+    if !plan_mode_required {
+        if permission_mode == Some(PermissionMode::BypassPermissions) {
             flags.push("--dangerously-skip-permissions".to_string());
-        } else if options.permission_mode
-            == Some(crate::types::permissions::PermissionMode::AcceptEdits)
-        {
+        } else if permission_mode == Some(PermissionMode::AcceptEdits) {
             flags.push("--permission-mode acceptEdits".to_string());
-        } else if options.permission_mode == Some(crate::types::permissions::PermissionMode::Auto) {
+        } else if permission_mode == Some(PermissionMode::Auto) {
             // CC `:226-231`. The teammate's own startup handles the gate checks
             // and `setAutoModeActive(true)` independently.
             flags.push("--permission-mode auto".to_string());
@@ -181,12 +185,15 @@ fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOptions
     }
 
     // CC `:234-237` — JS truthiness, so an empty override is skipped.
-    if let Some(model_override) = options.model_override.filter(|value| !value.is_empty()) {
+    if let Some(model_override) = get_main_loop_model_override()
+        .flatten()
+        .filter(|value| !value.is_empty())
+    {
         flags.push(format!("--model {}", quote(&[&model_override])));
     }
 
     // CC `:240-243`.
-    if let Some(settings_path) = options.settings_path {
+    if let Some(settings_path) = get_flag_settings_path() {
         flags.push(format!(
             "--settings {}",
             quote(&[&settings_path.display().to_string()])
@@ -194,7 +201,7 @@ fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOptions
     }
 
     // CC `:246-249`.
-    for plugin_dir in options.inline_plugins {
+    for plugin_dir in get_inline_plugins() {
         flags.push(format!(
             "--plugin-dir {}",
             quote(&[&plugin_dir.display().to_string()])
@@ -202,30 +209,11 @@ fn build_inherited_cli_flags_with_options(options: BuildInheritedCliFlagsOptions
     }
 
     // CC `:252-257`.
-    if let Some(chrome) = options.chrome_flag_override {
+    if let Some(chrome) = get_chrome_flag_override() {
         flags.push(if chrome { "--chrome" } else { "--no-chrome" }.to_string());
     }
 
     flags.join(" ")
-}
-
-/// Maps to: CC `spawnMultiAgent.ts:208-260#buildInheritedCliFlags`.
-///
-/// Rust does not yet carry every official CLI override in `bootstrap/state.ts`
-/// (`getSessionBypassPermissionsMode`, `getChromeFlagOverride`); this keeps the
-/// official boundary and threads the state CometixCode currently stores.
-fn build_inherited_cli_flags(
-    plan_mode_required: bool,
-    permission_mode: Option<crate::types::permissions::PermissionMode>,
-) -> String {
-    build_inherited_cli_flags_with_options(BuildInheritedCliFlagsOptions {
-        plan_mode_required,
-        permission_mode,
-        model_override: crate::bootstrap::state::get_main_loop_model_override().flatten(),
-        settings_path: crate::bootstrap::state::get_flag_settings_path(),
-        inline_plugins: crate::bootstrap::state::get_inline_plugins(),
-        ..Default::default()
-    })
 }
 
 /// Maps to: CC `spawnMultiAgent.ts:423-434` / `:630-641` — replace any
@@ -805,9 +793,9 @@ fn register_out_of_process_teammate_task(params: RegisterOutOfProcessTeammateTas
             selected_agent: None,
             model: params.model,
             permission_mode: if params.plan_mode_required {
-                crate::types::permissions::PermissionMode::Plan
+                PermissionMode::Plan
             } else {
-                crate::types::permissions::PermissionMode::Default
+                PermissionMode::Default
             },
             tool_use_id: params.tool_use_id.map(ToOwned::to_owned),
             abort_controller: abort_controller.clone(),
@@ -1478,18 +1466,25 @@ mod tests {
     }
 
     /// Maps to: CC `spawnMultiAgent.ts:208-260` vs `spawnUtils.ts:38-87` — the
-    /// two same-named functions that must NOT be merged.
+    /// two same-named functions that must NOT be merged. The session's CLI
+    /// overrides are cleared, so only the permission flags show.
     #[test]
     fn module_local_cli_flags_carry_auto_and_omit_teammate_mode() {
-        use crate::types::permissions::PermissionMode;
+        use crate::bootstrap::state;
+        let _lock = crate::utils::swarm::backends::registry::TEST_BACKEND_REGISTRY_LOCK
+            .lock()
+            .unwrap();
+        state::set_main_loop_model_override(None);
+        state::set_flag_settings_path(None);
+        state::set_inline_plugins(Vec::new());
+        state::set_chrome_flag_override(None);
 
         // CC `:226-231` — the arm the spawnUtils copy does not have. Without it
         // an auto-mode leader spawned teammates that fell back to `default`.
-        let auto = build_inherited_cli_flags_with_options(BuildInheritedCliFlagsOptions {
-            permission_mode: Some(PermissionMode::Auto),
-            ..Default::default()
-        });
-        assert_eq!(auto, "--permission-mode auto");
+        assert_eq!(
+            build_inherited_cli_flags(false, Some(PermissionMode::Auto)),
+            "--permission-mode auto"
+        );
 
         // CC `:208-260` never pushes `--teammate-mode`; `spawnUtils.ts:77-78`
         // always does.
@@ -1499,41 +1494,49 @@ mod tests {
             PermissionMode::BypassPermissions,
             PermissionMode::Auto,
         ] {
-            let flags = build_inherited_cli_flags_with_options(BuildInheritedCliFlagsOptions {
-                permission_mode: Some(mode),
-                ..Default::default()
-            });
+            let flags = build_inherited_cli_flags(false, Some(mode));
             assert!(
                 !flags.contains("--teammate-mode"),
                 "mode={mode:?} flags={flags}"
             );
         }
         assert!(
-            crate::utils::swarm::spawn_utils::build_inherited_cli_flags_with_options(
-                BuildInheritedCliFlagsOptions {
-                    permission_mode: Some(PermissionMode::Auto),
-                    ..Default::default()
-                }
+            crate::utils::swarm::spawn_utils::build_inherited_cli_flags(
+                false,
+                Some(PermissionMode::Auto)
             )
             .contains("--teammate-mode")
         );
 
         // CC `:217-219` — plan mode suppresses the whole permission branch,
         // auto included.
-        let planned = build_inherited_cli_flags_with_options(BuildInheritedCliFlagsOptions {
-            plan_mode_required: true,
-            permission_mode: Some(PermissionMode::Auto),
-            ..Default::default()
-        });
-        assert_eq!(planned, "");
+        assert_eq!(
+            build_inherited_cli_flags(true, Some(PermissionMode::Auto)),
+            ""
+        );
 
         assert_eq!(
-            build_inherited_cli_flags_with_options(BuildInheritedCliFlagsOptions {
-                permission_mode: Some(PermissionMode::BypassPermissions),
-                ..Default::default()
-            }),
+            build_inherited_cli_flags(false, Some(PermissionMode::BypassPermissions)),
             "--dangerously-skip-permissions"
         );
+
+        // CC `:234-257`: the session's `--model`, `--settings`,
+        // `--plugin-dir` and `--chrome` / `--no-chrome`, as `main` stored
+        // them.
+        state::set_main_loop_model_override(Some(Some("claude model".to_string())));
+        state::set_flag_settings_path(Some(std::path::PathBuf::from("/tmp/settings.json")));
+        state::set_inline_plugins(vec![std::path::PathBuf::from("/tmp/plugin dir")]);
+        state::set_chrome_flag_override(Some(true));
+        assert_eq!(
+            build_inherited_cli_flags(false, None),
+            "--model 'claude model' --settings /tmp/settings.json --plugin-dir '/tmp/plugin dir' --chrome"
+        );
+        state::set_chrome_flag_override(Some(false));
+        assert!(build_inherited_cli_flags(false, None).ends_with("--no-chrome"));
+        state::set_main_loop_model_override(None);
+        state::set_flag_settings_path(None);
+        state::set_inline_plugins(Vec::new());
+        state::set_chrome_flag_override(None);
     }
 
     /// Maps to: CC `spawnMultiAgent.ts:399-440` — the identity args plus the
@@ -1555,7 +1558,7 @@ mod tests {
             true,
             Some("general-purpose"),
             "opus",
-            Some(crate::types::permissions::PermissionMode::Auto),
+            Some(PermissionMode::Auto),
         );
         assert!(command.starts_with("cd '/tmp/project dir' && env CLAUDECODE=1"));
         assert!(command.contains("'/bin/claude code' --agent-id 'reviewer@alpha team'"));

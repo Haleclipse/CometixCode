@@ -14,7 +14,6 @@ use crate::utils::auth::{
     GetAnthropicApiKeyOptions, get_anthropic_api_key_with_source,
     get_api_key_from_config_or_macos_keychain, get_auth_token_source, is_claude_ai_subscriber,
 };
-use crate::utils::claude_in_chrome::setup::should_enable_claude_in_chrome_from_readonly_runtime;
 use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
 use crate::utils::claudemd::{
     ExternalClaudeMdInclude, discover_claude_md_files_force_include_external,
@@ -41,43 +40,6 @@ use crate::components::onboarding::Onboarding;
 use crate::utils::settings::SettingsWithErrors;
 use iocraft::prelude::*;
 use std::sync::Arc;
-
-/// Maps to CC `interactiveHelpers.tsx` `showSetupScreens` onboarding branch props.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SetupScreensSnapshot {
-    pub show_onboarding: bool,
-    pub show_claude_in_chrome_onboarding: bool,
-    pub claude_in_chrome_extension_installed: bool,
-}
-
-pub fn setup_screens_snapshot_from_readonly_runtime(
-    global_config: &GlobalConfig,
-    get_env: &impl Fn(&str) -> Option<String>,
-    args: impl IntoIterator<Item = String>,
-) -> SetupScreensSnapshot {
-    // CC `:157` tests `process.env.IS_DEMO` for plain truthiness: any
-    // non-empty value, `0` included.
-    if get_env("IS_DEMO").truthy().is_some() {
-        return SetupScreensSnapshot::default();
-    }
-
-    let configured_theme = global_config
-        .theme
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let show_onboarding =
-        configured_theme.is_none() || global_config.has_completed_onboarding != Some(true);
-    let enable_claude_in_chrome =
-        should_enable_claude_in_chrome_from_readonly_runtime(global_config, args, get_env);
-
-    SetupScreensSnapshot {
-        show_onboarding,
-        show_claude_in_chrome_onboarding: enable_claude_in_chrome
-            && global_config.has_completed_claude_in_chrome_onboarding != Some(true),
-        claude_in_chrome_extension_installed: false,
-    }
-}
 
 fn status_notice_memory_files(files: Vec<ClaudeMdFile>) -> Vec<MemoryFileInfo> {
     files
@@ -126,34 +88,6 @@ pub fn status_notice_context_from_readonly_runtime(
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static DEFAULT_SETUP_SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn reset_default_setup_snapshot_call_count() {
-    DEFAULT_SETUP_SNAPSHOT_CALLS.with(|calls| calls.set(0));
-}
-
-#[cfg(test)]
-pub(crate) fn default_setup_snapshot_call_count() -> usize {
-    DEFAULT_SETUP_SNAPSHOT_CALLS.with(std::cell::Cell::get)
-}
-
-/// Startup-only runtime probe. Callers must materialize this before mounting
-/// the retained TUI and pass the resulting snapshot as a launch input.
-pub fn default_setup_screens_snapshot() -> SetupScreensSnapshot {
-    #[cfg(test)]
-    DEFAULT_SETUP_SNAPSHOT_CALLS.with(|calls| calls.set(calls.get() + 1));
-
-    setup_screens_snapshot_from_readonly_runtime(
-        &load_global_config(),
-        &|key| crate::utils::process_env::var(key),
-        std::env::args(),
-    )
-}
-
 pub fn default_status_notice_context(
     ide_installation_status: Option<&IDEExtensionInstallationStatus>,
 ) -> StatusNoticeContext {
@@ -171,7 +105,6 @@ pub fn default_status_notice_context(
 /// and completion of its awaited promise.
 #[derive(Default, Props)]
 struct SetupScreensHostProps<'a> {
-    pub snapshot: SetupScreensSnapshot,
     /// Maps to: CC `interactiveHelpers.tsx:218` `getSettingsWithAllErrors()` /
     /// `mcpServerApproval.tsx:16-19` — the setup phase reads settings from the
     /// source (disk snapshot resolved before mount), never from the main
@@ -180,6 +113,9 @@ struct SetupScreensHostProps<'a> {
     /// CC `showSetupScreens`' `commands` parameter (`:151`), passed on to
     /// TrustDialog (`:200`).
     pub commands: Arc<Vec<crate::commands::Command>>,
+    /// CC `showSetupScreens`' `claudeInChrome` parameter (`:152`), main's
+    /// `enableClaudeInChrome`.
+    pub claude_in_chrome: bool,
     /// CC `showSetupScreens`' resolution, `onboardingShown`
     /// (`interactiveHelpers.tsx:164-169`, `:403`).
     pub on_done: HandlerMut<'a, bool>,
@@ -226,16 +162,16 @@ fn ExitMessage(props: &ExitMessageProps, hooks: Hooks) -> impl Into<AnyElement<'
 }
 
 pub fn show_setup_screens(
-    snapshot: SetupScreensSnapshot,
     startup_settings: Arc<SettingsWithErrors>,
     commands: Arc<Vec<crate::commands::Command>>,
+    claude_in_chrome: bool,
     on_done: impl FnMut(bool) + Send + Sync + 'static,
 ) -> AnyElement<'static> {
     element! {
         SetupScreensHost(
-            snapshot: snapshot,
             startup_settings: startup_settings,
             commands: commands,
+            claude_in_chrome: claude_in_chrome,
             on_done: on_done,
         )
     }
@@ -253,11 +189,19 @@ fn SetupScreensHost<'a>(
     // mounts, so it must not touch the main store's context. Settings arrive as
     // a source-shaped prop (CC reads them from disk); MCP approvals only write
     // local settings, which the REPL-mounted connection manager reads.
-    let setup_screens_snapshot = props.snapshot.clone();
     let startup_settings = props.startup_settings.clone();
 
-    // Gate visibility from props each render; dismissal is local state.
-    // (Do not seed use_state from props — iocraft may first-mount with Default props.)
+    // CC `:164-169`: `getGlobalConfig()` as setup starts; onboarding shows
+    // when there is no theme or it was never completed, and that is what
+    // setup resolves with. Demo mode returned before (`:154-161`).
+    let onboarding_shown = hooks.use_const(|| {
+        let config = load_global_config();
+        !is_demo_mode()
+            && (config.theme.as_deref().is_none_or(str::is_empty)
+                || config.has_completed_onboarding != Some(true))
+    });
+
+    // Dismissal is local state.
     let onboarding_dismissed = hooks.use_state(|| false);
     let mut chrome_dismissed = hooks.use_state(|| false);
     let mut trust_dismissed = hooks.use_state(|| false);
@@ -287,9 +231,7 @@ fn SetupScreensHost<'a>(
         crate::utils::debug::log_for_debugging("[STARTUP] Running showSetupScreens()...");
     }
 
-    let show_onboarding = setup_screens_snapshot.show_onboarding && !onboarding_dismissed.get();
-    let show_claude_in_chrome_onboarding =
-        setup_screens_snapshot.show_claude_in_chrome_onboarding && !chrome_dismissed.get();
+    let show_onboarding = onboarding_shown && !onboarding_dismissed.get();
     let show_trust_dialog = should_show_trust_dialog() && !trust_dismissed.get();
 
     let pending_mcpjson_servers = { pending_mcpjson_servers_state.read().clone() };
@@ -317,6 +259,25 @@ fn SetupScreensHost<'a>(
             .read()
             .as_ref()
             .is_some_and(|includes| !includes.is_empty());
+    // CC `:390-393`: whether Claude in Chrome's onboarding shows is read when
+    // setup gets there, after the steps before it, and once: the dialog
+    // records its completion as it mounts.
+    let mut claude_in_chrome_onboarding = hooks.use_state(|| None::<bool>);
+    if claude_in_chrome_onboarding.get().is_none()
+        && !is_demo_mode()
+        && !show_onboarding
+        && !show_trust_dialog
+        && pending_mcpjson_servers.is_empty()
+        && claude_md_external_includes.read().is_some()
+        && !show_claude_md_external_includes
+    {
+        claude_in_chrome_onboarding.set(Some(
+            props.claude_in_chrome
+                && load_global_config().has_completed_claude_in_chrome_onboarding != Some(true),
+        ));
+    }
+    let show_claude_in_chrome_onboarding =
+        claude_in_chrome_onboarding.get() == Some(true) && !chrome_dismissed.get();
     // CC `:154-161`: demo mode returns before every step, the env application
     // at :252 included.
     let setup_gate = if is_demo_mode() {
@@ -501,23 +462,16 @@ fn SetupScreensHost<'a>(
             }
             .into_any()
         }
-        SetupScreenGate::ClaudeInChrome => {
-            let snapshot = setup_screens_snapshot.clone();
-            element! {
-                ClaudeInChromeOnboarding(
-                    is_extension_installed: snapshot.claude_in_chrome_extension_installed,
-                    on_done: move |_| {
-                        chrome_dismissed.set(true);
-                    },
-                )
-            }
-            .into_any()
+        // CC `:394-399` `<ClaudeInChromeOnboarding onDone={done} />`.
+        SetupScreenGate::ClaudeInChrome => element! {
+            ClaudeInChromeOnboarding(on_done: move |_| chrome_dismissed.set(true))
         }
+        .into_any(),
         SetupScreenGate::Ready => {
             if !setup_screens_completed_logged.get() {
                 setup_screens_completed_logged.set(true);
                 crate::utils::debug::log_for_debugging("[STARTUP] showSetupScreens() completed");
-                (props.on_done)(setup_screens_snapshot.show_onboarding);
+                (props.on_done)(onboarding_shown);
             }
             element! { Fragment }.into_any()
         }
@@ -541,81 +495,12 @@ fn SetupScreensHost<'a>(
 }
 
 #[cfg(test)]
-mod setup_screens_snapshot_tests {
+mod status_notice_context_tests {
     use super::*;
     use crate::utils::config::CustomApiKeyResponses;
     use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
     use std::fs;
     use std::path::Path;
-
-    #[test]
-    fn setup_screens_snapshot_matches_official_onboarding_gate() {
-        let mut config = GlobalConfig::default();
-        let snapshot =
-            setup_screens_snapshot_from_readonly_runtime(&config, &|_| None, Vec::<String>::new());
-        assert!(snapshot.show_onboarding);
-
-        config.theme = Some("dark".to_string());
-        config.has_completed_onboarding = Some(true);
-        let completed =
-            setup_screens_snapshot_from_readonly_runtime(&config, &|_| None, Vec::<String>::new());
-        assert!(!completed.show_onboarding);
-
-        let demo = setup_screens_snapshot_from_readonly_runtime(
-            &GlobalConfig::default(),
-            &|key| (key == "IS_DEMO").then(|| "1".to_string()),
-            Vec::<String>::new(),
-        );
-        assert!(!demo.show_onboarding);
-    }
-
-    #[test]
-    fn setup_screens_snapshot_matches_official_claude_in_chrome_gate() {
-        let mut config = GlobalConfig::default();
-        config.theme = Some("dark".to_string());
-        config.has_completed_onboarding = Some(true);
-
-        let by_flag = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|_| None,
-            vec!["cometix".to_string(), "--chrome".to_string()],
-        );
-        assert!(by_flag.show_claude_in_chrome_onboarding);
-
-        let by_no_flag = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|_| None,
-            vec!["cometix".to_string(), "--no-chrome".to_string()],
-        );
-        assert!(!by_no_flag.show_claude_in_chrome_onboarding);
-
-        let by_env = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|key| (key == "CLAUDE_CODE_ENABLE_CFC").then(|| "true".to_string()),
-            Vec::<String>::new(),
-        );
-        assert!(by_env.show_claude_in_chrome_onboarding);
-
-        config.claude_in_chrome_default_enabled = Some(true);
-        let env_falsy_wins = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|key| (key == "CLAUDE_CODE_ENABLE_CFC").then(|| "false".to_string()),
-            Vec::<String>::new(),
-        );
-        assert!(!env_falsy_wins.show_claude_in_chrome_onboarding);
-
-        let by_config =
-            setup_screens_snapshot_from_readonly_runtime(&config, &|_| None, Vec::<String>::new());
-        assert!(by_config.show_claude_in_chrome_onboarding);
-
-        config.has_completed_claude_in_chrome_onboarding = Some(true);
-        let completed = setup_screens_snapshot_from_readonly_runtime(
-            &config,
-            &|_| None,
-            vec!["cometix".to_string(), "--chrome".to_string()],
-        );
-        assert!(!completed.show_claude_in_chrome_onboarding);
-    }
 
     #[test]
     fn status_notice_context_from_readonly_runtime_builds_auth_memory_and_ide_snapshot() {
@@ -947,6 +832,168 @@ mod tests {
         }
     }
 
+    /// A global config past onboarding (CC `:164-169`), as `.claude.json`.
+    fn onboarded_json() -> serde_json::Value {
+        serde_json::json!({"theme": "dark", "hasCompletedOnboarding": true})
+    }
+
+    fn onboarded() -> GlobalConfig {
+        serde_json::from_value(onboarded_json()).unwrap()
+    }
+
+    /// Plays the setup phase with `config` as the global config, written in
+    /// a scratch config home (writes on), an empty project as the cwd,
+    /// CLAUBBIT skipping the trust dialog and the CLAUDE.md warning, and the
+    /// home directory a scratch one too (Claude in Chrome's dialog checks
+    /// the browsers there). Returns the frames and what each `onDone` was
+    /// given (`onboardingShown`), the written config read back at the end.
+    fn play_setup(
+        config: serde_json::Value,
+        claude_in_chrome: bool,
+        demo: bool,
+        batches: Vec<crate::utils::test_render::KeyBatch>,
+    ) -> (crate::utils::test_render::Played, Vec<bool>, GlobalConfig) {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "cometix-setup-steps-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(root.join(".claude.json"), config.to_string()).unwrap();
+        let _vars = [
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
+            EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
+            EnvVarGuard::set("HOME", root.join("home")),
+            EnvVarGuard::set("USERPROFILE", root.join("home")),
+            EnvVarGuard::set("CLAUBBIT", "1"),
+            if demo {
+                EnvVarGuard::set("IS_DEMO", "1")
+            } else {
+                EnvVarGuard::unset("IS_DEMO")
+            },
+        ];
+        let _cwd = CwdGuard::set(&project);
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        let done = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done_in_callback = Arc::clone(&done);
+        let app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(show_setup_screens(
+                    Arc::new(SettingsWithErrors::default()),
+                    Arc::new(Vec::new()),
+                    claude_in_chrome,
+                    move |shown| done_in_callback.lock().unwrap().push(shown),
+                ))
+            }
+        }
+        .into_any();
+        let played = crate::utils::test_render::play_keys(app, (100, 30), batches);
+        let written = load_global_config();
+        crate::utils::config::clear_global_config_cache_for_testing();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(&root);
+        let done = done.lock().unwrap().clone();
+        (played, done, written)
+    }
+
+    /// CC `:154-169`: onboarding shows when the config has no theme (a
+    /// falsy one: unset or empty) or was never completed, and setup
+    /// resolves with whether it showed; demo mode skips it.
+    #[test]
+    fn setup_shows_onboarding_without_a_theme_or_its_completion() {
+        let first_frame_and_done = |config: serde_json::Value, demo: bool| {
+            let (played, done, _) = play_setup(config, false, demo, Vec::new());
+            (played.settled[0].to_string(), done)
+        };
+        let shown = |config: serde_json::Value| {
+            let (frame, done) = first_frame_and_done(config, false);
+            assert!(done.is_empty(), "{frame}");
+            frame.contains("Welcome to Claude Code")
+        };
+        assert!(shown(serde_json::json!({})));
+        assert!(shown(serde_json::json!({"theme": "dark"})));
+        assert!(shown(
+            serde_json::json!({"theme": "", "hasCompletedOnboarding": true})
+        ));
+        // A theme of spaces is a truthy string.
+        let (frame, done) = first_frame_and_done(
+            serde_json::json!({"theme": " ", "hasCompletedOnboarding": true}),
+            false,
+        );
+        assert!(!frame.contains("Welcome to Claude Code"), "{frame}");
+        assert_eq!(done, vec![false]);
+        let (frame, done) = first_frame_and_done(serde_json::json!({}), true);
+        assert!(!frame.contains("Welcome to Claude Code"), "{frame}");
+        assert_eq!(done, vec![false]);
+    }
+
+    /// CC `:390-400`: Claude in Chrome's onboarding shows when main enabled
+    /// it and the config has not recorded it as completed; Enter finishes
+    /// it and setup resolves.
+    #[test]
+    fn setup_shows_claude_in_chrome_onboarding_when_enabled_and_not_completed() {
+        use crate::utils::test_render::KeyBatch;
+        let enter = || {
+            vec![KeyBatch::after(
+                "Claude in Chrome (Beta)",
+                vec![TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::Enter,
+                ))],
+            )]
+        };
+        let (played, done, written) = play_setup(onboarded_json(), true, false, enter());
+        assert_eq!(done, vec![false]);
+        assert!(
+            !played
+                .settled
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Claude in Chrome (Beta)"),
+            "{}",
+            played.settled.last().unwrap()
+        );
+        assert_eq!(
+            written.has_completed_claude_in_chrome_onboarding,
+            Some(true)
+        );
+
+        let never_shown = |config: serde_json::Value, claude_in_chrome: bool| {
+            let (played, done, _) = play_setup(config, claude_in_chrome, false, Vec::new());
+            assert_eq!(done, vec![false]);
+            !played
+                .frames
+                .iter()
+                .any(|frame| frame.to_string().contains("Claude in Chrome (Beta)"))
+        };
+        assert!(never_shown(onboarded_json(), false));
+        let mut completed = onboarded_json();
+        completed["hasCompletedClaudeInChromeOnboarding"] = true.into();
+        assert!(never_shown(completed, true));
+    }
+
+    /// CC `:390-393` reads the completion before the dialog mounts; the
+    /// dialog then records it (`ClaudeInChromeOnboarding.tsx:22-24`) and
+    /// stays until it is finished. The exit key re-renders the setup with
+    /// the completion written.
+    #[test]
+    fn setup_keeps_claude_in_chrome_onboarding_after_it_records_completion() {
+        let (played, done, written) = play_setup(onboarded_json(), true, false, Vec::new());
+        assert_eq!(
+            written.has_completed_claude_in_chrome_onboarding,
+            Some(true)
+        );
+        assert!(done.is_empty(), "setup finished without the dialog");
+        let last = played.frames.last().unwrap().to_string();
+        assert!(last.contains("Claude in Chrome (Beta)"), "{last}");
+    }
+
     /// Renders the first setup frame in a workspace whose trust is already
     /// persisted, and returns whether the session was then marked trusted.
     fn render_setup_with_persisted_trust(claubbit: bool) -> bool {
@@ -962,7 +1009,12 @@ mod tests {
         let key = crate::utils::config::get_project_path_for_config();
         std::fs::write(
             root.join(".claude.json"),
-            serde_json::json!({"projects": {key: {"hasTrustDialogAccepted": true}}}).to_string(),
+            serde_json::json!({
+                "theme": "dark",
+                "hasCompletedOnboarding": true,
+                "projects": {key: {"hasTrustDialogAccepted": true}},
+            })
+            .to_string(),
         )
         .unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
@@ -981,9 +1033,9 @@ mod tests {
 
         futures::executor::block_on(async move {
             show_setup_screens(
-                SetupScreensSnapshot::default(),
                 Arc::new(SettingsWithErrors::default()),
                 Arc::new(Vec::new()),
+                false,
                 |_| {},
             )
             .mock_terminal_render_loop(MockTerminalConfig::default())
@@ -1025,14 +1077,16 @@ mod tests {
         crate::bootstrap::state::set_session_trust_accepted(false);
         crate::commands::clear_commands_cache();
         let commands = Arc::new(crate::commands::get_commands(project.path()));
+        // Onboarded, so setup starts at the (untrusted) workspace's dialog.
+        let previous_config = crate::utils::config::replace_test_global_config(Some(onboarded()));
 
         futures::executor::block_on(async move {
             let mut app = element! {
                 ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                     #(show_setup_screens(
-                        SetupScreensSnapshot::default(),
                         Arc::new(SettingsWithErrors::default()),
                         commands,
+                        false,
                         |_| {},
                     ))
                 }
@@ -1050,6 +1104,7 @@ mod tests {
                 }
             }
         });
+        crate::utils::config::replace_test_global_config(previous_config);
 
         let shown = crate::services::analytics::queued_events_for_test()
             .into_iter()
@@ -1078,6 +1133,7 @@ mod tests {
             r#"{"env":{"COMETIX_SETUP_ENV_PROBE":"applied"}}"#,
         )
         .unwrap();
+        std::fs::write(root.join(".claude.json"), onboarded_json().to_string()).unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _probe = EnvVarGuard::unset("COMETIX_SETUP_ENV_PROBE");
         // `.mcp.json` approvals walk up from the cwd; keep a host's out.
@@ -1097,9 +1153,9 @@ mod tests {
         let done_in_callback = Arc::clone(&done);
         futures::executor::block_on(async move {
             show_setup_screens(
-                SetupScreensSnapshot::default(),
                 Arc::new(SettingsWithErrors::default()),
                 Arc::new(Vec::new()),
+                false,
                 move |_| done_in_callback.store(true, Ordering::SeqCst),
             )
             .mock_terminal_render_loop(MockTerminalConfig::default())

@@ -14,9 +14,7 @@ use crate::commands;
 use crate::components::spinner::Spinner;
 use crate::hooks::notifs::startup::startup_notifications;
 use crate::hooks::notifs::statusline::status_line_trust_blocked_notification;
-use crate::interactive_helpers::{
-    SetupScreensSnapshot, default_setup_screens_snapshot, exit_with_error, show_setup_screens,
-};
+use crate::interactive_helpers::{exit_with_error, show_setup_screens};
 use crate::plugins;
 use crate::repl_launcher::launch_repl;
 use crate::screens::repl::ReplProps;
@@ -25,6 +23,9 @@ use crate::services::mcp::types::ConfigScope;
 use crate::state::app_state_store::AppState;
 use crate::state::store::AppStore;
 use crate::utils;
+use crate::utils::auth::is_claude_ai_subscriber;
+use crate::utils::build_profile::{InternalCapability, has_internal_capability};
+use crate::utils::claude_in_chrome::setup::should_enable_claude_in_chrome;
 use crate::utils::config::check_has_trust_dialog_accepted;
 use crate::utils::config::load_global_config;
 use crate::utils::process_env::JsTruthy;
@@ -947,12 +948,9 @@ pub fn apply_live_startup_flags(argv: &[String]) -> Result<(), String> {
 struct MainProps {
     app_store: AppStore,
     startup_settings: Arc<SettingsWithErrors>,
-    /// Immutable output of the pre-render `showSetupScreens` probes.
-    ///
-    /// Maps to CC `main.tsx:3248-3260` plus Onboarding's mount-once
-    /// `useState(() => isAnthropicAuthEnabled())`: startup/keychain IO is
-    /// resolved before the retained root mounts, never from `Main::update`.
-    setup_snapshot: Arc<SetupScreensSnapshot>,
+    /// CC `main.tsx:2338-2340` `enableClaudeInChrome`, worked out before
+    /// setup and handed to `showSetupScreens` (`:3250-3257`).
+    claude_in_chrome: bool,
     /// CC `main.tsx:2949-2961` `commands`: loaded before `showSetupScreens`,
     /// which hands them to TrustDialog (`:3250-3254`), and the same list
     /// `launchRepl` gets.
@@ -977,7 +975,7 @@ impl Default for MainProps {
                 errors: Vec::new(),
                 policy_settings: None,
             }),
-            setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
+            claude_in_chrome: false,
             commands: Arc::new(Vec::new()),
             repl_props: ReplProps::default(),
             resolved_initial_model: None,
@@ -1074,10 +1072,6 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         .use_context_mut::<SystemContext>()
         .set_keyboard_enhancement_flags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
 
-    // The official setup/auth probes are startup work, not React render work.
-    // `run()` resolves this immutable snapshot after the async keychain
-    // prefetch barrier and before mounting the retained tree.
-    let setup_snapshot = (*props.setup_snapshot).clone();
     let mut setup_complete = hooks.use_state(|| false);
     let mut plugin_hooks_loaded = hooks.use_state(|| false);
     // CC `main.tsx:3486` `hooksPromise`, kicked once.
@@ -1278,42 +1272,47 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         // so it receives settings as an explicit input instead of reading the
         // store from an ambient context.
         let commands = props.commands.clone();
-        show_setup_screens(setup_snapshot, props.startup_settings.clone(), commands, {
-            let store = props.app_store.clone();
-            // CC `main.tsx:3250` `onboardingShown`: what CC does with it — the
-            // `/login` prompt skip and the auth refreshes (`:3307-3330`) —
-            // has nothing to act on here (see the organization check below).
-            move |_onboarding_shown: bool| {
-                // Maps to CC `main.tsx:4050` — `initialState` (including
-                // `settings: getInitialSettings()`) is built AFTER
-                // `await showSetupScreens()` (:3250). Cometix's retained
-                // launch phase builds the store BEFORE setup, so the
-                // source's post-setup settings read is replayed here, at the same
-                // point in the sequence. Without it the adopted root
-                // carries the pre-setup snapshot and every setup-screen
-                // write (onboarding theme, trust, MCP approval) is lost.
-                //
-                // The explicit cache reset is STRONGER than CC, which
-                // relies on its write path having invalidated the cache.
-                // Cometix's setup-screen write paths have not all been
-                // audited against `update_settings_for_source`, so the
-                // reset makes the reconciliation independent of that
-                // audit; narrowing it is follow-up work, not a behaviour
-                // difference (a reset can only cost one disk read).
-                crate::utils::settings::settings_cache::reset_settings_cache();
-                let fresh = Arc::new(crate::utils::settings::get_initial_settings());
-                store.replace_with(|state| state.settings = fresh);
+        show_setup_screens(
+            props.startup_settings.clone(),
+            commands,
+            props.claude_in_chrome,
+            {
+                let store = props.app_store.clone();
+                // CC `main.tsx:3250` `onboardingShown`: what CC does with it — the
+                // `/login` prompt skip and the auth refreshes (`:3307-3330`) —
+                // has nothing to act on here (see the organization check below).
+                move |_onboarding_shown: bool| {
+                    // Maps to CC `main.tsx:4050` — `initialState` (including
+                    // `settings: getInitialSettings()`) is built AFTER
+                    // `await showSetupScreens()` (:3250). Cometix's retained
+                    // launch phase builds the store BEFORE setup, so the
+                    // source's post-setup settings read is replayed here, at the same
+                    // point in the sequence. Without it the adopted root
+                    // carries the pre-setup snapshot and every setup-screen
+                    // write (onboarding theme, trust, MCP approval) is lost.
+                    //
+                    // The explicit cache reset is STRONGER than CC, which
+                    // relies on its write path having invalidated the cache.
+                    // Cometix's setup-screen write paths have not all been
+                    // audited against `update_settings_for_source`, so the
+                    // reset makes the reconciliation independent of that
+                    // audit; narrowing it is follow-up work, not a behaviour
+                    // difference (a reset can only cost one disk read).
+                    crate::utils::settings::settings_cache::reset_settings_cache();
+                    let fresh = Arc::new(crate::utils::settings::get_initial_settings());
+                    store.replace_with(|state| state.settings = fresh);
 
-                // Maps to CC main.tsx background startup prefetches: quota
-                // traffic starts only after setup/trust and remains off the
-                // retained frame.
-                crate::services::claude_ai_limits::spawn_quota_status_preflight();
-                // CC `renderAndRun` → `startDeferredPrefetches()`
-                // (`interactiveHelpers.tsx:142`, `main.tsx:689`): after setup.
-                start_settings_change_detector();
-                setup_complete.set(true)
-            }
-        })
+                    // Maps to CC main.tsx background startup prefetches: quota
+                    // traffic starts only after setup/trust and remains off the
+                    // retained frame.
+                    crate::services::claude_ai_limits::spawn_quota_status_preflight();
+                    // CC `renderAndRun` → `startDeferredPrefetches()`
+                    // (`interactiveHelpers.tsx:142`, `main.tsx:689`): after setup.
+                    start_settings_change_detector();
+                    setup_complete.set(true)
+                }
+            },
+        )
     } else if let Some(message) = org_validation_failure(org_validation.read().as_ref()) {
         // Maps to CC `main.tsx:3336-3338` `exitWithError(root, message)`.
         exit_with_error(&mut hooks.use_context_mut::<SystemContext>(), message)
@@ -1799,6 +1798,17 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     for warning in mcp_warnings {
         eprintln!("{warning}");
     }
+    // Maps to: CC `main.tsx:2334-2340`. The explicit `--chrome` /
+    // `--no-chrome` is stored for teammates to inherit, and Claude in Chrome
+    // is enabled for a claude.ai subscriber (anyone in an internal build).
+    // `autoEnableClaudeInChrome` (`:2341-2342`, whose cached extension check
+    // records `cachedChromeExtensionInstalled`) and what CC then sets up
+    // (`:2344-2389`: the MCP server, tools and prompt, its events) are not
+    // ported.
+    bootstrap::state::set_chrome_flag_override(config.chrome);
+    let enable_claude_in_chrome = should_enable_claude_in_chrome(config.chrome)
+        && (has_internal_capability(InternalCapability::Authentication)
+            || is_claude_ai_subscriber());
     let mcp_startup = Arc::new(mcp_startup);
     // Maps to CC `Project.shouldSkipPersistence()` cleanupPeriodDays=0 gate.
     bootstrap::state::set_session_persistence_disabled(
@@ -1837,9 +1847,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         };
     }
 
-    // Maps to CC `showSetupScreens(...)` launch boundary and Onboarding's
-    // mount-once auth initializer. Materialize once; `Main` only reads this
-    // Arc and therefore performs no auth/config/process IO during a frame.
     // Maps to: CC main.tsx:3230-3233; recording starts before Ink mounts.
     {
         let _runtime = rt.enter();
@@ -1848,8 +1855,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
             utils::cleanup_registry::exit_process(1);
         }
     }
-    let setup_snapshot = Arc::new(default_setup_screens_snapshot());
-
     // Maps to CC `loadKeybindingsSyncWithWarnings()` (loadUserBindings.ts,
     // cached): the first load, done here so it fills the loader cache before
     // anything mounts. Every `KeybindingSetup` then reads that cache, so no
@@ -1955,7 +1960,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
             Main(
                 app_store: store.clone(),
                 startup_settings: startup_settings.clone(),
-                setup_snapshot: setup_snapshot.clone(),
+                claude_in_chrome: enable_claude_in_chrome,
                 commands: commands.clone(),
                 repl_props: repl_props.clone(),
                 resolved_initial_model: Some(resolved_initial_model.clone()),
@@ -2136,6 +2141,16 @@ mod tests {
         std::iter::once("cometix".to_string())
             .chain(args.iter().map(|arg| arg.to_string()))
             .collect()
+    }
+
+    /// A global config past onboarding (a theme, onboarding completed), so
+    /// setup starts after it (CC `interactiveHelpers.tsx:164-169`).
+    fn onboarded_global_config() -> utils::config::GlobalConfig {
+        utils::config::GlobalConfig {
+            theme: Some("dark".to_string()),
+            has_completed_onboarding: Some(true),
+            ..utils::config::GlobalConfig::default()
+        }
     }
 
     /// CC `main.tsx:4058-4062`: the teammate tree wins over the task list;
@@ -2571,11 +2586,6 @@ mod tests {
             ),
         )
         .unwrap();
-        let snapshot = SetupScreensSnapshot {
-            show_onboarding: true,
-            show_claude_in_chrome_onboarding: false,
-            claude_in_chrome_extension_installed: false,
-        };
         let make_store = || {
             AppStore::new(
                 build_initial_app_state(&settings, &[], true, &crate::cli::CliConfig::default())
@@ -2583,13 +2593,10 @@ mod tests {
                 None,
             )
         };
-        crate::interactive_helpers::reset_default_setup_snapshot_call_count();
-
         let mut before_setup = element! {
             Main(
                 app_store: make_store(),
                 startup_settings: startup_settings.clone(),
-                setup_snapshot: Arc::new(snapshot.clone()),
                 repl_props: ReplProps::default(),
                 session_launch: commands::resume::CliSessionLaunch::Resume {
                     value: session_id.clone(),
@@ -2605,11 +2612,6 @@ mod tests {
         )
         .expect("setup frame");
         assert!(first.to_string().contains("Welcome to Claude Code"));
-        assert_eq!(
-            crate::interactive_helpers::default_setup_snapshot_call_count(),
-            0,
-            "retained setup frame re-ran startup auth/config probes"
-        );
         assert!(
             !marker_path.exists(),
             "resume hook ran before setup completed"
@@ -2619,7 +2621,6 @@ mod tests {
             Main(
                 app_store: make_store(),
                 startup_settings: startup_settings.clone(),
-                setup_snapshot: Arc::new(snapshot),
                 repl_props: ReplProps::default(),
                 session_launch: commands::resume::CliSessionLaunch::Resume {
                     value: session_id.clone(),
@@ -2686,11 +2687,6 @@ mod tests {
             !startup_marker.exists(),
             "a resumed launch ran SessionStart('startup')"
         );
-        assert_eq!(
-            crate::interactive_helpers::default_setup_snapshot_call_count(),
-            0,
-            "setup completion/resume frames re-ran startup auth/config probes"
-        );
     }
 
     /// CC `main.tsx:3481-3497`: after setup a fresh session runs
@@ -2715,7 +2711,7 @@ mod tests {
             utils::session_storage::set_test_projects_dir_override(cwd.join("projects"));
         crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
         crate::utils::process_env::set("CLAUBBIT", "1");
-        utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
+        utils::config::set_test_global_config(Some(onboarded_global_config()));
         utils::config::reset_trust_dialog_accepted_cache_for_testing();
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
         let marker = cwd.join("startup-hook-input.jsonl");
@@ -2750,7 +2746,6 @@ mod tests {
                     errors: Vec::new(),
                     policy_settings: None,
                 }),
-                setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
                 repl_props: ReplProps {
                     main_thread_agent_definition: Some(Arc::new(agent)),
                     ..ReplProps::default()
@@ -2843,7 +2838,7 @@ mod tests {
         // Bare mode reads no tokens, which would pass the check.
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         utils::settings::settings_cache::reset_settings_cache();
-        utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
+        utils::config::set_test_global_config(Some(onboarded_global_config()));
         utils::config::reset_trust_dialog_accepted_cache_for_testing();
         let _projects_guard =
             utils::session_storage::set_test_projects_dir_override(root.join("projects"));
@@ -2851,7 +2846,6 @@ mod tests {
             Main(
                 app_store: AppStore::new(AppState::default(), None),
                 startup_settings: Arc::new(SettingsWithErrors::default()),
-                setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
                 repl_props: ReplProps::default(),
                 session_launch: commands::resume::CliSessionLaunch::None,
                 exit_code: Arc::new(AtomicI32::new(0)),
@@ -2899,7 +2893,7 @@ mod tests {
         let root = fs::canonicalize(root).unwrap();
         let _process_state = MainProcessStateGuard::enter(&root, &["CLAUBBIT"]);
         crate::utils::process_env::set("CLAUBBIT", "1");
-        utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
+        utils::config::set_test_global_config(Some(onboarded_global_config()));
         utils::config::reset_trust_dialog_accepted_cache_for_testing();
         let _projects_guard =
             utils::session_storage::set_test_projects_dir_override(root.join("projects"));
@@ -2914,7 +2908,6 @@ mod tests {
             Main(
                 app_store: AppStore::new(AppState::default(), None),
                 startup_settings: startup_settings,
-                setup_snapshot: Arc::new(SetupScreensSnapshot::default()),
                 repl_props: ReplProps::default(),
                 session_launch: commands::resume::CliSessionLaunch::Resume {
                     value: missing_session_id.clone(),
@@ -2961,7 +2954,7 @@ mod tests {
         let root = fs::canonicalize(root).unwrap();
         let _process_state = MainProcessStateGuard::enter(&root, &["CLAUBBIT"]);
         crate::utils::process_env::set("CLAUBBIT", "1");
-        utils::config::set_test_global_config(Some(utils::config::GlobalConfig::default()));
+        utils::config::set_test_global_config(Some(onboarded_global_config()));
         utils::config::reset_trust_dialog_accepted_cache_for_testing();
         let _projects_guard =
             utils::session_storage::set_test_projects_dir_override(root.join("projects"));
@@ -3004,12 +2997,10 @@ mod tests {
             .unwrap(),
             None,
         );
-        let snapshot = SetupScreensSnapshot::default();
         let mut app = element! {
             Main(
                 app_store: store,
                 startup_settings: startup_settings,
-                setup_snapshot: Arc::new(snapshot),
                 repl_props: ReplProps::default(),
                 session_launch: commands::resume::CliSessionLaunch::Resume {
                     value: "needle startup picker".to_string(),

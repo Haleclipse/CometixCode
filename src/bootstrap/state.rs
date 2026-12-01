@@ -135,6 +135,8 @@ static API_KEY_FROM_FD: LazyLock<RwLock<Option<Option<String>>>> =
 static CLI_AGENTS_JSON: LazyLock<RwLock<Option<serde_json::Value>>> =
     LazyLock::new(|| RwLock::new(None));
 static INLINE_PLUGINS: LazyLock<RwLock<Vec<PathBuf>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+/// Maps to: CC `bootstrap/state.ts` `chromeFlagOverride`.
+static CHROME_FLAG_OVERRIDE: LazyLock<RwLock<Option<bool>>> = LazyLock::new(|| RwLock::new(None));
 static USE_COWORK_PLUGINS: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
 static ADDITIONAL_DIRECTORIES_FOR_CLAUDE_MD: LazyLock<RwLock<Vec<PathBuf>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
@@ -625,6 +627,22 @@ pub fn set_inline_plugins(plugins: Vec<PathBuf>) {
     if let Ok(mut slot) = INLINE_PLUGINS.write() {
         *slot = plugins;
     }
+}
+
+/// Maps to: CC `bootstrap/state.ts:1247-1249` `setChromeFlagOverride`: the
+/// explicit `--chrome` / `--no-chrome`, for teammates to inherit.
+pub fn set_chrome_flag_override(value: Option<bool>) {
+    if let Ok(mut slot) = CHROME_FLAG_OVERRIDE.write() {
+        *slot = value;
+    }
+}
+
+/// Maps to: CC `bootstrap/state.ts:1251-1253` `getChromeFlagOverride`.
+pub fn get_chrome_flag_override() -> Option<bool> {
+    CHROME_FLAG_OVERRIDE
+        .read()
+        .map(|slot| *slot)
+        .unwrap_or(None)
 }
 
 /// Return whether this session should use `cowork_plugins`.
