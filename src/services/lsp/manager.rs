@@ -28,10 +28,7 @@
 //!    mutex made `'pending'` unobservable, `wait_for_initialization()` an empty
 //!    function, and the whole `failed` path unreachable.
 
-use crate::services::lsp::server_manager::{
-    LspServerManager, LspServerSnapshot, create_lsp_server_manager,
-};
-use indexmap::IndexMap;
+use crate::services::lsp::server_manager::{LspServerManager, create_lsp_server_manager};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::watch;
 
@@ -73,7 +70,7 @@ static GLOBAL_MANAGER: LazyLock<Mutex<GlobalLspManagerState>> =
 /// Maps to: CC `getLspServerManager()` — the SHARED reference, never a handoff.
 /// Note CC returns the instance while initialization is still `'pending'`; only
 /// `'failed'` withholds it (`manager.ts:63-69`).
-fn get_lsp_server_manager() -> Option<Arc<LspServerManager>> {
+pub fn get_lsp_server_manager() -> Option<Arc<LspServerManager>> {
     let state = GLOBAL_MANAGER.lock().unwrap();
     if state.initialization_state == InitializationState::Failed {
         return None;
@@ -313,17 +310,6 @@ pub fn reset_lsp_manager_for_testing() {
     state.initialization_complete = None;
 }
 
-/// Maps to: CC `getLspServerManager().getAllServers()` as consumed by the
-/// initialization notification hook.
-pub fn get_all_servers_snapshot() -> Option<IndexMap<String, LspServerSnapshot>> {
-    GLOBAL_MANAGER
-        .lock()
-        .unwrap()
-        .manager
-        .as_ref()
-        .map(|manager| manager.get_all_server_snapshots())
-}
-
 /// Maps to: CC `getLspServerManager().isFileOpen(filePath)`.
 pub fn is_file_open(file_path: &str) -> bool {
     get_lsp_server_manager().is_some_and(|manager| manager.is_file_open(file_path))
@@ -406,7 +392,12 @@ mod tests {
         assert_eq!(get_initialization_status(), InitializationStatus::Success);
         assert!(has_lsp_server_manager());
         assert!(!is_lsp_connected());
-        assert!(get_all_servers_snapshot().unwrap().is_empty());
+        assert!(
+            get_lsp_server_manager()
+                .unwrap()
+                .get_all_servers()
+                .is_empty()
+        );
         reset_lsp_manager_for_testing();
     }
 
@@ -475,17 +466,12 @@ mod tests {
         INITIALIZATION_WAITER.notified().await;
         assert_eq!(get_initialization_status(), InitializationStatus::Pending);
 
-        // Consumer #2, the notification poll: CC's `'pending'` arm returns
-        // without notifying and keeps polling
-        // (`useLspInitializationNotification.tsx:116-119`). Unreachable while
+        // Consumer #2, the notification hook, reads this status; its
+        // `'pending'` arm returns without notifying
+        // (`useLspInitializationNotification.tsx:116-119`). No test tells that
+        // arm from falling through — a pending manager has no servers yet —
+        // so it is written as CC's; the status itself was unreachable while
         // initialization ran synchronously under the mutex.
-        let mut notified = std::collections::HashSet::new();
-        let pending_poll =
-            crate::hooks::notifs::use_lsp_initialization_notification::poll_lsp_initialization_notifications(
-                &mut notified,
-            );
-        assert!(pending_poll.notifications.is_empty());
-        assert!(pending_poll.should_continue_polling);
 
         let _ = release_sender.send(());
         eprintln!("LSP manager: waiting for the waiter to return once initialization settles");
@@ -505,11 +491,12 @@ mod tests {
     /// (`LSPServerManager.ts:80-86`) and the `.catch` sets `'failed'`, clears
     /// the instance, and stops the poll (`manager.ts:194-207`).
     ///
-    /// This revives consumers #2 and #3: `getLspServerManager()` withholds the
-    /// instance, and the notification poll emits "LSP for lsp-manager failed"
-    /// and stops — from a real transition, not a hand-built status value.
+    /// This revives consumer #3: `getLspServerManager()` withholds the
+    /// instance. Consumer #2, the notification hook, is driven from the same
+    /// real transition in
+    /// `use_lsp_initialization_notification::tests::a_failed_initialization_notifies_and_records_the_error_like_official`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_initialization_clears_the_instance_and_drives_the_official_poll() {
+    async fn failed_initialization_clears_the_instance_and_retries_like_official() {
         reset_manager();
         let manager = create_lsp_server_manager_with_config_loader(Arc::new(|| {
             anyhow::bail!("plugin cache unreadable")
@@ -529,18 +516,6 @@ mod tests {
             "a failed manager must not be handed out (manager.ts:64-67)"
         );
         assert!(!is_lsp_connected());
-
-        let mut notified = std::collections::HashSet::new();
-        let outcome =
-            crate::hooks::notifs::use_lsp_initialization_notification::poll_lsp_initialization_notifications(
-                &mut notified,
-            );
-        assert!(!outcome.should_continue_polling);
-        assert_eq!(outcome.notifications.len(), 1);
-        assert_eq!(
-            outcome.notifications[0].text,
-            "LSP for lsp-manager failed · /plugin for details"
-        );
 
         // Maps to CC `:143` — "if initialization previously failed, calling
         // again will retry".
@@ -606,7 +581,7 @@ mod tests {
             || {
                 let mut extension_to_language = std::collections::BTreeMap::new();
                 extension_to_language.insert(".rs".to_string(), "rust".to_string());
-                let mut servers = IndexMap::new();
+                let mut servers = indexmap::IndexMap::new();
                 servers.insert(
                     "rust".to_string(),
                     ScopedLspServerConfig {
@@ -648,8 +623,9 @@ mod tests {
                         "the manager slot must never be empty while calls are in flight"
                     );
                     assert_eq!(
-                        get_all_servers_snapshot()
-                            .expect("server snapshot must stay readable")
+                        get_lsp_server_manager()
+                            .expect("the manager must stay readable")
+                            .get_all_servers()
                             .len(),
                         1,
                         "the notification poll must keep seeing the configured server"

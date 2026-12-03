@@ -25,16 +25,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Public server snapshot used by notification hooks and tests.
-/// Maps to fields read from CC `LSPServerInstance` by
-/// `hooks/notifs/useLspInitializationNotification.tsx`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LspServerSnapshot {
-    pub name: String,
-    pub state: LspServerState,
-    pub last_error: Option<String>,
-}
-
 /// Maps to: CC `initialize()`'s `await getAllLspServers()` — the one step the
 /// official manager declares as `@throws {Error} If configuration loading
 /// fails` and rethrows (`LSPServerManager.ts:80-86`), which is what puts the
@@ -373,24 +363,6 @@ impl LspServerManager {
             .collect()
     }
 
-    /// The read-only projection of `getAllServers()` consumed by the
-    /// initialization notification hook and by tests.
-    pub fn get_all_server_snapshots(&self) -> IndexMap<String, LspServerSnapshot> {
-        self.get_all_servers()
-            .into_iter()
-            .map(|(name, server)| {
-                (
-                    name.clone(),
-                    LspServerSnapshot {
-                        name,
-                        state: server.state(),
-                        last_error: server.last_error(),
-                    },
-                )
-            })
-            .collect()
-    }
-
     pub fn server_count(&self) -> usize {
         self.state.lock().unwrap().servers.len()
     }
@@ -480,6 +452,16 @@ mod tests {
             .collect()
     }
 
+    /// The live instance registered as `name`, as CC's `getAllServers()`
+    /// hands it out.
+    fn server(manager: &LspServerManager, name: &str) -> Arc<LspServerInstance> {
+        manager
+            .get_all_servers()
+            .into_iter()
+            .find_map(|(server_name, server)| (server_name == name).then_some(server))
+            .expect("configured server")
+    }
+
     #[test]
     fn manager_initializes_extension_map_like_official() {
         let manager = create_lsp_server_manager();
@@ -516,9 +498,9 @@ mod tests {
         );
         assert_eq!(
             manager
-                .get_all_server_snapshots()
-                .keys()
-                .cloned()
+                .get_all_servers()
+                .into_iter()
+                .map(|(name, _)| name)
                 .collect::<Vec<_>>(),
             vec!["zeta".to_string(), "alpha".to_string()]
         );
@@ -534,10 +516,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result, None);
-        assert_eq!(
-            manager.get_all_server_snapshots()["rust"].state,
-            LspServerState::Stopped
-        );
+        assert_eq!(server(&manager, "rust").state(), LspServerState::Stopped);
     }
 
     #[test]
@@ -609,15 +588,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("failed to start") || error.contains("No such file"));
-        let snapshot = manager.get_all_server_snapshots();
-        assert_eq!(snapshot["rust"].state, LspServerState::Error);
-        assert!(
-            snapshot["rust"]
-                .last_error
-                .as_deref()
-                .is_some_and(|message| message.contains("failed to start")
-                    || message.contains("No such file"))
-        );
+        let rust = server(&manager, "rust");
+        assert_eq!(rust.state(), LspServerState::Error);
+        assert!(rust.last_error().as_deref().is_some_and(|message| {
+            message.contains("failed to start") || message.contains("No such file")
+        }));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -723,10 +698,9 @@ mod tests {
             first.contains("connection closed") || first.contains("request textDocument/hover"),
             "unexpected first error: {first}"
         );
-        assert_eq!(
-            manager.get_all_server_snapshots()["fake"].state,
-            LspServerState::Error
-        );
+        assert_eq!(server(&manager, "fake").state(), LspServerState::Error);
+        let crash_error = server(&manager, "fake").last_error();
+        assert!(crash_error.is_some());
 
         let second = manager
             .send_request("src/main.rs", "textDocument/hover", serde_json::json!({}))
@@ -734,10 +708,10 @@ mod tests {
             .unwrap()
             .expect("server after restart");
         assert_eq!(second["contents"]["value"], "restarted");
-        assert_eq!(
-            manager.get_all_server_snapshots()["fake"].state,
-            LspServerState::Running
-        );
+        assert_eq!(server(&manager, "fake").state(), LspServerState::Running);
+        // CC `LSPServerInstance.ts:250-252`: a successful start leaves the
+        // last error as it was.
+        assert_eq!(server(&manager, "fake").last_error(), crash_error);
 
         manager.shutdown().await.unwrap();
         let _ = fs::remove_file(script);
@@ -785,10 +759,7 @@ mod tests {
             .unwrap()
             .expect("healthy server");
         assert_eq!(hover["contents"], "alive");
-        assert_eq!(
-            manager.get_all_server_snapshots()["fake"].state,
-            LspServerState::Running
-        );
+        assert_eq!(server(&manager, "fake").state(), LspServerState::Running);
 
         // A notification, not a request: nothing is awaiting a reply, so only
         // the crash callback can move the state.
@@ -801,15 +772,14 @@ mod tests {
             .notified()
             .await;
 
-        let snapshot = manager.get_all_server_snapshots();
+        let fake = server(&manager, "fake");
         assert_eq!(
-            snapshot["fake"].state,
+            fake.state(),
             LspServerState::Error,
             "onCrash must flip the state without a request having failed"
         );
         assert!(
-            snapshot["fake"]
-                .last_error
+            fake.last_error()
                 .as_deref()
                 .is_some_and(|error| error.contains("connection closed"))
         );
@@ -885,7 +855,7 @@ mod tests {
                 "openedFiles must stay visible during a request"
             );
             assert_eq!(
-                manager.get_all_server_snapshots()["fake"].state,
+                server(&manager, "fake").state(),
                 LspServerState::Running,
                 "server state must stay visible during a request"
             );

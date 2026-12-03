@@ -4390,11 +4390,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     let mcp_manager_store = hooks
         .try_use_context::<crate::state::store::AppStore>()
         .map(|store| store.clone());
-    // Maps to: CC `screens/REPL.tsx` calling `useLspInitializationNotification()`
-    // — another REPL-mounted poll that used to be a pre-mount spawn here.
+    // Maps to: CC `REPL.tsx:1150` `useLspInitializationNotification()`.
     crate::hooks::notifs::use_lsp_initialization_notification::use_lsp_initialization_notification(
         &mut hooks,
-        mcp_manager_store.clone(),
     );
     // Maps to: CC `REPL.tsx:1151` `useTeammateLifecycleNotification()`.
     crate::hooks::notifs::use_teammate_shutdown_notification::use_teammate_lifecycle_notification(

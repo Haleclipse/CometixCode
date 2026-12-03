@@ -145,10 +145,12 @@ impl LspServerInstance {
         let init_result = self.start_inner().await;
         match init_result {
             Ok(()) => {
+                // CC `:250-252`: the last error is kept — a server that
+                // recovered is `running` with the error it had, which
+                // useLspInitializationNotification passes over by state.
                 let mut status = self.status.lock().unwrap();
                 status.state = LspServerState::Running;
                 status.start_time = Some(Utc::now());
-                status.last_error = None;
                 status.crash_recovery_count = 0;
                 Ok(())
             }
@@ -346,13 +348,12 @@ impl LspServerInstance {
             status.restart_count = status.restart_count.saturating_add(1);
             status.restart_count
         };
+        // CC `:313-320`: thrown, not recorded as the last error.
         if restart_count > max_restarts {
-            let error = format!(
+            anyhow::bail!(
                 "Max restart attempts ({max_restarts}) exceeded for server '{}'",
                 self.name
             );
-            self.status.lock().unwrap().last_error = Some(error.clone());
-            anyhow::bail!(error);
         }
 
         self.start().await.map_err(|error| {
@@ -600,5 +601,28 @@ mod tests {
         assert!(first.contains("failed to start") || first.contains("No such file"));
         assert!(second.contains("failed to start") || second.contains("No such file"));
         assert!(!second.contains("exceeded max crash recovery attempts"));
+    }
+
+    /// CC `restart()` (`:300-320`): past `maxRestarts` the error is thrown,
+    /// not recorded as the server's last error.
+    #[tokio::test]
+    async fn restart_past_the_limit_throws_without_recording_a_last_error() {
+        let server = LspServerInstance::new(
+            "rust",
+            ScopedLspServerConfig {
+                config: LspServerConfig {
+                    command: "definitely-not-a-cometix-lsp-server".to_string(),
+                    max_restarts: Some(0),
+                    ..LspServerConfig::default()
+                },
+                server_name: Some("rust".to_string()),
+                scope: None,
+                source: None,
+            },
+        );
+
+        let error = server.restart().await.unwrap_err().to_string();
+        assert_eq!(error, "Max restart attempts (0) exceeded for server 'rust'");
+        assert_eq!(server.last_error(), None);
     }
 }
