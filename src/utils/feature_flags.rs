@@ -65,7 +65,7 @@ pub enum FeatureFlag {
     /// pairs it as `feature('KAIROS') || feature('KAIROS_CHANNELS')`
     /// (`main.tsx:2469/:5294`, `utils/messages.ts:4669`,
     /// `AskUserQuestionTool.tsx:232`, `EnterPlanModeTool.ts:61`,
-    /// `ExitPlanModeV2Tool.ts:172`).
+    /// `ExitPlanModeV2Tool.ts:172`, `components/LogoV2/LogoV2.tsx:61`).
     KairosChannels,
     /// Maps to CC `feature('KAIROS_PUSH_NOTIFICATION')` build feature; every CC
     /// reader pairs it as `feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION')`
@@ -151,6 +151,10 @@ pub enum FeatureFlag {
     /// Maps to CC GrowthBook `tengu_amber_prism` (`utils/messages.ts:188`), the
     /// gate `withMemoryCorrectionHint` pairs with `isAutoMemoryEnabled()`.
     MemoryCorrectionHint,
+    /// Maps to CC GrowthBook dynamic config `tengu_onyx_plover`'s `enabled`
+    /// (`services/autoDream/config.ts:16-20`), the auto-dream default when
+    /// the `autoDreamEnabled` setting is unset.
+    AutoDream,
     /// Maps to CC GrowthBook `tengu_workflows_enabled` (official fallback true).
     WorkflowsEnabled,
     /// Maps to CC GrowthBook `tengu_disable_keepalive_on_econnreset`
@@ -564,6 +568,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         cc_growthbook_name: "tengu_amber_prism",
         enabled: false,
         note: "CC's own fallback is false (utils/messages.ts:188 getFeatureValue_CACHED_MAY_BE_STALE('tengu_amber_prism', false)), so rejection/cancellation copy carries no memory hint unless this switch is flipped.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::AutoDream,
+        cc_growthbook_name: "tengu_onyx_plover",
+        enabled: false,
+        note: "CC's fallback is null (services/autoDream/config.ts:16-19), whose `enabled` is not true, so auto-dream is off unless the autoDreamEnabled setting turns it on.",
     },
     FeatureSwitch {
         flag: FeatureFlag::WorkflowsEnabled,

@@ -8,6 +8,7 @@
 //! Cometix keeps the old comet artwork archived below, but the rendered main
 //! screen now follows the official Claude Code LogoV2 shapes.
 
+use crate::components::logo_v2::channels_notice::ChannelsNotice;
 use crate::components::logo_v2::clawd::Clawd;
 use crate::components::logo_v2::condensed_logo::CondensedLogo;
 use crate::components::logo_v2::emergency_tip::{EmergencyTip, TipOfFeed};
@@ -29,6 +30,7 @@ use crate::components::logo_v2::voice_mode_notice::VoiceModeNotice;
 use crate::components::offscreen_freeze::OffscreenFreeze;
 use crate::constants::product;
 use crate::project_onboarding_state;
+use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 use crate::utils::file::get_display_path;
 use crate::utils::logo_v2_utils;
 use crate::utils::process_env::JsTruthy;
@@ -488,6 +490,9 @@ fn LogoRuntimeNotices(
                 opus_1m_merge_enabled: data.opus_1m_merge_enabled,
                 seen_count: data.opus_1m_merge_seen_count,
             )
+            // CC `LogoV2.tsx:54-63`, `:190`/`:309`/`:437`.
+            #((feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosChannels))
+                .then(|| element! { ChannelsNotice }))
             #(debug_notice)
             #(emergency_tip)
             #(tmux_rows.map(|(session, detach)| element! {

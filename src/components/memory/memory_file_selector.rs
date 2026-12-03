@@ -17,7 +17,7 @@ use crate::utils::claudemd::{
     ClaudeMdFile, ClaudeMdKind, ClaudeMdSource, discover_claude_md_files,
 };
 use crate::utils::format::format_relative_time_ago_millis;
-use crate::utils::settings::{SettingSource, get_initial_settings, update_settings_for_source};
+use crate::utils::settings::{SettingSource, update_settings_for_source};
 use crate::utils::{browser::open_path, file::get_display_path};
 use iocraft::prelude::*;
 use std::collections::HashSet;
@@ -60,26 +60,6 @@ fn default_user_memory_path(config_home: &Path) -> PathBuf {
 
 fn default_project_memory_path(cwd: &Path) -> PathBuf {
     cwd.join("CLAUDE.md")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AutoMemorySnapshot {
-    enabled: bool,
-    dream_enabled: bool,
-    path: Option<PathBuf>,
-}
-
-/// The initial toggle values of CC `MemoryFileSelector.tsx:206-212`
-/// (`useState(isAutoMemoryEnabled)` and the dream toggle). The folder row of
-/// `:166-170`, which CC reads on every render, is `resolved_auto_memory_path`
-/// gated on the live toggle in the component.
-fn auto_memory_snapshot() -> AutoMemorySnapshot {
-    let enabled = crate::memdir::paths::is_auto_memory_enabled();
-    AutoMemorySnapshot {
-        enabled,
-        dream_enabled: enabled && get_initial_settings().auto_dream_enabled.unwrap_or(false),
-        path: enabled.then(crate::memdir::paths::get_auto_mem_path),
-    }
 }
 
 fn memory_option_description(
@@ -312,31 +292,27 @@ pub fn MemoryFileSelector<'a>(
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
     let cwd = crate::bootstrap::state::get_original_cwd();
     let config_home = crate::utils::env_utils::get_claude_config_home_dir();
-    let initial_auto_memory = auto_memory_snapshot();
     let resolved_auto_memory_path = crate::memdir::paths::get_auto_mem_path();
-    let mut auto_memory_on = hooks.use_state({
-        let enabled = initial_auto_memory.enabled;
-        move || enabled
-    });
-    let mut auto_dream_on = hooks.use_state({
-        let enabled = initial_auto_memory.dream_enabled;
-        move || enabled
-    });
-    let show_dream_row = hooks.use_state({
-        let enabled = initial_auto_memory.enabled;
-        move || enabled
-    });
+    // CC `:206-212`: the toggles' local copies of the settings, and the
+    // dream row worked out at mount so it does not vanish when auto-memory
+    // is toggled off mid-navigation.
+    let mut auto_memory_on = hooks.use_state(crate::memdir::paths::is_auto_memory_enabled);
+    let mut auto_dream_on =
+        hooks.use_state(crate::services::auto_dream::config::is_auto_dream_enabled);
+    let show_dream_row = hooks.use_state(crate::memdir::paths::is_auto_memory_enabled);
     let existing_files = hooks.use_state(discover_claude_md_files);
-    let auto_memory_option_path = auto_memory_on
-        .get()
-        .then_some(resolved_auto_memory_path.as_path());
+    // CC `:166-170`: the folder rows follow `isAutoMemoryEnabled()` as it
+    // reads now, not the toggle.
+    let auto_memory_enabled = crate::memdir::paths::is_auto_memory_enabled();
+    let auto_memory_option_path =
+        auto_memory_enabled.then_some(resolved_auto_memory_path.as_path());
     let mut options = memory_select_options(
         &cwd,
         &config_home,
         &existing_files.read(),
         auto_memory_option_path,
     );
-    append_agent_memory_folder_options(&mut options, &cwd, auto_memory_on.get());
+    append_agent_memory_folder_options(&mut options, &cwd, auto_memory_enabled);
 
     let initial_path = LAST_SELECTED_PATH
         .lock()
@@ -560,7 +536,7 @@ pub fn MemoryFileSelector<'a>(
 mod tests {
     use super::*;
     use crate::utils::settings::SettingsJson;
-    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
@@ -600,6 +576,21 @@ mod tests {
         user: Option<SettingsJson>,
     ) -> (Canvas, usize) {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        play_memory_selector(
+            crate::utils::test_render::KeyBatch::all_at_once(events),
+            settings,
+            user,
+        )
+    }
+
+    /// The selector with `settings` and `user` seeded as in
+    /// `render_memory_canvas_after_with_settings`, played `batches`: its last
+    /// frame and the cancel count. The caller holds `TEST_ENV_LOCK`.
+    fn play_memory_selector(
+        batches: Vec<crate::utils::test_render::KeyBatch>,
+        settings: SettingsJson,
+        user: Option<SettingsJson>,
+    ) -> (Canvas, usize) {
         crate::memdir::paths::seed_settings(settings, user);
         let close_count = Arc::new(Mutex::new(0usize));
         let close_for_handler = Arc::clone(&close_count);
@@ -619,11 +610,7 @@ mod tests {
             }
         }
         .into_any();
-        let played = crate::utils::test_render::play_keys(
-            app,
-            (100, 30),
-            crate::utils::test_render::KeyBatch::all_at_once(events),
-        );
+        let played = crate::utils::test_render::play_keys(app, (100, 30), batches);
 
         let canvas = played
             .frames
@@ -714,9 +701,19 @@ mod tests {
         );
     }
 
+    /// CC `:166`: the folder rows go by `isAutoMemoryEnabled()` as the
+    /// selector renders, not by the toggle (`:206`). With auto-memory on the
+    /// folder row shows; with the environment forcing it off, turning the
+    /// toggle on shows "on" but the folder row stays hidden, the environment
+    /// still winning over the setting the toggle writes.
     #[test]
-    fn auto_memory_snapshot_matches_official_readonly_env_and_settings_gates() {
+    fn auto_memory_folder_row_follows_the_gate_not_the_toggle() {
+        use crate::utils::test_render::KeyBatch;
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // Only the user and project memory rows above the folder, so it is
+        // within the visible window when it is there.
+        let _project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+        let _home = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
         let _env = [
             "CLAUDE_COWORK_MEMORY_PATH_OVERRIDE",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
@@ -725,49 +722,36 @@ mod tests {
             "CLAUDE_CODE_REMOTE_MEMORY_DIR",
         ]
         .map(EnvVarGuard::unset);
-        let _home = EnvVarGuard::set(HOME_VAR, "/tmp");
-        let user = Some(SettingsJson {
-            auto_memory_directory: Some("~/memory-dir".to_string()),
-            ..Default::default()
-        });
-        let with_auto_memory = |enabled: bool| SettingsJson {
-            auto_memory_enabled: Some(enabled),
-            auto_dream_enabled: Some(true),
+        let on = SettingsJson {
+            auto_memory_enabled: Some(true),
             ..Default::default()
         };
+        let key = |code| TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code));
 
-        crate::memdir::paths::seed_settings(with_auto_memory(false), user.clone());
-        let disabled = auto_memory_snapshot();
-        assert_eq!(disabled.enabled, false);
-        assert_eq!(disabled.dream_enabled, false);
-        assert_eq!(disabled.path, None);
+        let (canvas, _) = play_memory_selector(Vec::new(), on.clone(), None);
+        let shown = canvas_lines(&canvas).join("\n");
+        assert!(
+            shown.contains("Auto-memory: on") && shown.contains("Open auto-memory folder"),
+            "canvas=\n{shown}"
+        );
 
-        crate::memdir::paths::seed_settings(with_auto_memory(true), user.clone());
-        let enabled = auto_memory_snapshot();
-        assert_eq!(enabled.enabled, true);
-        assert_eq!(enabled.dream_enabled, true);
-        assert_eq!(enabled.path, Some(PathBuf::from("/tmp/memory-dir")));
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "true");
-            assert!(!auto_memory_snapshot().enabled);
-        }
-
-        crate::memdir::paths::seed_settings(with_auto_memory(false), user.clone());
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
-            assert!(auto_memory_snapshot().enabled);
-        }
-
-        // With settings on, only the environment gates can turn it off.
-        crate::memdir::paths::seed_settings(with_auto_memory(true), user);
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
-            assert!(!auto_memory_snapshot().enabled);
-        }
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_REMOTE", "1");
-            assert!(!auto_memory_snapshot().enabled);
-        }
+        let _disabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let (canvas, close_count) = play_memory_selector(
+            vec![
+                // Up from the first option focuses the toggle; Enter flips it.
+                KeyBatch::after("Auto-memory: off", vec![key(KeyCode::Up)]),
+                KeyBatch::new(vec![key(KeyCode::Enter)]),
+            ],
+            on,
+            None,
+        );
+        let toggled = canvas_lines(&canvas).join("\n");
+        assert_eq!(close_count, 0);
+        assert!(toggled.contains("Auto-memory: on"), "canvas=\n{toggled}");
+        assert!(
+            !toggled.contains("Open auto-memory folder"),
+            "canvas=\n{toggled}"
+        );
     }
 
     #[test]

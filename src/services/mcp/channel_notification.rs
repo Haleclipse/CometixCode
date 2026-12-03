@@ -209,11 +209,7 @@ pub fn channel_gate_context_from_readonly_runtime(
         has_claude_ai_oauth: crate::utils::auth::get_claude_ai_oauth_tokens().is_some(),
         policy_channels_enabled: policy_settings.and_then(|settings| settings.channels_enabled),
         session_channels: crate::bootstrap::state::get_allowed_channels(),
-        allowlist: get_effective_channel_allowlist(
-            subscription.as_deref(),
-            org_list,
-            crate::services::mcp::channel_allowlist::get_channel_allowlist(),
-        ),
+        allowlist: get_effective_channel_allowlist(subscription.as_deref(), org_list),
         subscription,
     }
 }
@@ -265,11 +261,12 @@ pub fn find_channel_entry<'a>(
     })
 }
 
-/// Maps to: CC `getEffectiveChannelAllowlist(...)`.
+/// Maps to: CC `channelNotification.ts:127-138` `getEffectiveChannelAllowlist`:
+/// the organization's list for a team or enterprise subscription that has
+/// one, else the ledger, read only then.
 pub fn get_effective_channel_allowlist(
     subscription: Option<&str>,
     org_list: Option<Vec<ChannelAllowlistEntry>>,
-    ledger: Vec<ChannelAllowlistEntry>,
 ) -> EffectiveChannelAllowlist {
     if is_managed_subscription(subscription) {
         if let Some(entries) = org_list {
@@ -280,7 +277,7 @@ pub fn get_effective_channel_allowlist(
         }
     }
     EffectiveChannelAllowlist {
-        entries: ledger,
+        entries: crate::services::mcp::channel_allowlist::get_channel_allowlist(),
         source: ChannelAllowlistSource::Ledger,
     }
 }
@@ -537,26 +534,33 @@ mod tests {
         );
     }
 
+    /// CC `:127-138`: a team or enterprise subscription with an org list
+    /// uses it; anything else gets the ledger (`getChannelAllowlist()`, a
+    /// frozen empty list here).
     #[test]
     fn effective_channel_allowlist_uses_org_list_only_for_managed_subscriptions() {
-        let ledger = vec![ChannelAllowlistEntry {
-            plugin: "ledger".to_string(),
-            marketplace: "market".to_string(),
-        }];
         let org = vec![ChannelAllowlistEntry {
             plugin: "org".to_string(),
             marketplace: "market".to_string(),
         }];
         assert_eq!(
-            get_effective_channel_allowlist(Some("team"), Some(org.clone()), ledger.clone())
-                .entries[0]
-                .plugin,
-            "org"
+            get_effective_channel_allowlist(Some("team"), Some(org.clone())),
+            EffectiveChannelAllowlist {
+                entries: org.clone(),
+                source: ChannelAllowlistSource::Org,
+            }
+        );
+        let ledger = EffectiveChannelAllowlist {
+            entries: crate::services::mcp::channel_allowlist::get_channel_allowlist(),
+            source: ChannelAllowlistSource::Ledger,
+        };
+        assert_eq!(
+            get_effective_channel_allowlist(Some("max"), Some(org)),
+            ledger
         );
         assert_eq!(
-            get_effective_channel_allowlist(Some("max"), Some(org), ledger.clone()).entries[0]
-                .plugin,
-            "ledger"
+            get_effective_channel_allowlist(Some("enterprise"), None),
+            ledger
         );
     }
 

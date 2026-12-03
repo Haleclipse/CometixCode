@@ -6,6 +6,7 @@
 
 pub mod analytics;
 pub mod api;
+pub mod auto_dream;
 pub mod claude_ai_limits;
 pub mod compact;
 pub mod context_collapse;
