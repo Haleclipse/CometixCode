@@ -30,14 +30,10 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use crate::components::claude_in_chrome_onboarding::ClaudeInChromeOnboarding;
-use crate::components::mcp_server_approval_dialog::{
-    MCPServerApprovalChoice, MCPServerApprovalDialog,
-};
-use crate::components::mcp_server_multiselect_dialog::{
-    MCPServerMultiselectDialog, MCPServerMultiselectResult,
-};
 use crate::components::onboarding::Onboarding;
+use crate::services::mcp_server_approval::handle_mcpjson_server_approvals;
 use crate::utils::settings::SettingsWithErrors;
+use crate::utils::settings::all_errors::get_settings_with_all_errors;
 use iocraft::prelude::*;
 use std::sync::Arc;
 
@@ -215,12 +211,9 @@ fn SetupScreensHost<'a>(
         move || Arc::new(startup_settings.settings.clone())
     });
 
-    // Maps to: CC `interactiveHelpers.tsx:218` + `mcpServerApproval.tsx:16-19`
-    // — both derive the pending list from the settings snapshot read off disk.
-    let pending_mcpjson_servers_state = hooks.use_state({
-        let startup_settings = startup_settings.clone();
-        move || crate::main::pending_mcpjson_approval_servers(&startup_settings.settings)
-    });
+    // `None` until the `.mcp.json` step is reached; see below.
+    let mut mcpjson_approvals = hooks.use_state(|| None::<bool>);
+    let mut mcpjson_done = hooks.use_state(|| false);
 
     // Maps to: CC main.tsx `[STARTUP] Running showSetupScreens()...` once per mount.
     let mut setup_screens_started = hooks.use_state(|| false);
@@ -234,7 +227,22 @@ fn SetupScreensHost<'a>(
     let show_onboarding = onboarding_shown && !onboarding_dismissed.get();
     let show_trust_dialog = should_show_trust_dialog() && !trust_dismissed.get();
 
-    let pending_mcpjson_servers = { pending_mcpjson_servers_state.read().clone() };
+    // CC `:216-221`, inside the not-CLAUBBIT block (`:191`): once the trust
+    // dialog is behind, the `.mcp.json` servers are asked about when the
+    // settings have no errors (`getSettingsWithAllErrors()`, read then).
+    // `handle_mcpjson_server_approvals` reads the pending servers as it
+    // mounts — repository content, read only once the workspace is trusted.
+    if mcpjson_approvals.get().is_none()
+        && !is_demo_mode()
+        && !should_skip_trust_dialog_for_env()
+        && !show_onboarding
+        && !show_trust_dialog
+    {
+        mcpjson_approvals.set(Some(get_settings_with_all_errors().errors.is_empty()));
+    }
+    let show_mcpjson_approvals = mcpjson_approvals.get() == Some(true) && !mcpjson_done.get();
+    let mcpjson_approvals_behind = should_skip_trust_dialog_for_env()
+        || (mcpjson_approvals.get().is_some() && !show_mcpjson_approvals);
     // CC `interactiveHelpers.tsx:223-237`: only once onboarding, the trust
     // dialog and the `.mcp.json` approvals are behind does setup ask
     // `shouldShowClaudeMdExternalIncludesWarning()`, which reads the external
@@ -244,7 +252,7 @@ fn SetupScreensHost<'a>(
     if !is_demo_mode()
         && !show_onboarding
         && !show_trust_dialog
-        && pending_mcpjson_servers.is_empty()
+        && mcpjson_approvals_behind
         && claude_md_external_includes.read().is_none()
     {
         let includes = if should_show_claude_md_external_includes_gate() {
@@ -267,7 +275,7 @@ fn SetupScreensHost<'a>(
         && !is_demo_mode()
         && !show_onboarding
         && !show_trust_dialog
-        && pending_mcpjson_servers.is_empty()
+        && mcpjson_approvals_behind
         && claude_md_external_includes.read().is_some()
         && !show_claude_md_external_includes
     {
@@ -286,7 +294,7 @@ fn SetupScreensHost<'a>(
         resolve_setup_screen_gate(
             show_onboarding,
             show_trust_dialog,
-            !pending_mcpjson_servers.is_empty(),
+            show_mcpjson_approvals,
             show_claude_md_external_includes,
             show_claude_in_chrome_onboarding,
         )
@@ -377,73 +385,11 @@ fn SetupScreensHost<'a>(
             )
         }
         .into_any(),
+        // CC `:220`; the dialogs write the local settings and never touch the
+        // main store, whose connection manager reads the configs once setup
+        // is done.
         SetupScreenGate::Mcpjson => {
-            if pending_mcpjson_servers.len() == 1 {
-                let server_name = pending_mcpjson_servers[0].clone();
-                let mut pending_state = pending_mcpjson_servers_state;
-                element! {
-                    MCPServerApprovalDialog(
-                        server_name: server_name.clone(),
-                        on_choice: move |choice: MCPServerApprovalChoice| {
-                            let service_choice = match choice {
-                                MCPServerApprovalChoice::YesAll => crate::services::mcp_server_approval::McpjsonServerApprovalChoice::YesAll,
-                                MCPServerApprovalChoice::Yes => crate::services::mcp_server_approval::McpjsonServerApprovalChoice::Yes,
-                                MCPServerApprovalChoice::No => crate::services::mcp_server_approval::McpjsonServerApprovalChoice::No,
-                            };
-                            match crate::services::mcp_server_approval::apply_single_mcpjson_server_approval_choice_to_local_settings(&server_name, service_choice) {
-                                Ok(_) => {
-                                    // CC's approval dialogs mount their OWN
-                                    // `<AppStateProvider>` (`mcpServerApproval.tsx:30/38`)
-                                    // and `onDone` merely resolves the promise —
-                                    // they never touch the main store. The
-                                    // approved set reaches the session because
-                                    // the REPL-mounted `useManageMCPConnections`
-                                    // reads the configs after setup completes.
-                                    // Cometix now does the same: the write above
-                                    // lands in local settings, and
-                                    // `use_manage_mcp_connections` picks it up at
-                                    // mount (P5 G10). Writing the main store here
-                                    // was the last pre-mount store write that
-                                    // Contract B clause 4 requires to be silent.
-                                    pending_state.set(Vec::new());
-                                }
-                                Err(error) => tracing::warn!(server = %server_name, error = %error, "failed to write MCP .mcp.json approval choice"),
-                            }
-                        },
-                    )
-                }
-                .into_any()
-            } else {
-                let server_names = pending_mcpjson_servers.clone();
-                let mut pending_state = pending_mcpjson_servers_state;
-                element! {
-                    MCPServerMultiselectDialog(
-                        server_names: server_names.clone(),
-                        on_submit: move |result: MCPServerMultiselectResult| {
-                            match crate::services::mcp_server_approval::apply_multi_mcpjson_server_approval_result_to_local_settings(&result.approved_servers, &result.rejected_servers) {
-                                Ok(_) => {
-                                    // CC's approval dialogs mount their OWN
-                                    // `<AppStateProvider>` (`mcpServerApproval.tsx:30/38`)
-                                    // and `onDone` merely resolves the promise —
-                                    // they never touch the main store. The
-                                    // approved set reaches the session because
-                                    // the REPL-mounted `useManageMCPConnections`
-                                    // reads the configs after setup completes.
-                                    // Cometix now does the same: the write above
-                                    // lands in local settings, and
-                                    // `use_manage_mcp_connections` picks it up at
-                                    // mount (P5 G10). Writing the main store here
-                                    // was the last pre-mount store write that
-                                    // Contract B clause 4 requires to be silent.
-                                    pending_state.set(Vec::new());
-                                }
-                                Err(error) => tracing::warn!(servers = ?server_names, error = %error, "failed to write MCP .mcp.json approval result"),
-                            }
-                        },
-                    )
-                }
-                .into_any()
-            }
+            handle_mcpjson_server_approvals(move |_| mcpjson_done.set(true))
         }
         SetupScreenGate::ClaudeMdExternalIncludes => {
             let includes = claude_md_external_includes
@@ -476,10 +422,11 @@ fn SetupScreensHost<'a>(
             element! { Fragment }.into_any()
         }
     };
-    // Onboarding already carries its showSetupDialog wrappers.
+    // Onboarding already carries its showSetupDialog wrappers, and the
+    // `.mcp.json` approvals their own (`mcpServerApproval.tsx:29-46`).
     if matches!(
         setup_gate,
-        SetupScreenGate::Ready | SetupScreenGate::Onboarding
+        SetupScreenGate::Ready | SetupScreenGate::Onboarding | SetupScreenGate::Mcpjson
     ) {
         return gate_element;
     }
@@ -853,6 +800,19 @@ mod tests {
         demo: bool,
         batches: Vec<crate::utils::test_render::KeyBatch>,
     ) -> (crate::utils::test_render::Played, Vec<bool>, GlobalConfig) {
+        play_setup_in(config, claude_in_chrome, demo, true, &[], batches)
+    }
+
+    /// [`play_setup`] with CLAUBBIT as given and the project holding
+    /// `project_files` (an interactive session's).
+    fn play_setup_in(
+        config: serde_json::Value,
+        claude_in_chrome: bool,
+        demo: bool,
+        claubbit: bool,
+        project_files: &[(&str, &str)],
+        batches: Vec<crate::utils::test_render::KeyBatch>,
+    ) -> (crate::utils::test_render::Played, Vec<bool>, GlobalConfig) {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -862,20 +822,39 @@ mod tests {
         ));
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
+        let project = crate::utils::fs_operations::get_fs_implementation()
+            .realpath_sync(&project)
+            .unwrap();
+        for (relative, contents) in project_files {
+            let file = project.join(relative);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, contents).unwrap();
+        }
         std::fs::write(root.join(".claude.json"), config.to_string()).unwrap();
         let _vars = [
             EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root),
             EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1"),
             EnvVarGuard::set("HOME", root.join("home")),
             EnvVarGuard::set("USERPROFILE", root.join("home")),
-            EnvVarGuard::set("CLAUBBIT", "1"),
+            if claubbit {
+                EnvVarGuard::set("CLAUBBIT", "1")
+            } else {
+                EnvVarGuard::unset("CLAUBBIT")
+            },
             if demo {
                 EnvVarGuard::set("IS_DEMO", "1")
             } else {
                 EnvVarGuard::unset("IS_DEMO")
             },
         ];
+        let previous_interactive = crate::bootstrap::state::get_is_interactive();
+        crate::bootstrap::state::set_is_interactive(true);
+        crate::bootstrap::state::set_session_trust_accepted(false);
+        reset_trust_dialog_accepted_cache_for_testing();
+        // The process cwd and `getCwd()`, and the original cwd and project
+        // root the project's settings files are found from.
         let _cwd = CwdGuard::set(&project);
+        let _pin = crate::utils::test_env::PinnedProjectDir::at(&project);
         crate::utils::config::clear_global_config_cache_for_testing();
         crate::utils::settings::settings_cache::reset_settings_cache();
 
@@ -896,6 +875,9 @@ mod tests {
         let written = load_global_config();
         crate::utils::config::clear_global_config_cache_for_testing();
         crate::utils::settings::settings_cache::reset_settings_cache();
+        crate::bootstrap::state::set_session_trust_accepted(false);
+        reset_trust_dialog_accepted_cache_for_testing();
+        crate::bootstrap::state::set_is_interactive(previous_interactive);
         let _ = std::fs::remove_dir_all(&root);
         let done = done.lock().unwrap().clone();
         (played, done, written)
@@ -992,6 +974,103 @@ mod tests {
         assert!(done.is_empty(), "setup finished without the dialog");
         let last = played.frames.last().unwrap().to_string();
         assert!(last.contains("Claude in Chrome (Beta)"), "{last}");
+    }
+
+    const MCP_JSON: (&str, &str) = (
+        ".mcp.json",
+        r#"{"mcpServers": {"fs": {"command": "echo"}}}"#,
+    );
+
+    fn enter_after(marker: &'static str) -> Vec<crate::utils::test_render::KeyBatch> {
+        vec![crate::utils::test_render::KeyBatch::after(
+            marker,
+            vec![TerminalEvent::Key(KeyEvent::new(
+                KeyEventKind::Press,
+                KeyCode::Enter,
+            ))],
+        )]
+    }
+
+    fn any_frame_has(played: &crate::utils::test_render::Played, text: &str) -> bool {
+        played
+            .frames
+            .iter()
+            .any(|frame| frame.to_string().contains(text))
+    }
+
+    /// CC `:191-221`: the `.mcp.json` servers are asked about once the trust
+    /// dialog is accepted, not before.
+    #[test]
+    fn setup_asks_about_mcpjson_servers_after_the_trust_dialog() {
+        let (played, done, _) = play_setup_in(
+            onboarded_json(),
+            false,
+            false,
+            false,
+            &[MCP_JSON],
+            enter_after("Accessing workspace:"),
+        );
+        let first = played.settled[0].to_string();
+        assert!(first.contains("Accessing workspace:"), "{first}");
+        assert!(!first.contains("New MCP server found"), "{first}");
+        let last = played.settled.last().unwrap().to_string();
+        assert!(
+            last.contains("New MCP server found in .mcp.json: fs"),
+            "{last}"
+        );
+        assert!(done.is_empty());
+    }
+
+    /// CC `:217-221`: settings with errors skip the `.mcp.json` approvals.
+    #[test]
+    fn setup_skips_mcpjson_approvals_when_the_settings_have_errors() {
+        let (played, done, _) = play_setup_in(
+            onboarded_json(),
+            false,
+            false,
+            false,
+            &[MCP_JSON, (".claude/settings.local.json", "{")],
+            enter_after("Accessing workspace:"),
+        );
+        assert!(!any_frame_has(&played, "New MCP server found"));
+        assert_eq!(done, vec![false]);
+    }
+
+    /// CC `:217-221` through `getSettingsWithAllErrors()` (`allErrors.ts:23-32`):
+    /// an MCP config error counts too, warning level included — a server
+    /// naming a missing environment variable.
+    #[test]
+    fn setup_skips_mcpjson_approvals_when_an_mcp_config_warns() {
+        let _missing = EnvVarGuard::unset("COMETIX_MCPJSON_MISSING_VAR");
+        let (played, done, _) = play_setup_in(
+            onboarded_json(),
+            false,
+            false,
+            false,
+            &[(
+                MCP_JSON.0,
+                r#"{"mcpServers": {"fs": {"command": "echo", "env": {"TOKEN": "${COMETIX_MCPJSON_MISSING_VAR}"}}}}"#,
+            )],
+            enter_after("Accessing workspace:"),
+        );
+        assert!(!any_frame_has(&played, "New MCP server found"));
+        assert_eq!(done, vec![false]);
+    }
+
+    /// CC `:191`: CLAUBBIT skips the trust dialog and, with it, the
+    /// `.mcp.json` approvals.
+    #[test]
+    fn setup_skips_mcpjson_approvals_under_claubbit() {
+        let (played, done, _) = play_setup_in(
+            onboarded_json(),
+            false,
+            false,
+            true,
+            &[MCP_JSON],
+            Vec::new(),
+        );
+        assert!(!any_frame_has(&played, "New MCP server found"));
+        assert_eq!(done, vec![false]);
     }
 
     /// Renders the first setup frame in a workspace whose trust is already

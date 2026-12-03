@@ -7,6 +7,7 @@
 //! - [ ] Policy: HKCU (Windows user registry)
 //! - [ ] Cowork mode: ~/.claude/cowork_settings.json
 
+pub mod all_errors;
 pub mod apply_settings_change;
 pub mod change_detector;
 pub mod constants;

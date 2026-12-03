@@ -18,8 +18,6 @@ use crate::interactive_helpers::{exit_with_error, show_setup_screens};
 use crate::plugins;
 use crate::repl_launcher::launch_repl;
 use crate::screens::repl::ReplProps;
-use crate::services::mcp::config::get_mcp_configs_by_scope;
-use crate::services::mcp::types::ConfigScope;
 use crate::state::app_state_store::AppState;
 use crate::state::store::AppStore;
 use crate::utils;
@@ -29,11 +27,8 @@ use crate::utils::claude_in_chrome::setup::should_enable_claude_in_chrome;
 use crate::utils::config::check_has_trust_dialog_accepted;
 use crate::utils::config::load_global_config;
 use crate::utils::process_env::JsTruthy;
+use crate::utils::settings::SettingsWithErrors;
 use crate::utils::settings::get_settings_with_errors;
-use crate::utils::settings::{
-    SettingSource, SettingsWithErrors, has_skip_dangerous_mode_permission_prompt,
-    is_setting_source_enabled,
-};
 use crate::utils::settings::{SettingsJson, ValidationError};
 use crate::utils::status::StartupDiagnosticsSnapshot;
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
@@ -640,19 +635,6 @@ pub fn build_startup_diagnostics_snapshot(
     })
 }
 
-pub fn pending_mcpjson_approval_servers(
-    settings: &crate::utils::settings::SettingsJson,
-) -> Vec<String> {
-    let project_servers = get_mcp_configs_by_scope(ConfigScope::Project).servers;
-    crate::services::mcp_server_approval::pending_project_mcp_server_names_from_configs(
-        &project_servers,
-        settings,
-        is_setting_source_enabled(SettingSource::Project),
-        has_skip_dangerous_mode_permission_prompt(),
-        crate::bootstrap::state::get_is_non_interactive_session(),
-    )
-}
-
 // `refresh_runtime_mcp_state_after_mcpjson_approval` deleted at P5 G10.
 //
 // It ran during the setup phase and wrote the main store, which is the last
@@ -661,12 +643,9 @@ pub fn pending_mcpjson_approval_servers(
 // `<AppStateProvider>` and `onDone` only resolves the promise, so the approval
 // never touches the main store. The approved set reaches the session because
 // the REPL-mounted `useManageMCPConnections` reads the configs after setup
-// finishes.
-//
-// Cometix now matches that: the dialog writes local settings (and invalidates
-// the settings cache — `mcp_server_approval.rs` writes the file directly, so
-// the invalidation CC gets from `updateSettingsForSource` is explicit there),
-// and `use_manage_mcp_connections` picks the result up at REPL mount.
+// finishes: the dialogs write the local settings through
+// `updateSettingsForSource`, and `use_manage_mcp_connections` picks the
+// result up at REPL mount.
 
 /// Maps to CC `main.tsx:3691-3699` `commandsHeadless`: headless mode runs
 /// every prompt command that does not opt out, and the local commands that

@@ -7,12 +7,16 @@ use super::mcp_string_utils::mcp_info_from_string;
 use super::normalization::normalize_name_for_mcp;
 use super::types::McpServerConnection;
 use super::types::{ConfigScope, ScopedMcpServerConfig, ServerResource, Transport};
+use crate::bootstrap::state::get_is_non_interactive_session;
 use crate::commands::Command;
 use crate::components::mcp::types::AgentMcpServerInfo;
 use crate::state::app_state_store::McpState;
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentMcpServerSpec};
 use crate::types::tools::Tool;
-use crate::utils::settings::types::SettingsJson;
+use crate::utils::settings::{
+    SettingSource, get_initial_settings, has_skip_dangerous_mode_permission_prompt,
+    is_setting_source_enabled,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -439,14 +443,13 @@ impl ProjectMcpServerStatus {
     }
 }
 
-/// Maps to: CC `services/mcp/utils.ts#getProjectMcpServerStatus`.
-pub fn get_project_mcp_server_status_from_settings(
-    server_name: &str,
-    settings: &SettingsJson,
-    project_settings_enabled: bool,
-    has_skip_dangerous_mode_permission_prompt: bool,
-    is_non_interactive_session: bool,
-) -> ProjectMcpServerStatus {
+/// Maps to: CC `services/mcp/utils.ts:351-405` `getProjectMcpServerStatus`:
+/// rejected or approved by the settings' lists (names normalized), approved
+/// by `enableAllProjectMcpServers`, or, with project settings enabled, by
+/// the bypass-prompt setting or a non-interactive session; else pending.
+pub fn get_project_mcp_server_status(server_name: &str) -> ProjectMcpServerStatus {
+    // `getSettings_DEPRECATED()`.
+    let settings = get_initial_settings();
     let normalized_name = normalize_name_for_mcp(server_name);
 
     if settings
@@ -474,28 +477,17 @@ pub fn get_project_mcp_server_status_from_settings(
         return ProjectMcpServerStatus::Approved;
     }
 
-    if has_skip_dangerous_mode_permission_prompt && project_settings_enabled {
+    if has_skip_dangerous_mode_permission_prompt()
+        && is_setting_source_enabled(SettingSource::Project)
+    {
         return ProjectMcpServerStatus::Approved;
     }
 
-    if is_non_interactive_session && project_settings_enabled {
+    if get_is_non_interactive_session() && is_setting_source_enabled(SettingSource::Project) {
         return ProjectMcpServerStatus::Approved;
     }
 
     ProjectMcpServerStatus::Pending
-}
-
-/// Maps to: CC `services/mcp/utils.ts#getProjectMcpServerStatus`.
-pub fn get_project_mcp_server_status(server_name: &str) -> ProjectMcpServerStatus {
-    get_project_mcp_server_status_from_settings(
-        server_name,
-        &crate::utils::settings::get_initial_settings(),
-        crate::utils::settings::is_setting_source_enabled(
-            crate::utils::settings::SettingSource::Project,
-        ),
-        crate::utils::settings::has_skip_dangerous_mode_permission_prompt(),
-        crate::bootstrap::state::get_is_non_interactive_session(),
-    )
 }
 
 /// Maps to: CC `services/mcp/utils.ts#extractAgentMcpServers`.
@@ -881,46 +873,98 @@ mod tests {
         assert_eq!(result.state.clients[0].name(), "kept-user");
     }
 
+    /// CC `utils.ts:351-405`, the settings read from the project's local
+    /// settings file.
     #[test]
     fn project_mcp_server_status_matches_official_settings_rules() {
-        let settings = SettingsJson {
-            disabled_mcpjson_servers: Some(vec!["Blocked Server".to_string()]),
-            enabled_mcpjson_servers: Some(vec!["Docs Server".to_string()]),
-            ..SettingsJson::default()
+        use crate::bootstrap::state::{get_is_interactive, set_is_interactive};
+        use crate::utils::settings::settings_cache::reset_settings_cache;
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _non_interactive = [
+            "CLAUDE_CODE_NON_INTERACTIVE",
+            "COMETIX_NON_INTERACTIVE",
+            "COMETIX_NON_INTERACTIVE_SESSION",
+        ]
+        .map(EnvVarGuard::unset);
+        let previous_interactive = get_is_interactive();
+        let status = |local: serde_json::Value, interactive: bool, name: &str| {
+            let _project =
+                TempProjectDir::with_files(&[(".claude/settings.local.json", &local.to_string())]);
+            reset_settings_cache();
+            set_is_interactive(interactive);
+            let status = get_project_mcp_server_status(name);
+            reset_settings_cache();
+            status
         };
+        let lists = serde_json::json!({
+            "disabledMcpjsonServers": ["Blocked Server"],
+            "enabledMcpjsonServers": ["Docs Server"],
+        });
 
         assert_eq!(
-            get_project_mcp_server_status_from_settings(
-                "Blocked_Server",
-                &settings,
-                true,
-                false,
-                false,
-            ),
+            status(lists.clone(), true, "Blocked_Server"),
             ProjectMcpServerStatus::Rejected
         );
         assert_eq!(
-            get_project_mcp_server_status_from_settings(
-                "Docs_Server",
-                &settings,
+            status(lists.clone(), true, "Docs_Server"),
+            ProjectMcpServerStatus::Approved
+        );
+        assert_eq!(
+            status(lists, true, "other"),
+            ProjectMcpServerStatus::Pending
+        );
+        assert_eq!(
+            status(
+                serde_json::json!({"enableAllProjectMcpServers": true}),
                 true,
-                false,
-                false,
+                "other"
             ),
             ProjectMcpServerStatus::Approved
         );
         assert_eq!(
-            get_project_mcp_server_status_from_settings("other", &settings, true, false, false),
-            ProjectMcpServerStatus::Pending
-        );
-        assert_eq!(
-            get_project_mcp_server_status_from_settings("other", &settings, true, true, false),
+            status(
+                serde_json::json!({"skipDangerousModePermissionPrompt": true}),
+                true,
+                "other"
+            ),
             ProjectMcpServerStatus::Approved
         );
         assert_eq!(
-            get_project_mcp_server_status_from_settings("other", &settings, true, false, true),
+            status(serde_json::json!({}), false, "other"),
             ProjectMcpServerStatus::Approved
         );
+        // `getSettings_DEPRECATED()` merges every source, project settings
+        // included; a local file alongside must not hide them.
+        let status_with = |files: &[(&str, &str)], name: &str| {
+            let _project = TempProjectDir::with_files(files);
+            reset_settings_cache();
+            let status = get_project_mcp_server_status(name);
+            reset_settings_cache();
+            status
+        };
+        let project_enabled = (
+            ".claude/settings.json",
+            r#"{"enabledMcpjsonServers": ["Docs Server"]}"#,
+        );
+        assert_eq!(
+            status_with(&[project_enabled], "Docs_Server"),
+            ProjectMcpServerStatus::Approved
+        );
+        assert_eq!(
+            status_with(
+                &[
+                    project_enabled,
+                    (
+                        ".claude/settings.local.json",
+                        r#"{"disabledMcpjsonServers": ["Blocked Server"]}"#,
+                    ),
+                ],
+                "Blocked_Server",
+            ),
+            ProjectMcpServerStatus::Rejected
+        );
+        set_is_interactive(previous_interactive);
         assert_eq!(ProjectMcpServerStatus::Pending.as_str(), "pending");
     }
 
