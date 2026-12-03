@@ -9,24 +9,14 @@ use crate::components::claude_md_external_includes_dialog::{
     ClaudeMdExternalIncludesChoice, ClaudeMdExternalIncludesDialog,
 };
 use crate::components::trust_dialog::TrustDialog;
-use crate::tools::agent_tool::load_agents_dir::get_agent_definitions_with_overrides;
-use crate::utils::auth::{
-    GetAnthropicApiKeyOptions, get_anthropic_api_key_with_source,
-    get_api_key_from_config_or_macos_keychain, get_auth_token_source, is_claude_ai_subscriber,
-};
-use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
 use crate::utils::claudemd::{
     ExternalClaudeMdInclude, discover_claude_md_files_force_include_external,
     get_external_claude_md_includes, should_show_claude_md_external_includes_warning,
 };
-use crate::utils::config::{GlobalConfig, load_global_config};
+use crate::utils::config::load_global_config;
 use crate::utils::config::{check_has_trust_dialog_accepted, save_current_project_config};
 use crate::utils::env_utils::is_env_truthy;
-use crate::utils::ide::IDEExtensionInstallationStatus;
-use crate::utils::ide::{is_jetbrains_ide, to_ide_display_name};
 use crate::utils::process_env::{self, JsTruthy};
-use crate::utils::status_notice_definitions::{MemoryFileInfo, StatusNoticeContext};
-use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
@@ -38,66 +28,6 @@ use crate::utils::settings::SettingsWithErrors;
 use crate::utils::settings::all_errors::get_settings_with_all_errors;
 use iocraft::prelude::*;
 use std::sync::Arc;
-
-fn status_notice_memory_files(files: Vec<ClaudeMdFile>) -> Vec<MemoryFileInfo> {
-    files
-        .into_iter()
-        .map(|file| MemoryFileInfo {
-            path: file.path.to_string_lossy().to_string(),
-            content: file.content,
-        })
-        .collect()
-}
-
-pub fn status_notice_context_from_readonly_runtime(
-    global_config: &GlobalConfig,
-    cwd: &Path,
-    memory_files: Vec<ClaudeMdFile>,
-    ide_installation_status: Option<&IDEExtensionInstallationStatus>,
-) -> StatusNoticeContext {
-    let auth_token_source = get_auth_token_source()
-        .source
-        .status_label()
-        .unwrap_or("none")
-        .to_string();
-    let api_key_source = get_anthropic_api_key_with_source(GetAnthropicApiKeyOptions {
-        skip_retrieving_key_from_api_key_helper: true,
-    })
-    .source
-    .status_label()
-    .unwrap_or("none")
-    .to_string();
-    let ide_type = ide_installation_status.and_then(|status| status.ide_type.as_deref());
-
-    StatusNoticeContext {
-        cwd: cwd.to_string_lossy().to_string(),
-        memory_files: status_notice_memory_files(memory_files),
-        agent_definitions: Some(get_agent_definitions_with_overrides(cwd).into()),
-        auth_token_source,
-        api_key_source,
-        has_console_api_key: get_api_key_from_config_or_macos_keychain().is_some(),
-        is_claude_ai_subscriber: is_claude_ai_subscriber(),
-        auto_install_ide_extension: global_config.auto_install_ide_extension.unwrap_or(true),
-        is_supported_jetbrains_terminal: is_jetbrains_ide(ide_type),
-        is_jetbrains_plugin_installed: ide_installation_status
-            .map(|status| status.installed)
-            .unwrap_or(false),
-        ide_display_name: ide_type.map(|ide| to_ide_display_name(Some(ide))),
-    }
-}
-
-pub fn default_status_notice_context(
-    ide_installation_status: Option<&IDEExtensionInstallationStatus>,
-) -> StatusNoticeContext {
-    // CC `statusNoticeDefinitions.tsx:58-59` `getCwd()`.
-    let cwd = crate::utils::cwd::get_cwd();
-    status_notice_context_from_readonly_runtime(
-        &load_global_config(),
-        &cwd,
-        discover_claude_md_files(),
-        ide_installation_status,
-    )
-}
 
 /// Props for [`SetupScreensHost`] — Maps to CC `showSetupScreens` render props
 /// and completion of its awaited promise.
@@ -486,204 +416,6 @@ fn SetupScreensHost<'a>(
     .into_any()
 }
 
-#[cfg(test)]
-mod status_notice_context_tests {
-    use super::*;
-    use crate::utils::config::CustomApiKeyResponses;
-    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
-    use std::fs;
-    use std::path::Path;
-
-    #[test]
-    fn status_notice_context_from_readonly_runtime_builds_auth_memory_and_ide_snapshot() {
-        // `auth_token_source` and `api_key_source` come from
-        // `get_auth_token_source()` / `get_anthropic_api_key_with_source()`,
-        // which read the process environment directly — CC does the same
-        // (`utils/auth.ts:125` reads `process.env.ANTHROPIC_AUTH_TOKEN`), so
-        // these two assertions need the variable set in the carrier.
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "token");
-
-        let mut global_config = GlobalConfig::default();
-        global_config.primary_api_key = Some("sk-console".to_string());
-        global_config.auto_install_ide_extension = Some(true);
-        let memory_file = ClaudeMdFile {
-            path: Path::new("/repo/CLAUDE.md").to_path_buf(),
-            source: crate::utils::claudemd::ClaudeMdSource::Project,
-            kind: crate::utils::claudemd::ClaudeMdKind::Project,
-            content: "project memory".to_string(),
-            parent: None,
-            is_nested: false,
-        };
-        let ide_status = IDEExtensionInstallationStatus {
-            installed: false,
-            error: None,
-            installed_version: None,
-            ide_type: Some("pycharm".to_string()),
-        };
-
-        // `api_key_source` resolves through `load_global_config()`
-        // (`auth.rs:534`), not the `global_config` argument — that one only
-        // feeds `auto_install_ide_extension`. Inject the same config so the
-        // /login-managed key is actually visible to the lookup.
-        crate::utils::config::set_test_global_config(Some(global_config.clone()));
-
-        let context = status_notice_context_from_readonly_runtime(
-            &global_config,
-            Path::new("/repo"),
-            vec![memory_file],
-            Some(&ide_status),
-        );
-        crate::utils::config::set_test_global_config(None);
-
-        assert_eq!(context.cwd, "/repo");
-        assert_eq!(context.memory_files[0].path, "/repo/CLAUDE.md");
-        assert_eq!(context.auth_token_source, "ANTHROPIC_AUTH_TOKEN");
-        assert_eq!(context.api_key_source, "/login managed key");
-        assert!(context.has_console_api_key);
-        assert!(context.is_supported_jetbrains_terminal);
-        assert_eq!(context.ide_display_name.as_deref(), Some("PyCharm"));
-    }
-
-    #[test]
-    fn auth_token_and_api_key_guards_restore_distinct_sentinels() {
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _restore_token = EnvVarGuard::preserve("ANTHROPIC_AUTH_TOKEN");
-        let _restore_api_key = EnvVarGuard::preserve("ANTHROPIC_API_KEY");
-        crate::utils::process_env::set("ANTHROPIC_AUTH_TOKEN", "token-sentinel");
-        crate::utils::process_env::set("ANTHROPIC_API_KEY", "api-key-sentinel");
-
-        {
-            let _token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "token-under-test");
-            let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "api-key-under-test");
-        }
-
-        assert_eq!(
-            crate::utils::process_env::var("ANTHROPIC_AUTH_TOKEN").as_deref(),
-            Some("token-sentinel")
-        );
-        assert_eq!(
-            crate::utils::process_env::var("ANTHROPIC_API_KEY").as_deref(),
-            Some("api-key-sentinel")
-        );
-    }
-
-    #[test]
-    fn status_notice_context_uses_official_api_key_approval_for_conflict_source() {
-        // Same two fixtures the sibling test above documents and this one was
-        // missing. `api_key_source` does not read the `global_config`
-        // argument — it goes through
-        // `get_anthropic_api_key_with_source()`, which reads the process
-        // environment and `load_global_config()` (auth.rs:534), exactly as CC
-        // reads `process.env` in `utils/auth.ts`. Without both, the lookup saw
-        // the scratch home's empty config and no ANTHROPIC_API_KEY, so the
-        // source was "none" and this looked like an approval-logic bug.
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let mut global_config = GlobalConfig {
-            primary_api_key: Some("sk-console".to_string()),
-            ..Default::default()
-        };
-        crate::utils::config::set_test_global_config(Some(global_config.clone()));
-        let unapproved = status_notice_context_from_readonly_runtime(
-            &global_config,
-            Path::new("/repo"),
-            Vec::new(),
-            None,
-        );
-        assert_eq!(unapproved.api_key_source, "/login managed key");
-
-        global_config.custom_api_key_responses = Some(CustomApiKeyResponses {
-            approved: Some(vec![
-                crate::utils::auth_portable::normalize_api_key_for_config("sk-ant-test"),
-            ]),
-            rejected: None,
-        });
-        // Re-inject: the approval list is what the lookup consults, and it also
-        // lives in the loaded global config, not the argument.
-        crate::utils::config::set_test_global_config(Some(global_config.clone()));
-        let approved = status_notice_context_from_readonly_runtime(
-            &global_config,
-            Path::new("/repo"),
-            Vec::new(),
-            None,
-        );
-        crate::utils::config::set_test_global_config(None);
-
-        assert_eq!(approved.api_key_source, "ANTHROPIC_API_KEY");
-        assert!(crate::utils::status_notice_definitions::get_active_notices(&approved).contains(
-            &crate::utils::status_notice_definitions::StatusNoticeId::ApiKeyConflict,
-        ));
-    }
-
-    #[test]
-    fn status_notice_context_from_readonly_runtime_loads_agent_definitions_snapshot() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-status-notice-agent-defs-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let config_home = root.join("config");
-        let cwd = root.join("repo");
-        fs::create_dir_all(config_home.join("agents")).expect("create agent dir");
-        fs::create_dir_all(&cwd).expect("create cwd");
-        fs::write(
-            config_home.join("agents/reviewer.md"),
-            format!(
-                "---\nname: reviewer\ndescription: {}\n---\nPrompt body is not executed.",
-                "x".repeat(
-                    (crate::utils::status_notice_helpers::AGENT_DESCRIPTIONS_THRESHOLD as usize
-                        + 1)
-                        * 4
-                )
-            ),
-        )
-        .expect("write agent definition");
-
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
-        let _home = EnvVarGuard::set(HOME_VAR, &root);
-        // A host's `CLAUDE_CODE_SIMPLE` (CC `--bare`) would skip custom agents;
-        // unsetting the managed override would read the machine's real managed
-        // root, so point it at a directory that does not exist.
-        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
-        let _managed = EnvVarGuard::set(
-            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
-            root.join("missing-managed-root"),
-        );
-        let context = status_notice_context_from_readonly_runtime(
-            &GlobalConfig::default(),
-            &cwd,
-            Vec::new(),
-            None,
-        );
-        let agent_definitions = context
-            .agent_definitions
-            .as_ref()
-            .expect("agent definitions snapshot");
-        let reviewer = agent_definitions
-            .active_agents
-            .iter()
-            .find(|agent| agent.agent_type == "reviewer")
-            .expect("custom reviewer agent");
-
-        assert_eq!(reviewer.source, "userSettings");
-        assert!(
-            crate::utils::status_notice_definitions::get_active_notices(&context).contains(
-                &crate::utils::status_notice_definitions::StatusNoticeId::LargeAgentDescriptions,
-            )
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-}
-
 /// Maps to: CC `showSetupScreens` sequential gates (interactive path only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupScreenGate {
@@ -738,8 +470,9 @@ pub fn resolve_setup_screen_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::config::reset_trust_dialog_accepted_cache_for_testing;
+    use crate::utils::config::{GlobalConfig, reset_trust_dialog_accepted_cache_for_testing};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use std::path::Path;
 
     #[test]
     fn setup_screen_gate_order_matches_official_show_setup_screens() {

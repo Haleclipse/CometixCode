@@ -462,6 +462,17 @@ fn path_in_original_cwd(path: &Path) -> bool {
         )
 }
 
+/// Maps to: CC `utils/claudemd.ts:1132-1134` `getLargeMemoryFiles`: the files
+/// whose `content.length` — UTF-16 code units — is over
+/// [`MAX_MEMORY_CHARACTER_COUNT`].
+pub fn get_large_memory_files(files: &[ClaudeMdFile]) -> Vec<ClaudeMdFile> {
+    files
+        .iter()
+        .filter(|file| file.content.encode_utf16().count() > MAX_MEMORY_CHARACTER_COUNT)
+        .cloned()
+        .collect()
+}
+
 /// Maps to: CC `utils/claudemd.ts` `getExternalClaudeMdIncludes`.
 pub fn get_external_claude_md_includes(files: &[ClaudeMdFile]) -> Vec<ExternalClaudeMdInclude> {
     let mut externals = Vec::new();
@@ -845,6 +856,9 @@ fn memory_rule_globs_match(globs: &[String], base_dir: &Path, target_path: &Path
     // and neither does a path past the matcher's depth or length bound.
     ig.ignores(&relative_path).unwrap_or(false)
 }
+
+/// Maps to: CC `utils/claudemd.ts:92` `MAX_MEMORY_CHARACTER_COUNT`.
+pub const MAX_MEMORY_CHARACTER_COUNT: usize = 40_000;
 
 // Maps to CC `TEXT_FILE_EXTENSIONS` in `utils/claudemd.ts`. Extensionless
 // include targets remain allowed; known binary/unknown extensions are skipped.

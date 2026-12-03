@@ -19,7 +19,6 @@ use super::agent_memory::AgentMemoryScope;
 use super::built_in_agents::get_built_in_agents;
 use crate::services::mcp::types::ScopedMcpServerConfig;
 use crate::types::permissions::PermissionMode;
-use crate::utils::status_notice_helpers::{AgentDefinitionSnapshot, AgentDefinitionsSnapshot};
 use crate::utils::string_utils::JsTrim;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -246,22 +245,6 @@ pub struct AgentDefinitionsResult {
     /// `-p '({ allowedAgentTypes })' --selector shorthand_property_identifier`
     /// → `agentToolUtils.ts:223`, `REPL.tsx:3207`.
     pub allowed_agent_types: Option<Vec<String>>,
-}
-
-impl From<AgentDefinitionsResult> for AgentDefinitionsSnapshot {
-    fn from(value: AgentDefinitionsResult) -> Self {
-        Self {
-            active_agents: value
-                .active_agents
-                .into_iter()
-                .map(|agent| AgentDefinitionSnapshot {
-                    agent_type: agent.agent_type,
-                    when_to_use: agent.when_to_use,
-                    source: agent.source.official_name().to_string(),
-                })
-                .collect(),
-        }
-    }
 }
 
 const SOURCE_PRIORITY: [AgentDefinitionSource; 6] = [

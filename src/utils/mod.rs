@@ -107,6 +107,7 @@ pub mod immediate_command;
 pub mod in_process_teammate_helpers;
 pub mod intl;
 pub mod iocraft_color;
+pub mod jetbrains;
 pub(crate) mod js_date;
 pub mod js_sort;
 pub mod json;

@@ -12,10 +12,10 @@ use super::messages::{AssistantThinkingMessage, StreamingAssistantTextMessage};
 use super::status_notices::StatusNotices;
 use crate::components::offscreen_freeze::OffscreenFreeze;
 use crate::screens::repl::Screen;
+use crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult;
 use crate::utils::classifier_approvals::{ClassifierApprovalsState, ClassifierChecking};
 use crate::utils::collapse_read_search::collapse_read_search_groups;
 use crate::utils::debug::component_profile_enabled;
-use crate::utils::status_notice_definitions::{StatusNoticeContext, get_active_notices};
 use crate::utils::theme::ThemeName;
 use iocraft::prelude::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -1154,28 +1154,42 @@ pub(crate) fn logo_header_render_count() -> usize {
 /// own inner freeze for AppState/terminal-size driven updates.
 #[derive(Default, Props)]
 struct LogoHeaderProps {
-    status_notice_context: StatusNoticeContext,
+    agent_definitions: Option<Arc<AgentDefinitionsResult>>,
 }
 
+/// CC `<Box flexDirection="column" gap={1}><LogoV2 /><Suspense
+/// fallback={null}><StatusNotices …/></Suspense></Box>` (`Messages.tsx:86-93`):
+/// StatusNotices draws a transparent Fragment when it has nothing, which
+/// takes no gap, as CC's `null` does.
+///
+/// React re-renders only the component whose state changed; iocraft re-runs
+/// the path from the nearest Memo down to it, so this body runs again when
+/// either child has an update of its own. A Memo around each child keeps
+/// that from reaching the other: LogoV2's own updates (terminal size,
+/// AppState) do not re-run StatusNotices and its auth reads, and the memory
+/// files arriving in StatusNotices do not re-render LogoV2. Each re-renders
+/// with this header otherwise, as in React — on a theme change (a context
+/// iocraft does not push past a Memo) or new agent definitions.
 #[component]
-fn LogoHeader(props: &LogoHeaderProps) -> impl Into<AnyElement<'static>> {
+fn LogoHeader(props: &LogoHeaderProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
     #[cfg(test)]
     LOGO_HEADER_RENDER_COUNT.with(|count| count.set(count.get() + 1));
 
-    let status_notices =
-        (!get_active_notices(&props.status_notice_context).is_empty()).then(|| {
-            element! {
-                View(margin_top: 1u32) {
-                    StatusNotices(context: props.status_notice_context.clone())
-                }
-            }
-        });
-
+    let (theme_name, _) = crate::components::design_system::theme_provider::use_theme(&hooks);
+    let agent_definitions = props.agent_definitions.clone();
+    let status_notices_memo_key = format!(
+        "status-notices:{theme_name:?}:{:?}",
+        agent_definitions.as_ref().map(Arc::as_ptr)
+    );
     element! {
         OffscreenFreeze {
-            View(flex_direction: FlexDirection::Column) {
-                Logo
-                #(status_notices)
+            View(flex_direction: FlexDirection::Column, gap: 1u32) {
+                Memo(key: "logo".to_string(), memo_key: format!("logo:{theme_name:?}"), compare: memo_key_eq as MemoComparator) {
+                    Logo
+                }
+                Memo(key: "status-notices".to_string(), memo_key: status_notices_memo_key, compare: memo_key_eq as MemoComparator) {
+                    StatusNotices(agent_definitions: agent_definitions)
+                }
             }
         }
     }
@@ -1215,11 +1229,9 @@ struct MessagesImplProps {
     /// main-screen transcripts. Empty-session Cometix still renders Logo in
     /// REPL because there is no empty Messages node yet.
     pub show_logo: bool,
-    /// Maps to CC `components/Messages.tsx` LogoHeader → `StatusNotices`.
-    /// Official `StatusNotices` builds this from global config/auth/memory/IDE
-    /// reads; Cometix accepts a pure startup snapshot to preserve safe UI
-    /// boundaries until runtime producers are wired.
-    pub status_notice_context: StatusNoticeContext,
+    /// Maps to CC `Messages.tsx:266` `agentDefinitions?`, which LogoHeader
+    /// hands StatusNotices (`:91`).
+    pub agent_definitions: Option<Arc<AgentDefinitionsResult>>,
     /// Maps to: CC `Messages.tsx:254-258` `toolJSX`, of which Messages reads
     /// only `shouldContinueAnimation` (`:764-765`). This port's counterpart
     /// is an active local command UI (CC local-jsx, `CommandKind::LocalUi`)
@@ -1640,7 +1652,9 @@ struct MessagesMemoKey {
     expand_thinking: bool,
     expand_collapsed_read_search: bool,
     show_logo: bool,
-    status_notice_context: StatusNoticeContext,
+    /// The definitions' identity: CC compares `agentDefinitions` with `!==`
+    /// (`Messages.tsx:1052`), where `Arc`'s `==` compares the values.
+    agent_definitions: Option<usize>,
     columns: u16,
     local_command_ui_pauses_animation: bool,
     tool_use_confirm_queue_len: usize,
@@ -1828,7 +1842,10 @@ impl Component for MessagesImpl {
             expand_thinking,
             expand_collapsed_read_search,
             show_logo: props.show_logo,
-            status_notice_context: props.status_notice_context.clone(),
+            agent_definitions: props
+                .agent_definitions
+                .as_ref()
+                .map(|definitions| Arc::as_ptr(definitions) as usize),
             columns: terminal_cols,
             local_command_ui_pauses_animation: props.local_command_ui_pauses_animation,
             tool_use_confirm_queue_len: props.tool_use_confirm_queue_len,
@@ -1883,17 +1900,21 @@ impl Component for MessagesImpl {
             });
         let mut children = Vec::<AnyElement<'static>>::new();
         if props.show_logo && !props.render_range.is_some_and(|(start, _)| start > 0) {
-            let status_notice_context = props.status_notice_context.clone();
-            // CC React.memo compares LogoHeader props only. Terminal width is
+            let agent_definitions = props.agent_definitions.clone();
+            // CC React.memo compares LogoHeader props only, `agentDefinitions`
+            // by identity (`Messages.tsx:78-82`). Terminal width is
             // deliberately absent: LogoV2's own terminal-size hook invalidates
             // its child subtree without dirtying the header from parent frames.
             // The theme is here because React re-renders a context consumer
             // past the memo and iocraft does not.
-            let logo_memo_key = format!("logo-header:{theme_name:?}:{status_notice_context:?}");
+            let logo_memo_key = format!(
+                "logo-header:{theme_name:?}:{:?}",
+                agent_definitions.as_ref().map(Arc::as_ptr)
+            );
             children.push(
                 element! {
                     Memo(key: "logo-header".to_string(), memo_key: logo_memo_key, compare: memo_key_eq as MemoComparator) {
-                        LogoHeader(status_notice_context: status_notice_context)
+                        LogoHeader(agent_definitions: agent_definitions)
                     }
                 }
                 .into(),
@@ -2089,7 +2110,8 @@ pub struct MessagesProps {
     pub show_all_in_transcript: bool,
     pub hide_logo: bool,
     pub is_loading: bool,
-    pub status_notice_context: StatusNoticeContext,
+    /// Maps to CC `Messages.tsx:266` `agentDefinitions?`.
+    pub agent_definitions: Option<Arc<AgentDefinitionsResult>>,
     /// Maps to: CC `Messages.tsx:254-258` `toolJSX` — see
     /// `MessagesImplProps::local_command_ui_pauses_animation`. The prompt site
     /// passes REPL's (REPL.tsx:6165); the transcript site passes `null`
@@ -2140,7 +2162,7 @@ pub fn Messages(props: &MessagesProps) -> impl Into<AnyElement<'static>> {
             is_transcript_mode: is_transcript_mode,
             show_all_in_transcript: props.show_all_in_transcript,
             show_logo: !props.hide_logo,
-            status_notice_context: props.status_notice_context.clone(),
+            agent_definitions: props.agent_definitions.clone(),
             local_command_ui_pauses_animation: props.local_command_ui_pauses_animation,
             tool_use_confirm_queue_len: props.tool_use_confirm_queue_len,
             is_message_selector_visible: props.is_message_selector_visible,
@@ -2160,8 +2182,8 @@ pub fn Messages(props: &MessagesProps) -> impl Into<AnyElement<'static>> {
 mod tests {
     use super::*;
     use crate::types::message::{SystemMessageLevel, ToolResultStatus, ToolUseStatus};
-    use crate::utils::status_notice_definitions::{MAX_MEMORY_CHARACTER_COUNT, MemoryFileInfo};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
     use crate::utils::theme;
     use futures::StreamExt;
 
@@ -2525,40 +2547,157 @@ mod tests {
             .to_string()
     }
 
+    /// CC `Messages.tsx:78-95`: LogoHeader puts StatusNotices one blank line
+    /// under the logo (`gap={1}`); StatusNotices reads the memory files
+    /// itself and draws nothing until they arrive (the Suspense fallback).
     #[test]
     fn messages_logo_header_renders_status_notices_at_official_boundary() {
+        use crate::utils::test_render::{KeyBatch, play_keys};
+        const NOTICE: &str = "Large CLAUDE.md will impact performance";
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let large = "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1);
+        let _project = TempProjectDir::with_files(&[("CLAUDE.md", &large)]);
         let current_theme = *theme::current();
         let messages = Arc::new(vec![RenderableMessage::user("u1", "hello")]);
-        let status_notice_context = StatusNoticeContext {
-            cwd: "/repo".to_string(),
-            memory_files: vec![MemoryFileInfo {
-                path: "/repo/CLAUDE.md".to_string(),
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
-            }],
-            ..StatusNoticeContext::default()
-        };
 
-        let rendered = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
+        eprintln!("waiting for: the large CLAUDE.md notice under the logo");
+        let played = play_keys(
+            element! {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            Messages(
+                                messages: Arc::clone(&messages),
+                                hide_logo: false,
+                                agent_definitions: Some(Arc::new(AgentDefinitionsResult::default())),
+                            )
+                        }.into_any()),
+                    )
+                }
+            }
+            .into_any(),
+            (120, 40),
+            vec![KeyBatch::after(NOTICE, Vec::new())],
+        );
+
+        let first = played.frames[0].to_string();
+        assert!(!first.contains(NOTICE), "canvas=\n{first}");
+        let rendered = played.settled[0].to_string();
+        assert!(rendered.contains("hello"), "canvas=\n{rendered}");
+        // The gap: the line above the notice is blank.
+        let lines = rendered.lines().collect::<Vec<_>>();
+        let notice_line = lines
+            .iter()
+            .position(|line| line.contains(NOTICE))
+            .expect("notice line");
+        assert!(
+            notice_line > 0 && lines[notice_line - 1].trim().is_empty(),
+            "canvas=\n{rendered}"
+        );
+    }
+
+    #[derive(Default, Props)]
+    struct ResizeKeyProbeProps {
+        agent_definitions: Option<Arc<AgentDefinitionsResult>>,
+    }
+
+    /// Messages under a key counter, so a key after a resize gives a frame
+    /// that shows the resize handled.
+    #[component]
+    fn ResizeKeyProbe(
+        props: &ResizeKeyProbeProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let mut keys = hooks.use_state(|| 0usize);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event {
+                if key.kind == KeyEventKind::Press {
+                    keys.set(keys.get() + 1);
+                }
+            }
+        });
+        let messages = hooks.use_const(|| Arc::new(vec![RenderableMessage::user("u1", "hello")]));
+        let agent_definitions = props.agent_definitions.clone();
+        element! {
+            View(flex_direction: FlexDirection::Column) {
+                Text(content: format!("keys={}", keys.get()))
                 crate::state::app_state::AppStateProvider(
                     children: crate::state::app_state::ProviderChildren::new(move || element! {
                         Messages(
                             messages: Arc::clone(&messages),
                             hide_logo: false,
-                            status_notice_context: status_notice_context.clone(),
+                            agent_definitions: agent_definitions.clone(),
                         )
                     }.into_any()),
                 )
             }
         }
-        .render(Some(120))
-        .to_string();
+    }
+
+    /// React re-renders only the component whose state changed, so LogoV2
+    /// taking a new terminal size does not re-render StatusNotices (which
+    /// would read the auth sources again). iocraft re-runs LogoHeader on
+    /// LogoV2's update; the Memo around StatusNotices keeps it out.
+    #[test]
+    fn a_logo_update_does_not_re_evaluate_the_status_notices() {
+        const NOTICE: &str = "Large CLAUDE.md will impact performance";
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let large = "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1);
+        let _project = TempProjectDir::with_files(&[("CLAUDE.md", &large)]);
+        let current_theme = *theme::current();
+        let (events_tx, events) = async_channel::unbounded();
+
+        futures::executor::block_on(async {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    ResizeKeyProbe(agent_definitions: Some(Arc::new(AgentDefinitionsResult::default())))
+                }
+            };
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 40),
+            ));
+            eprintln!("waiting for: the status notice");
+            loop {
+                let canvas = render_loop.next().await.expect("frame");
+                if canvas.to_string().contains(NOTICE) {
+                    break;
+                }
+            }
+            reset_logo_header_render_count();
+            crate::components::status_notices::STATUS_NOTICES_EVALUATIONS
+                .with(|count| count.set(0));
+
+            events_tx
+                .try_send(TerminalEvent::Resize(100, 40))
+                .expect("event channel open");
+            events_tx
+                .try_send(TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::F(1),
+                )))
+                .expect("event channel open");
+            eprintln!("waiting for: keys=1");
+            loop {
+                let canvas = render_loop.next().await.expect("frame");
+                if canvas.to_string().contains("keys=1") {
+                    break;
+                }
+            }
+        });
 
         assert!(
-            rendered.contains("Large CLAUDE.md will impact performance"),
-            "canvas=\n{rendered}"
+            logo_header_render_count() > 0,
+            "the resize never reached LogoV2, so this checks nothing"
         );
-        assert!(rendered.contains("hello"), "canvas=\n{rendered}");
+        assert_eq!(
+            crate::components::status_notices::STATUS_NOTICES_EVALUATIONS
+                .with(std::cell::Cell::get),
+            0
+        );
     }
 
     #[test]

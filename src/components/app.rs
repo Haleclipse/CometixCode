@@ -15,7 +15,6 @@
 //!
 //! Capability grades: `docs/ENTRY_OWNERSHIP_AUDIT.md`.
 
-use crate::interactive_helpers::default_status_notice_context;
 use crate::state::app_state::{AppStateProvider, ProviderChildren};
 use crate::state::store::AppStore;
 use iocraft::prelude::*;
@@ -73,13 +72,6 @@ pub fn App(props: &AppProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>>
     let agent_generator_runtime = hooks
         .use_const(crate::components::agents::generate_agent::production_agent_generator_runtime);
 
-    // CC's status notices do not read an IDE installation status: the
-    // JetBrains notice asks `isSupportedJetBrainsTerminal()` and
-    // `isJetBrainsPluginInstalledCachedSync(ideType)`
-    // (`statusNoticeDefinitions.tsx:216-233`). The parameter belongs to the
-    // Rust context, which still carries it.
-    let status_notice_context = hooks.use_const(|| default_status_notice_context(None));
-
     // Maps to: CC `App.tsx:28-33` — the AppState provider wraps `children`.
     // FpsMetricsProvider (:26) / StatsProvider (:27) are diagnostics layers
     // with no Rust counterpart yet; their position is above this provider.
@@ -101,11 +93,9 @@ pub fn App(props: &AppProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>>
             children: ProviderChildren::new(move || {
                 element! {
                     View {
-                        ContextProvider(value: Context::owned(status_notice_context.clone())) {
-                            ContextProvider(value: Context::owned(external_editor_runtime)) {
-                                ContextProvider(value: Context::owned(agent_generator_runtime.clone())) {
-                                    #(children.render())
-                                }
+                        ContextProvider(value: Context::owned(external_editor_runtime)) {
+                            ContextProvider(value: Context::owned(agent_generator_runtime.clone())) {
+                                #(children.render())
                             }
                         }
                     }

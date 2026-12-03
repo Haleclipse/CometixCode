@@ -1,26 +1,12 @@
 //! Maps to: CC `utils/statusNoticeHelpers.ts`.
 
+use crate::tools::agent_tool::load_agents_dir::{AgentDefinitionSource, AgentDefinitionsResult};
+
 pub const AGENT_DESCRIPTIONS_THRESHOLD: u64 = 15_000;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AgentDefinitionSnapshot {
-    /// Maps to CC `AgentDefinition.agentType`.
-    pub agent_type: String,
-    /// Maps to CC `AgentDefinition.whenToUse`.
-    pub when_to_use: String,
-    /// Maps to CC `AgentDefinition.source`.
-    pub source: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AgentDefinitionsSnapshot {
-    /// Maps to CC `AgentDefinitionsResult.activeAgents`.
-    pub active_agents: Vec<AgentDefinitionSnapshot>,
-}
 
 /// Maps to CC `getAgentDescriptionsTotalTokens(...)`.
 pub fn get_agent_descriptions_total_tokens(
-    agent_definitions: Option<&AgentDefinitionsSnapshot>,
+    agent_definitions: Option<&AgentDefinitionsResult>,
 ) -> u64 {
     let Some(agent_definitions) = agent_definitions else {
         return 0;
@@ -29,7 +15,7 @@ pub fn get_agent_descriptions_total_tokens(
     agent_definitions
         .active_agents
         .iter()
-        .filter(|agent| agent.source != "built-in")
+        .filter(|agent| agent.source != AgentDefinitionSource::BuiltIn)
         .map(|agent| {
             crate::services::token_estimation::rough_token_count_estimation(&format!(
                 "{}: {}",
@@ -42,22 +28,26 @@ pub fn get_agent_descriptions_total_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent;
+    use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
 
     #[test]
     fn agent_description_tokens_skip_built_in_agents() {
-        let definitions = AgentDefinitionsSnapshot {
+        let definitions = AgentDefinitionsResult {
             active_agents: vec![
-                AgentDefinitionSnapshot {
+                AgentDefinition {
                     agent_type: "general-purpose".to_string(),
                     when_to_use: "Built in".to_string(),
-                    source: "built-in".to_string(),
+                    ..general_purpose_agent()
                 },
-                AgentDefinitionSnapshot {
+                AgentDefinition {
                     agent_type: "reviewer".to_string(),
                     when_to_use: "Review code changes".to_string(),
-                    source: "project".to_string(),
+                    source: AgentDefinitionSource::ProjectSettings,
+                    ..general_purpose_agent()
                 },
             ],
+            ..AgentDefinitionsResult::default()
         };
 
         // CC `statusNoticeHelpers.ts` sums `roughTokenCountEstimation` over

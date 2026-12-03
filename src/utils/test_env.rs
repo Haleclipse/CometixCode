@@ -1232,6 +1232,31 @@ impl Default for Latch {
 mod tests {
     use super::*;
 
+    #[test]
+    fn auth_token_and_api_key_guards_restore_distinct_sentinels() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _restore_token = EnvVarGuard::preserve("ANTHROPIC_AUTH_TOKEN");
+        let _restore_api_key = EnvVarGuard::preserve("ANTHROPIC_API_KEY");
+        crate::utils::process_env::set("ANTHROPIC_AUTH_TOKEN", "token-sentinel");
+        crate::utils::process_env::set("ANTHROPIC_API_KEY", "api-key-sentinel");
+
+        {
+            let _token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", "token-under-test");
+            let _api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", "api-key-under-test");
+        }
+
+        assert_eq!(
+            crate::utils::process_env::var("ANTHROPIC_AUTH_TOKEN").as_deref(),
+            Some("token-sentinel")
+        );
+        assert_eq!(
+            crate::utils::process_env::var("ANTHROPIC_API_KEY").as_deref(),
+            Some("api-key-sentinel")
+        );
+    }
+
     /// The TLS stand-in's certificate is good for 825 days only (macOS's
     /// limit, [`FakeOAuthServer::start_tls`]): this fails 60 days before it
     /// expires, with what to do, instead of every HTTPS test failing on the

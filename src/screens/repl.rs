@@ -43,6 +43,7 @@ use crate::services::tools::tool_execution::check_permissions_and_call_tool_with
 use crate::services::tools::tool_orchestration::run_tools_for_message;
 use crate::tool::ToolPermissionContext;
 use crate::tool::ToolUseContext;
+use crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult;
 use crate::types::command::LocalCommandUiDone;
 use crate::types::message::Message;
 use crate::types::message::{
@@ -56,7 +57,6 @@ use crate::utils::process_user_input::process_slash_command::{
     LocalCommandUi, LocalSettingsTab, SlashCommandAction, SlashCommandInvocation,
 };
 use crate::utils::session_restore::ResumeRestoreStores;
-use crate::utils::status_notice_definitions::StatusNoticeContext;
 use crate::utils::swarm::it2_setup_prompt::{It2SetupPrompt, It2SetupPromptRequest};
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
@@ -2646,7 +2646,7 @@ fn messages_memo_key(
     rows: u16,
     classifier_checking_tool_use_id: Option<&str>,
     classifier_checking_is_auto: bool,
-    status_notice_context: &StatusNoticeContext,
+    agent_definitions: &Arc<AgentDefinitionsResult>,
     streaming_text: Option<&str>,
     in_progress_tool_use_ids: &std::collections::HashSet<String>,
     streaming_tool_use_ids: &std::collections::HashSet<String>,
@@ -2665,7 +2665,7 @@ fn messages_memo_key(
         false,
         classifier_checking_tool_use_id,
         classifier_checking_is_auto,
-        status_notice_context,
+        agent_definitions,
         streaming_text,
         None,
         Screen::Prompt,
@@ -2776,7 +2776,7 @@ fn messages_memo_key_for_screen(
     is_message_selector_visible: bool,
     classifier_checking_tool_use_id: Option<&str>,
     classifier_checking_is_auto: bool,
-    status_notice_context: &StatusNoticeContext,
+    agent_definitions: &Arc<AgentDefinitionsResult>,
     streaming_text: Option<&str>,
     streaming_thinking: Option<&crate::utils::messages::StreamingThinking>,
     screen: Screen,
@@ -2820,7 +2820,8 @@ fn messages_memo_key_for_screen(
         is_message_selector_visible,
         classifier_checking_tool_use_id,
         classifier_checking_is_auto,
-        status_notice_context,
+        // CC compares `agentDefinitions` by identity (`Messages.tsx:1052`).
+        Arc::as_ptr(agent_definitions),
         streaming_text,
         crate::components::messages_list::streaming_thinking_memo_key(streaming_thinking),
         screen,
@@ -2949,7 +2950,7 @@ fn memoized_messages(
     columns: u16,
     rows: u16,
     classifier_approvals: ClassifierApprovalsState,
-    status_notice_context: StatusNoticeContext,
+    agent_definitions: Arc<AgentDefinitionsResult>,
     streaming_text: Option<String>,
     in_progress_tool_use_ids: Arc<std::collections::HashSet<String>>,
     streaming_tool_use_ids: Arc<std::collections::HashSet<String>>,
@@ -2967,7 +2968,7 @@ fn memoized_messages(
         0,
         false,
         classifier_approvals,
-        status_notice_context,
+        agent_definitions,
         streaming_text,
         None,
         Screen::Prompt,
@@ -3000,7 +3001,7 @@ fn memoized_messages_for_screen(
     tool_use_confirm_queue_len: usize,
     is_message_selector_visible: bool,
     classifier_approvals: ClassifierApprovalsState,
-    status_notice_context: StatusNoticeContext,
+    agent_definitions: Arc<AgentDefinitionsResult>,
     streaming_text: Option<String>,
     // CC `REPL.tsx:5836` — the transcript site's `streamingThinking`; the
     // prompt site passes none.
@@ -3032,7 +3033,7 @@ fn memoized_messages_for_screen(
         is_message_selector_visible,
         classifier_approvals.checking_tool_use_id(),
         classifier_approvals.checking_is_auto(),
-        &status_notice_context,
+        &agent_definitions,
         streaming_text.as_deref(),
         streaming_thinking.as_deref(),
         screen,
@@ -3065,7 +3066,7 @@ fn memoized_messages_for_screen(
                 is_message_selector_visible: is_message_selector_visible,
                 classifier_checking_tool_use_id: classifier_checking_tool_use_id,
                 classifier_checking_is_auto: classifier_checking_is_auto,
-                status_notice_context: status_notice_context,
+                agent_definitions: Some(agent_definitions),
                 streaming_text: streaming_text,
                 in_progress_tool_use_ids: in_progress_tool_use_ids,
                 streaming_tool_use_ids: streaming_tool_use_ids,
@@ -5427,10 +5428,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             scheduler
         }))
     });
-    let status_notice_context = hooks
-        .try_use_context::<StatusNoticeContext>()
-        .map(|context| (*context).clone())
-        .unwrap_or_default();
+    // CC `REPL.tsx:976`, handed to both Messages sites (`:5830`, `:6177`).
+    let agent_definitions =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.agent_definitions.clone());
     let external_editor_runtime = hooks
         .try_use_context::<crate::utils::prompt_editor::ExternalEditorRuntime>()
         .map(|runtime| *runtime);
@@ -10868,7 +10868,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     messages_tool_use_confirm_queue_len,
                     messages_selector_visible,
                     classifier_approvals.read().clone(),
-                    status_notice_context.clone(),
+                    agent_definitions.clone(),
                     None,
                     transcript_streaming_thinking.clone(),
                     screen.get(),
@@ -10897,7 +10897,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     messages_tool_use_confirm_queue_len,
                     messages_selector_visible,
                     classifier_approvals.read().clone(),
-                    status_notice_context.clone(),
+                    agent_definitions.clone(),
                     // CC's transcript Messages has no `streamingText`
                     // (`REPL.tsx:5819-5843`); the prompt site's is `:6180-6182`.
                     if is_transcript_screen {
@@ -16967,6 +16967,7 @@ mod tests {
             .expect("fixture should process");
             result.renderable_messages.clone()
         });
+        let agent_definitions = hooks.use_const(|| Arc::new(AgentDefinitionsResult::default()));
 
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
@@ -16983,7 +16984,7 @@ mod tests {
                                 cols,
                                 rows,
                                 ClassifierApprovalsState::default(),
-                                StatusNoticeContext::default(),
+                                Arc::clone(&agent_definitions),
                                 None,
                                 Arc::new(std::collections::HashSet::new()),
                                 Arc::new(std::collections::HashSet::new()),
@@ -17982,21 +17983,12 @@ mod tests {
         );
     }
 
-    #[derive(Default, Props)]
-    struct ReplStatusNoticeHarnessProps {
-        context: StatusNoticeContext,
-    }
-
     #[component]
-    fn ReplStatusNoticeHarness(
-        props: &ReplStatusNoticeHarnessProps,
-    ) -> impl Into<AnyElement<'static>> {
+    fn ReplStatusNoticeHarness() -> impl Into<AnyElement<'static>> {
         let current_theme = *theme::current();
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                ContextProvider(value: Context::owned(props.context.clone())) {
-                    IsolatedRepl
-                }
+                IsolatedRepl
             }
         }
     }
@@ -18016,6 +18008,7 @@ mod tests {
                 "restored session row",
             )])
         });
+        let agent_definitions = hooks.use_const(|| Arc::new(AgentDefinitionsResult::default()));
 
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
@@ -18032,7 +18025,7 @@ mod tests {
                                 cols,
                                 rows,
                                 ClassifierApprovalsState::default(),
-                                StatusNoticeContext::default(),
+                                Arc::clone(&agent_definitions),
                                 None,
                                 Arc::new(std::collections::HashSet::new()),
                                 Arc::new(std::collections::HashSet::new()),
@@ -18379,10 +18372,6 @@ mod tests {
             })
     }
 
-    fn repl_status_notice_app(context: StatusNoticeContext) -> AnyElement<'static> {
-        element!(ReplStatusNoticeHarness(context: context)).into_any()
-    }
-
     #[test]
     fn command_keybinding_executes_slash_command_without_clearing_prompt() {
         // Mirror the process runtime published by the production entrypoint.
@@ -18422,24 +18411,22 @@ mod tests {
         );
     }
 
+    /// CC `Messages.tsx:78-95`: the empty session's LogoHeader carries
+    /// StatusNotices, which reads the memory files itself — a CLAUDE.md over
+    /// the limit in the project shows its notice under the logo.
     #[test]
     fn repl_empty_session_renders_status_notices_at_logo_header_boundary() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let context = StatusNoticeContext {
-            cwd: "/repo".to_string(),
-            memory_files: vec![crate::utils::status_notice_definitions::MemoryFileInfo {
-                path: "/repo/CLAUDE.md".to_string(),
-                content: "x".repeat(
-                    crate::utils::status_notice_definitions::MAX_MEMORY_CHARACTER_COUNT + 1,
-                ),
-            }],
-            ..StatusNoticeContext::default()
-        };
+        let _guard = env_lock().lock().expect("env lock should not be poisoned");
+        let large = "x".repeat(crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT + 1);
+        let _project_dir = TempProjectDir::with_files(&[("CLAUDE.md", &large)]);
 
-        // Waits for the logo header and both notice lines on one frame.
-        let canvases = run_repl_script(
-            repl_status_notice_app(context),
+        // Waits for the logo header and the notice on one frame. The notice is
+        // one wrapping paragraph of 81 columns with its figure and padding, so
+        // the terminal is wider than the mock default of 80.
+        let canvases = futures::executor::block_on(drive_repl_script(
+            element!(ReplStatusNoticeHarness).into_any(),
             vec![script_step(
                 &[
                     "Cometix Code",
@@ -18448,7 +18435,9 @@ mod tests {
                 ],
                 Vec::new(),
             )],
-        );
+            false,
+            Some((120, 40)),
+        ));
         let text = canvas_lines(canvases.last().expect("status notice frame")).join("\n");
 
         assert!(text.contains("Cometix Code"), "canvas=\n{text}");
@@ -19456,7 +19445,7 @@ mod tests {
     #[test]
     fn messages_memo_key_tracks_verbose_gate() {
         let messages = Arc::new(vec![RenderableMessage::user("u1", "hello")]);
-        let status_notice_context = StatusNoticeContext::default();
+        let agent_definitions = Arc::new(AgentDefinitionsResult::default());
         let collapsed = messages_memo_key(
             &messages,
             0,
@@ -19467,7 +19456,7 @@ mod tests {
             24,
             None,
             false,
-            &status_notice_context,
+            &agent_definitions,
             None,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
@@ -19483,7 +19472,7 @@ mod tests {
             24,
             None,
             false,
-            &status_notice_context,
+            &agent_definitions,
             None,
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
@@ -19506,7 +19495,7 @@ mod tests {
     #[test]
     fn messages_memo_key_tracks_in_progress_tool_use_ids() {
         let messages = Arc::new(vec![RenderableMessage::user("u1", "hello")]);
-        let status_notice_context = StatusNoticeContext::default();
+        let agent_definitions = Arc::new(AgentDefinitionsResult::default());
         let key = |live: &[&str]| {
             let live = live
                 .iter()
@@ -19522,7 +19511,7 @@ mod tests {
                 24,
                 None,
                 false,
-                &status_notice_context,
+                &agent_definitions,
                 None,
                 &live,
                 &std::collections::HashSet::new(),
@@ -19551,7 +19540,7 @@ mod tests {
     #[test]
     fn messages_memo_key_tracks_streaming_tool_use_ids() {
         let messages = Arc::new(vec![RenderableMessage::user("u1", "hello")]);
-        let status_notice_context = StatusNoticeContext::default();
+        let agent_definitions = Arc::new(AgentDefinitionsResult::default());
         let key = |streaming: &[&str]| {
             let streaming = streaming
                 .iter()
@@ -19567,7 +19556,7 @@ mod tests {
                 24,
                 None,
                 false,
-                &status_notice_context,
+                &agent_definitions,
                 None,
                 &std::collections::HashSet::new(),
                 &streaming,
@@ -19588,7 +19577,7 @@ mod tests {
     #[test]
     fn messages_memo_key_tracks_the_tool_pool_by_name() {
         let messages = Arc::new(vec![RenderableMessage::user("u1", "hello")]);
-        let status_notice_context = StatusNoticeContext::default();
+        let agent_definitions = Arc::new(AgentDefinitionsResult::default());
         let key = |names: &[&str]| {
             let tools = names
                 .iter()
@@ -19607,7 +19596,7 @@ mod tests {
                 24,
                 None,
                 false,
-                &status_notice_context,
+                &agent_definitions,
                 None,
                 &std::collections::HashSet::new(),
                 &std::collections::HashSet::new(),
@@ -19627,7 +19616,7 @@ mod tests {
         // ThemeProvider value changes; this memo must let a theme change
         // alone through.
         let messages = Arc::new(vec![RenderableMessage::user("u1", "hello")]);
-        let status_notice_context = StatusNoticeContext::default();
+        let agent_definitions = Arc::new(AgentDefinitionsResult::default());
         let key = |theme| {
             messages_memo_key_for_screen(
                 &messages,
@@ -19642,7 +19631,7 @@ mod tests {
                 false,
                 None,
                 false,
-                &status_notice_context,
+                &agent_definitions,
                 None,
                 None,
                 Screen::Prompt,
@@ -28597,6 +28586,14 @@ mod tests {
     fn logo_header_hot_path_avoids_uncached_auth_io_during_idle_input_and_suggestions() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
+        // StatusNotices reads the memory files off the render thread from
+        // mount and evaluates its notices, auth reads included, once they
+        // arrive (CC's Suspense resolving); that startup step is not an idle
+        // or input frame. A CLAUDE.md over the limit makes its end visible.
+        const NOTICE: &str = "Large CLAUDE.md will impact performance";
+        let _guard = env_lock().lock().expect("env lock should not be poisoned");
+        let large = "x".repeat(crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT + 1);
+        let _project_dir = TempProjectDir::with_files(&[("CLAUDE.md", &large)]);
         crate::components::messages_list::reset_logo_header_render_count();
         crate::components::logo_v2::logo_v2::reset_logo_display_data_current_call_count();
         crate::utils::auth::reset_auth_io_probe();
@@ -28614,10 +28611,21 @@ mod tests {
 
             let first = render_loop.next().await.expect("initial REPL frame");
             assert!(first.to_string().contains("Cometix Code"));
+            eprintln!("waiting for the status notice");
+            loop {
+                let canvas = render_loop
+                    .next()
+                    .await
+                    .unwrap_or_else(|| panic!("the render loop ended before the status notice"));
+                if canvas.to_string().contains(NOTICE) {
+                    break;
+                }
+            }
 
-            // The first frame may read startup/cached display inputs. From this
-            // point onward idle parent updates, prompt input, and suggestion
-            // navigation must not re-enter Logo or uncached auth boundaries.
+            // Startup may read display inputs, the status notices' included.
+            // From this point onward parent updates, prompt input, and
+            // suggestion navigation must not re-enter Logo or uncached auth
+            // boundaries.
             crate::components::messages_list::reset_logo_header_render_count();
             crate::components::logo_v2::logo_v2::reset_logo_display_data_current_call_count();
             crate::utils::suggestions::command_suggestions::reset_command_suggestion_probe();

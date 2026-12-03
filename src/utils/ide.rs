@@ -121,6 +121,21 @@ pub fn to_ide_display_name(terminal: Option<&str>) -> String {
     capitalize_ascii(terminal)
 }
 
+/// Maps to: CC `utils/ide.ts:275-277` `isSupportedJetBrainsTerminal`. CC
+/// reads `envDynamic.terminal` and memoizes; `env.terminal` and no memo here,
+/// as in [`is_supported_terminal`].
+pub fn is_supported_jetbrains_terminal() -> bool {
+    is_jetbrains_ide(crate::utils::env::get().terminal.as_deref())
+}
+
+/// Maps to: CC `utils/ide.ts:287-292` `getTerminalIdeType`.
+pub fn get_terminal_ide_type() -> Option<String> {
+    if !is_supported_terminal() {
+        return None;
+    }
+    crate::utils::env::get().terminal.clone()
+}
+
 /// Maps to: CC `utils/ide.ts:271-285` `isSupportedTerminal`: the terminal is a
 /// supported VS Code or JetBrains one, or `FORCE_CODE_TERMINAL` is set.
 ///

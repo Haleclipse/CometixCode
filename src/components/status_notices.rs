@@ -1,180 +1,86 @@
 //! Maps to: CC `components/StatusNotices.tsx`.
-//!
-//! Safety boundary: official `StatusNotices` constructs context by reading
-//! global config, memory files, auth state, and IDE plugin state. Cometix accepts
-//! a prebuilt `StatusNoticeContext` snapshot and renders active notices only.
 
-use crate::constants::figures::figures;
-use crate::utils::format::format_number;
-use crate::utils::status_notice_definitions::{
-    JETBRAINS_MARKETPLACE_URL, MAX_MEMORY_CHARACTER_COUNT, MemoryFileInfo, StatusNoticeContext,
-    StatusNoticeId, get_active_notices, get_large_memory_files, status_notice_memory_display_path,
-};
-use crate::utils::status_notice_helpers::{
-    AGENT_DESCRIPTIONS_THRESHOLD, get_agent_descriptions_total_tokens,
-};
+use std::sync::Arc;
+
 use iocraft::prelude::*;
+
+use crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult;
+use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
+use crate::utils::config::load_global_config;
+use crate::utils::status_notice_definitions::{StatusNoticeContext, get_active_notices};
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread's StatusNotices have evaluated the notice
+    /// definitions (each evaluation reads the auth sources).
+    pub(crate) static STATUS_NOTICES_EVALUATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 #[derive(Default, Props)]
 pub struct StatusNoticesProps {
-    pub context: StatusNoticeContext,
+    /// CC `agentDefinitions?: AgentDefinitionsResult`.
+    pub agent_definitions: Option<Arc<AgentDefinitionsResult>>,
 }
 
+/// Maps to: CC `StatusNotices.tsx:21-43`. The context is put together as it
+/// renders: the global config, the agent definitions it is handed and
+/// `use(getMemoryFiles())`. That read runs on a thread from mount; until it
+/// arrives nothing is drawn, as LogoHeader's `<Suspense fallback={null}>`
+/// draws nothing (`Messages.tsx:90-92`).
 #[component]
-pub fn StatusNotices(props: &StatusNoticesProps, hooks: Hooks) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<crate::utils::theme::Theme>();
-    let active_notices = get_active_notices(&props.context);
+pub fn StatusNotices(
+    props: &StatusNoticesProps,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let theme = *hooks.use_context::<crate::utils::theme::Theme>();
+    let mut memory_files = hooks.use_state(|| None::<Vec<ClaudeMdFile>>);
+    let memory_files_receiver = hooks.use_const(|| {
+        let (sender, receiver) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("status-notices-memory-files".to_string())
+            .spawn(move || {
+                let _ = sender.send_blocking(discover_claude_md_files());
+                #[cfg(test)]
+                let _ = tests::MEMORY_FILES_SENT.0.send_blocking(());
+            });
+        Arc::new(receiver)
+    });
+    hooks.use_future(async move {
+        if let Ok(files) = memory_files_receiver.recv().await {
+            memory_files.set(Some(files));
+        }
+    });
+
+    let Some(memory_files) = memory_files.read().clone() else {
+        return element! { Fragment }.into_any();
+    };
+    let context = StatusNoticeContext {
+        config: load_global_config(),
+        agent_definitions: props.agent_definitions.clone(),
+        memory_files,
+    };
+    #[cfg(test)]
+    STATUS_NOTICES_EVALUATIONS.with(|count| count.set(count.get() + 1));
+    let active_notices = get_active_notices(&context);
     if active_notices.is_empty() {
-        return element! { View {} }.into_any();
+        return element! { Fragment }.into_any();
     }
 
-    let children: Vec<AnyElement<'static>> = active_notices
+    let notices = active_notices
         .into_iter()
-        .map(|notice| render_status_notice(notice, &props.context, *theme))
-        .collect();
-
+        .map(|notice| {
+            element! {
+                Fragment(key: notice.id) {
+                    #((notice.render)(&context, theme))
+                }
+            }
+            .into_any()
+        })
+        .collect::<Vec<_>>();
     element! {
         View(flex_direction: FlexDirection::Column, padding_left: 1u32) {
-            #(children)
-        }
-    }
-    .into_any()
-}
-
-fn render_status_notice(
-    notice: StatusNoticeId,
-    context: &StatusNoticeContext,
-    theme: crate::utils::theme::Theme,
-) -> AnyElement<'static> {
-    match notice {
-        StatusNoticeId::LargeMemoryFiles => render_large_memory_files(context, theme),
-        StatusNoticeId::LargeAgentDescriptions => render_large_agent_descriptions(context, theme),
-        StatusNoticeId::ClaudeAiExternalToken => {
-            let source = context.auth_token_source.clone();
-            element! {
-                View(flex_direction: FlexDirection::Row, margin_top: 1u32) {
-                    Text(content: figures().warning.to_string(), color: theme.warning)
-                    Text(content: format!("Auth conflict: Using {source} instead of Claude account subscription token. Either unset {source}, or run `claude /logout`."), color: theme.warning, wrap: TextWrap::Wrap)
-                }
-            }
-            .into_any()
-        }
-        StatusNoticeId::ApiKeyConflict => {
-            let source = context.api_key_source.clone();
-            element! {
-                View(flex_direction: FlexDirection::Row, margin_top: 1u32) {
-                    Text(content: figures().warning.to_string(), color: theme.warning)
-                    Text(content: format!("Auth conflict: Using {source} instead of Anthropic Console key. Either unset {source}, or run `claude /logout`."), color: theme.warning, wrap: TextWrap::Wrap)
-                }
-            }
-            .into_any()
-        }
-        StatusNoticeId::BothAuthMethods => render_both_auth_methods(context, theme),
-        StatusNoticeId::JetbrainsPluginInstall => {
-            let ide_name = context
-                .ide_display_name
-                .clone()
-                .unwrap_or_else(|| "JetBrains".to_string());
-            element! {
-                View(flex_direction: FlexDirection::Row, gap: 1u32, margin_left: 1u32) {
-                    Text(content: figures().arrow_up.to_string(), color: theme.ide)
-                    View(flex_direction: FlexDirection::Row) {
-                        Text(content: "Install the ".to_string())
-                        Text(content: ide_name, color: theme.ide)
-                        Text(content: " plugin from the JetBrains Marketplace: ".to_string())
-                        Text(content: JETBRAINS_MARKETPLACE_URL.to_string(), weight: Weight::Bold)
-                    }
-                }
-            }
-            .into_any()
-        }
-    }
-}
-
-fn render_large_memory_files(
-    context: &StatusNoticeContext,
-    theme: crate::utils::theme::Theme,
-) -> AnyElement<'static> {
-    let rows: Vec<AnyElement<'static>> = get_large_memory_files(&context.memory_files)
-        .into_iter()
-        .map(|file| render_large_memory_file_row(file, context, theme))
-        .collect();
-    element! {
-        View(flex_direction: FlexDirection::Column) {
-            #(rows)
-        }
-    }
-    .into_any()
-}
-
-fn render_large_memory_file_row(
-    file: MemoryFileInfo,
-    context: &StatusNoticeContext,
-    theme: crate::utils::theme::Theme,
-) -> AnyElement<'static> {
-    let display_path = status_notice_memory_display_path(&file.path, &context.cwd);
-    let content_len = file.content.chars().count() as u64;
-    element! {
-        View(flex_direction: FlexDirection::Row) {
-            Text(content: figures().warning.to_string(), color: theme.warning)
-            Text(content: "Large ".to_string(), color: theme.warning)
-            Text(content: display_path, color: theme.warning, weight: Weight::Bold)
-            Text(content: format!(" will impact performance ({} chars > {})", format_number(content_len), format_number(MAX_MEMORY_CHARACTER_COUNT as u64)), color: theme.warning)
-            Text(content: " · /memory to edit".to_string(), dim: true)
-        }
-    }
-    .into_any()
-}
-
-fn render_large_agent_descriptions(
-    context: &StatusNoticeContext,
-    theme: crate::utils::theme::Theme,
-) -> AnyElement<'static> {
-    let total_tokens = get_agent_descriptions_total_tokens(context.agent_definitions.as_ref());
-    element! {
-        View(flex_direction: FlexDirection::Row) {
-            Text(content: figures().warning.to_string(), color: theme.warning)
-            Text(content: format!("Large cumulative agent descriptions will impact performance (~{} tokens > {})", format_number(total_tokens), format_number(AGENT_DESCRIPTIONS_THRESHOLD)), color: theme.warning)
-            Text(content: " · /agents to manage".to_string(), dim: true)
-        }
-    }
-    .into_any()
-}
-
-fn render_both_auth_methods(
-    context: &StatusNoticeContext,
-    theme: crate::utils::theme::Theme,
-) -> AnyElement<'static> {
-    let api_key_source = context.api_key_source.clone();
-    let auth_token_source = context.auth_token_source.clone();
-    let auth_source_label = if auth_token_source == "claude.ai" {
-        "claude.ai".to_string()
-    } else {
-        auth_token_source.clone()
-    };
-    let auth_action = if api_key_source == "ANTHROPIC_API_KEY" {
-        "Unset the ANTHROPIC_API_KEY environment variable, or claude /logout then say \"No\" to the API key approval before login.".to_string()
-    } else if api_key_source == "apiKeyHelper" {
-        "Unset the apiKeyHelper setting.".to_string()
-    } else {
-        "claude /logout".to_string()
-    };
-    let api_action = if auth_token_source == "claude.ai" {
-        "claude /logout to sign out of claude.ai.".to_string()
-    } else {
-        format!("Unset the {auth_token_source} environment variable.")
-    };
-
-    element! {
-        View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
-            View(flex_direction: FlexDirection::Row) {
-                Text(content: figures().warning.to_string(), color: theme.warning)
-                Text(content: format!("Auth conflict: Both a token ({auth_token_source}) and an API key ({api_key_source}) are set. This may lead to unexpected behavior."), color: theme.warning, wrap: TextWrap::Wrap)
-            }
-            View(flex_direction: FlexDirection::Column, margin_left: 3u32) {
-                Text(content: format!("· Trying to use {auth_source_label}? {auth_action}"), color: theme.warning, wrap: TextWrap::Wrap)
-                Text(content: format!("· Trying to use {api_key_source}? {api_action}"), color: theme.warning, wrap: TextWrap::Wrap)
-            }
+            #(notices)
         }
     }
     .into_any()
@@ -183,88 +89,182 @@ fn render_both_auth_methods(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::status_notice_definitions::MemoryFileInfo;
-    use crate::utils::status_notice_helpers::{AgentDefinitionSnapshot, AgentDefinitionsSnapshot};
-    use crate::utils::theme;
+    use crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent;
+    use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
+    use crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT;
+    use crate::utils::status_notice_helpers::AGENT_DESCRIPTIONS_THRESHOLD;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::test_render::{KeyBatch, play_keys};
+    use futures::StreamExt;
 
-    fn render_context(context: StatusNoticeContext) -> String {
-        let current_theme = *theme::current();
+    /// One message per memory-file read the thread has sent on.
+    pub(super) static MEMORY_FILES_SENT: std::sync::LazyLock<(
+        async_channel::Sender<()>,
+        async_channel::Receiver<()>,
+    )> = std::sync::LazyLock::new(async_channel::unbounded);
+
+    /// A scratch config home and managed root, and none of the auth or
+    /// JetBrains-terminal variables the definitions read.
+    fn isolated_home(name: &str) -> (std::path::PathBuf, Vec<EnvVarGuard>) {
+        let home = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-status-notices-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("managed")).unwrap();
+        let guards = vec![
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", home.join("config")),
+            EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", home.join("managed")),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN"),
+            EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+            EnvVarGuard::unset("TERMINAL_EMULATOR"),
+            EnvVarGuard::unset("__CFBundleIdentifier"),
+        ];
+        (home, guards)
+    }
+
+    #[component]
+    fn GapColumnProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let mut keys = hooks.use_state(|| 0usize);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(key) = event {
+                if key.kind == KeyEventKind::Press {
+                    keys.set(keys.get() + 1);
+                }
+            }
+        });
         element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                StatusNotices(context: context)
+            View(flex_direction: FlexDirection::Column, gap: 1u32) {
+                Text(content: format!("above keys={}", keys.get()))
+                StatusNotices
+                Text(content: "below")
             }
         }
-        .render(Some(140))
-        .to_string()
     }
 
+    /// CC returns `null` with no active notice (`StatusNotices.tsx:30-32`),
+    /// which LogoHeader's `gap={1}` column does not space around: with the
+    /// memory files in and nothing to show, the two neighbours are one gap
+    /// apart, not two.
     #[test]
-    fn status_notices_empty_context_renders_nothing() {
-        let text = render_context(StatusNoticeContext::default());
-        assert!(text.trim().is_empty(), "canvas=\n{text}");
+    fn status_notices_with_none_active_take_no_room_in_a_gap_column() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (home, _guards) = isolated_home("empty");
+        let _project = TempProjectDir::with_files(&[]);
+        let theme = *crate::utils::theme::current();
+        let (keys, events) = async_channel::unbounded();
+
+        let last = futures::executor::block_on(async {
+            let mut app = element! {
+                ContextProvider(value: Context::owned(theme)) {
+                    GapColumnProbe
+                }
+            };
+            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(80, 10),
+            ));
+            render_loop.next().await.expect("first frame");
+            eprintln!("waiting for: the memory files sent");
+            MEMORY_FILES_SENT.1.recv().await.expect("memory files sent");
+            // The files are in the channel before the receipt; the frames
+            // for these two keys come after the render loop has taken them.
+            let mut last = String::new();
+            for expected in ["above keys=1", "above keys=2"] {
+                keys.try_send(TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::F(1),
+                )))
+                .expect("event channel open");
+                eprintln!("waiting for: {expected}");
+                loop {
+                    let canvas = render_loop.next().await.expect("frame");
+                    last = canvas.to_string();
+                    if last.contains(expected) {
+                        break;
+                    }
+                }
+            }
+            last
+        });
+
+        let lines = last.lines().map(str::trim_end).collect::<Vec<_>>();
+        let above = lines
+            .iter()
+            .position(|line| line.contains("above keys=2"))
+            .expect("above line");
+        assert_eq!(lines.get(above + 1), Some(&""), "canvas=\n{last}");
+        assert_eq!(lines.get(above + 2), Some(&"below"), "canvas=\n{last}");
+
+        let _ = std::fs::remove_dir_all(home);
     }
 
+    /// CC `StatusNotices.tsx:21-43`: the context is the component's own — the
+    /// project's memory files, read as it mounts, and the agent definitions
+    /// it is handed. Nothing is drawn until the memory files arrive, then the
+    /// two notices, in the table's order.
     #[test]
-    fn status_notices_render_large_memory_and_agents_copy() {
-        let context = StatusNoticeContext {
-            cwd: "/repo".to_string(),
-            memory_files: vec![MemoryFileInfo {
-                path: "/repo/CLAUDE.md".to_string(),
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
+    fn status_notices_read_the_memory_files_and_take_the_agent_definitions() {
+        const MEMORY: &str =
+            "Large CLAUDE.md will impact performance (40.0k chars > 40.0k) · /memory to edit";
+        const AGENTS: &str = "Large cumulative agent descriptions will impact performance (~";
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-status-notices-component-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("managed")).unwrap();
+        let _guards = [
+            EnvVarGuard::set("CLAUDE_CONFIG_DIR", home.join("config")),
+            EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", home.join("managed")),
+            EnvVarGuard::unset("ANTHROPIC_API_KEY"),
+            EnvVarGuard::unset("ANTHROPIC_AUTH_TOKEN"),
+            EnvVarGuard::unset("CLAUDE_CODE_OAUTH_TOKEN"),
+            EnvVarGuard::unset("TERMINAL_EMULATOR"),
+            EnvVarGuard::unset("__CFBundleIdentifier"),
+        ];
+        let large = "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1);
+        let _project = TempProjectDir::with_files(&[("CLAUDE.md", &large)]);
+        let agent_definitions = Arc::new(AgentDefinitionsResult {
+            active_agents: vec![AgentDefinition {
+                agent_type: "reviewer".to_string(),
+                when_to_use: "x".repeat((AGENT_DESCRIPTIONS_THRESHOLD as usize + 1) * 4),
+                source: AgentDefinitionSource::ProjectSettings,
+                ..general_purpose_agent()
             }],
-            agent_definitions: Some(AgentDefinitionsSnapshot {
-                active_agents: vec![AgentDefinitionSnapshot {
-                    agent_type: "reviewer".to_string(),
-                    when_to_use: "x".repeat((AGENT_DESCRIPTIONS_THRESHOLD as usize + 1) * 4),
-                    source: "project".to_string(),
-                }],
-            }),
-            ..StatusNoticeContext::default()
-        };
-        let text = render_context(context);
+            ..AgentDefinitionsResult::default()
+        });
+        let theme = *crate::utils::theme::current();
 
-        assert!(
-            text.contains("Large CLAUDE.md will impact performance"),
-            "canvas=\n{text}"
+        eprintln!("waiting for: both notices");
+        let played = play_keys(
+            element! {
+                ContextProvider(value: Context::owned(theme)) {
+                    StatusNotices(agent_definitions: Some(agent_definitions))
+                }
+            }
+            .into_any(),
+            (200, 20),
+            vec![KeyBatch::until(
+                "both notices",
+                |text| text.contains(MEMORY) && text.contains(AGENTS),
+                Vec::new(),
+            )],
         );
-        assert!(text.contains("/memory to edit"), "canvas=\n{text}");
-        assert!(
-            text.contains("Large cumulative agent descriptions"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("/agents to manage"), "canvas=\n{text}");
-    }
 
-    #[test]
-    fn status_notices_render_auth_and_jetbrains_copy() {
-        let context = StatusNoticeContext {
-            is_claude_ai_subscriber: true,
-            auth_token_source: "ANTHROPIC_AUTH_TOKEN".to_string(),
-            has_console_api_key: true,
-            api_key_source: "ANTHROPIC_API_KEY".to_string(),
-            is_supported_jetbrains_terminal: true,
-            is_jetbrains_plugin_installed: false,
-            ide_display_name: Some("PyCharm".to_string()),
-            ..StatusNoticeContext::default()
-        };
-        let text = render_context(context);
+        let first = played.frames[0].to_string();
+        assert!(!first.contains("Large"), "canvas=\n{first}");
+        let text = played.settled[0].to_string();
+        let memory = text.find(MEMORY).expect("memory notice");
+        let agents = text.find(AGENTS).expect("agents notice");
+        assert!(memory < agents, "canvas=\n{text}");
+        assert!(text.contains("· /agents to manage"), "canvas=\n{text}");
 
-        assert!(
-            text.contains("instead of Claude account subscription token"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("instead of Anthropic Console key"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Both a token (ANTHROPIC_AUTH_TOKEN) and an API key"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Install the PyCharm plugin"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains(JETBRAINS_MARKETPLACE_URL), "canvas=\n{text}");
+        let _ = std::fs::remove_dir_all(home);
     }
 }

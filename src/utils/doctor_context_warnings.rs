@@ -8,16 +8,15 @@
 //! sandbox runtime initialization occur here.
 
 use crate::tool::ToolPermissionContext;
+use crate::tools::agent_tool::load_agents_dir::{AgentDefinitionSource, AgentDefinitionsResult};
 use crate::types::tools::Tool;
+use crate::utils::claudemd::{ClaudeMdFile, MAX_MEMORY_CHARACTER_COUNT, get_large_memory_files};
 use crate::utils::permissions::permission_rule_parser::permission_rule_value_to_string;
 use crate::utils::permissions::shadowed_rule_detection::{
     DetectUnreachableRulesOptions, detect_unreachable_rules,
 };
-use crate::utils::status_notice_definitions::{
-    MAX_MEMORY_CHARACTER_COUNT, MemoryFileInfo, get_large_memory_files,
-};
 use crate::utils::status_notice_helpers::{
-    AGENT_DESCRIPTIONS_THRESHOLD, AgentDefinitionsSnapshot, get_agent_descriptions_total_tokens,
+    AGENT_DESCRIPTIONS_THRESHOLD, get_agent_descriptions_total_tokens,
 };
 use crate::utils::string_utils::plural;
 use std::collections::HashMap;
@@ -63,12 +62,12 @@ pub struct ContextWarnings {
 
 /// Snapshot equivalent of the arguments captured by CC `Doctor.tsx` before
 /// calling `checkContextWarnings(...)`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct DoctorContextWarningsInput {
     /// Maps to CC `checkClaudeMdFiles()`'s `getMemoryFiles()` result.
-    pub memory_files: Vec<MemoryFileInfo>,
+    pub memory_files: Vec<ClaudeMdFile>,
     /// Maps to CC `checkAgentDescriptions(agentInfo)`.
-    pub agent_definitions: Option<AgentDefinitionsSnapshot>,
+    pub agent_definitions: Option<AgentDefinitionsResult>,
     /// Maps to CC `checkMcpTools(tools, ...)`.
     pub tools: Vec<Tool>,
     /// Maps to CC `getToolPermissionContext()`.
@@ -91,20 +90,22 @@ fn format_locale_number(value: u64) -> String {
 }
 
 /// Maps to CC `checkClaudeMdFiles()`.
-pub fn check_claude_md_files(memory_files: &[MemoryFileInfo]) -> Option<ContextWarning> {
+pub fn check_claude_md_files(memory_files: &[ClaudeMdFile]) -> Option<ContextWarning> {
+    // `content.length`: UTF-16 code units, for the order and the counts.
+    let length = |file: &ClaudeMdFile| file.content.encode_utf16().count();
     let mut large_files = get_large_memory_files(memory_files);
     if large_files.is_empty() {
         return None;
     }
 
-    large_files.sort_by(|a, b| b.content.len().cmp(&a.content.len()));
+    large_files.sort_by_key(|file| std::cmp::Reverse(length(file)));
     let details = large_files
         .iter()
         .map(|file| {
             format!(
                 "{}: {} chars",
-                file.path,
-                format_locale_number(file.content.chars().count() as u64)
+                file.path.display(),
+                format_locale_number(length(file) as u64)
             )
         })
         .collect::<Vec<_>>();
@@ -112,7 +113,7 @@ pub fn check_claude_md_files(memory_files: &[MemoryFileInfo]) -> Option<ContextW
     let message = if large_files.len() == 1 {
         format!(
             "Large CLAUDE.md file detected ({} chars > {})",
-            format_locale_number(large_files[0].content.chars().count() as u64),
+            format_locale_number(length(&large_files[0]) as u64),
             format_locale_number(MAX_MEMORY_CHARACTER_COUNT as u64)
         )
     } else {
@@ -135,7 +136,7 @@ pub fn check_claude_md_files(memory_files: &[MemoryFileInfo]) -> Option<ContextW
 
 /// Maps to CC `checkAgentDescriptions(agentInfo)`.
 pub fn check_agent_descriptions(
-    agent_definitions: Option<&AgentDefinitionsSnapshot>,
+    agent_definitions: Option<&AgentDefinitionsResult>,
 ) -> Option<ContextWarning> {
     let agent_definitions = agent_definitions?;
     let total_tokens = get_agent_descriptions_total_tokens(Some(agent_definitions));
@@ -146,7 +147,7 @@ pub fn check_agent_descriptions(
     let mut agent_tokens = agent_definitions
         .active_agents
         .iter()
-        .filter(|agent| agent.source != "built-in")
+        .filter(|agent| agent.source != AgentDefinitionSource::BuiltIn)
         .map(|agent| {
             (
                 agent.agent_type.clone(),
@@ -311,8 +312,21 @@ pub fn check_context_warnings(input: &DoctorContextWarningsInput) -> ContextWarn
 mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
+    use crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent;
+    use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
     use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
-    use crate::utils::status_notice_helpers::{AgentDefinitionSnapshot, AgentDefinitionsSnapshot};
+    use crate::utils::claudemd::{ClaudeMdKind, ClaudeMdSource};
+
+    fn memory_file(path: &str, content: String) -> ClaudeMdFile {
+        ClaudeMdFile {
+            path: std::path::PathBuf::from(path),
+            source: ClaudeMdSource::Project,
+            kind: ClaudeMdKind::Project,
+            content,
+            parent: None,
+            is_nested: false,
+        }
+    }
 
     fn mcp_tool(name: &str, description_len: usize) -> Tool {
         Tool {
@@ -327,18 +341,15 @@ mod tests {
     #[test]
     fn claude_md_warning_matches_official_message_and_sorted_details() {
         let warning = check_claude_md_files(&[
-            MemoryFileInfo {
-                path: "small/CLAUDE.md".to_string(),
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT),
-            },
-            MemoryFileInfo {
-                path: "large-a/CLAUDE.md".to_string(),
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
-            },
-            MemoryFileInfo {
-                path: "large-b/CLAUDE.md".to_string(),
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 20),
-            },
+            memory_file("small/CLAUDE.md", "x".repeat(MAX_MEMORY_CHARACTER_COUNT)),
+            memory_file(
+                "large-a/CLAUDE.md",
+                "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
+            ),
+            memory_file(
+                "large-b/CLAUDE.md",
+                "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 20),
+            ),
         ])
         .expect("large memory files warning");
 
@@ -351,21 +362,44 @@ mod tests {
         assert!(warning.details[0].contains("40,020 chars"));
     }
 
+    /// CC `doctorContextWarnings.ts` `checkClaudeMdFiles`: the files are
+    /// ordered and counted by `content.length`, UTF-16 code units. 20,010
+    /// emoji are 40,020 units (80,040 bytes, 20,010 chars): over the limit,
+    /// and after 40,100 `x` (40,100 bytes), which bytes would put second.
+    #[test]
+    fn claude_md_warning_orders_and_counts_utf16_units() {
+        let warning = check_claude_md_files(&[
+            memory_file("emoji/CLAUDE.md", "😀".repeat(20_010)),
+            memory_file("ascii/CLAUDE.md", "x".repeat(40_100)),
+        ])
+        .expect("large memory files warning");
+
+        assert_eq!(
+            warning.details,
+            vec![
+                "ascii/CLAUDE.md: 40,100 chars".to_string(),
+                "emoji/CLAUDE.md: 40,020 chars".to_string(),
+            ]
+        );
+    }
+
     #[test]
     fn agent_descriptions_warning_lists_top_custom_agents() {
-        let definitions = AgentDefinitionsSnapshot {
+        let definitions = AgentDefinitionsResult {
             active_agents: vec![
-                AgentDefinitionSnapshot {
+                AgentDefinition {
                     agent_type: "built-in".to_string(),
                     when_to_use: "x".repeat(100_000),
-                    source: "built-in".to_string(),
+                    ..general_purpose_agent()
                 },
-                AgentDefinitionSnapshot {
+                AgentDefinition {
                     agent_type: "reviewer".to_string(),
                     when_to_use: "x".repeat((AGENT_DESCRIPTIONS_THRESHOLD as usize + 1) * 4),
-                    source: "project".to_string(),
+                    source: AgentDefinitionSource::ProjectSettings,
+                    ..general_purpose_agent()
                 },
             ],
+            ..AgentDefinitionsResult::default()
         };
 
         let warning = check_agent_descriptions(Some(&definitions)).expect("agent warning");
@@ -435,10 +469,10 @@ mod tests {
     #[test]
     fn check_context_warnings_preserves_official_fields() {
         let input = DoctorContextWarningsInput {
-            memory_files: vec![MemoryFileInfo {
-                path: "CLAUDE.md".to_string(),
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
-            }],
+            memory_files: vec![memory_file(
+                "CLAUDE.md",
+                "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
+            )],
             agent_definitions: None,
             tools: Vec::new(),
             tool_permission_context: ToolPermissionContext::default(),

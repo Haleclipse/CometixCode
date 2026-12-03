@@ -1,6 +1,8 @@
 //! Maps to: CC `utils/status.tsx`.
 
-use crate::utils::claudemd::discover_claude_md_files;
+use crate::utils::claudemd::{
+    MAX_MEMORY_CHARACTER_COUNT, discover_claude_md_files, get_large_memory_files,
+};
 use crate::utils::doctor_diagnostic::get_doctor_diagnostic;
 use crate::utils::file::get_display_path;
 use crate::utils::format::format_number;
@@ -11,27 +13,21 @@ use crate::utils::settings::{
     SettingSource, SettingsJson, get_enabled_setting_sources, get_managed_file_settings_presence,
     get_settings_for_source,
 };
-use crate::utils::status_notice_definitions::MAX_MEMORY_CHARACTER_COUNT;
 
-/// Maps to: CC `utils/status.tsx:184-198` `buildMemoryDiagnostics`.
-///
-/// `getLargeMemoryFiles` (`claudemd.ts:1132-1134`) keeps the files whose
-/// `content.length` is over the limit; that length counts UTF-16 code units,
-/// and it is also the number shown.
+/// Maps to: CC `utils/status.tsx:184-198` `buildMemoryDiagnostics`. The
+/// number shown is `content.length`, UTF-16 code units, as
+/// `getLargeMemoryFiles` measures.
 pub fn build_memory_diagnostics() -> Vec<String> {
     let files = discover_claude_md_files();
-    files
+    get_large_memory_files(&files)
         .iter()
-        .filter_map(|file| {
-            let length = file.content.encode_utf16().count();
-            (length > MAX_MEMORY_CHARACTER_COUNT).then(|| {
-                format!(
-                    "Large {} will impact performance ({} chars > {})",
-                    get_display_path(&file.path.to_string_lossy()),
-                    format_number(length as u64),
-                    format_number(MAX_MEMORY_CHARACTER_COUNT as u64),
-                )
-            })
+        .map(|file| {
+            format!(
+                "Large {} will impact performance ({} chars > {})",
+                get_display_path(&file.path.to_string_lossy()),
+                format_number(file.content.encode_utf16().count() as u64),
+                format_number(MAX_MEMORY_CHARACTER_COUNT as u64),
+            )
         })
         .collect()
 }
