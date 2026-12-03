@@ -7,6 +7,7 @@
 
 use crate::components::design_system::pane::Pane;
 use crate::constants::figures::TEARDROP_ASTERISK;
+use crate::services::api::referral::{ReferrerRewardInfo, format_credit_amount};
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
@@ -19,38 +20,6 @@ pub const DEFAULT_TERMS_URL: &str =
 pub struct PassStatus {
     pub pass_number: usize,
     pub is_available: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReferrerRewardInfo {
-    pub currency: String,
-    pub amount_minor_units: i64,
-}
-
-/// Maps to: CC `services/api/referral.ts#formatCreditAmount`.
-pub fn format_credit_amount(reward: &ReferrerRewardInfo) -> String {
-    let symbol = match reward.currency.as_str() {
-        "USD" => "$",
-        "EUR" => "€",
-        "GBP" => "£",
-        "BRL" => "R$",
-        "CAD" => "CA$",
-        "AUD" => "A$",
-        "NZD" => "NZ$",
-        "SGD" => "S$",
-        currency => return format!("{} {}", currency, format_amount(reward.amount_minor_units)),
-    };
-    format!("{symbol}{}", format_amount(reward.amount_minor_units))
-}
-
-fn format_amount(minor_units: i64) -> String {
-    let whole = minor_units / 100;
-    let cents = (minor_units.abs() % 100) as u8;
-    if cents == 0 {
-        whole.to_string()
-    } else {
-        format!("{whole}.{cents:02}")
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,31 +220,6 @@ fn render_ticket(pass: PassStatus, theme: Theme) -> AnyElement<'static> {
 mod tests {
     use super::*;
     use crate::utils::theme;
-
-    #[test]
-    fn format_credit_amount_matches_referral_helper() {
-        assert_eq!(
-            format_credit_amount(&ReferrerRewardInfo {
-                currency: "USD".to_string(),
-                amount_minor_units: 5000,
-            }),
-            "$50"
-        );
-        assert_eq!(
-            format_credit_amount(&ReferrerRewardInfo {
-                currency: "EUR".to_string(),
-                amount_minor_units: 1250,
-            }),
-            "€12.50"
-        );
-        assert_eq!(
-            format_credit_amount(&ReferrerRewardInfo {
-                currency: "JPY".to_string(),
-                amount_minor_units: 300,
-            }),
-            "JPY 3"
-        );
-    }
 
     #[test]
     fn passes_available_renders_tickets_link_terms_and_footer() {

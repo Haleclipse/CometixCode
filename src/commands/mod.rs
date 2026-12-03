@@ -623,10 +623,9 @@ fn upgrade_enabled() -> bool {
     crate::utils::auth::get_subscription_type().as_deref() != Some("enterprise")
 }
 
+/// Maps to: CC `commands/passes/index.ts` `isHidden` getter.
 fn passes_hidden() -> bool {
-    let config = crate::utils::config::load_global_config();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let cached = crate::services::api::referral::check_cached_passes_eligibility(&config, now_ms);
+    let cached = crate::services::api::referral::check_cached_passes_eligibility();
     !cached.eligible || !cached.has_cache
 }
 
@@ -887,6 +886,12 @@ fn commands() -> Vec<Command> {
     }
 
     result.push(
+        // CC's `description` getter adds "and earn extra usage" when the
+        // cache holds a reward (`commands/passes/index.ts`). Suggestions read
+        // every visible command's description on each `/` frame, and the
+        // reward lookup goes through `getOauthAccountInfo()`'s auth check,
+        // whose keychain read CC memoizes (`auth.ts:1051`) and this port does
+        // not; the fixed text stays until it does.
         Command::local_ui("passes", "Share a free week of Claude Code with friends")
             .hidden_when(passes_hidden),
     );
@@ -1498,6 +1503,28 @@ mod tests {
             sandbox.contains("sandbox ") && sandbox.ends_with(" (⏎ to configure)"),
             "sandbox={sandbox}"
         );
+    }
+
+    /// CC `commands/passes/index.ts` `isHidden`: the command shows only with
+    /// cached eligibility.
+    #[test]
+    fn passes_visibility_follows_the_cached_eligibility() {
+        use crate::components::logo_v2::guest_passes_upsell::tests::{PassesHome, eligible_entry};
+        let passes = || {
+            commands()
+                .into_iter()
+                .find(|command| command.name == "passes")
+                .expect("/passes is declared")
+        };
+        {
+            let _home = PassesHome::with(eligible_entry(0), serde_json::json!({}));
+            assert!(!is_command_hidden(&passes()));
+        }
+        let _home = PassesHome::with(
+            serde_json::json!({ "eligible": false, "timestamp": chrono::Utc::now().timestamp_millis() }),
+            serde_json::json!({}),
+        );
+        assert!(is_command_hidden(&passes()));
     }
 
     #[test]

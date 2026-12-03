@@ -16,7 +16,9 @@ use crate::components::logo_v2::feed_configs::{
     ProjectOnboardingStep, create_guest_passes_feed, create_project_onboarding_feed,
     create_recent_activity_feed, create_whats_new_feed,
 };
-use crate::components::logo_v2::guest_passes_upsell::should_show_guest_passes_upsell;
+use crate::components::logo_v2::guest_passes_upsell::{
+    increment_guest_passes_seen_count, use_show_guest_passes_upsell,
+};
 use crate::components::logo_v2::opus_1m_merge_notice::{
     Opus1mMergeNotice, should_show_opus_1m_merge_notice,
 };
@@ -89,8 +91,6 @@ pub struct LogoDisplayData {
     pub(crate) recent_activity: Vec<crate::types::logs::LogOption>,
     pub(crate) has_release_notes: bool,
     pub(crate) release_notes: Vec<String>,
-    pub(crate) show_guest_passes_upsell: bool,
-    pub(crate) guest_passes_reward_text: Option<String>,
     pub(crate) show_overage_credit_upsell: bool,
     pub(crate) overage_credit_amount: Option<String>,
     pub(crate) emergency_tip: TipOfFeed,
@@ -176,17 +176,7 @@ impl LogoDisplayData {
             global_config.num_startups,
             stable_entropy(&session_id),
         );
-        // Maps to CC `components/LogoV2/GuestPassesUpsell.tsx`
-        // `useShowGuestPassesUpsell()`. Cometix consumes existing cache/config
-        // snapshots only: no eligibility fetch, refresh-reset write,
-        // impression increment, or analytics event is emitted.
         let now_ms = current_time_millis();
-        let (guest_passes_snapshot, guest_passes_reward_text) =
-            crate::services::api::referral::guest_passes_snapshot_from_readonly_config(
-                &global_config,
-                now_ms,
-            );
-        let show_guest_passes_upsell = should_show_guest_passes_upsell(&guest_passes_snapshot);
         // Maps to CC `components/LogoV2/OverageCreditUpsell.tsx`
         // `useShowOverageCreditUpsell()`. Cache refresh and impression writes
         // remain deferred; this reads only fresh cached grant data.
@@ -257,8 +247,6 @@ impl LogoDisplayData {
             recent_activity,
             has_release_notes: release_status.has_release_notes,
             release_notes,
-            show_guest_passes_upsell,
-            guest_passes_reward_text,
             show_overage_credit_upsell,
             overage_credit_amount,
             emergency_tip,
@@ -298,8 +286,6 @@ impl LogoDisplayData {
             recent_activity: Vec::new(),
             has_release_notes: false,
             release_notes: Vec::new(),
-            show_guest_passes_upsell: false,
-            guest_passes_reward_text: None,
             show_overage_credit_upsell: false,
             overage_credit_amount: None,
             emergency_tip: TipOfFeed::default(),
@@ -323,6 +309,9 @@ impl LogoDisplayData {
 struct LogoShapeProps {
     columns: usize,
     data: LogoDisplayData,
+    /// LogoV2's `useShowGuestPassesUpsell()` (`LogoV2.tsx:90`), for the
+    /// feed choice (`:414-417`).
+    show_guest_passes_upsell: bool,
 }
 
 #[derive(Default, Props)]
@@ -335,6 +324,8 @@ struct LogoRuntimeNoticesProps {
 pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let (columns, _rows) = hooks.use_terminal_size();
     let columns = columns.max(1) as usize;
+    // CC `LogoV2.tsx:90`.
+    let show_guest_passes_upsell = use_show_guest_passes_upsell(&mut hooks);
     // CC `LogoV2.tsx:162` / `CondensedLogo.tsx:35` `useMainLoopModel()`.
     let (main_loop_model, main_loop_model_for_session) =
         crate::state::app_state::use_app_state(&mut hooks, |state| {
@@ -353,7 +344,20 @@ pub fn Logo(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     ));
     let mode = select_logo_layout_mode(columns, show_full_logo);
 
-    let logo = official_logo_variant(mode, columns, data);
+    // CC `LogoV2.tsx:132-144`: in condensed mode CondensedLogo counts the
+    // sighting itself, so it is not counted here as well.
+    let show_onboarding = data.show_project_onboarding;
+    let is_condensed_mode = !show_full_logo;
+    hooks.use_effect(
+        move || {
+            if show_guest_passes_upsell && !show_onboarding && !is_condensed_mode {
+                increment_guest_passes_seen_count();
+            }
+        },
+        (show_guest_passes_upsell, show_onboarding, is_condensed_mode),
+    );
+
+    let logo = official_logo_variant(mode, columns, data, show_guest_passes_upsell);
     element! {
         Fragment {
             #(logo)
@@ -365,14 +369,13 @@ fn official_logo_variant(
     mode: LogoLayoutMode,
     columns: usize,
     data: LogoDisplayData,
+    show_guest_passes_upsell: bool,
 ) -> AnyElement<'static> {
     let logo = match mode {
         LogoLayoutMode::Condensed => element! {
             CondensedLogo(
                 columns: columns,
                 data: data.clone(),
-                show_guest_passes_upsell: data.show_guest_passes_upsell,
-                guest_passes_reward_text: data.guest_passes_reward_text.clone(),
                 show_overage_credit_upsell: data.show_overage_credit_upsell,
                 overage_credit_amount: data.overage_credit_amount.clone(),
             )
@@ -383,7 +386,7 @@ fn official_logo_variant(
         }
         .into_any(),
         LogoLayoutMode::Horizontal => element! {
-            HorizontalLogo(columns: columns, data: data.clone())
+            HorizontalLogo(columns: columns, data: data.clone(), show_guest_passes_upsell: show_guest_passes_upsell)
         }
         .into_any(),
     };
@@ -574,10 +577,10 @@ fn HorizontalLogo(props: &LogoShapeProps, hooks: Hooks) -> impl Into<AnyElement<
             create_project_onboarding_feed(&props.data.project_onboarding_steps),
             create_recent_activity_feed(&props.data.recent_activity),
         ]
-    } else if props.data.show_guest_passes_upsell {
+    } else if props.show_guest_passes_upsell {
         vec![
             create_recent_activity_feed(&props.data.recent_activity),
-            create_guest_passes_feed(props.data.guest_passes_reward_text.as_deref()),
+            create_guest_passes_feed(),
         ]
     } else if props.data.show_overage_credit_upsell {
         vec![
@@ -956,10 +959,19 @@ mod tests {
         columns: usize,
         data: LogoDisplayData,
     ) -> String {
+        render_variant_with_guest_passes(mode, columns, data, false)
+    }
+
+    fn render_variant_with_guest_passes(
+        mode: LogoLayoutMode,
+        columns: usize,
+        data: LogoDisplayData,
+        show_guest_passes_upsell: bool,
+    ) -> String {
         let current_theme = *theme::current();
         let canvas = element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                #(official_logo_variant(mode, columns, data))
+                #(official_logo_variant(mode, columns, data, show_guest_passes_upsell))
             }
         }
         .render(Some(columns));
@@ -1057,18 +1069,82 @@ mod tests {
         assert!(!text.contains("What's new"), "canvas=\n{text}");
     }
 
+    /// CC `LogoV2.tsx:132-144` with `CondensedLogo.tsx:41-48`: a sighting is
+    /// counted once — by CondensedLogo in condensed mode, LogoV2 skipping it
+    /// there, and by LogoV2 when the full logo shows — and not at all while
+    /// the project onboarding takes the feed.
+    #[test]
+    fn the_guest_passes_upsell_is_counted_once_whichever_logo_shows() {
+        use crate::components::logo_v2::guest_passes_upsell::tests::{PassesHome, eligible_entry};
+        use crate::utils::test_env::{EnvVarGuard, TempProjectDir};
+        use crate::utils::test_render::{KeyBatch, play_keys};
+        for (claude_md, force_full, shown, counted) in [
+            (true, false, "earn $5 of extra usage · /passes", 1),
+            (true, true, "3 guest passes", 1),
+            (false, false, "Tips for getting started", 0),
+        ] {
+            let home = PassesHome::with(
+                eligible_entry(0),
+                serde_json::json!({ "lastReleaseNotesSeen": product::VERSION }),
+            );
+            // A CLAUDE.md completes the project onboarding, so it does not
+            // show; an empty project shows it, which brings the full logo.
+            let _project = if claude_md {
+                TempProjectDir::with_files(&[("CLAUDE.md", "notes")])
+            } else {
+                TempProjectDir::with_files(&[])
+            };
+            let _force = if force_full {
+                EnvVarGuard::set("CLAUDE_CODE_FORCE_FULL_LOGO", "1")
+            } else {
+                EnvVarGuard::unset("CLAUDE_CODE_FORCE_FULL_LOGO")
+            };
+            let current_theme = *theme::current();
+
+            eprintln!("waiting for: {shown}");
+            play_keys(
+                element! {
+                    ContextProvider(value: Context::owned(current_theme)) {
+                        crate::state::app_state::AppStateProvider(
+                            children: crate::state::app_state::ProviderChildren::new(|| element! { Logo }.into_any()),
+                        )
+                    }
+                }
+                .into_any(),
+                (120, 40),
+                vec![KeyBatch::after(shown, Vec::new())],
+            );
+
+            assert_eq!(
+                home.written()["passesUpsellSeenCount"]
+                    .as_u64()
+                    .unwrap_or(0),
+                counted,
+                "{shown}"
+            );
+        }
+    }
+
     #[test]
     fn horizontal_logo_prefers_upsell_feeds_between_onboarding_and_whats_new() {
-        let mut guest = LogoDisplayData::fixture();
-        guest.show_guest_passes_upsell = true;
-        guest.guest_passes_reward_text = Some("$5".to_string());
-        let text = render_variant_with_data(LogoLayoutMode::Horizontal, 100, guest);
-        assert!(text.contains("3 guest passes"), "canvas=\n{text}");
-        assert!(
-            text.contains("Share Claude Code and earn $5"),
-            "canvas=\n{text}"
-        );
-        assert!(!text.contains("What's new"), "canvas=\n{text}");
+        {
+            use crate::components::logo_v2::guest_passes_upsell::tests::{
+                PassesHome, eligible_entry,
+            };
+            let _home = PassesHome::with(eligible_entry(0), serde_json::json!({}));
+            let text = render_variant_with_guest_passes(
+                LogoLayoutMode::Horizontal,
+                100,
+                LogoDisplayData::fixture(),
+                true,
+            );
+            assert!(text.contains("3 guest passes"), "canvas=\n{text}");
+            assert!(
+                text.contains("Share Claude Code and earn $5"),
+                "canvas=\n{text}"
+            );
+            assert!(!text.contains("What's new"), "canvas=\n{text}");
+        }
 
         let mut overage = LogoDisplayData::fixture();
         overage.show_overage_credit_upsell = true;

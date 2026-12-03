@@ -96,9 +96,16 @@ pub fn create_project_onboarding_feed(steps: &[ProjectOnboardingStep]) -> FeedCo
     }
 }
 
-pub fn create_guest_passes_feed(reward_text: Option<&str>) -> FeedConfig {
-    let subtitle = reward_text
-        .map(|reward| format!("Share Claude Code and earn {reward} of extra usage"))
+/// Maps to: CC `feedConfigs.tsx:96-117` `createGuestPassesFeed`.
+pub fn create_guest_passes_feed() -> FeedConfig {
+    let reward = crate::services::api::referral::get_cached_referrer_reward();
+    let subtitle = reward
+        .map(|reward| {
+            format!(
+                "Share Claude Code and earn {} of extra usage",
+                crate::services::api::referral::format_credit_amount(&reward)
+            )
+        })
         .unwrap_or_else(|| "Share Claude Code with friends".to_string());
 
     FeedConfig {
@@ -199,9 +206,12 @@ mod tests {
         assert!(!feed.lines.iter().any(|line| line.text == "Disabled"));
     }
 
+    /// CC `:96-117`: the cached reward's subtitle, read by the feed itself.
     #[test]
     fn guest_passes_feed_preserves_official_custom_content_shape() {
-        let feed = create_guest_passes_feed(Some("$5"));
+        use crate::components::logo_v2::guest_passes_upsell::tests::{PassesHome, eligible_entry};
+        let _home = PassesHome::with(eligible_entry(0), serde_json::json!({}));
+        let feed = create_guest_passes_feed();
         assert_eq!(feed.title, "3 guest passes");
         assert_eq!(feed.footer.as_deref(), Some("/passes"));
         let custom = feed.custom_content.expect("custom content");
@@ -213,6 +223,17 @@ mod tests {
         assert_eq!(
             custom.lines[1].text,
             "Share Claude Code and earn $5 of extra usage"
+        );
+        drop(_home);
+
+        let _home = PassesHome::with(
+            serde_json::json!({ "eligible": true, "timestamp": chrono::Utc::now().timestamp_millis() }),
+            serde_json::json!({}),
+        );
+        let feed = create_guest_passes_feed();
+        assert_eq!(
+            feed.custom_content.expect("custom content").lines[1].text,
+            "Share Claude Code with friends"
         );
     }
 }

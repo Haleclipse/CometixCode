@@ -1,12 +1,14 @@
 //! Maps to: CC `components/LogoV2/CondensedLogo.tsx`.
 //!
-//! Official hooks read AppState/model/settings and increment upsell impression
-//! counters in effects. Cometix keeps this as a render boundary with pure input
-//! props; callers own state reads, config writes, and analytics.
+//! The guest passes upsell is CC's: its own `useShowGuestPassesUpsell()` and
+//! sighting count. The display data and the overage credit upsell are still
+//! handed in by `Logo`, where CC reads them here.
 
 use super::animated_clawd::AnimatedClawd;
 use super::clawd::Clawd;
-use super::guest_passes_upsell::GuestPassesUpsell;
+use super::guest_passes_upsell::{
+    GuestPassesUpsell, increment_guest_passes_seen_count, use_show_guest_passes_upsell,
+};
 use super::overage_credit_upsell::OverageCreditUpsell;
 use crate::components::logo_v2::logo_v2::{
     LOGO_DISPLAY_NAME, LogoDisplayData, format_cwd_line, format_model_and_billing,
@@ -19,14 +21,26 @@ use iocraft::prelude::*;
 pub struct CondensedLogoProps {
     pub columns: usize,
     pub data: LogoDisplayData,
-    pub show_guest_passes_upsell: bool,
-    pub guest_passes_reward_text: Option<String>,
     pub show_overage_credit_upsell: bool,
     pub overage_credit_amount: Option<String>,
 }
 
 #[component]
-pub fn CondensedLogo(props: &CondensedLogoProps) -> impl Into<AnyElement<'static>> {
+pub fn CondensedLogo(
+    props: &CondensedLogoProps,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    // CC `CondensedLogo.tsx:41-48`: its own sighting count.
+    let show_guest_passes_upsell = use_show_guest_passes_upsell(&mut hooks);
+    hooks.use_effect(
+        move || {
+            if show_guest_passes_upsell {
+                increment_guest_passes_seen_count();
+            }
+        },
+        show_guest_passes_upsell,
+    );
+
     let text_width = props.columns.saturating_sub(15).max(20);
     let version_prefix = format!("{LOGO_DISPLAY_NAME} v");
     let truncated_version = truncate_to_width(
@@ -73,12 +87,12 @@ pub fn CondensedLogo(props: &CondensedLogoProps) -> impl Into<AnyElement<'static
                         }.into_any()
                     })
                     Text(content: cwd_line, dim: true, wrap: TextWrap::NoWrap)
-                    #(if props.show_guest_passes_upsell {
-                        Some(element! { GuestPassesUpsell(reward_text: props.guest_passes_reward_text.clone()) }.into_any())
+                    #(if show_guest_passes_upsell {
+                        Some(element! { GuestPassesUpsell }.into_any())
                     } else {
                         None
                     })
-                    #(if !props.show_guest_passes_upsell && props.show_overage_credit_upsell {
+                    #(if !show_guest_passes_upsell && props.show_overage_credit_upsell {
                         Some(element! {
                             OverageCreditUpsell(
                                 amount: props.overage_credit_amount.clone(),
@@ -100,14 +114,12 @@ mod tests {
     use super::*;
     use crate::utils::theme;
 
-    fn render_condensed(data: LogoDisplayData, guest: bool, overage: bool) -> String {
+    fn render_condensed(data: LogoDisplayData, overage: bool) -> String {
         element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 CondensedLogo(
                     columns: 80usize,
                     data: data,
-                    show_guest_passes_upsell: guest,
-                    guest_passes_reward_text: Some("$5".to_string()),
                     show_overage_credit_upsell: overage,
                     overage_credit_amount: Some("$10".to_string()),
                 )
@@ -119,7 +131,7 @@ mod tests {
 
     #[test]
     fn condensed_logo_renders_official_identity_rows_and_cwd() {
-        let text = render_condensed(LogoDisplayData::fixture(), false, false);
+        let text = render_condensed(LogoDisplayData::fixture(), false);
         assert!(text.contains(LOGO_DISPLAY_NAME), "canvas=\n{text}");
         assert!(text.contains("v1.2.3"), "canvas=\n{text}");
         assert!(
@@ -129,16 +141,26 @@ mod tests {
         assert!(text.contains("/code/claude"), "canvas=\n{text}");
     }
 
+    /// CC `CondensedLogo.tsx`: the guest passes upsell, when it shows, takes
+    /// the place of the overage credit upsell.
     #[test]
     fn condensed_logo_prefers_guest_passes_over_overage_credit_like_official() {
-        let guest = render_condensed(LogoDisplayData::fixture(), true, true);
-        assert!(
-            guest.contains("Share Claude Code and earn $5"),
-            "canvas=\n{guest}"
-        );
-        assert!(!guest.contains("$10 in extra usage"), "canvas=\n{guest}");
+        use crate::components::logo_v2::guest_passes_upsell::tests::{PassesHome, eligible_entry};
+        {
+            let _home = PassesHome::with(eligible_entry(0), serde_json::json!({}));
+            let guest = render_condensed(LogoDisplayData::fixture(), true);
+            assert!(
+                guest.contains("Share Claude Code and earn $5"),
+                "canvas=\n{guest}"
+            );
+            assert!(!guest.contains("$10 in extra usage"), "canvas=\n{guest}");
+        }
 
-        let overage = render_condensed(LogoDisplayData::fixture(), false, true);
+        let _home = PassesHome::with(
+            eligible_entry(0),
+            serde_json::json!({ "hasVisitedPasses": true }),
+        );
+        let overage = render_condensed(LogoDisplayData::fixture(), true);
         assert!(overage.contains("$10 in extra usage"), "canvas=\n{overage}");
         assert!(
             overage.contains("On us. Works on third-party apps"),
