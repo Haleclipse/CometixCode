@@ -21,9 +21,10 @@ use crate::utils::claudemd::{
 };
 use crate::utils::config::{GlobalConfig, load_global_config};
 use crate::utils::config::{check_has_trust_dialog_accepted, save_current_project_config};
+use crate::utils::env_utils::is_env_truthy;
 use crate::utils::ide::IDEExtensionInstallationStatus;
 use crate::utils::ide::{is_jetbrains_ide, to_ide_display_name};
-use crate::utils::process_env::JsTruthy;
+use crate::utils::process_env::{self, JsTruthy};
 use crate::utils::status_notice_definitions::{MemoryFileInfo, StatusNoticeContext};
 use std::path::Path;
 #[cfg(test)]
@@ -32,6 +33,7 @@ use std::sync::atomic::Ordering;
 use crate::components::claude_in_chrome_onboarding::ClaudeInChromeOnboarding;
 use crate::components::onboarding::Onboarding;
 use crate::services::mcp_server_approval::handle_mcpjson_server_approvals;
+use crate::state::app_state::{AppStateProvider, ProviderChildren};
 use crate::utils::settings::SettingsWithErrors;
 use crate::utils::settings::all_errors::get_settings_with_all_errors;
 use iocraft::prelude::*;
@@ -101,10 +103,11 @@ pub fn default_status_notice_context(
 /// and completion of its awaited promise.
 #[derive(Default, Props)]
 struct SetupScreensHostProps<'a> {
-    /// Maps to: CC `interactiveHelpers.tsx:218` `getSettingsWithAllErrors()` /
-    /// `mcpServerApproval.tsx:16-19` — the setup phase reads settings from the
-    /// source (disk snapshot resolved before mount), never from the main
-    /// AppStore. Contract B clause 4b: no pre-mount store reads.
+    /// The settings read off disk before mount, seeding the onboarding
+    /// dialog's store as CC's `getDefaultAppState()` seeds it with
+    /// `getInitialSettings()` (`AppStateStore.ts:469`); never read from the
+    /// main AppStore (Contract B clause 4b: no pre-mount store reads). The
+    /// `.mcp.json` step reads its own (`getSettingsWithAllErrors()`, `:218`).
     pub startup_settings: Arc<SettingsWithErrors>,
     /// CC `showSetupScreens`' `commands` parameter (`:151`), passed on to
     /// TrustDialog (`:200`).
@@ -187,12 +190,22 @@ fn SetupScreensHost<'a>(
     // local settings, which the REPL-mounted connection manager reads.
     let startup_settings = props.startup_settings.clone();
 
+    // CC `:154-161`: `process.env.IS_DEMO`, tested for plain truthiness (any
+    // non-empty value, `0` included), returns before every step. Read once,
+    // as setup starts.
+    let demo = hooks.use_const(|| process_env::var("IS_DEMO").truthy().is_some());
+    // CC `:191` `if (!isEnvTruthy(process.env.CLAUBBIT))`, read once: it turns
+    // off the trust dialog, the `.mcp.json` approvals and the CLAUDE.md
+    // warning together. Nothing before that point sets the environment, and
+    // the settings env applied later (`:252`) is not read back.
+    let claubbit = hooks.use_const(|| is_env_truthy(process_env::var("CLAUBBIT").as_deref()));
+
     // CC `:164-169`: `getGlobalConfig()` as setup starts; onboarding shows
     // when there is no theme or it was never completed, and that is what
     // setup resolves with. Demo mode returned before (`:154-161`).
     let onboarding_shown = hooks.use_const(|| {
         let config = load_global_config();
-        !is_demo_mode()
+        !demo
             && (config.theme.as_deref().is_none_or(str::is_empty)
                 || config.has_completed_onboarding != Some(true))
     });
@@ -225,7 +238,10 @@ fn SetupScreensHost<'a>(
     }
 
     let show_onboarding = onboarding_shown && !onboarding_dismissed.get();
-    let show_trust_dialog = should_show_trust_dialog() && !trust_dismissed.get();
+    // CC `:191-193`: the trust dialog's fast path, `checkHasTrustDialogAccepted()`,
+    // inside the not-CLAUBBIT block.
+    let show_trust_dialog =
+        !claubbit && !check_has_trust_dialog_accepted() && !trust_dismissed.get();
 
     // CC `:216-221`, inside the not-CLAUBBIT block (`:191`): once the trust
     // dialog is behind, the `.mcp.json` servers are asked about when the
@@ -233,29 +249,29 @@ fn SetupScreensHost<'a>(
     // `handle_mcpjson_server_approvals` reads the pending servers as it
     // mounts — repository content, read only once the workspace is trusted.
     if mcpjson_approvals.get().is_none()
-        && !is_demo_mode()
-        && !should_skip_trust_dialog_for_env()
+        && !demo
+        && !claubbit
         && !show_onboarding
         && !show_trust_dialog
     {
         mcpjson_approvals.set(Some(get_settings_with_all_errors().errors.is_empty()));
     }
     let show_mcpjson_approvals = mcpjson_approvals.get() == Some(true) && !mcpjson_done.get();
-    let mcpjson_approvals_behind = should_skip_trust_dialog_for_env()
-        || (mcpjson_approvals.get().is_some() && !show_mcpjson_approvals);
+    let mcpjson_approvals_behind =
+        claubbit || (mcpjson_approvals.get().is_some() && !show_mcpjson_approvals);
     // CC `interactiveHelpers.tsx:223-237`: only once onboarding, the trust
     // dialog and the `.mcp.json` approvals are behind does setup ask
     // `shouldShowClaudeMdExternalIncludesWarning()`, which reads the external
     // `@include` targets (`getMemoryFiles(true)`). They come from repository
     // content, so they are not touched before the workspace is trusted. The
     // answer is taken once, as CC's memoized `getMemoryFiles` gives it.
-    if !is_demo_mode()
+    if !demo
         && !show_onboarding
         && !show_trust_dialog
         && mcpjson_approvals_behind
         && claude_md_external_includes.read().is_none()
     {
-        let includes = if should_show_claude_md_external_includes_gate() {
+        let includes = if !claubbit && should_show_claude_md_external_includes_warning() {
             load_claude_md_external_includes()
         } else {
             Vec::new()
@@ -272,7 +288,7 @@ fn SetupScreensHost<'a>(
     // records its completion as it mounts.
     let mut claude_in_chrome_onboarding = hooks.use_state(|| None::<bool>);
     if claude_in_chrome_onboarding.get().is_none()
-        && !is_demo_mode()
+        && !demo
         && !show_onboarding
         && !show_trust_dialog
         && mcpjson_approvals_behind
@@ -288,7 +304,7 @@ fn SetupScreensHost<'a>(
         claude_in_chrome_onboarding.get() == Some(true) && !chrome_dismissed.get();
     // CC `:154-161`: demo mode returns before every step, the env application
     // at :252 included.
-    let setup_gate = if is_demo_mode() {
+    let setup_gate = if demo {
         SetupScreenGate::Ready
     } else {
         resolve_setup_screen_gate(
@@ -307,8 +323,8 @@ fn SetupScreensHost<'a>(
     // Demo mode returned before the trust step (`:154-161`).
     let mut session_trust_signalled = hooks.use_state(|| false);
     if !session_trust_signalled.get()
-        && !is_demo_mode()
-        && !should_skip_trust_dialog_for_env()
+        && !demo
+        && !claubbit
         && !matches!(
             setup_gate,
             SetupScreenGate::Onboarding | SetupScreenGate::Trust
@@ -329,7 +345,7 @@ fn SetupScreensHost<'a>(
         setup_gate,
         SetupScreenGate::ClaudeInChrome | SetupScreenGate::Ready
     ) && !config_env_applied.get()
-        && !is_demo_mode()
+        && !demo
     {
         config_env_applied.set(true);
         // Settings may have changed on disk during the dialogs. `Main`'s
@@ -340,13 +356,15 @@ fn SetupScreensHost<'a>(
         crate::utils::managed_env::apply_config_environment_variables();
     }
 
+    // The gates that carry (or need) no wrapper here: onboarding owns its
+    // `showSetupDialog` pair, the `.mcp.json` approvals their own
+    // (`mcpServerApproval.tsx:29-46`), and Ready draws nothing.
     let gate_element = match setup_gate {
         SetupScreenGate::Onboarding => {
             // Maps to: CC `interactiveHelpers.tsx:171-182` — onboarding is a
             // `showSetupDialog(…, { onChangeAppState })`, i.e. its own
             // `<AppStateProvider><KeybindingSetup>` (:127-128), which the theme
-            // step's ThemePicker reads. The other setup dialogs read no
-            // AppState yet and keep only the KeybindingSetup below (seam).
+            // step's ThemePicker reads.
             let keybinding_key = format!("{setup_gate:?}");
             // CC's `getDefaultAppState()` seeds `settings: getInitialSettings()`
             // (AppStateStore.ts:469), which the picker's syntax toggle reads.
@@ -357,10 +375,10 @@ fn SetupScreensHost<'a>(
             let mut seed = crate::state::app_state_store::AppState::default();
             seed.settings = onboarding_settings_seed.clone();
             element! {
-                crate::state::app_state::AppStateProvider(
+                AppStateProvider(
                     initial_state: Some(seed),
                     on_change_app_state: Some(crate::state::on_change_app_state::default_on_change()),
-                    children: crate::state::app_state::ProviderChildren::new(move || {
+                    children: ProviderChildren::new(move || {
                         let mut dismissed = onboarding_dismissed;
                         element! {
                             crate::keybindings::keybinding_provider_setup::KeybindingSetup(key: keybinding_key.clone()) {
@@ -377,42 +395,12 @@ fn SetupScreensHost<'a>(
             }
             .into_any()
         }
-        // CC `:195-202` `<TrustDialog commands={commands} onDone={done} />`.
-        SetupScreenGate::Trust => element! {
-            TrustDialog(
-                commands: Some(props.commands.clone()),
-                on_done: move |_| trust_dismissed.set(true),
-            )
-        }
-        .into_any(),
         // CC `:220`; the dialogs write the local settings and never touch the
         // main store, whose connection manager reads the configs once setup
         // is done.
         SetupScreenGate::Mcpjson => {
             handle_mcpjson_server_approvals(move |_| mcpjson_done.set(true))
         }
-        SetupScreenGate::ClaudeMdExternalIncludes => {
-            let includes = claude_md_external_includes
-                .read()
-                .clone()
-                .unwrap_or_default();
-            element! {
-                ClaudeMdExternalIncludesDialog(
-                    is_standalone_dialog: true,
-                    external_includes: includes,
-                    on_done: move |choice| {
-                        apply_claude_md_external_includes_choice(choice);
-                        claude_md_dismissed.set(true);
-                    },
-                )
-            }
-            .into_any()
-        }
-        // CC `:394-399` `<ClaudeInChromeOnboarding onDone={done} />`.
-        SetupScreenGate::ClaudeInChrome => element! {
-            ClaudeInChromeOnboarding(on_done: move |_| chrome_dismissed.set(true))
-        }
-        .into_any(),
         SetupScreenGate::Ready => {
             if !setup_screens_completed_logged.get() {
                 setup_screens_completed_logged.set(true);
@@ -421,22 +409,79 @@ fn SetupScreensHost<'a>(
             }
             element! { Fragment }.into_any()
         }
+        // Trust, CLAUDE.md and Claude in Chrome are built inside their
+        // `showSetupDialog` pair below.
+        SetupScreenGate::Trust
+        | SetupScreenGate::ClaudeMdExternalIncludes
+        | SetupScreenGate::ClaudeInChrome => element! { Fragment }.into_any(),
     };
-    // Onboarding already carries its showSetupDialog wrappers, and the
-    // `.mcp.json` approvals their own (`mcpServerApproval.tsx:29-46`).
-    if matches!(
+    if !matches!(
         setup_gate,
-        SetupScreenGate::Ready | SetupScreenGate::Onboarding | SetupScreenGate::Mcpjson
+        SetupScreenGate::Trust
+            | SetupScreenGate::ClaudeMdExternalIncludes
+            | SetupScreenGate::ClaudeInChrome
     ) {
         return gate_element;
     }
-    // Maps to: CC `interactiveHelpers.tsx:121-131` `showSetupDialog` — every
-    // setup dialog renders inside its own `<KeybindingSetup>`. Keyed by gate,
-    // so each dialog gets a fresh one, as each CC `showDialog` render does.
+    // Maps to: CC `interactiveHelpers.tsx:121-131` `showSetupDialog`: the
+    // dialog inside `<AppStateProvider><KeybindingSetup>` (`:127-128`), no
+    // `onChangeAppState`. Its children are rebuilt each time the provider
+    // renders, so the dialog is built in there.
+    //
+    // CC's `showDialog` re-renders the same Ink root (`:66-74`, `ink.tsx`
+    // `render`), so one provider — with the store the first setup dialog
+    // made, onboarding's when it showed — and one KeybindingSetup run through
+    // the consecutive setup dialogs. Here each `element!` call site is its
+    // own component, so onboarding's pair, the `.mcp.json` approvals' pair
+    // and this one are separate; this provider runs through the trust,
+    // CLAUDE.md and Chrome steps when they follow each other, and the
+    // KeybindingSetup is keyed by gate. Nothing in these dialogs reads
+    // AppState, they write only overlays and notifications, which
+    // `onChangeAppState` does not handle, and the settings watcher starts
+    // after setup, so the split is not observable.
+    let keybinding_key = format!("{setup_gate:?}");
+    let commands = props.commands.clone();
+    let includes = claude_md_external_includes
+        .read()
+        .clone()
+        .unwrap_or_default();
     element! {
-        crate::keybindings::keybinding_provider_setup::KeybindingSetup(key: format!("{setup_gate:?}")) {
-            #(Some(gate_element))
-        }
+        AppStateProvider(
+            children: ProviderChildren::new(move || {
+                let gate_element = match setup_gate {
+                    // CC `:195-202` `<TrustDialog commands={commands} onDone={done} />`.
+                    SetupScreenGate::Trust => element! {
+                        TrustDialog(
+                            commands: Some(commands.clone()),
+                            on_done: move |_| trust_dismissed.set(true),
+                        )
+                    }
+                    .into_any(),
+                    SetupScreenGate::ClaudeMdExternalIncludes => element! {
+                        ClaudeMdExternalIncludesDialog(
+                            is_standalone_dialog: true,
+                            external_includes: includes.clone(),
+                            on_done: move |choice| {
+                                apply_claude_md_external_includes_choice(choice);
+                                claude_md_dismissed.set(true);
+                            },
+                        )
+                    }
+                    .into_any(),
+                    // CC `:394-399` `<ClaudeInChromeOnboarding onDone={done} />`.
+                    _ => element! {
+                        ClaudeInChromeOnboarding(on_done: move |_| chrome_dismissed.set(true))
+                    }
+                    .into_any(),
+                };
+                element! {
+                    crate::keybindings::keybinding_provider_setup::KeybindingSetup(key: keybinding_key.clone()) {
+                        #(Some(gate_element))
+                    }
+                }
+                .into_any()
+            }),
+        )
     }
     .into_any()
 }
@@ -648,37 +693,6 @@ pub enum SetupScreenGate {
     ClaudeMdExternalIncludes,
     ClaudeInChrome,
     Ready,
-}
-
-/// Maps to: CC `interactiveHelpers.tsx:154-161`, the demo-mode return of
-/// `showSetupScreens`. `process.env.IS_DEMO` is tested for plain
-/// truthiness, not `isEnvTruthy`: any non-empty value counts.
-pub fn is_demo_mode() -> bool {
-    crate::utils::process_env::var("IS_DEMO").truthy().is_some()
-}
-
-/// Maps to: CC `interactiveHelpers.tsx:191` `if (!isEnvTruthy(process.env.CLAUBBIT))`.
-/// Demo mode returned earlier (`:155-160`, [`is_demo_mode`]), so it is not
-/// tested here.
-pub fn should_skip_trust_dialog_for_env() -> bool {
-    crate::utils::env_utils::is_env_truthy(crate::utils::process_env::var("CLAUBBIT").as_deref())
-}
-
-/// Whether TrustDialog must still be shown (CC fast-path when already accepted).
-pub fn should_show_trust_dialog() -> bool {
-    if should_skip_trust_dialog_for_env() {
-        return false;
-    }
-    !check_has_trust_dialog_accepted()
-}
-
-/// Maps to: CC showSetupScreens ClaudeMdExternalIncludes gate predicate.
-/// Skipped under CLAUBBIT, inside the same trust block as official.
-pub fn should_show_claude_md_external_includes_gate() -> bool {
-    if should_skip_trust_dialog_for_env() {
-        return false;
-    }
-    should_show_claude_md_external_includes_warning()
 }
 
 /// The external `@include` targets, as CC's
@@ -1071,6 +1085,43 @@ mod tests {
         );
         assert!(!any_frame_has(&played, "New MCP server found"));
         assert_eq!(done, vec![false]);
+    }
+
+    /// CC `:223-236`: once the workspace is trusted (and the `.mcp.json` step
+    /// is behind), a CLAUDE.md importing a file outside it asks first, and
+    /// the answer is recorded in the project's config; CLAUBBIT skips the
+    /// warning with the rest of the block (`:191`).
+    #[test]
+    fn setup_asks_about_external_claude_md_imports_outside_claubbit() {
+        const QUESTION: &str = "Allow external CLAUDE.md file imports?";
+        let outside = std::env::temp_dir().join(format!(
+            "cometix-claude-md-outside-{}.md",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&outside, "Notes from outside the project.").unwrap();
+        let claude_md = format!("@{}\n", outside.display());
+        let files = [("CLAUDE.md", claude_md.as_str())];
+
+        let mut batches = enter_after("Accessing workspace:");
+        batches.extend(enter_after(QUESTION));
+        let (played, done, written) =
+            play_setup_in(onboarded_json(), false, false, false, &files, batches);
+        assert!(any_frame_has(&played, QUESTION));
+        assert_eq!(done, vec![false]);
+        assert!(
+            written.projects.values().any(|project| {
+                project.has_claude_md_external_includes_approved == Some(true)
+                    && project.has_claude_md_external_includes_warning_shown == Some(true)
+            }),
+            "{:?}",
+            written.projects
+        );
+
+        let (played, done, _) =
+            play_setup_in(onboarded_json(), false, false, true, &files, Vec::new());
+        assert!(!any_frame_has(&played, QUESTION));
+        assert_eq!(done, vec![false]);
+        let _ = std::fs::remove_file(&outside);
     }
 
     /// Renders the first setup frame in a workspace whose trust is already
