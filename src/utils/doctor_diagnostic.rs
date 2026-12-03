@@ -292,11 +292,13 @@ pub fn get_doctor_diagnostic() -> DiagnosticInfo {
                     issue: format!("Leftover npm global installation at {}", install.path),
                     fix: "Run: npm -g uninstall @anthropic-ai/claude-code".to_string(),
                 }),
+                // CC `doctorDiagnostic.ts:549-563`.
                 "npm-global-orphan" | "npm-local" => warnings.push(DiagnosticWarning {
-                    issue: format!(
-                        "Leftover {} installation at {}",
-                        install.install_type, install.path
-                    ),
+                    issue: if install.install_type == "npm-global-orphan" {
+                        format!("Orphaned npm global package at {}", install.path)
+                    } else {
+                        format!("Leftover npm local installation at {}", install.path)
+                    },
                     fix: if is_windows {
                         format!("Run: rmdir /s /q \"{}\"", install.path)
                     } else {
@@ -533,6 +535,59 @@ mod tests {
             warning.issue.contains("futureSurface")
                 && warning.fix.contains("skills, agents, hooks, mcp")
         }));
+    }
+
+    /// CC `doctorDiagnostic.ts:335-358`: a value that is neither a boolean
+    /// nor an array warns with its `typeof` (`null` is "object"); an array
+    /// names its unknown string entries, skipping entries that are not
+    /// strings (`typeof x === 'string'`); a boolean does not warn.
+    #[test]
+    fn managed_strict_plugin_only_warning_names_the_type_of_an_invalid_value() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = temp_dir("managed-invalid");
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &root);
+        let path = root.join("managed-settings.json");
+        let issues = || {
+            detect_managed_strict_plugin_only_warnings()
+                .into_iter()
+                .map(|warning| warning.issue)
+                .collect::<Vec<_>>()
+        };
+
+        for (value, type_name) in [
+            (r#"{"skills":true}"#, "object"),
+            ("null", "object"),
+            ("7", "number"),
+        ] {
+            fs::write(
+                &path,
+                format!(r#"{{"strictPluginOnlyCustomization":{value}}}"#),
+            )
+            .expect("write managed settings");
+            assert_eq!(
+                issues(),
+                vec![format!(
+                    "managed-settings.json: strictPluginOnlyCustomization has an invalid value (expected true or an array, got {type_name})"
+                )]
+            );
+        }
+
+        fs::write(
+            &path,
+            r#"{"strictPluginOnlyCustomization":["skills","widgets",7,"agents","portals"]}"#,
+        )
+        .expect("write managed settings");
+        assert_eq!(
+            issues(),
+            vec![
+                "managed-settings.json: strictPluginOnlyCustomization has 2 value(s) this client doesn't recognize: widgets, portals"
+                    .to_string()
+            ]
+        );
+
+        fs::write(&path, r#"{"strictPluginOnlyCustomization":true}"#)
+            .expect("write managed settings");
+        assert!(issues().is_empty());
     }
 
     #[test]

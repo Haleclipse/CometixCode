@@ -10,8 +10,8 @@
 //! here now lives with the CC file that owns it (#33) — MCP connection
 //! records in `services/mcp/types.rs` (CC `services/mcp/types.ts`),
 //! `McpState` in `app_state_store` (CC declares the bag inline at
-//! `AppStateStore.ts:173`), the Status-only diagnostics in `utils/status.rs`
-//! with its `StartupDiagnosticsSnapshot`.
+//! `AppStateStore.ts:173`), the Status diagnostics builders in
+//! `utils/status.rs` (CC `utils/status.tsx`).
 //!
 //! Unified state loop (CC parity) — one Rust file per CC file, named after the
 //! CC file it maps to, not after the type it happens to define:
@@ -39,8 +39,8 @@
 //! inbox/worker_sandbox_permissions/pending_worker_request/
 //! pending_sandbox_request are fully absorbed (settings live in
 //! `AppState.settings` + watcher; globalConfig reads go through the cached
-//! `load_global_config()`; startup diagnostics are a plain injected
-//! `StartupDiagnosticsSnapshot`). Footer Notification rows use live height
+//! `load_global_config()`; the Status diagnostics are built when Settings
+//! opens, as CC's are). Footer Notification rows use live height
 //! + the PromptInput-scoped `FooterLayoutWake` (L1, PORTING.md; layout flips
 //! never wake the AppStore — no FooterIndicators bag);
 //! prefersReducedMotion is read from

@@ -1,12 +1,12 @@
 //! Thin interactive App — Maps to: CC `components/App.tsx` (providers only).
 //!
 //! Provider tree: [`crate::state::app_state::AppStateProvider`] (CC
-//! `App.tsx:28-33`) plus REPL diagnostics/runtime contexts around the final
+//! `App.tsx:28-33`) plus REPL runtime contexts around the final
 //! [`crate::screens::repl::Repl`]. Theme/keybinding framework providers are
 //! mounted once by the retained root in [`crate::main`].
 //!
-//! The store and the startup settings snapshot arrive as typed props (CC
-//! `Props.initialState`), assembled in [`crate::main`] and threaded through
+//! The store arrives as a typed prop (CC `Props.initialState`), assembled in
+//! [`crate::main`] and threaded through
 //! [`crate::repl_launcher`] / [`crate::dialog_launchers`]. There is no disk
 //! fallback and no ambient store context read: Contract B clause 2 makes
 //! `AppStateProvider` the SOLE source of the `AppStore` context.
@@ -16,10 +16,8 @@
 //! Capability grades: `docs/ENTRY_OWNERSHIP_AUDIT.md`.
 
 use crate::interactive_helpers::default_status_notice_context;
-use crate::main::build_startup_diagnostics_snapshot;
 use crate::state::app_state::{AppStateProvider, ProviderChildren};
 use crate::state::store::AppStore;
-use crate::utils::settings::SettingsWithErrors;
 use iocraft::prelude::*;
 use std::sync::Arc;
 
@@ -66,10 +64,6 @@ pub struct AppProps {
     /// silently creating a store, so App has no fallback store (Contract B
     /// clause 2).
     pub app_store: Option<AppStore>,
-    /// Startup settings snapshot resolved before mount (CC `main.tsx`
-    /// `getSettingsWithAllErrors()`); App never reads settings off disk during
-    /// a frame.
-    pub startup_settings: Arc<SettingsWithErrors>,
 }
 
 #[component]
@@ -79,19 +73,12 @@ pub fn App(props: &AppProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>>
     let agent_generator_runtime = hooks
         .use_const(crate::components::agents::generate_agent::production_agent_generator_runtime);
 
-    let startup_settings = props.startup_settings.clone();
-
-    let runtime_config_snapshot = hooks.use_const({
-        let startup_settings = startup_settings.clone();
-        move || build_startup_diagnostics_snapshot(&startup_settings)
-    });
-
-    let status_notice_context = hooks.use_const({
-        let runtime_config_snapshot = runtime_config_snapshot.clone();
-        move || {
-            default_status_notice_context(runtime_config_snapshot.ide_installation_status.as_ref())
-        }
-    });
+    // CC's status notices do not read an IDE installation status: the
+    // JetBrains notice asks `isSupportedJetBrainsTerminal()` and
+    // `isJetBrainsPluginInstalledCachedSync(ideType)`
+    // (`statusNoticeDefinitions.tsx:216-233`). The parameter belongs to the
+    // Rust context, which still carries it.
+    let status_notice_context = hooks.use_const(|| default_status_notice_context(None));
 
     // Maps to: CC `App.tsx:28-33` — the AppState provider wraps `children`.
     // FpsMetricsProvider (:26) / StatsProvider (:27) are diagnostics layers
@@ -113,13 +100,11 @@ pub fn App(props: &AppProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>>
             on_change_app_state: Some(crate::state::on_change_app_state::default_on_change()),
             children: ProviderChildren::new(move || {
                 element! {
-                    ContextProvider(value: Context::owned((*runtime_config_snapshot).clone())) {
-                        View {
-                            ContextProvider(value: Context::owned(status_notice_context.clone())) {
-                                ContextProvider(value: Context::owned(external_editor_runtime)) {
-                                    ContextProvider(value: Context::owned(agent_generator_runtime.clone())) {
-                                        #(children.render())
-                                    }
+                    View {
+                        ContextProvider(value: Context::owned(status_notice_context.clone())) {
+                            ContextProvider(value: Context::owned(external_editor_runtime)) {
+                                ContextProvider(value: Context::owned(agent_generator_runtime.clone())) {
+                                    #(children.render())
                                 }
                             }
                         }
@@ -151,15 +136,10 @@ mod tests {
     #[test]
     fn app_preserves_official_children_across_store_updates() {
         APP_CHILD_MOUNTS.store(0, Ordering::SeqCst);
-        let startup_settings = Arc::new(SettingsWithErrors {
-            settings: crate::utils::settings::SettingsJson::default(),
-            errors: Vec::new(),
-            policy_settings: None,
-        });
         let store = crate::state::store::AppStore::new(
             crate::main::build_initial_app_state(
-                &startup_settings.settings,
-                &startup_settings.errors,
+                &crate::utils::settings::SettingsJson::default(),
+                &[],
                 true,
                 &crate::cli::CliConfig::default(),
             )
@@ -169,7 +149,6 @@ mod tests {
         let mut app = element! {
             App(
                 app_store: Some(store.clone()),
-                startup_settings: startup_settings,
                 children: AppChildren::new(|| element! { AppChildProbe }.into_any()),
             )
         };

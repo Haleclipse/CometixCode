@@ -7,26 +7,19 @@
 use crate::components::app::{App, AppChildren};
 use crate::screens::repl::ReplProps;
 use crate::state::store::AppStore;
-use crate::utils::settings::SettingsWithErrors;
 use iocraft::prelude::*;
-use std::sync::Arc;
 
 /// Maps to: CC `replLauncher.tsx#launchRepl`.
 ///
 /// Scoped contexts carry shared descendant services; immutable REPL launch
 /// input remains a direct, strongly typed prop and never enters AppState.
-pub fn launch_repl(
-    app_store: AppStore,
-    startup_settings: Arc<SettingsWithErrors>,
-    repl_props: ReplProps,
-) -> AnyElement<'static> {
+pub fn launch_repl(app_store: AppStore, repl_props: ReplProps) -> AnyElement<'static> {
     let children = AppChildren::new(move || repl_props.clone().into_element());
-    // Maps to: CC `replLauncher.tsx` `<App initialState={…}>` — the store and
-    // the settings snapshot are typed props, not ambient contexts.
+    // Maps to: CC `replLauncher.tsx` `<App initialState={…}>` — the store is a
+    // typed prop, not an ambient context.
     element! {
         App(
             app_store: Some(app_store),
-            startup_settings: startup_settings,
             children: children,
         )
     }
@@ -58,20 +51,15 @@ mod tests {
         // Skip Trust/ClaudeMd gates while mounting the post-setup launcher.
         crate::utils::process_env::set("CLAUBBIT", "1");
 
-        let startup_settings = Arc::new(SettingsWithErrors {
-            settings: crate::utils::settings::SettingsJson::default(),
-            errors: Vec::new(),
-            policy_settings: None,
-        });
         let initial = crate::main::build_initial_app_state(
-            &startup_settings.settings,
-            &startup_settings.errors,
+            &crate::utils::settings::SettingsJson::default(),
+            &[],
             true,
             &crate::cli::CliConfig::default(),
         )
         .unwrap();
         let store = AppStore::new(initial, None);
-        let launch = launch_repl(store, startup_settings, repl_props);
+        let launch = launch_repl(store, repl_props);
         let keybinding_runtime =
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
         let current_theme = *crate::utils::theme::current();

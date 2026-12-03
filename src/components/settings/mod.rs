@@ -139,6 +139,30 @@ pub fn Settings<'a>(
     if selected_tab.get() != SettingsTab::Config && config_mounted_with_settings.get() {
         config_mounted_with_settings.set(false);
     }
+    // CC `Settings.tsx:55-60`: `useState(() => buildDiagnostics().catch(() =>
+    // []))` kicks the diagnostics off once when the pane opens, and Status
+    // `use()`s that one promise, so tabbing back to Status (Tabs unmounts an
+    // unselected tab's content) does not fetch them again. The reads run on a
+    // thread. The builders do not fail — read errors are taken inside them —
+    // so the `.catch(() => [])` is left with the thread not starting: its
+    // sender drops and the receive fails. A panic in them does not get there
+    // in a release build, whose profile aborts on panic.
+    let mut diagnostics = hooks.use_state(|| None::<Vec<String>>);
+    let diagnostics_receiver = hooks.use_const(|| {
+        let (sender, receiver) = async_channel::bounded(1);
+        #[cfg(test)]
+        tests::DIAGNOSTICS_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::thread::Builder::new()
+            .name("settings-diagnostics".to_string())
+            .spawn(move || {
+                let _ = sender.send_blocking(status::build_diagnostics());
+            });
+        std::sync::Arc::new(receiver)
+    });
+    hooks.use_future(async move {
+        let built = diagnostics_receiver.recv().await.unwrap_or_default();
+        diagnostics.set(Some(built));
+    });
 
     // CC `Settings.tsx:62` `useExitOnCtrlCDWithKeybindings()` lives in
     // `SettingsExitBinding`, the pane's first child: see there.
@@ -257,6 +281,7 @@ pub fn Settings<'a>(
                         status::Status(
                             session_id: props.session_id.clone(),
                             session_name: props.session_name.clone(),
+                            diagnostics: diagnostics.read().clone(),
                         )
                     }.into_any(),
                     SettingsTab::Config => {
@@ -650,6 +675,71 @@ mod tests {
             exited,
             "a double Ctrl+C in the Theme submenu must exit through Settings; canvas=\n{last}"
         );
+    }
+
+    /// How many times a pane has built its diagnostics.
+    pub(super) static DIAGNOSTICS_BUILDS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// CC `Settings.tsx:55-60`: a pane builds the diagnostics once when it
+    /// opens; Status draws nothing until they arrive (the first frame is the
+    /// Suspense fallback), then shows them. Tabbing to Config and back
+    /// unmounts and remounts Status, which shows the same result without a
+    /// second build. The next pane builds them again and sees the file as it
+    /// is then.
+    #[test]
+    fn settings_builds_the_status_diagnostics_once_per_pane() {
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+        use crate::utils::test_render::{KeyBatch, play_keys};
+        use std::sync::atomic::Ordering;
+        const LARGE: &str = "Large CLAUDE.md will impact performance (40.0k chars > 40.0k)";
+        const LARGER: &str = "Large CLAUDE.md will impact performance (50.0k chars > 40.0k)";
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-settings-diagnostics-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("managed")).unwrap();
+        // The diagnostics thread reads this empty config directory: the test
+        // global config below is thread-local and only reaches Status's own
+        // reads on this thread.
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", home.join("config"));
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", home.join("managed"));
+        let previous = crate::utils::config::replace_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        let large = "x".repeat(40_001);
+        let project = TempProjectDir::with_files(&[("CLAUDE.md", &large)]);
+
+        eprintln!("waiting for: the diagnostics on Status, Config, Status again");
+        let played = play_keys(
+            element!(SettingsStatusHarness).into_any(),
+            (120, 50),
+            vec![
+                KeyBatch::after(LARGE, vec![press(KeyCode::Right)]),
+                KeyBatch::after("←/→ tab switch", vec![press(KeyCode::Left)]),
+                KeyBatch::after(LARGE, Vec::new()),
+            ],
+        );
+        let first = played.frames[0].to_string();
+        assert!(first.contains("Session ID"), "{first}");
+        assert!(!first.contains("System Diagnostics"), "{first}");
+        assert_eq!(DIAGNOSTICS_BUILDS.load(Ordering::SeqCst), 1);
+
+        std::fs::write(project.path().join("CLAUDE.md"), "x".repeat(50_000)).unwrap();
+        eprintln!("waiting for: the next pane's diagnostics on the larger file");
+        play_keys(
+            element!(SettingsStatusHarness).into_any(),
+            (120, 50),
+            vec![KeyBatch::after(LARGER, Vec::new())],
+        );
+        assert_eq!(DIAGNOSTICS_BUILDS.load(Ordering::SeqCst), 2);
+
+        crate::utils::config::replace_test_global_config(previous);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

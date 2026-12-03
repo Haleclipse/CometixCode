@@ -7,9 +7,7 @@ use crate::components::app::{App, AppChildren};
 use crate::screens::repl::ReplProps;
 use crate::screens::resume_conversation::{ResumeConversation, ResumeFilterByPr};
 use crate::state::store::AppStore;
-use crate::utils::settings::SettingsWithErrors;
 use iocraft::prelude::*;
-use std::sync::Arc;
 
 /// Maps to: CC `dialogLaunchers.tsx:170-201` `launchResumeChooser`.
 ///
@@ -18,7 +16,6 @@ use std::sync::Arc;
 /// here before this function mounts `App → ResumeConversation`.
 pub fn launch_resume_chooser(
     app_store: AppStore,
-    startup_settings: Arc<SettingsWithErrors>,
     worktree_paths: Vec<String>,
     initial_search_query: Option<String>,
     filter_by_pr: Option<ResumeFilterByPr>,
@@ -56,7 +53,6 @@ pub fn launch_resume_chooser(
     element! {
         App(
             app_store: Some(app_store),
-            startup_settings: startup_settings,
             children: children,
         )
     }
@@ -123,21 +119,15 @@ mod tests {
             "fixture must be discoverable at {}",
             session_file.display()
         );
-        let settings = Arc::new(SettingsWithErrors {
-            settings: crate::utils::settings::SettingsJson::default(),
-            errors: Vec::new(),
-            policy_settings: None,
-        });
         let initial = crate::main::build_initial_app_state(
-            &settings.settings,
-            &settings.errors,
+            &crate::utils::settings::SettingsJson::default(),
+            &[],
             true,
             &crate::cli::CliConfig::default(),
         )
         .unwrap();
         let launch = launch_resume_chooser(
             AppStore::new(initial, None),
-            settings,
             Vec::new(),
             None,
             None,
@@ -230,21 +220,15 @@ mod tests {
             .unwrap();
         }
 
-        let settings = Arc::new(SettingsWithErrors {
-            settings: crate::utils::settings::SettingsJson::default(),
-            errors: Vec::new(),
-            policy_settings: None,
-        });
         let initial = crate::main::build_initial_app_state(
-            &settings.settings,
-            &settings.errors,
+            &crate::utils::settings::SettingsJson::default(),
+            &[],
             true,
             &crate::cli::CliConfig::default(),
         )
         .unwrap();
         let launch = launch_resume_chooser(
             AppStore::new(initial, None),
-            settings,
             vec![project_path],
             None,
             None,
@@ -321,21 +305,15 @@ mod tests {
             crate::utils::config::GlobalConfig::default(),
         ));
 
-        let settings = Arc::new(SettingsWithErrors {
-            settings: crate::utils::settings::SettingsJson::default(),
-            errors: Vec::new(),
-            policy_settings: None,
-        });
         let initial = crate::main::build_initial_app_state(
-            &settings.settings,
-            &settings.errors,
+            &crate::utils::settings::SettingsJson::default(),
+            &[],
             true,
             &crate::cli::CliConfig::default(),
         )
         .unwrap();
         let launch = launch_resume_chooser(
             AppStore::new(initial, None),
-            settings,
             Vec::new(),
             None,
             None,

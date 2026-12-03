@@ -1,36 +1,39 @@
 //! Maps to: CC `utils/status.tsx`.
 
+use crate::utils::claudemd::discover_claude_md_files;
+use crate::utils::doctor_diagnostic::get_doctor_diagnostic;
+use crate::utils::file::get_display_path;
+use crate::utils::format::format_number;
 use crate::utils::process_env::JsTruthy;
+use crate::utils::settings::all_errors::get_settings_with_all_errors;
 use crate::utils::settings::constants::get_setting_source_display_name_capitalized;
 use crate::utils::settings::{
     SettingSource, SettingsJson, get_enabled_setting_sources, get_managed_file_settings_presence,
     get_settings_for_source,
 };
+use crate::utils::status_notice_definitions::MAX_MEMORY_CHARACTER_COUNT;
 
-/// Startup-only diagnostics snapshot for Settings/Status surfaces. Read-only,
-/// built once at App mount and injected directly (no wrapper context class).
-/// settings/globalConfig were absorbed: settings live in `AppState.settings`
-/// (CC AppStateStore.ts:90) and globalConfig reads go through the cached
-/// `load_global_config()` (CC `getGlobalConfig()`).
+/// Maps to: CC `utils/status.tsx:184-198` `buildMemoryDiagnostics`.
 ///
-/// Rust-only aggregate, no CC counterpart type: upstream fetches each of these
-/// diagnostics separately at the Status surfaces. It lives with the rest of the
-/// Status data layer rather than in `state/`, whose CC original declares
-/// nothing of the kind.
-#[derive(Clone, Debug, Default)]
-pub struct StartupDiagnosticsSnapshot {
-    /// Readonly startup settings validation diagnostics for Settings/Status.
-    /// These are display-only; no config/session files are rewritten.
-    pub settings_errors: Vec<crate::utils::settings::ValidationError>,
-    /// Already-known native installer warnings for Settings/Status diagnostics.
-    /// Cometix does not run installer probes from the main-screen UI.
-    pub installation_diagnostics: Vec<String>,
-    /// Already-known doctor warnings for Settings/Status diagnostics.
-    /// Cometix does not run external doctor probes from the main-screen UI.
-    pub doctor_diagnostics: Vec<String>,
-    /// Already-known IDE installation status for Settings/Status summaries.
-    /// Cometix never installs IDE extensions from Status.
-    pub ide_installation_status: Option<crate::utils::ide::IDEExtensionInstallationStatus>,
+/// `getLargeMemoryFiles` (`claudemd.ts:1132-1134`) keeps the files whose
+/// `content.length` is over the limit; that length counts UTF-16 code units,
+/// and it is also the number shown.
+pub fn build_memory_diagnostics() -> Vec<String> {
+    let files = discover_claude_md_files();
+    files
+        .iter()
+        .filter_map(|file| {
+            let length = file.content.encode_utf16().count();
+            (length > MAX_MEMORY_CHARACTER_COUNT).then(|| {
+                format!(
+                    "Large {} will impact performance ({} chars > {})",
+                    get_display_path(&file.path.to_string_lossy()),
+                    format_number(length as u64),
+                    format_number(MAX_MEMORY_CHARACTER_COUNT as u64),
+                )
+            })
+        })
+        .collect()
 }
 
 /// Returns the value projection of CC's `Property[]`; the owning iocraft
@@ -61,6 +64,53 @@ pub fn build_setting_sources_properties() -> Vec<String> {
             Some(get_setting_source_display_name_capitalized(source).to_string())
         })
         .collect()
+}
+
+/// Maps to: CC `utils/status.tsx:251-254` `buildInstallationDiagnostics`, the
+/// messages of `checkInstall()` (`nativeInstaller/installer.ts:800-940`).
+///
+/// The native installer is not ported (`docs/MODULE_MAP.tsv` row
+/// `utils/nativeInstaller/installer.ts`, missing), so there is no
+/// `checkInstall` to ask and no installation message to show.
+pub fn build_installation_diagnostics() -> Vec<String> {
+    Vec::new()
+}
+
+/// Maps to: CC `utils/status.tsx:256-284` `buildInstallationHealthDiagnostics`.
+pub fn build_installation_health_diagnostics() -> Vec<String> {
+    let diagnostic = get_doctor_diagnostic();
+    let mut items = Vec::new();
+
+    let validation_errors = get_settings_with_all_errors().errors;
+    if !validation_errors.is_empty() {
+        // `Array.from(new Set(validationErrors.map(error => error.file)))`:
+        // first-seen order. An error without a file is `undefined` there, a
+        // member of its own that `join` writes as an empty string.
+        let mut invalid_files: Vec<Option<String>> = Vec::new();
+        for error in validation_errors {
+            if !invalid_files.contains(&error.file) {
+                invalid_files.push(error.file);
+            }
+        }
+        let file_list = invalid_files
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        items.push(format!(
+            "Found invalid settings files: {file_list}. They will be ignored."
+        ));
+    }
+
+    // Add warnings from doctor diagnostic (includes leftover installations, config mismatches, etc.)
+    items.extend(diagnostic.warnings.into_iter().map(|warning| warning.issue));
+
+    if diagnostic.has_update_permissions == Some(false) {
+        items.push("No write permissions for auto-updates (requires sudo)".to_string());
+    }
+
+    items
 }
 
 /// Rust text projection of CC `utils/status.tsx:36-39` `Property`.
@@ -215,7 +265,105 @@ pub fn build_api_provider_properties() -> Vec<Property> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+
+    /// A scratch home for the config and managed settings, so nothing of the
+    /// host's own is read.
+    fn scratch_home(name: &str) -> std::path::PathBuf {
+        let dir = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-status-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::create_dir_all(dir.join("managed")).unwrap();
+        dir
+    }
+
+    /// CC `buildMemoryDiagnostics` (`status.tsx:184-198`): a memory file whose
+    /// `content.length` is over `MAX_MEMORY_CHARACTER_COUNT` is reported with
+    /// its display path. The length counts UTF-16 code units, so 20,001
+    /// emoji are 40,002 of them; a file at the limit is not reported.
+    #[test]
+    fn build_memory_diagnostics_reports_files_over_the_limit_in_utf16_units() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = scratch_home("memory");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", home.join("config"));
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", home.join("managed"));
+        let previous = crate::utils::config::replace_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        let over = "😀".repeat(20_001);
+        let at_limit = "x".repeat(MAX_MEMORY_CHARACTER_COUNT);
+        let _project =
+            TempProjectDir::with_files(&[("CLAUDE.md", &over), (".claude/CLAUDE.md", &at_limit)]);
+
+        assert_eq!(
+            build_memory_diagnostics(),
+            vec!["Large CLAUDE.md will impact performance (40.0k chars > 40.0k)".to_string()]
+        );
+
+        crate::utils::config::replace_test_global_config(previous);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// CC `buildInstallationHealthDiagnostics` (`status.tsx:256-284`): the
+    /// files of `getSettingsWithAllErrors()` once each in first-seen order —
+    /// settings errors, then the user, project and local MCP errors, the
+    /// user-scope one carrying no file and so an empty entry — then the
+    /// doctor's warnings. The managed-settings warning comes once, from the
+    /// doctor.
+    #[test]
+    fn build_installation_health_diagnostics_lists_invalid_files_then_doctor_warnings() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = scratch_home("health");
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", home.join("config"));
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", home.join("managed"));
+        let _missing = EnvVarGuard::unset("COMETIX_STATUS_MISSING_VAR");
+        std::fs::write(
+            home.join("managed").join("managed-settings.json"),
+            r#"{"strictPluginOnlyCustomization":["mcp","futureSurface"]}"#,
+        )
+        .unwrap();
+        let mut config = crate::utils::config::GlobalConfig::default();
+        config.mcp_servers = Some(serde_json::json!({
+            "user-server": {"command": "echo", "env": {"TOKEN": "${COMETIX_STATUS_MISSING_VAR}"}}
+        }));
+        let previous = crate::utils::config::replace_test_global_config(Some(config));
+        let project = TempProjectDir::with_files(&[
+            (
+                ".claude/settings.json",
+                r#"{"cleanupPeriodDays": "x", "model": 5}"#,
+            ),
+            (
+                ".mcp.json",
+                r#"{"mcpServers": {"fs": {"command": "echo", "env": {"TOKEN": "${COMETIX_STATUS_MISSING_VAR}"}}}}"#,
+            ),
+        ]);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        let settings_file = project.path().join(".claude").join("settings.json");
+        let mcp_file = project.path().join(".mcp.json");
+        assert_eq!(
+            build_installation_health_diagnostics(),
+            vec![
+                format!(
+                    "Found invalid settings files: {}, , {}. They will be ignored.",
+                    settings_file.display(),
+                    mcp_file.display()
+                ),
+                "managed-settings.json: strictPluginOnlyCustomization has 1 value(s) this client doesn't recognize: futureSurface"
+                    .to_string(),
+            ]
+        );
+
+        crate::utils::config::replace_test_global_config(previous);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     #[test]
     fn build_api_provider_properties_matches_official_process_rows() {

@@ -30,7 +30,6 @@ use crate::utils::process_env::JsTruthy;
 use crate::utils::settings::SettingsWithErrors;
 use crate::utils::settings::get_settings_with_errors;
 use crate::utils::settings::{SettingsJson, ValidationError};
-use crate::utils::status::StartupDiagnosticsSnapshot;
 use crate::utils::string_utils::{js_parse_int, js_string_to_number};
 use crate::utils::thinking::{ThinkingConfig, should_enable_thinking_by_default};
 use iocraft::prelude::*;
@@ -622,17 +621,6 @@ fn resolve_mcp_startup_config_with_enterprise(
         },
         warnings,
     ))
-}
-
-pub fn build_startup_diagnostics_snapshot(
-    settings: &SettingsWithErrors,
-) -> Arc<StartupDiagnosticsSnapshot> {
-    Arc::new(StartupDiagnosticsSnapshot {
-        settings_errors: settings.errors.clone(),
-        installation_diagnostics: Vec::new(),
-        doctor_diagnostics: Vec::new(),
-        ide_installation_status: None,
-    })
 }
 
 // `refresh_runtime_mcp_state_after_mcpjson_approval` deleted at P5 G10.
@@ -1343,7 +1331,6 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             });
             crate::dialog_launchers::launch_resume_chooser(
                 props.app_store.clone(),
-                props.startup_settings.clone(),
                 worktree_paths,
                 initial_search_query,
                 props.resume_filter_by_pr.clone(),
@@ -1354,11 +1341,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 commands::resume::CliSessionLaunch::None => {
                     let mut repl_props = launch_repl_props.clone();
                     repl_props.pending_hook_messages = session_start_hooks.read().clone().flatten();
-                    launch_repl(
-                        props.app_store.clone(),
-                        props.startup_settings.clone(),
-                        repl_props,
-                    )
+                    launch_repl(props.app_store.clone(), repl_props)
                 }
                 commands::resume::CliSessionLaunch::Continue
                 | commands::resume::CliSessionLaunch::Resume { .. } => {
@@ -1368,11 +1351,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         // CC main.tsx → launchRepl retains the same dynamic MCP
                         // launch props on resume as on a fresh session.
                         repl_props.mcp_startup = Some(props.mcp_startup.clone());
-                        launch_repl(
-                            props.app_store.clone(),
-                            props.startup_settings.clone(),
-                            repl_props,
-                        )
+                        launch_repl(props.app_store.clone(), repl_props)
                     } else if let Some(error) = resume_error.read().clone() {
                         // Maps to CC `exitWithError(root, message)`: paint the
                         // fatal message in this frame, unmount, then
@@ -1418,7 +1397,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     // reaches the tree only through `components::app::App` →
     // `state::app_state::AppStateProvider`, which is its sole provider.
     // The startup settings snapshot likewise travels as a typed prop
-    // (`SetupScreensHostProps` / `AppProps`), so no ambient
+    // (`SetupScreensHostProps`), so no ambient
     // `Arc<SettingsWithErrors>` context is published either. No keybinding
     // runtime either: as in CC, each phase that takes keys mounts its own
     // `KeybindingSetup` — REPL (REPL.tsx:5851, :6083), each setup dialog

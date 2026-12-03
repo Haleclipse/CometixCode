@@ -1,23 +1,17 @@
 //! Maps to: CC components/Settings/Status.tsx
 //! Status tab — shows session info, model, version, account diagnostics.
-//! Cometix keeps this as a main-screen local command UI and only reads
-//! already-known runtime/config snapshots.
 
 use crate::constants::figures::figures;
 use crate::constants::product;
 use crate::hooks::use_main_loop_model::use_main_loop_model;
 use crate::services::mcp::types::{McpServerConnection, McpServerConnectionType};
-use crate::utils::claudemd::{ClaudeMdFile, discover_claude_md_files};
-use crate::utils::file::get_display_path;
-use crate::utils::format::format_number;
 use crate::utils::ide::IDEExtensionInstallationStatus;
 use crate::utils::model::model::render_model_name;
-use crate::utils::settings::get_managed_settings_file_path;
-use crate::utils::settings::types::CUSTOMIZATION_SURFACES;
-use crate::utils::settings::{SettingsJson, ValidationError};
-use crate::utils::status::StartupDiagnosticsSnapshot;
+use crate::utils::settings::SettingsJson;
 use crate::utils::status::{
     Property as StatusPropertyData, build_account_properties, build_api_provider_properties,
+    build_installation_diagnostics, build_installation_health_diagnostics,
+    build_memory_diagnostics,
 };
 use iocraft::prelude::*;
 
@@ -25,15 +19,24 @@ use iocraft::prelude::*;
 pub struct StatusProps {
     pub session_id: Option<String>,
     pub session_name: Option<String>,
+    /// CC `diagnosticsPromise` (`Status.tsx:30`), which Settings starts once
+    /// when the pane opens: `None` while it is pending, the `<Suspense
+    /// fallback={null}>` around `<Diagnostics>` (`:154-156`) drawing nothing.
+    pub diagnostics: Option<Vec<String>>,
+}
+
+/// Maps to: CC `components/Settings/Status.tsx:74-80` `buildDiagnostics`.
+pub fn build_diagnostics() -> Vec<String> {
+    let mut diagnostics = build_installation_diagnostics();
+    diagnostics.extend(build_installation_health_diagnostics());
+    diagnostics.extend(build_memory_diagnostics());
+    diagnostics
 }
 
 /// Maps to: CC `components/Settings/Status.tsx:109-169` `Status`.
 #[component]
 pub fn Status(props: &StatusProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<crate::utils::theme::Theme>();
-    // Maps to: CC `useAppState(s => s.settings)` + `getGlobalConfig()` cached
-    // direct reads; the remaining context carries startup diagnostics only.
-    let runtime_config = hooks.try_use_context::<StartupDiagnosticsSnapshot>();
     let settings_snapshot =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.settings.clone());
     let settings = settings_snapshot.as_ref();
@@ -41,23 +44,7 @@ pub fn Status(props: &StatusProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     let model_display_name = render_model_name(&resolved_model);
     // CC `Status.tsx:42` `{ label: 'cwd', value: getCwd() }`.
     let cwd = crate::utils::cwd::get_cwd().display().to_string();
-    let settings_errors = runtime_config
-        .as_ref()
-        .map(|context| context.settings_errors.as_slice())
-        .unwrap_or(&[]);
-    let installation_diagnostics = runtime_config
-        .as_ref()
-        .map(|context| context.installation_diagnostics.as_slice())
-        .unwrap_or(&[]);
-    let doctor_diagnostics = runtime_config
-        .as_ref()
-        .map(|context| context.doctor_diagnostics.as_slice())
-        .unwrap_or(&[]);
-    let diagnostics = status_diagnostics(
-        settings_errors,
-        installation_diagnostics,
-        doctor_diagnostics,
-    );
+    let diagnostics = props.diagnostics.clone().unwrap_or_default();
     let session_id = props
         .session_id
         .clone()
@@ -73,12 +60,13 @@ pub fn Status(props: &StatusProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
     // CC `useAppState(s => s.mcp)` (`Status.tsx:114`).
     let mcp_clients =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.mcp.clients.clone());
-    let ide_properties = ide_status_properties(
-        &mcp_clients,
-        runtime_config
-            .as_ref()
-            .and_then(|context| context.ide_installation_status.as_ref()),
-    );
+    // CC `buildIDEProperties(mcp.clients, context.options.ideInstallationStatus,
+    // theme)` (`Status.tsx:62-66`). The command context carries the REPL's
+    // `ideInstallationStatus` state (`REPL.tsx:1116`, `:3202`), which only
+    // `useIDEIntegration` sets (`:2337-2343`); that hook is not ported
+    // (`docs/MODULE_MAP.tsv` row `hooks/useIDEIntegration.tsx`), so the state
+    // keeps its initial `null`.
+    let ide_properties = ide_status_properties(&mcp_clients, None);
     let mcp_properties = mcp_status_properties(&mcp_clients);
     let sandbox_properties = sandbox_status_properties(settings);
     let setting_sources = crate::utils::status::build_setting_sources_properties();
@@ -338,129 +326,6 @@ fn is_jetbrains_ide(ide_type: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-const MAX_MEMORY_CHARACTER_COUNT: usize = 40_000;
-
-fn status_diagnostics(
-    settings_errors: &[ValidationError],
-    installation_diagnostics: &[String],
-    doctor_diagnostics: &[String],
-) -> Vec<String> {
-    let mut diagnostics = non_empty_diagnostics(installation_diagnostics);
-    diagnostics.extend(settings_error_diagnostics(settings_errors));
-    diagnostics.extend(non_empty_diagnostics(doctor_diagnostics));
-    diagnostics.extend(managed_settings_customization_diagnostics());
-    diagnostics.extend(memory_diagnostics_from_files(&discover_claude_md_files()));
-    diagnostics
-}
-
-fn non_empty_diagnostics(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn managed_settings_customization_diagnostics() -> Vec<String> {
-    managed_settings_customization_diagnostics_from_path(&get_managed_settings_file_path())
-}
-
-fn managed_settings_customization_diagnostics_from_path(path: &std::path::Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(field) = parsed
-        .as_object()
-        .and_then(|object| object.get("strictPluginOnlyCustomization"))
-    else {
-        return Vec::new();
-    };
-
-    if field.is_boolean() {
-        return Vec::new();
-    }
-
-    if let Some(values) = field.as_array() {
-        let unknown = values
-            .iter()
-            .filter_map(|value| value.as_str())
-            .filter(|surface| !CUSTOMIZATION_SURFACES.contains(surface))
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        if unknown.is_empty() {
-            return Vec::new();
-        }
-        return vec![format!(
-            "managed-settings.json: strictPluginOnlyCustomization has {} value(s) this client doesn't recognize: {}",
-            unknown.len(),
-            unknown.join(", ")
-        )];
-    }
-
-    vec![format!(
-        "managed-settings.json: strictPluginOnlyCustomization has an invalid value (expected true or an array, got {})",
-        official_json_typeof(field)
-    )]
-}
-
-fn official_json_typeof(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-            "object"
-        }
-        serde_json::Value::Bool(_) => "boolean",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-    }
-}
-
-fn memory_diagnostics_from_files(files: &[ClaudeMdFile]) -> Vec<String> {
-    files
-        .iter()
-        .filter_map(|file| {
-            let char_count = file.content.chars().count();
-            (char_count > MAX_MEMORY_CHARACTER_COUNT).then(|| {
-                format!(
-                    "Large {} will impact performance ({} chars > {} chars)",
-                    get_display_path(&file.path.display().to_string()),
-                    format_number(char_count as u64),
-                    format_number(MAX_MEMORY_CHARACTER_COUNT as u64),
-                )
-            })
-        })
-        .collect()
-}
-
-fn settings_error_diagnostics(errors: &[ValidationError]) -> Vec<String> {
-    if errors.is_empty() {
-        return Vec::new();
-    }
-
-    let mut files = errors
-        .iter()
-        .map(|error| {
-            error
-                .file
-                .as_deref()
-                .map(str::trim)
-                .filter(|file| !file.is_empty())
-                .unwrap_or("settings")
-                .to_string()
-        })
-        .collect::<Vec<_>>();
-    files.sort();
-    files.dedup();
-
-    vec![format!(
-        "Found invalid settings files: {}. They will be ignored.",
-        files.join(", ")
-    )]
-}
-
 fn status_property(label: &'static str, value: impl Into<String>) -> StatusPropertyData {
     StatusPropertyData {
         label: Some(label),
@@ -640,138 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_diagnostics_match_official_large_file_message_readonly() {
-        let diagnostics = memory_diagnostics_from_files(&[
-            ClaudeMdFile {
-                path: std::path::PathBuf::from("/tmp/CLAUDE.md"),
-                source: crate::utils::claudemd::ClaudeMdSource::Project,
-                kind: crate::utils::claudemd::ClaudeMdKind::Project,
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT),
-                parent: None,
-                is_nested: false,
-            },
-            ClaudeMdFile {
-                path: std::path::PathBuf::from("/tmp/large-CLAUDE.md"),
-                source: crate::utils::claudemd::ClaudeMdSource::Project,
-                kind: crate::utils::claudemd::ClaudeMdKind::Project,
-                content: "x".repeat(MAX_MEMORY_CHARACTER_COUNT + 1),
-                parent: None,
-                is_nested: false,
-            },
-        ]);
-
-        assert_eq!(
-            diagnostics,
-            vec![
-                "Large /tmp/large-CLAUDE.md will impact performance (40.0k chars > 40.0k chars)"
-                    .to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn settings_error_diagnostics_match_official_invalid_files_message() {
-        let diagnostics = settings_error_diagnostics(&[
-            ValidationError {
-                file: Some("/tmp/project/.claude/settings.json".to_string()),
-                path: "model".to_string(),
-                message: "Invalid model".to_string(),
-                expected: None,
-                invalid_value: None,
-                doc_link: None,
-                suggestion: None,
-            },
-            ValidationError {
-                file: Some("/tmp/project/.claude/settings.json".to_string()),
-                path: "permissions".to_string(),
-                message: "Invalid permission".to_string(),
-                expected: None,
-                invalid_value: None,
-                doc_link: None,
-                suggestion: None,
-            },
-        ]);
-
-        assert_eq!(
-            diagnostics,
-            vec![
-                "Found invalid settings files: /tmp/project/.claude/settings.json. They will be ignored."
-                    .to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn status_diagnostics_orders_install_health_and_settings_like_official_readonly() {
-        let settings_errors = vec![ValidationError {
-            file: Some("/tmp/project/.claude/settings.json".to_string()),
-            path: "model".to_string(),
-            message: "Invalid model".to_string(),
-            expected: None,
-            invalid_value: None,
-            doc_link: None,
-            suggestion: None,
-        }];
-        let installation = vec!["Add ~/.local/bin to PATH".to_string(), " ".to_string()];
-        let doctor =
-            vec!["Native installation exists but ~/.local/bin is not in your PATH".to_string()];
-
-        let diagnostics = status_diagnostics(&settings_errors, &installation, &doctor);
-
-        assert_eq!(diagnostics[0], "Add ~/.local/bin to PATH");
-        assert_eq!(
-            diagnostics[1],
-            "Found invalid settings files: /tmp/project/.claude/settings.json. They will be ignored."
-        );
-        assert_eq!(
-            diagnostics[2],
-            "Native installation exists but ~/.local/bin is not in your PATH"
-        );
-    }
-
-    #[test]
-    fn doctor_diagnostics_match_official_managed_settings_customization_warnings() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-status-managed-diagnostics-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&root).expect("create temp root");
-        let path = root.join("managed-settings.json");
-
-        std::fs::write(
-            &path,
-            r#"{"strictPluginOnlyCustomization":{"skills":true}}"#,
-        )
-        .expect("write invalid managed settings");
-        assert_eq!(
-            managed_settings_customization_diagnostics_from_path(&path),
-            vec![
-                "managed-settings.json: strictPluginOnlyCustomization has an invalid value (expected true or an array, got object)"
-                    .to_string()
-            ]
-        );
-
-        std::fs::write(
-            &path,
-            r#"{"strictPluginOnlyCustomization":["skills","widgets",7,"agents","portals"]}"#,
-        )
-        .expect("write unknown managed settings surfaces");
-        assert_eq!(
-            managed_settings_customization_diagnostics_from_path(&path),
-            vec![
-                "managed-settings.json: strictPluginOnlyCustomization has 2 value(s) this client doesn't recognize: widgets, portals"
-                    .to_string()
-            ]
-        );
-
-        std::fs::write(&path, r#"{"strictPluginOnlyCustomization":true}"#)
-            .expect("write boolean managed settings");
-        assert!(managed_settings_customization_diagnostics_from_path(&path).is_empty());
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn status_reads_readonly_runtime_model_and_session_metadata() {
         crate::utils::config::set_test_global_config(Some(GlobalConfig::default()));
         let mut settings = SettingsJson::default();
@@ -804,56 +537,103 @@ mod tests {
         assert!(text.contains("Opus"), "canvas=\n{text}");
     }
 
+    /// CC `Status.tsx:74-80`: the installation messages (none: `checkInstall`
+    /// is not ported), then the installation health — the invalid settings
+    /// files — then the memory files.
     #[test]
-    fn status_renders_readonly_install_and_doctor_diagnostics_from_runtime_snapshot() {
-        let runtime_config = StartupDiagnosticsSnapshot {
-            settings_errors: Vec::new(),
-            installation_diagnostics: vec!["Install setup warning".to_string()],
-            doctor_diagnostics: vec!["Doctor health warning".to_string()],
-            ide_installation_status: None,
-        };
+    fn build_diagnostics_puts_installation_health_before_memory() {
+        use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::utils::node_os::tmpdir().join(format!(
+            "cometix-status-diagnostics-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(home.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("managed")).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", home.join("config"));
+        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", home.join("managed"));
+        let previous = crate::utils::config::replace_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        let large = "x".repeat(40_001);
+        let project = TempProjectDir::with_files(&[
+            ("CLAUDE.md", &large),
+            (".claude/settings.json", r#"{"model": 5}"#),
+        ]);
+        crate::utils::settings::settings_cache::reset_settings_cache();
 
-        let text = element! {
+        let settings_file = project.path().join(".claude").join("settings.json");
+        assert_eq!(
+            build_diagnostics(),
+            vec![
+                format!(
+                    "Found invalid settings files: {}. They will be ignored.",
+                    settings_file.display()
+                ),
+                "Large CLAUDE.md will impact performance (40.0k chars > 40.0k)".to_string(),
+            ]
+        );
+
+        crate::utils::config::replace_test_global_config(previous);
+        crate::utils::settings::settings_cache::reset_settings_cache();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// Status draws the diagnostics Settings hands it.
+    fn render_status_with(diagnostics: Option<Vec<String>>) -> String {
+        element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                ContextProvider(value: Context::owned(runtime_config)) {
-                    // Status reads `state.settings` for the model row and
-                    // `state.mcp` for the IDE/MCP rows. Defaults are the
-                    // fixture: this test asserts on the diagnostics, which
-                    // come from the StartupDiagnosticsSnapshot above.
-                    crate::state::app_state::AppStateProvider(
-                        children: crate::state::app_state::ProviderChildren::new(|| element! {
-                            Status(
-                                session_id: Some("session-123".to_string()),
-                                session_name: Some("Investigation".to_string()),
-                            )
-                        }.into_any()),
-                    )
-                }
+                // Status reads `state.settings` for the model row and
+                // `state.mcp` for the IDE/MCP rows; the defaults are the
+                // fixture.
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        Status(
+                            session_id: Some("session-123".to_string()),
+                            session_name: Some("Investigation".to_string()),
+                            diagnostics: diagnostics.clone(),
+                        )
+                    }.into_any()),
+                )
             }
         }
         .render(None)
-        .to_string();
+        .to_string()
+    }
 
+    /// CC `Status.tsx:154-156`, `:171-190`: the resolved diagnostics under
+    /// "System Diagnostics"; nothing while the promise is pending (the
+    /// Suspense fallback is `null`) or when it resolved to none.
+    #[test]
+    fn status_draws_the_diagnostics_once_they_resolve() {
+        let text = render_status_with(Some(vec![
+            "Found invalid settings files: a.json. They will be ignored.".to_string(),
+            "Large CLAUDE.md will impact performance (40.0k chars > 40.0k)".to_string(),
+        ]));
         assert!(text.contains("System Diagnostics"), "canvas=\n{text}");
-        assert!(text.contains("Install setup warning"), "canvas=\n{text}");
-        assert!(text.contains("Doctor health warning"), "canvas=\n{text}");
+        assert!(
+            text.contains("Found invalid settings files: a.json. They will be ignored."),
+            "canvas=\n{text}"
+        );
+        assert!(
+            text.contains("Large CLAUDE.md will impact performance (40.0k chars > 40.0k)"),
+            "canvas=\n{text}"
+        );
+
+        for pending_or_empty in [None, Some(Vec::new())] {
+            let text = render_status_with(pending_or_empty);
+            assert!(text.contains("Session ID"), "canvas=\n{text}");
+            assert!(!text.contains("System Diagnostics"), "canvas=\n{text}");
+        }
     }
 
     #[test]
     fn status_renders_readonly_ide_and_mcp_summary_from_app_state_clients() {
-        let runtime_config = StartupDiagnosticsSnapshot {
-            settings_errors: Vec::new(),
-            installation_diagnostics: Vec::new(),
-            doctor_diagnostics: Vec::new(),
-            ide_installation_status: Some(IDEExtensionInstallationStatus {
-                installed: true,
-                error: None,
-                installed_version: Some("1.3.0".to_string()),
-                ide_type: Some("cursor".to_string()),
-            }),
-        };
         // CC `Status.tsx:114` reads `useAppState(s => s.mcp)` and hands
-        // `mcp.clients` to both `buildIDEProperties` and `buildMcpProperties`.
+        // `mcp.clients` to both `buildIDEProperties` and `buildMcpProperties`;
+        // with no installation status the IDE row is the client's.
         let initial_state = crate::state::app_state_store::AppState {
             mcp: Arc::new(crate::state::app_state_store::McpState {
                 clients: vec![
@@ -868,17 +648,15 @@ mod tests {
 
         let text = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                ContextProvider(value: Context::owned(runtime_config)) {
-                    crate::state::app_state::AppStateProvider(
-                        initial_state: Some(initial_state),
-                        children: crate::state::app_state::ProviderChildren::new(|| element! {
-                            Status(
-                                session_id: Some("session-123".to_string()),
-                                session_name: Some("Investigation".to_string()),
-                            )
-                        }.into_any()),
-                    )
-                }
+                crate::state::app_state::AppStateProvider(
+                    initial_state: Some(initial_state),
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        Status(
+                            session_id: Some("session-123".to_string()),
+                            session_name: Some("Investigation".to_string()),
+                        )
+                    }.into_any()),
+                )
             }
         }
         .render(None)
@@ -886,9 +664,10 @@ mod tests {
 
         assert!(text.contains("IDE"), "canvas=\n{text}");
         assert!(
-            text.contains("Connected to Cursor extension version 1.3.0 (server version: 1.2.0)"),
+            text.contains("Connected to Cursor extension"),
             "canvas=\n{text}"
         );
+        assert!(!text.contains("extension version"), "canvas=\n{text}");
         assert!(text.contains("MCP servers"), "canvas=\n{text}");
         assert!(
             text.contains("1 connected, 1 failed · /mcp"),
