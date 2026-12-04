@@ -6,8 +6,8 @@
 //! an explicit `IDEDiffConfig`/apply callback owned by the dialog runtime.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit,
-    create_single_edit_diff_config, file_permission_basename, file_permission_relative_to_cwd,
+    FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit, create_single_edit_diff_config,
+    file_permission_basename, file_permission_question, file_permission_relative_to_cwd,
 };
 use super::file_write_tool_diff::FileWriteToolDiff;
 use super::worker_badge::WorkerBadgeProps;
@@ -22,7 +22,6 @@ pub struct FileWritePermissionRequestProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
-    pub on_cancel: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -132,17 +131,12 @@ pub fn FileWritePermissionRequest(
     let action_text = if exists { "overwrite" } else { "create" };
     let basename = file_permission_basename(&path);
     let subtitle = (!path.trim().is_empty()).then(|| file_permission_relative_to_cwd(&path));
-    let question = format!("Do you want to {action_text} {basename}?");
+    // CC `:82-86`.
+    let question = file_permission_question(&format!("Do you want to {action_text} "), &basename);
     let new_content = file_write_permission_content(&request.input);
 
-    let operation_type = if exists {
-        FileOperationType::Write
-    } else {
-        FileOperationType::Create
-    };
     let on_select = props.on_select.clone();
     let on_select_response = props.on_select_response.clone();
-    let on_cancel = props.on_cancel.clone();
 
     element! {
         FilePermissionDialog(
@@ -157,15 +151,13 @@ pub fn FileWritePermissionRequest(
                     old_content: old_content,
                 )
             }.into_any()],
+            // CC `:95` passes no `operationType`: the dialog's default
+            // `'write'`, for a new file too.
             path: path,
-            operation_type: operation_type,
             worker_badge: props.worker_badge.clone(),
             on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);
                 (on_select_response)(response);
-            },
-            on_cancel: move |_| {
-                (on_cancel)(());
             },
         )
     }

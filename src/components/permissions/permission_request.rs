@@ -192,7 +192,6 @@ pub fn PermissionRequest(
     if request.tool_name.eq_ignore_ascii_case("bash") {
         let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
-        let on_cancel = on_cancel.clone();
         let command = bash_command_from_request(&request);
         // Maps to CC `BashPermissionRequest` top-level sed delegation. Rust
         // performs the branch at the permission dispatch seam so the official
@@ -206,9 +205,6 @@ pub fn PermissionRequest(
                     worker_badge: props.worker_badge.clone(),
                     on_select: move |response| {
                         emit_prompt_response(&on_select, &on_select_response, response);
-                    },
-                    on_cancel: move |_| {
-                        (on_cancel)(());
                     },
                 )
             }
@@ -444,7 +440,6 @@ pub fn PermissionRequest(
     if matches!(request.tool_name.as_str(), "Read" | "Glob" | "Grep") {
         let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
-        let on_cancel = on_cancel.clone();
 
         return element! {
             FilesystemPermissionRequest(
@@ -454,9 +449,6 @@ pub fn PermissionRequest(
                 verbose: props.verbose,
                 on_select: on_select,
                 on_select_response: on_select_response,
-                on_cancel: move |_| {
-                    (on_cancel)(());
-                },
             )
         }
         .into_any();
@@ -467,7 +459,6 @@ pub fn PermissionRequest(
     ) {
         let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
-        let on_cancel = on_cancel.clone();
 
         return element! {
             FileEditPermissionRequest(
@@ -475,9 +466,6 @@ pub fn PermissionRequest(
                 worker_badge: props.worker_badge.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
-                on_cancel: move |_| {
-                    (on_cancel)(());
-                },
             )
         }
         .into_any();
@@ -485,7 +473,6 @@ pub fn PermissionRequest(
     if matches!(request.tool_name.as_str(), "Write" | "FileWrite") {
         let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
-        let on_cancel = on_cancel.clone();
 
         return element! {
             FileWritePermissionRequest(
@@ -493,9 +480,6 @@ pub fn PermissionRequest(
                 worker_badge: props.worker_badge.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
-                on_cancel: move |_| {
-                    (on_cancel)(());
-                },
             )
         }
         .into_any();
@@ -503,7 +487,6 @@ pub fn PermissionRequest(
     if request.tool_name == "NotebookEdit" {
         let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
-        let on_cancel = on_cancel.clone();
 
         return element! {
             NotebookEditPermissionRequest(
@@ -517,9 +500,6 @@ pub fn PermissionRequest(
                 worker_badge: props.worker_badge.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
-                on_cancel: move |_| {
-                    (on_cancel)(());
-                },
             )
         }
         .into_any();

@@ -1,11 +1,11 @@
 //! Maps to: CC `components/permissions/FilePermissionDialog/*`.
 //!
 //! This module ports the official file-permission dialog boundary shared by
-//! filesystem, edit, write, and notebook permission requests. The dialog
-//! reads the permission context from AppState and hands up the shaped
-//! `PermissionPromptResponse` (choice plus permission updates), which the
-//! REPL applies. IDE diff tabs and feedback text editing remain outside this
-//! component.
+//! filesystem, edit, write, notebook and sed-edit permission requests. The
+//! dialog reads the permission context from AppState and hands up the shaped
+//! `PermissionPromptResponse` (choice, permission updates, feedback), which
+//! the REPL applies. The IDE diff branch (`useDiffInIDE`, `ShowInIDEPrompt`)
+//! is not ported.
 
 pub mod ide_diff_config;
 pub mod permission_options;
@@ -17,19 +17,24 @@ pub use ide_diff_config::{
     IDEDiffSupport, create_single_edit_diff_config,
 };
 
-use self::permission_options::{PermissionSessionScope, get_file_permission_options};
+use self::permission_options::{PermissionOption, PermissionOptionWithLabel};
+use self::use_file_permission_dialog::{UseFilePermissionDialogProps, use_file_permission_dialog};
 use super::permission_dialog::PermissionDialog;
 use super::worker_badge::WorkerBadgeProps;
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
-use crate::tool::ToolPermissionContext;
-use crate::types::permissions::{
-    PermissionPromptChoice, PermissionPromptResponse, PermissionUpdate,
+use crate::components::custom_select::{
+    Select, SelectInputOptionData, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions,
+    UseSelectStateProps, use_select_input, use_select_state,
 };
+use crate::tool::ToolPermissionContext;
+use crate::types::permissions::{PermissionPromptResponse, PermissionUpdate};
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Maps to: CC `FileOperationType` (`permissionOptions.tsx:68`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FileOperationType {
     Read,
     #[default]
@@ -37,58 +42,14 @@ pub enum FileOperationType {
     Create,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FilePermissionOptionValue {
-    Yes,
-    YesSession,
-    YesClaudeFolder,
-    YesGlobalClaudeFolder,
-    No,
-}
-
-impl FilePermissionOptionValue {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Yes => "yes",
-            Self::YesSession => "yes-session",
-            Self::YesClaudeFolder => "yes-claude-folder",
-            Self::YesGlobalClaudeFolder => "yes-global-claude-folder",
-            Self::No => "no",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FilePermissionOption {
-    pub label: String,
-    pub value: FilePermissionOptionValue,
-}
-
-impl FilePermissionOption {
-    fn select(label: impl Into<String>, value: FilePermissionOptionValue) -> Self {
-        Self {
-            label: label.into(),
-            value,
-        }
-    }
-
-    pub fn to_select_option(&self) -> SelectOptionData {
-        SelectOptionData {
-            label: self.label.clone(),
-            description: None,
-            dim_description: true,
-            value: self.value.as_str().to_string(),
-            disabled: false,
-            input: None,
-        }
-    }
-}
-
 #[derive(Default, Props)]
 pub struct FilePermissionDialogProps {
     pub title: String,
     pub subtitle: Option<String>,
-    pub question: Option<String>,
+    /// CC `question?: string | React.ReactNode` (`:40`, default
+    /// `'Do you want to proceed?'` at `:66`): every caller's node is one `<Text>` with
+    /// a bold span, carried as that text's segments.
+    pub question: Option<Vec<StyledSegment>>,
     /// Text convenience for official `content?: React.ReactNode`.
     pub content: Option<String>,
     /// Rich retained content (StructuredDiff/HighlightedCode/etc.).
@@ -99,58 +60,32 @@ pub struct FilePermissionDialogProps {
     /// The chosen option's response, shaped as CC's `onChange` hands the
     /// option to its permission handler (`useFilePermissionDialog.ts:89-136`).
     pub on_select: Handler<PermissionPromptResponse>,
-    pub on_cancel: Handler<()>,
 }
 
-/// Maps to: CC `FilePermissionDialog/usePermissionHandler.ts`
-/// `PERMISSION_HANDLERS` option branches, projected through the existing Rust
-/// prompt-choice seam.
-pub fn file_permission_option_to_prompt_choice(
-    value: FilePermissionOptionValue,
-) -> PermissionPromptChoice {
-    match value {
-        FilePermissionOptionValue::Yes => PermissionPromptChoice::AllowOnce,
-        FilePermissionOptionValue::YesSession
-        | FilePermissionOptionValue::YesClaudeFolder
-        | FilePermissionOptionValue::YesGlobalClaudeFolder => PermissionPromptChoice::AlwaysAllow,
-        FilePermissionOptionValue::No => PermissionPromptChoice::Deny,
+/// A file option as the shared Select takes it: an input row (Tab-to-amend)
+/// with its placeholder and no initial value.
+fn to_select_option(option: &PermissionOptionWithLabel) -> SelectOptionData {
+    SelectOptionData {
+        label: option.label.clone(),
+        description: None,
+        dim_description: true,
+        value: option.value.clone(),
+        disabled: false,
+        input: option
+            .input_placeholder
+            .as_ref()
+            .map(|placeholder| SelectInputOptionData {
+                placeholder: Some(placeholder.clone()),
+                value: String::new(),
+                show_label_with_value: false,
+                label_value_separator: None,
+            }),
     }
 }
 
-/// Maps to: CC `FilePermissionDialog/usePermissionHandler.ts` calling
-/// `ToolUseConfirm.onAllow(toolUseConfirm.input, suggestions)` for file dialog
-/// options. The `permission_updates_explicit` marker preserves the official
-/// distinction between an explicit empty suggestions list and legacy
-/// `AlwaysAllow` choices that add `request.rule`.
-pub fn file_permission_option_to_prompt_response(
-    value: FilePermissionOptionValue,
-    file_path: &str,
-    operation_type: FileOperationType,
-    tool_permission_context: &ToolPermissionContext,
-) -> PermissionPromptResponse {
-    let choice = file_permission_option_to_prompt_choice(value);
-    match value {
-        FilePermissionOptionValue::Yes => PermissionPromptResponse::new(choice),
-        FilePermissionOptionValue::YesSession => PermissionPromptResponse::new(choice)
-            .with_permission_updates(generate_file_permission_suggestions(
-                file_path,
-                operation_type,
-                tool_permission_context,
-            )),
-        FilePermissionOptionValue::YesClaudeFolder => PermissionPromptResponse::new(choice)
-            .with_permission_updates(vec![
-                use_permission_handler::claude_folder_permission_update(
-                    PermissionSessionScope::ClaudeFolder,
-                ),
-            ]),
-        FilePermissionOptionValue::YesGlobalClaudeFolder => PermissionPromptResponse::new(choice)
-            .with_permission_updates(vec![
-                use_permission_handler::claude_folder_permission_update(
-                    PermissionSessionScope::GlobalClaudeFolder,
-                ),
-            ]),
-        FilePermissionOptionValue::No => PermissionPromptResponse::new(choice),
-    }
+/// CC `feedback.trim() || undefined`.
+fn trimmed_feedback(feedback: &str) -> Option<String> {
+    Some(feedback.js_trim().to_string()).filter(|feedback| !feedback.is_empty())
 }
 
 /// Rust/iocraft enum adapter delegating to CC
@@ -186,6 +121,16 @@ pub fn generate_file_permission_suggestions(
 /// and the non-verbose notebook path (`NotebookEditToolDiff.tsx:126`).
 pub fn file_permission_relative_to_cwd(file_path: &str) -> String {
     crate::utils::path::node_path_relative(&crate::utils::cwd::get_cwd(), Path::new(file_path))
+}
+
+/// The leaves' question: `<Text>{lead}<Text bold>{basename}</Text>?</Text>`
+/// (`FileEditPermissionRequest.tsx:59-64`, `FileWritePermissionRequest.tsx:82-86`,
+/// `SedEditPermissionRequest.tsx:120-125`,
+/// `NotebookEditPermissionRequest.tsx:54-59`).
+pub fn file_permission_question(lead: &str, basename: &str) -> Vec<StyledSegment> {
+    let mut bold = StyledSegment::new(basename);
+    bold.styles.bold = Some(true);
+    vec![StyledSegment::new(lead), bold, StyledSegment::new("?")]
 }
 
 pub fn file_permission_basename(file_path: &str) -> String {
@@ -289,16 +234,17 @@ pub fn symlink_target_for_dialog(
 
 /// Maps to: CC `FilePermissionDialog.tsx:210-221` — `isSymlinkOutsideCwd` is
 /// `relative(getCwd(), symlinkTarget).startsWith('..')`, read at render.
-fn symlink_warning(file_path: &str, operation_type: FileOperationType) -> Option<String> {
-    let target = symlink_target_for_dialog(file_path, operation_type)?;
-    let outside_cwd =
-        crate::utils::path::node_path_relative(&crate::utils::cwd::get_cwd(), Path::new(&target))
-            .starts_with("..");
-    Some(if outside_cwd {
-        format!("This will modify {target} (outside working directory) via a symlink")
+fn symlink_warning(symlink_target: &str) -> String {
+    let outside_cwd = crate::utils::path::node_path_relative(
+        &crate::utils::cwd::get_cwd(),
+        Path::new(symlink_target),
+    )
+    .starts_with("..");
+    if outside_cwd {
+        format!("This will modify {symlink_target} (outside working directory) via a symlink")
     } else {
-        format!("Symlink target: {target}")
-    })
+        format!("Symlink target: {symlink_target}")
+    }
 }
 
 /// Maps to: CC `FilePermissionDialog/FilePermissionDialog.tsx` render path.
@@ -308,120 +254,138 @@ pub fn FilePermissionDialog(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    // CC `useFilePermissionDialog.ts:63`, the hook FilePermissionDialog calls
-    // (`FilePermissionDialog.tsx:106-115`); the Rust dialog has no such hook
-    // yet, so the subscription sits in its body.
-    let tool_permission_context = crate::state::app_state::use_app_state(&mut hooks, |state| {
-        std::sync::Arc::clone(&state.tool_permission_context)
-    }); // CC `:74-86`, the dialog showing no feedback input (both input modes off).
-    let options = get_file_permission_options(
-        &props.path,
-        &tool_permission_context,
-        props.operation_type,
-        false,
-        false,
-    )
-    .into_iter()
-    .map(|option| {
-        let value = match option.value.as_str() {
-            "yes" => FilePermissionOptionValue::Yes,
-            "yes-session" => FilePermissionOptionValue::YesSession,
-            "yes-claude-folder" => FilePermissionOptionValue::YesClaudeFolder,
-            "yes-global-claude-folder" => FilePermissionOptionValue::YesGlobalClaudeFolder,
-            _ => FilePermissionOptionValue::No,
-        };
-        FilePermissionOption::select(option.label, value)
-    })
-    .collect::<Vec<_>>();
-    let option_count = options.len().max(1);
-    let mut focused_index = hooks.use_state(|| 0usize);
-    let mut pending_select = hooks.use_state(|| Option::<FilePermissionOptionValue>::None);
-    let runtime = hooks
-        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
-        .map(|runtime| runtime.clone());
-    let select_handlers: crate::keybindings::use_keybinding::KeybindingHandlers = vec![
-        (
-            "select:previous".to_string(),
-            Box::new(move || {
-                focused_index.set(focused_index.get().saturating_sub(1));
-                true
-            }),
-        ),
-        ("select:next".to_string(), {
-            let option_count = option_count;
-            Box::new(move || {
-                focused_index.set((focused_index.get() + 1).min(option_count - 1));
-                true
-            })
-        }),
-        ("select:accept".to_string(), {
-            let options = options.clone();
-            Box::new(move || {
-                if let Some(option) = options.get(focused_index.get()) {
-                    pending_select.set(Some(option.value));
-                }
-                true
-            })
-        }),
-        (
-            "select:cancel".to_string(),
-            Box::new(move || {
-                // Maps to: CC Select.onCancel -> reject option.
-                pending_select.set(Some(FilePermissionOptionValue::No));
-                true
-            }),
-        ),
-    ];
-    crate::keybindings::use_keybinding::use_keybindings(
-        &mut hooks,
-        runtime.clone(),
-        select_handlers,
-        crate::keybindings::types::ContextName::Select,
-        || true,
+    // CC `:93-104`, memoized on `[path, operationType]`.
+    let symlink_target = hooks.use_memo(
+        || symlink_target_for_dialog(&props.path, props.operation_type),
+        (props.path.clone(), props.operation_type),
     );
-    crate::keybindings::use_keybinding::use_keybinding(
+    // CC `:106-127`.
+    let file_dialog_result = use_file_permission_dialog(
         &mut hooks,
-        runtime,
-        "confirm:cycleMode",
-        crate::keybindings::types::ContextName::Confirmation,
-        || true,
-        {
-            let options = options.clone();
-            move || {
-                if options
-                    .iter()
-                    .any(|option| option.value == FilePermissionOptionValue::YesSession)
-                {
-                    pending_select.set(Some(FilePermissionOptionValue::YesSession));
-                }
-                true
-            }
+        UseFilePermissionDialogProps {
+            file_path: props.path.clone(),
+            operation_type: props.operation_type,
+            on_select: props.on_select.clone(),
         },
     );
-
-    let selected = { pending_select.read().clone() };
-    if let Some(value) = selected {
-        pending_select.set(None);
-        // CC `:89-136`: the option goes to its permission handler with the
-        // subscribed context.
-        (props.on_select)(file_permission_option_to_prompt_response(
-            value,
-            &props.path,
-            props.operation_type,
-            &tool_permission_context,
-        ));
-    }
-    let focused = focused_index.get().min(option_count - 1);
-    let select_options = options
+    let options = file_dialog_result.options.clone();
+    let select_options = options.iter().map(to_select_option).collect::<Vec<_>>();
+    let option_labels = options
         .iter()
-        .map(FilePermissionOption::to_select_option)
-        .collect::<Vec<_>>();
+        .filter_map(|option| {
+            option
+                .label_segments
+                .clone()
+                .map(|segments| (option.value.clone(), segments))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    // CC `:235-259` `<Select options inlineDescriptions onChange onCancel
+    // onFocus onInputModeToggle>`: the shared Select owns the keys (arrows,
+    // digits, Tab, Esc) and registers the `select` overlay. An input option's
+    // text comes back through `on_input_change`, its Enter and Esc through
+    // `on_input_submit` and `on_cancel`.
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            has_on_input_mode_toggle: true,
+            option_metas: options
+                .iter()
+                .map(|option| {
+                    let typed = match option.value.as_str() {
+                        "yes" => &file_dialog_result.accept_feedback,
+                        "no" => &file_dialog_result.reject_feedback,
+                        _ => "",
+                    };
+                    SelectInputOptionMeta {
+                        value: option.value.clone(),
+                        is_input: option.input_placeholder.is_some(),
+                        input_has_value: option.input_placeholder.is_some()
+                            && !typed.js_trim().is_empty(),
+                        allow_empty_submit_to_cancel: option.allow_empty_submit_to_cancel,
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let mut input_submitted = hooks.use_state(|| None::<String>);
+    let mut input_cancelled = hooks.use_state(|| false);
+
+    // CC `onFocus={value => setFocusedOption(value)}`.
+    if let Some(value) = state.navigation.take_focus_change() {
+        file_dialog_result.set_focused_option(&value);
+    }
+    // CC `onInputModeToggle={handleInputModeToggle}`.
+    if let Some(value) = events.take_input_mode_toggle() {
+        file_dialog_result.handle_input_mode_toggle(&value);
+    }
+    let submitted = input_submitted.read().clone();
+    if submitted.is_some() {
+        input_submitted.set(None);
+    }
+    let accepted = events.take_accepted().or(submitted);
+    let cancelled = events.take_cancelled() || input_cancelled.get();
+    if input_cancelled.get() {
+        input_cancelled.set(false);
+    }
+    let cycle_mode_requested = file_dialog_result.take_cycle_mode_request();
+    if let Some(selected) =
+        accepted.and_then(|value| options.iter().find(|option| option.value == value))
+    {
+        // CC `:240-255`: a reject carries the No feedback, an accept-once
+        // the Yes feedback, a session approval none. CC's own `onChange`
+        // (`:183-186`) trims it again on the way to the hook.
+        let feedback = match selected.option {
+            PermissionOption::Reject => trimmed_feedback(&file_dialog_result.reject_feedback),
+            PermissionOption::AcceptOnce => trimmed_feedback(&file_dialog_result.accept_feedback),
+            PermissionOption::AcceptSession { .. } => None,
+        };
+        file_dialog_result.on_change(&selected.option, feedback);
+    } else if cancelled {
+        // CC `:256` `onCancel={() => onChange({ type: 'reject' })}`: no
+        // feedback, whatever was typed.
+        file_dialog_result.on_change(&PermissionOption::Reject, None);
+    } else if cycle_mode_requested {
+        // `useFilePermissionDialog.ts:139-151`, one answer per render: a
+        // shift+tab arriving with a Select answer in the same frame yields to
+        // it (CC answers in arrival order; registered with PORTING's
+        // same-frame keys row).
+        file_dialog_result.handle_cycle_mode();
+    }
+
+    let navigation = state.navigation.snapshot();
     let question = props
         .question
         .clone()
-        .unwrap_or_else(|| "Do you want to proceed?".to_string());
-    let warning = symlink_warning(&props.path, props.operation_type);
+        .unwrap_or_else(|| vec![StyledSegment::new("Do you want to proceed?")]);
+    let warning = symlink_target.as_deref().map(symlink_warning);
     let content_children = props.content_children.drain(..).collect::<Vec<_>>();
+    // CC `:262-269`.
+    let show_tab_to_amend = (file_dialog_result.focused_option == "yes"
+        && !file_dialog_result.yes_input_mode)
+        || (file_dialog_result.focused_option == "no" && !file_dialog_result.no_input_mode);
+    let footer = if show_tab_to_amend {
+        "Esc to cancel · Tab to amend"
+    } else {
+        "Esc to cancel"
+    };
+    let feedback_result = file_dialog_result.clone();
 
     element! {
         View(flex_direction: FlexDirection::Column) {
@@ -450,18 +414,36 @@ pub fn FilePermissionDialog(
                     }.into_any())
                 })
                 View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32) {
-                    Text(content: question, wrap: TextWrap::Wrap)
+                    Text(segments: Some(question), wrap: TextWrap::Wrap)
                     Select(
                         options: select_options,
-                        focused_index: focused,
-                        visible_option_count: option_count,
-                        layout: SelectLayout::Compact,
-                        hide_indexes: true,
+                        option_labels,
+                        inline_descriptions: true,
+                        focused_index: navigation.focused_index().unwrap_or(0),
+                        visible_from_index: navigation.visible_from_index,
+                        visible_option_count: navigation.visible_option_count,
+                        selected_value: state.committed_value(),
+                        on_input_change: Handler::from(move |(key, text): (String, String)| {
+                            // CC `onAcceptFeedbackChange` / `onRejectFeedbackChange`.
+                            match key.as_str() {
+                                "yes" => feedback_result.set_accept_feedback(text),
+                                "no" => feedback_result.set_reject_feedback(text),
+                                _ => {}
+                            }
+                        }),
+                        on_input_submit: Handler::from(move |(key, _text): (String, String)| {
+                            let mut input_submitted = input_submitted;
+                            input_submitted.set(Some(key));
+                        }),
+                        on_cancel: Handler::from(move |()| {
+                            let mut input_cancelled = input_cancelled;
+                            input_cancelled.set(true);
+                        }),
                     )
                 }
             }
             View(padding_left: 1u32, padding_right: 1u32, margin_top: 1u32) {
-                Text(content: "Esc to cancel · Tab to amend".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                Text(content: footer.to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
             }
         }
     }
@@ -471,15 +453,42 @@ pub fn FilePermissionDialog(
 mod tests {
     use super::*;
     use crate::types::permissions::{
-        PermissionBehavior, PermissionMode, PermissionUpdateDestination,
+        PermissionBehavior, PermissionMode, PermissionPromptChoice, PermissionUpdateDestination,
     };
     use crate::utils::test_env::{PinnedProjectDir, TempProjectDir};
-    use crate::utils::test_render::{KeyBatch, play_keys_async};
+    use crate::utils::test_render::{KeyBatch, play_keys, play_keys_async};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    fn chars(text: &str) -> Vec<TerminalEvent> {
+        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+    }
+
+    /// A session approval whose explicit update list is empty (accept-edits
+    /// mode already allows the edit, `filesystem.ts:1444-1451`), every field
+    /// spelled out.
+    fn session_answer_with_no_updates() -> PermissionPromptResponse {
+        PermissionPromptResponse {
+            choice: PermissionPromptChoice::AlwaysAllow,
+            updated_input: None,
+            permission_updates: Vec::new(),
+            feedback: None,
+            content_blocks: Vec::new(),
+            permission_updates_explicit: true,
+            decision_message: None,
+            decision_reason: None,
+            tool_use_id: None,
+            user_modified: None,
+        }
+    }
+
+    /// The warning line for `file_path`, as the dialog draws it.
+    fn warning_for(file_path: &str, operation_type: FileOperationType) -> Option<String> {
+        symlink_target_for_dialog(file_path, operation_type).map(|target| symlink_warning(&target))
     }
 
     fn render_dialog(path: String, operation_type: FileOperationType) -> String {
@@ -490,7 +499,7 @@ mod tests {
                         FilePermissionDialog(
                             title: "Edit file".to_string(),
                             subtitle: Some(file_permission_relative_to_cwd(&path)),
-                            question: Some(format!("Do you want to edit {}?", file_permission_basename(&path))),
+                            question: Some(file_permission_question("Do you want to edit ", &file_permission_basename(&path))),
                             content: Some(format!("Edit({path})")),
                             path: path.clone(),
                             operation_type: operation_type,
@@ -525,15 +534,17 @@ mod tests {
             mode: PermissionMode::AcceptEdits,
             ..ToolPermissionContext::default()
         };
-        let response = file_permission_option_to_prompt_response(
-            FilePermissionOptionValue::YesSession,
-            &cwd_file.display().to_string(),
-            FileOperationType::Write,
-            &accept_edits,
+        let cwd_file_path = cwd_file.display().to_string();
+        let response = use_permission_handler::handle_permission_option(
+            &PermissionOption::AcceptSession { scope: None },
+            &use_permission_handler::PermissionHandlerParams {
+                path: &cwd_file_path,
+                tool_permission_context: &accept_edits,
+                operation_type: FileOperationType::Write,
+            },
+            use_permission_handler::PermissionHandlerOptions::default(),
         );
-        assert_eq!(response.choice, PermissionPromptChoice::AlwaysAllow);
-        assert!(response.permission_updates.is_empty());
-        assert!(response.permission_updates_explicit);
+        assert_eq!(response, session_answer_with_no_updates());
 
         let outside = std::env::temp_dir()
             .join("cometix-file-perm-suggestions")
@@ -602,14 +613,14 @@ mod tests {
         let _home = EnvVarGuard::set(HOME_VAR, root.join("home"));
 
         assert_eq!(
-            symlink_warning(
+            warning_for(
                 &sub.join("link-in").display().to_string(),
                 FileOperationType::Write
             ),
             Some(format!("Symlink target: {}", inside.display()))
         );
         assert_eq!(
-            symlink_warning(
+            warning_for(
                 &sub.join("link-out").display().to_string(),
                 FileOperationType::Write
             ),
@@ -619,13 +630,10 @@ mod tests {
             ))
         );
         assert_eq!(
-            symlink_warning("~/link-home", FileOperationType::Create),
+            warning_for("~/link-home", FileOperationType::Create),
             Some(format!("Symlink target: {}", inside.display()))
         );
-        assert_eq!(
-            symlink_warning("~/link-home", FileOperationType::Read),
-            None
-        );
+        assert_eq!(warning_for("~/link-home", FileOperationType::Read), None);
 
         // `safeResolvePath` (`fsOperations.ts:163-166`) compares the whole
         // realpath with the given spelling, so a linked parent directory
@@ -635,7 +643,7 @@ mod tests {
         std::fs::write(&elsewhere, "").unwrap();
         symlink(root.join("elsewhere"), sub.join("link-dir")).unwrap();
         assert_eq!(
-            symlink_warning(
+            warning_for(
                 &sub.join("link-dir/notes.txt").display().to_string(),
                 FileOperationType::Write
             ),
@@ -649,7 +657,7 @@ mod tests {
         // `getCwd()`, which `expandPath('')` would give, is itself a link.
         symlink(&sub, root.join("sub-link")).unwrap();
         crate::bootstrap::state::set_cwd_state(root.join("sub-link"));
-        assert_eq!(symlink_warning("", FileOperationType::Write), None);
+        assert_eq!(warning_for("", FileOperationType::Write), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -660,7 +668,7 @@ mod tests {
     #[test]
     fn symlink_warning_matches_official_unc_paths_unresolved() {
         assert_eq!(
-            symlink_warning(r"\\server\share\notes.txt", FileOperationType::Write),
+            warning_for(r"\\server\share\notes.txt", FileOperationType::Write),
             None
         );
     }
@@ -698,56 +706,425 @@ mod tests {
             "canvas=\n{text}"
         );
         assert!(
-            text.contains("Yes, allow all edits during this session"),
+            text.contains("2. Yes, allow all edits during this session (shift+tab)"),
             "canvas=\n{text}"
         );
-        assert!(text.contains("Esc to cancel"), "canvas=\n{text}");
+        assert!(
+            text.contains("Esc to cancel · Tab to amend"),
+            "canvas=\n{text}"
+        );
     }
 
-    #[tokio::test]
-    async fn file_permission_dialog_enter_and_escape_dispatch_choices() {
-        let path = crate::utils::cwd::get_cwd().join("src/main.rs");
-        let selected = Arc::new(Mutex::new(Vec::new()));
-        let cancelled = Arc::new(Mutex::new(0usize));
-        let selected_clone = selected.clone();
-        let cancelled_clone = cancelled.clone();
-        let app = element! {
-            ContextProvider(value: Context::owned(
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-            )) {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    crate::state::app_state::AppStateProvider(
-                        children: crate::state::app_state::ProviderChildren::new(move || {
-                            let selected = Arc::clone(&selected_clone);
-                            let cancelled = Arc::clone(&cancelled_clone);
-                            element! {
-                                FilePermissionDialog(
-                                    title: "Edit file".to_string(),
-                                    path: path.display().to_string(),
-                                    operation_type: FileOperationType::Write,
-                                    on_select: move |response: PermissionPromptResponse| {
-                                        selected.lock().unwrap().push(response.choice)
-                                    },
-                                    on_cancel: move |_| *cancelled.lock().unwrap() += 1,
-                                )
-                            }
-                            .into_any()
-                        }),
-                    )
+    #[derive(Default, Props)]
+    struct FileDialogHarnessProps {
+        path: String,
+        sink: Option<Arc<Mutex<Vec<PermissionPromptResponse>>>>,
+    }
+
+    /// Draws the store's overlays and every answer the dialog handed up
+    /// (`Choice` or `Choice:feedback`), so a test can wait for the frame that
+    /// carries them; `sink` keeps the answers whole.
+    #[component]
+    fn FileDialogHarness(
+        props: &FileDialogHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        let calls = hooks.use_state(Vec::<String>::new);
+        let overlays = {
+            let mut overlays = store
+                .get()
+                .active_overlays
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            overlays.sort();
+            overlays.join(",")
+        };
+        let shown = format!("overlays=[{overlays}] calls=[{}]", calls.read().join(","));
+        let sink = props.sink.clone();
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            FilePermissionDialog(
+                                title: "Edit file".to_string(),
+                                path: props.path.clone(),
+                                operation_type: FileOperationType::Write,
+                                on_select: move |response: PermissionPromptResponse| {
+                                    let mut calls = calls;
+                                    calls.write().push(match &response.feedback {
+                                        Some(feedback) => format!("{:?}:{feedback}", response.choice),
+                                        None => format!("{:?}", response.choice),
+                                    });
+                                    if let Some(sink) = &sink {
+                                        sink.lock().unwrap().push(response);
+                                    }
+                                },
+                            )
+                            Text(content: shown)
+                        }
+                    }
                 }
             }
-        };
-        play_keys_async(
-            app.into_any(),
+        }
+    }
+
+    /// What the harness drew once `batches` have been played: `settled`, the
+    /// frame after the last batch was handled (the end state), and `last`,
+    /// the final frame, whose answer list also shows an answer repeated on
+    /// the exit render.
+    struct Answered {
+        settled: String,
+        last: String,
+    }
+
+    fn answer_file_dialog(
+        path: &str,
+        sink: Option<Arc<Mutex<Vec<PermissionPromptResponse>>>>,
+        batches: Vec<KeyBatch>,
+    ) -> Answered {
+        let played = play_keys(
+            element!(FileDialogHarness(path: path.to_string(), sink)).into_any(),
             (120, 30),
-            KeyBatch::each(vec![key(KeyCode::Esc)]),
-        )
-        .await;
-        assert_eq!(
-            selected.lock().unwrap().as_slice(),
-            &[PermissionPromptChoice::Deny]
+            batches,
         );
-        assert_eq!(*cancelled.lock().unwrap(), 0);
+        Answered {
+            settled: played.settled.last().expect("a frame").to_string(),
+            last: played.frames.last().expect("a frame").to_string(),
+        }
+    }
+
+    /// The overlay is up: the dialog is ready for keys.
+    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
+        KeyBatch::after("overlays=[select]", keys)
+    }
+
+    /// CC `FilePermissionDialog.tsx:235-259`: the shared Select — numbered,
+    /// under its `select` overlay — with Enter on Yes answering once, on the
+    /// session option for the session, a digit choosing by number, and Esc
+    /// rejecting through `onCancel={() => onChange({ type: 'reject' })}`.
+    /// `:262-269`: " · Tab to amend" only while Yes or No is focused and
+    /// closed.
+    #[test]
+    fn file_permission_dialog_answers_through_the_shared_select() {
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let path = project.path().join("src/main.rs").display().to_string();
+
+        let first = answer_file_dialog(&path, None, vec![ready(Vec::new())]);
+        for line in [
+            "❯ 1. Yes",
+            "2. Yes, allow all edits during this session (shift+tab)",
+            "3. No",
+            "Esc to cancel · Tab to amend",
+        ] {
+            assert!(
+                first.settled.contains(line),
+                "{line}\nframe=\n{}",
+                first.settled
+            );
+        }
+        assert!(
+            first.last.contains("overlays=[select] calls=[]"),
+            "frame=\n{}",
+            first.last
+        );
+
+        let enter = answer_file_dialog(&path, None, vec![ready(vec![key(KeyCode::Enter)])]);
+        assert!(
+            enter.last.contains("calls=[AllowOnce]"),
+            "frame=\n{}",
+            enter.last
+        );
+
+        let session_focused =
+            answer_file_dialog(&path, None, vec![ready(vec![key(KeyCode::Down)])]).settled;
+        assert!(
+            session_focused.contains("❯ 2."),
+            "frame=\n{session_focused}"
+        );
+        assert!(
+            session_focused.contains("Esc to cancel") && !session_focused.contains("Tab to amend"),
+            "frame=\n{session_focused}"
+        );
+
+        // `:266`: on No, closed, the footer offers Tab again.
+        let no_focused = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+            ],
+        )
+        .settled;
+        assert!(no_focused.contains("❯ 3. No"), "frame=\n{no_focused}");
+        assert!(
+            no_focused.contains("Esc to cancel · Tab to amend"),
+            "frame=\n{no_focused}"
+        );
+
+        let session = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            session.last.contains("calls=[AlwaysAllow]"),
+            "frame=\n{}",
+            session.last
+        );
+
+        let digit = answer_file_dialog(&path, None, vec![ready(vec![key(KeyCode::Char('3'))])]);
+        assert!(
+            digit.last.contains("calls=[Deny]"),
+            "frame=\n{}",
+            digit.last
+        );
+
+        let esc = answer_file_dialog(&path, None, vec![ready(vec![key(KeyCode::Esc)])]);
+        assert!(esc.last.contains("calls=[Deny]"), "frame=\n{}", esc.last);
+    }
+
+    /// CC `useFilePermissionDialog.ts:169-198`, `permissionOptions.tsx:95-111`,
+    /// `:181-198`, `FilePermissionDialog.tsx:240-255`: Tab turns the focused
+    /// Yes or No into an input (and drops " · Tab to amend"); Enter answers
+    /// with what was typed — accept once with the Yes text, reject with the No
+    /// text; Esc from the input rejects without it.
+    #[test]
+    fn file_permission_dialog_amends_yes_and_no_with_feedback() {
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let path = project.path().join("src/main.rs").display().to_string();
+
+        let opened = answer_file_dialog(&path, None, vec![ready(vec![key(KeyCode::Tab)])]).settled;
+        assert!(
+            opened.contains("and tell Claude what to do next"),
+            "frame=\n{opened}"
+        );
+        assert!(
+            opened.contains("Esc to cancel") && !opened.contains("Tab to amend"),
+            "frame=\n{opened}"
+        );
+
+        // `useFilePermissionDialog.ts:178-181`: a second Tab closes it again.
+        let closed = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do next", vec![key(KeyCode::Tab)]),
+            ],
+        )
+        .settled;
+        assert!(
+            !closed.contains("and tell Claude what to do next"),
+            "frame=\n{closed}"
+        );
+        assert!(
+            closed.contains("Esc to cancel · Tab to amend"),
+            "frame=\n{closed}"
+        );
+
+        let yes = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do next", chars("keep going")),
+                KeyBatch::after("keep going", vec![key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            yes.last.contains("calls=[AllowOnce:keep going]"),
+            "frame=\n{}",
+            yes.last
+        );
+
+        // `use-select-input.ts:265-277`: a digit on an input row that allows
+        // an empty submit answers at once, here with what was typed in it.
+        let digit = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do next", chars("keep")),
+                KeyBatch::after("keep", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Char('1'))]),
+            ],
+        );
+        assert!(
+            digit.last.contains("calls=[AllowOnce:keep]"),
+            "frame=\n{}",
+            digit.last
+        );
+
+        let no = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 3.", vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do differently", chars("use make")),
+                KeyBatch::after("use make", vec![key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            no.last.contains("calls=[Deny:use make]"),
+            "frame=\n{}",
+            no.last
+        );
+
+        let esc = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 3.", vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do differently", chars("use make")),
+                KeyBatch::after("use make", vec![key(KeyCode::Esc)]),
+            ],
+        );
+        assert!(esc.last.contains("calls=[Deny]"), "frame=\n{}", esc.last);
+    }
+
+    /// CC `useFilePermissionDialog.ts:154-167`: leaving Yes closes its input
+    /// when nothing was typed in it — back on Yes it is the plain option with
+    /// " · Tab to amend" — and keeps it open when something was.
+    #[test]
+    fn file_permission_dialog_closes_an_empty_input_on_leaving_it() {
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let path = project.path().join("src/main.rs").display().to_string();
+
+        let empty = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do next", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Up)]),
+            ],
+        )
+        .settled;
+        assert!(empty.contains("❯ 1. Yes"), "frame=\n{empty}");
+        assert!(
+            !empty.contains("and tell Claude what to do next"),
+            "frame=\n{empty}"
+        );
+        assert!(
+            empty.contains("Esc to cancel · Tab to amend"),
+            "frame=\n{empty}"
+        );
+
+        // `:160-162`: the same for No.
+        let empty_no = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 3.", vec![key(KeyCode::Tab)]),
+                KeyBatch::after(
+                    "and tell Claude what to do differently",
+                    vec![key(KeyCode::Up)],
+                ),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+            ],
+        )
+        .settled;
+        assert!(empty_no.contains("❯ 3. No"), "frame=\n{empty_no}");
+        assert!(
+            !empty_no.contains("and tell Claude what to do differently"),
+            "frame=\n{empty_no}"
+        );
+        assert!(
+            empty_no.contains("Esc to cancel · Tab to amend"),
+            "frame=\n{empty_no}"
+        );
+
+        let typed = answer_file_dialog(
+            &path,
+            None,
+            vec![
+                ready(vec![key(KeyCode::Tab)]),
+                KeyBatch::after("and tell Claude what to do next", chars("keep")),
+                KeyBatch::after("keep", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Up)]),
+            ],
+        )
+        .settled;
+        assert!(typed.contains("keep"), "frame=\n{typed}");
+        assert!(
+            typed.contains("Esc to cancel") && !typed.contains("Tab to amend"),
+            "frame=\n{typed}"
+        );
+    }
+
+    /// CC `useFilePermissionDialog.ts:139-151`: shift+tab (`confirm:cycleMode`)
+    /// answers with the first accept-session option whatever its scope — in
+    /// the project's `.claude` folder the settings option, whose session rule
+    /// is `Edit(/.claude/**)` (`usePermissionHandler.ts:105-129`).
+    #[test]
+    fn file_permission_dialog_cycle_mode_takes_the_claude_folder_option() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let project = TempProjectDir::with_files(&[(".claude/settings.json", "{}")]);
+        let path = project
+            .path()
+            .join(".claude/settings.json")
+            .display()
+            .to_string();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let last = answer_file_dialog(
+            &path,
+            Some(Arc::clone(&sink)),
+            vec![KeyBatch::until(
+                "the settings option under the overlay",
+                |text| {
+                    text.contains("overlays=[select]")
+                        && text.contains(
+                            "2. Yes, and allow Claude to edit its own settings for this session",
+                        )
+                },
+                vec![key(KeyCode::BackTab)],
+            )],
+        )
+        .last;
+        assert!(last.contains("calls=[AlwaysAllow]"), "frame=\n{last}");
+        let answers = sink.lock().unwrap();
+        assert_eq!(
+            answers[0].permission_updates,
+            vec![use_permission_handler::claude_folder_permission_update(
+                permission_options::PermissionSessionScope::ClaudeFolder
+            )]
+        );
+    }
+
+    /// One answer per render: shift+tab arriving in the same terminal read as
+    /// Esc yields to the Select's reject instead of answering a session grant
+    /// first (CC answers in arrival order — PORTING's same-frame keys row).
+    #[test]
+    fn file_permission_dialog_cycle_mode_yields_to_a_select_answer_in_the_same_frame() {
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let path = project.path().join("src/main.rs").display().to_string();
+        let both = answer_file_dialog(
+            &path,
+            None,
+            vec![ready(vec![key(KeyCode::Esc), key(KeyCode::BackTab)])],
+        );
+        assert!(both.last.contains("calls=[Deny]"), "frame=\n{}", both.last);
     }
 
     /// CC `useFilePermissionDialog.ts:63`, `:85`: the options follow the
@@ -876,9 +1253,6 @@ mod tests {
             "canvas=\n{text}"
         );
         let selected = selected.lock().unwrap();
-        assert_eq!(selected.len(), 1, "{selected:?}");
-        assert_eq!(selected[0].choice, PermissionPromptChoice::AlwaysAllow);
-        assert!(selected[0].permission_updates.is_empty(), "{selected:?}");
-        assert!(selected[0].permission_updates_explicit);
+        assert_eq!(selected.as_slice(), &[session_answer_with_no_updates()]);
     }
 }

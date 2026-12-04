@@ -74,6 +74,12 @@ pub enum FilePermissionType {
 pub type FilesystemPermissionType = FilePermissionType;
 pub type PathSafety = PathSafetyForAutoEdit;
 
+/// Maps to CC `filesystem.ts:90-92` `normalizeCaseForComparison`:
+/// `path.toLowerCase()`, on every platform.
+pub fn normalize_case_for_comparison(path: &str) -> String {
+    path.to_lowercase()
+}
+
 fn normalize_permission_path_buf(path: impl AsRef<Path>) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.as_ref().components() {

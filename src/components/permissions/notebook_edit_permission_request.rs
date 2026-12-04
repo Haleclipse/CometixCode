@@ -5,7 +5,7 @@
 //! `NotebookEditToolDiff` boundary inside `FilePermissionDialog`.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, file_permission_basename,
+    FileOperationType, FilePermissionDialog, file_permission_basename, file_permission_question,
 };
 use super::notebook_edit_tool_diff::{
     NotebookEditToolDiff, NotebookEditToolDiffInput, notebook_edit_tool_diff_text,
@@ -23,7 +23,6 @@ pub struct NotebookEditPermissionRequestProps {
     pub verbose: bool,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
-    pub on_cancel: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -66,7 +65,11 @@ pub fn notebook_edit_permission_mode(input: &serde_json::Value) -> String {
         .to_string()
 }
 
-pub fn notebook_edit_permission_question(input: &serde_json::Value) -> String {
+/// Maps to: CC `NotebookEditPermissionRequest.tsx:54-59`, the notebook's name
+/// bold.
+pub fn notebook_edit_permission_question(
+    input: &serde_json::Value,
+) -> Vec<iocraft::prelude::StyledSegment> {
     let notebook_path = notebook_edit_permission_path(input);
     let basename = file_permission_basename(&notebook_path);
     let edit_mode = notebook_edit_permission_mode(input);
@@ -75,7 +78,7 @@ pub fn notebook_edit_permission_question(input: &serde_json::Value) -> String {
         "delete" => "delete this cell from",
         _ => "make this edit to",
     };
-    format!("Do you want to {edit_type_text} {basename}?")
+    file_permission_question(&format!("Do you want to {edit_type_text} "), &basename)
 }
 
 pub fn notebook_edit_permission_diff_input(
@@ -129,7 +132,6 @@ pub fn NotebookEditPermissionRequest(
 
     let on_select = props.on_select.clone();
     let on_select_response = props.on_select_response.clone();
-    let on_cancel = props.on_cancel.clone();
 
     element! {
         FilePermissionDialog(
@@ -152,9 +154,6 @@ pub fn NotebookEditPermissionRequest(
             on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);
                 (on_select_response)(response);
-            },
-            on_cancel: move |_| {
-                (on_cancel)(());
             },
         )
     }
@@ -197,20 +196,29 @@ mod tests {
         }
     }
 
+    /// CC `:54-59`: the lead by edit mode, the notebook's name bold.
     #[test]
     fn notebook_edit_permission_question_matches_official_edit_modes() {
-        assert_eq!(
-            notebook_edit_permission_question(&notebook_request("replace").input),
-            "Do you want to make this edit to demo.ipynb?"
-        );
-        assert_eq!(
-            notebook_edit_permission_question(&notebook_request("insert").input),
-            "Do you want to insert this cell into demo.ipynb?"
-        );
-        assert_eq!(
-            notebook_edit_permission_question(&notebook_request("delete").input),
-            "Do you want to delete this cell from demo.ipynb?"
-        );
+        let spans = |mode: &str| {
+            notebook_edit_permission_question(&notebook_request(mode).input)
+                .into_iter()
+                .map(|segment| (segment.text, segment.styles.bold == Some(true)))
+                .collect::<Vec<_>>()
+        };
+        for (mode, lead) in [
+            ("replace", "Do you want to make this edit to "),
+            ("insert", "Do you want to insert this cell into "),
+            ("delete", "Do you want to delete this cell from "),
+        ] {
+            assert_eq!(
+                spans(mode),
+                vec![
+                    (lead.to_string(), false),
+                    ("demo.ipynb".to_string(), true),
+                    ("?".to_string(), false),
+                ]
+            );
+        }
     }
 
     #[test]

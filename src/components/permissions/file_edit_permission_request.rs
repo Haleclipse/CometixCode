@@ -7,7 +7,8 @@
 
 use super::file_permission_dialog::{
     FileOperationType, FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit,
-    create_single_edit_diff_config, file_permission_basename, file_permission_relative_to_cwd,
+    create_single_edit_diff_config, file_permission_basename, file_permission_question,
+    file_permission_relative_to_cwd,
 };
 use super::worker_badge::WorkerBadgeProps;
 use crate::components::file_edit_tool_diff::{FileEdit, FileEditToolDiff};
@@ -22,7 +23,6 @@ pub struct FileEditPermissionRequestProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
-    pub on_cancel: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -127,12 +127,12 @@ pub fn FileEditPermissionRequest(
     let path = file_edit_permission_path(&request.input);
     let basename = file_permission_basename(&path);
     let subtitle = (!path.trim().is_empty()).then(|| file_permission_relative_to_cwd(&path));
-    let question = format!("Do you want to make this edit to {basename}?");
+    // CC `:59-64`.
+    let question = file_permission_question("Do you want to make this edit to ", &basename);
     let edit = file_edit_permission_edit(&request.input);
 
     let on_select = props.on_select.clone();
     let on_select_response = props.on_select_response.clone();
-    let on_cancel = props.on_cancel.clone();
 
     element! {
         FilePermissionDialog(
@@ -148,9 +148,6 @@ pub fn FileEditPermissionRequest(
             on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);
                 (on_select_response)(response);
-            },
-            on_cancel: move |_| {
-                (on_cancel)(());
             },
         )
     }

@@ -30,7 +30,6 @@ pub struct FilesystemPermissionRequestProps {
     pub verbose: bool,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
-    pub on_cancel: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -126,7 +125,6 @@ pub fn FilesystemPermissionRequest(
 
     let on_select = props.on_select.clone();
     let on_select_response = props.on_select_response.clone();
-    let on_cancel = props.on_cancel.clone();
 
     element! {
         FilePermissionDialog(
@@ -138,9 +136,6 @@ pub fn FilesystemPermissionRequest(
             on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);
                 (on_select_response)(response);
-            },
-            on_cancel: move |_| {
-                (on_cancel)(());
             },
         )
     }

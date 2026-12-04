@@ -9,7 +9,7 @@
 //! renders no dialog, matching the source Suspense fallback.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, file_permission_basename,
+    FileOperationType, FilePermissionDialog, file_permission_basename, file_permission_question,
     file_permission_relative_to_cwd,
 };
 use super::worker_badge::WorkerBadgeProps;
@@ -26,7 +26,6 @@ pub struct SedEditPermissionRequestProps {
     pub sed_info: Option<SedEditInfo>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptResponse>,
-    pub on_cancel: Handler<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,10 +198,10 @@ pub fn SedEditPermissionRequest(
     let basename = file_permission_basename(&file_path);
     let subtitle =
         (!file_path.trim().is_empty()).then(|| file_permission_relative_to_cwd(&file_path));
-    let question = format!("Do you want to make this edit to {basename}?");
+    // CC `:120-125`.
+    let question = file_permission_question("Do you want to make this edit to ", &basename);
     let updated_input = sed_edit_updated_input(&request.input, &file_path, &new_content);
     let on_select = props.on_select.clone();
-    let on_cancel = props.on_cancel.clone();
 
     element! {
         FilePermissionDialog(
@@ -223,9 +222,6 @@ pub fn SedEditPermissionRequest(
                     response.updated_input = Some(updated_input.clone());
                 }
                 (on_select)(response);
-            },
-            on_cancel: move |_| {
-                (on_cancel)(());
             },
         )
     }
