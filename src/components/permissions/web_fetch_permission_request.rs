@@ -8,13 +8,18 @@
 use super::permission_dialog::PermissionDialog;
 use super::permission_rule_explanation::{PermissionRuleExplanation, PermissionRuleToolType};
 use super::worker_badge::WorkerBadgeProps;
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::select::SelectOptionLabel;
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::types::permissions::{
     PermissionBehavior, PermissionPromptChoice, PermissionPromptResponse,
     PermissionRequest as PermissionRequestData, PermissionUpdate, PermissionUpdateDestination,
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebFetchPermissionOptionValue {
@@ -33,9 +38,11 @@ impl WebFetchPermissionOptionValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WebFetchPermissionOption {
     pub label: String,
+    /// The label's styled spans where CC's is a `<Text>` with a bold part.
+    pub label_segments: Option<SelectOptionLabel>,
     pub value: WebFetchPermissionOptionValue,
 }
 
@@ -43,8 +50,16 @@ impl WebFetchPermissionOption {
     fn select(label: impl Into<String>, value: WebFetchPermissionOptionValue) -> Self {
         Self {
             label: label.into(),
+            label_segments: None,
             value,
         }
+    }
+
+    fn with_bold_tail(mut self, plain: &str, bold: &str) -> Self {
+        let mut bold_segment = StyledSegment::new(bold);
+        bold_segment.styles.bold = Some(true);
+        self.label_segments = Some(vec![StyledSegment::new(plain), bold_segment]);
+        self
     }
 
     pub fn to_select_option(&self) -> SelectOptionData {
@@ -63,7 +78,6 @@ impl WebFetchPermissionOption {
 pub struct WebFetchPermissionRequestProps<'a> {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
-    pub show_always_allow_options: bool,
     /// Maps to: CC `PermissionRequestProps.verbose`
     /// (`WebFetchPermissionRequest.tsx:33`), consumed at `:120-129` as
     /// `WebFetchTool.renderToolUseMessage(input, { theme, verbose })`.
@@ -149,7 +163,8 @@ pub fn web_fetch_permission_preview(request: &PermissionRequestData, verbose: bo
         .unwrap_or_default()
 }
 
-/// Maps to: CC WebFetch domain-specific `options` construction.
+/// Maps to: CC WebFetch domain-specific `options` construction (`:50-81`),
+/// the hostname and "(esc)" bold.
 pub fn web_fetch_permission_options(
     hostname: &str,
     show_always_allow_options: bool,
@@ -159,15 +174,21 @@ pub fn web_fetch_permission_options(
         WebFetchPermissionOptionValue::Yes,
     )];
     if show_always_allow_options {
-        options.push(WebFetchPermissionOption::select(
-            format!("Yes, and don't ask again for {hostname}"),
-            WebFetchPermissionOptionValue::YesDontAskAgainDomain,
-        ));
+        options.push(
+            WebFetchPermissionOption::select(
+                format!("Yes, and don't ask again for {hostname}"),
+                WebFetchPermissionOptionValue::YesDontAskAgainDomain,
+            )
+            .with_bold_tail("Yes, and don't ask again for ", hostname),
+        );
     }
-    options.push(WebFetchPermissionOption::select(
-        "No, and tell Claude what to do differently (esc)",
-        WebFetchPermissionOptionValue::No,
-    ));
+    options.push(
+        WebFetchPermissionOption::select(
+            "No, and tell Claude what to do differently (esc)",
+            WebFetchPermissionOptionValue::No,
+        )
+        .with_bold_tail("No, and tell Claude what to do differently ", "(esc)"),
+    );
     options
 }
 
@@ -216,58 +237,68 @@ pub fn WebFetchPermissionRequest<'a>(
     let preview = web_fetch_permission_preview(&request, props.verbose);
     let url = web_fetch_url_from_request(&request).unwrap_or_default();
     let hostname = web_fetch_hostname_from_url(&url).unwrap_or_else(|| url.clone());
-    let options = web_fetch_permission_options(&hostname, props.show_always_allow_options);
-    let option_count = options.len().max(1);
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_select = hooks.use_state(|| Option::<WebFetchPermissionOptionValue>::None);
-
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_select = pending_select;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_select.set(Some(option.value));
-                    }
-                }
-                KeyCode::Esc => {
-                    // CC PermissionPrompt.onCancel in WebFetchPermissionRequest
-                    // rejects the fetch rather than emitting a generic cancel.
-                    pending_select.set(Some(WebFetchPermissionOptionValue::No));
-                }
-                // No Ctrl+C here: CC's is PermissionRequest's app:interrupt,
-                // and Cometix binds Ctrl+C to app:exit (2.0.x semantics).
-                _ => {}
-            }
-        }
-    });
-
-    let selected = { pending_select.read().clone() };
-    if let Some(value) = selected {
-        pending_select.set(None);
-        (props.on_select)(value);
-    }
-
-    let focused = focused_index.get().min(option_count - 1);
+    // CC `:51`.
+    let options = web_fetch_permission_options(
+        &hostname,
+        crate::utils::permissions::permissions_loader::should_show_always_allow_options(),
+    );
     let select_options = options
         .iter()
         .map(WebFetchPermissionOption::to_select_option)
         .collect::<Vec<_>>();
+    let option_labels = options
+        .iter()
+        .filter_map(|option| {
+            option
+                .label_segments
+                .clone()
+                .map(|segments| (option.value.as_str().to_string(), segments))
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    // CC `:140-144` `<Select options onChange onCancel={() => onChange('no')}>`:
+    // the default five-row viewport, numbered.
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let accepted = events.take_accepted();
+    let cancelled = events.take_cancelled();
+    let chosen = accepted
+        .and_then(|value| {
+            options
+                .iter()
+                .find(|option| option.value.as_str() == value)
+                .map(|option| option.value)
+        })
+        .or(cancelled.then_some(WebFetchPermissionOptionValue::No));
+    if let Some(value) = chosen {
+        (props.on_select)(value);
+    }
+    let navigation = state.navigation.snapshot();
 
     element! {
         PermissionDialog(
@@ -296,13 +327,14 @@ pub fn WebFetchPermissionRequest<'a>(
                     tool_type: PermissionRuleToolType::Tool,
                     permission_mode: request.mode,
                 )
-                Text(content: "Do you want to allow Claude to fetch this content?".to_string(), wrap: TextWrap::NoWrap)
+                Text(content: "Do you want to allow Claude to fetch this content?".to_string(), wrap: TextWrap::Wrap)
                 Select(
                     options: select_options,
-                    focused_index: focused,
-                    visible_option_count: option_count,
-                    layout: SelectLayout::Compact,
-                    hide_indexes: true,
+                    option_labels,
+                    focused_index: navigation.focused_index().unwrap_or(0),
+                    visible_from_index: navigation.visible_from_index,
+                    visible_option_count: navigation.visible_option_count,
+                    selected_value: state.committed_value(),
                 )
             }
         }
@@ -315,7 +347,6 @@ mod tests {
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -352,12 +383,77 @@ mod tests {
                 WebFetchPermissionRequest(
                     request: props.request,
                     worker_badge: props.worker_badge,
-                    show_always_allow_options: props.show_always_allow_options,
                 )
             }
         }
         .render(Some(120))
         .to_string()
+    }
+
+    /// Shows what `on_select` received and the store's overlays, so a test
+    /// can wait for the frame that carries them.
+    #[component]
+    fn WebFetchSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        let mut calls = hooks.use_state(Vec::<WebFetchPermissionOptionValue>::new);
+        let overlays = {
+            let mut overlays = store
+                .get()
+                .active_overlays
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            overlays.sort();
+            overlays.join(",")
+        };
+        let shown = format!(
+            "overlays=[{overlays}] calls=[{}]",
+            calls
+                .read()
+                .iter()
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            WebFetchPermissionRequest(
+                                request: Some(web_fetch_request()),
+                                on_select: move |value| calls.write().push(value),
+                            )
+                            Text(content: shown)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The harness's last frame once `batches` have been played, each key
+    /// waiting for the visible change its predecessor led to.
+    fn answer_web_fetch(batches: Vec<KeyBatch>) -> String {
+        let played = play_keys(
+            element!(WebFetchSelectHarness).into_any(),
+            (120, 30),
+            batches,
+        );
+        played.frames.last().expect("a frame").to_string()
+    }
+
+    /// The overlay is up: the dialog is ready for keys.
+    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
+        KeyBatch::after("overlays=[select]", keys)
     }
 
     #[test]
@@ -419,6 +515,41 @@ mod tests {
             options[2].label,
             "No, and tell Claude what to do differently (esc)"
         );
+        // CC `:62-66`, `:72-76`: the hostname and "(esc)" are bold spans;
+        // the spans spell out the plain label.
+        let spans = |option: &WebFetchPermissionOption| {
+            option
+                .label_segments
+                .iter()
+                .flatten()
+                .map(|segment| (segment.text.clone(), segment.styles.bold == Some(true)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(&options[0]), Vec::new());
+        assert_eq!(
+            spans(&options[1]),
+            vec![
+                ("Yes, and don't ask again for ".to_string(), false),
+                ("example.com".to_string(), true),
+            ]
+        );
+        assert_eq!(
+            spans(&options[2]),
+            vec![
+                (
+                    "No, and tell Claude what to do differently ".to_string(),
+                    false
+                ),
+                ("(esc)".to_string(), true),
+            ]
+        );
+        for option in &options[1..] {
+            let joined = spans(option)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<String>();
+            assert_eq!(joined, option.label);
+        }
         assert_eq!(
             web_fetch_permission_option_to_prompt_choice(
                 WebFetchPermissionOptionValue::YesDontAskAgainDomain
@@ -435,7 +566,6 @@ mod tests {
                 name: "reader".to_string(),
                 color: None,
             }),
-            show_always_allow_options: true,
             ..WebFetchPermissionRequestProps::default()
         });
 
@@ -499,7 +629,6 @@ mod tests {
 
         let with_reason = render_web_fetch(WebFetchPermissionRequestProps {
             request: Some(request),
-            show_always_allow_options: true,
             ..WebFetchPermissionRequestProps::default()
         });
 
@@ -531,7 +660,6 @@ mod tests {
 
         let without_reason = render_web_fetch(WebFetchPermissionRequestProps {
             request: Some(web_fetch_request()),
-            show_always_allow_options: true,
             ..WebFetchPermissionRequestProps::default()
         });
         assert!(
@@ -544,41 +672,62 @@ mod tests {
         );
     }
 
+    /// CC `:140-144`: the shared Select — numbered options under its
+    /// `select` overlay (`use-select-input.ts:99-101`, which keeps the REPL's
+    /// cancel handler off Esc during a turn), arrows and Enter, a digit, and
+    /// Esc answering `no` through `onCancel={() => onChange('no')}`.
     #[test]
-    fn web_fetch_permission_request_enter_and_escape_dispatch_official_option_values() {
-        let selected = Arc::new(Mutex::new(Vec::new()));
-        let selected_for_handler = Arc::clone(&selected);
-
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                WebFetchPermissionRequest(
-                    request: Some(web_fetch_request()),
-                    show_always_allow_options: true,
-                    on_select: move |value| {
-                        selected_for_handler.lock().expect("selected mutex").push(value);
-                    },
-                )
-            }
-        };
-        play_keys(
-            app.into_any(),
-            (120, 30),
-            KeyBatch::each(vec![
-                key(KeyCode::Down),
-                key(KeyCode::Enter),
-                key(KeyCode::Esc),
-            ]),
+    fn web_fetch_permission_request_answers_through_the_shared_select() {
+        let first = answer_web_fetch(vec![ready(Vec::new())]);
+        for line in [
+            "❯ 1. Yes",
+            "2. Yes, and don't ask again for example.com",
+            "3. No, and tell Claude what to do differently (esc)",
+        ] {
+            assert!(first.contains(line), "{line}\nframe=\n{first}");
+        }
+        assert!(
+            first.contains("overlays=[select] calls=[]"),
+            "frame=\n{first}"
         );
 
-        // Down reaches the domain option (CC WebFetchPermissionRequest.tsx:
-        // 52-80), Enter dispatches it, Esc dispatches `no`; the dialog stays
-        // mounted here, where a parent would close it on the first.
-        assert_eq!(
-            selected.lock().expect("selected mutex").as_slice(),
-            &[
-                WebFetchPermissionOptionValue::YesDontAskAgainDomain,
-                WebFetchPermissionOptionValue::No
-            ]
+        let arrows = answer_web_fetch(vec![
+            ready(vec![key(KeyCode::Down)]),
+            KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+        ]);
+        assert!(
+            arrows.contains("calls=[yes-dont-ask-again-domain]"),
+            "frame=\n{arrows}"
+        );
+        let digit = answer_web_fetch(vec![ready(vec![key(KeyCode::Char('3'))])]);
+        assert!(digit.contains("calls=[no]"), "frame=\n{digit}");
+        let esc = answer_web_fetch(vec![ready(vec![key(KeyCode::Esc)])]);
+        assert!(esc.contains("calls=[no]"), "frame=\n{esc}");
+    }
+
+    /// CC `:51` `shouldShowAlwaysAllowOptions()`: with the managed-only
+    /// policy (`allowManagedPermissionRulesOnly`) there is no "don't ask
+    /// again" option.
+    #[test]
+    fn web_fetch_permission_request_hides_always_allow_under_the_managed_only_policy() {
+        let (home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let managed = home.config_dir().join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"allowManagedPermissionRulesOnly": true}"#,
+        )
+        .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        let text = render_web_fetch(WebFetchPermissionRequestProps {
+            request: Some(web_fetch_request()),
+            ..WebFetchPermissionRequestProps::default()
+        });
+        assert!(!text.contains("don't ask again"), "canvas=\n{text}");
+        assert!(
+            text.contains("2. No, and tell Claude what to do differently (esc)"),
+            "canvas=\n{text}"
         );
     }
 }

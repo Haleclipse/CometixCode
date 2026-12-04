@@ -392,7 +392,6 @@ pub fn PermissionRequest(
         return element! {
             WebFetchPermissionRequest(
                 request: Some(request),
-                show_always_allow_options: true,
                 worker_badge: props.worker_badge.clone(),
                 // CC `PermissionRequest.tsx:227` forwards the prop unchanged.
                 verbose: props.verbose,

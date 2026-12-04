@@ -7,10 +7,12 @@
 
 use super::permission_dialog::PermissionDialog;
 use super::worker_badge::WorkerBadgeProps;
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::types::permissions::{
-    PermissionMode, PermissionPromptChoice, PermissionRequest as PermissionRequestData,
-    PermissionRuleValue,
+    PermissionPromptChoice, PermissionRequest as PermissionRequestData,
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -63,28 +65,6 @@ pub struct EnterPlanModePermissionRequestProps<'a> {
     pub on_select: HandlerMut<'a, EnterPlanModePermissionOptionValue>,
 }
 
-fn _default_request() -> PermissionRequestData {
-    PermissionRequestData {
-        permission_result: None,
-        id: String::new(),
-        tool_use_id: String::new(),
-        tool_name: "EnterPlanMode".to_string(),
-        mcp_info: None,
-        decision_reason: None,
-        description: String::new(),
-        message: String::new(),
-        input_summary: String::new(),
-        input: serde_json::Value::Null,
-        call_input: None,
-        rule: PermissionRuleValue::new("EnterPlanMode", None),
-        suggestions: Vec::new(),
-        blocked_path: None,
-        metadata: None,
-        is_compound_command: false,
-        mode: PermissionMode::Default,
-    }
-}
-
 /// Maps to: CC `<Select options={[...]}>` in EnterPlanModePermissionRequest.
 pub fn enter_plan_mode_permission_options() -> Vec<EnterPlanModePermissionOption> {
     vec![
@@ -116,56 +96,54 @@ pub fn EnterPlanModePermissionRequest<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let options = enter_plan_mode_permission_options();
-    let option_count = options.len();
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_select = hooks.use_state(|| Option::<EnterPlanModePermissionOptionValue>::None);
-
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_select = pending_select;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        pending_select.set(Some(option.value));
-                    }
-                }
-                KeyCode::Esc => {
-                    // CC Select.onCancel handles this as the negative response.
-                    pending_select.set(Some(EnterPlanModePermissionOptionValue::No));
-                }
-                // No Ctrl+C here: CC's is PermissionRequest's app:interrupt,
-                // and Cometix binds Ctrl+C to app:exit (2.0.x semantics).
-                _ => {}
-            }
-        }
-    });
-
-    let selected = { pending_select.read().clone() };
-    if let Some(value) = selected {
-        pending_select.set(None);
-        (props.on_select)(value);
-    }
-
-    let focused = focused_index.get().min(option_count.saturating_sub(1));
     let select_options = options
         .iter()
         .map(EnterPlanModePermissionOption::to_select_option)
         .collect::<Vec<_>>();
+
+    // CC `:70-77` `<Select options onChange={handleResponse}
+    // onCancel={() => handleResponse('no')}>`: numbered, the default viewport.
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let accepted = events.take_accepted();
+    let cancelled = events.take_cancelled();
+    let chosen = accepted
+        .and_then(|value| {
+            options
+                .iter()
+                .find(|option| option.value.as_str() == value)
+                .map(|option| option.value)
+        })
+        .or(cancelled.then_some(EnterPlanModePermissionOptionValue::No));
+    if let Some(value) = chosen {
+        (props.on_select)(value);
+    }
+    let navigation = state.navigation.snapshot();
 
     element! {
         PermissionDialog(
@@ -176,11 +154,11 @@ pub fn EnterPlanModePermissionRequest<'a>(
             View(flex_direction: FlexDirection::Column, margin_top: 1u32, padding_left: 1u32, padding_right: 1u32) {
                 Text(content: "Claude wants to enter plan mode to explore and design an implementation approach.".to_string(), wrap: TextWrap::Wrap)
                 View(margin_top: 1u32, flex_direction: FlexDirection::Column) {
-                    Text(content: "In plan mode, Claude will:".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: " · Explore the codebase thoroughly".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: " · Identify existing patterns".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: " · Design an implementation strategy".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
-                    Text(content: " · Present a plan for your approval".to_string(), color: theme.inactive, wrap: TextWrap::NoWrap)
+                    Text(content: "In plan mode, Claude will:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                    Text(content: " · Explore the codebase thoroughly".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                    Text(content: " · Identify existing patterns".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                    Text(content: " · Design an implementation strategy".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
+                    Text(content: " · Present a plan for your approval".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                 }
                 View(margin_top: 1u32) {
                     Text(content: "No code changes will be made until you approve the plan.".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
@@ -188,10 +166,10 @@ pub fn EnterPlanModePermissionRequest<'a>(
                 View(margin_top: 1u32) {
                     Select(
                         options: select_options,
-                        focused_index: focused,
-                        visible_option_count: option_count,
-                        layout: SelectLayout::Compact,
-                        hide_indexes: true,
+                        focused_index: navigation.focused_index().unwrap_or(0),
+                        visible_from_index: navigation.visible_from_index,
+                        visible_option_count: navigation.visible_option_count,
+                        selected_value: state.committed_value(),
                     )
                 }
             }
@@ -202,9 +180,8 @@ pub fn EnterPlanModePermissionRequest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys_async};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -236,26 +213,95 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn enter_plan_mode_escape_dispatches_no() {
-        let selected = Arc::new(Mutex::new(Vec::new()));
-        let selected_clone = selected.clone();
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                EnterPlanModePermissionRequest(
-                    on_select: move |value| selected_clone.lock().unwrap().push(value),
-                )
-            }
-        };
-        play_keys_async(
-            app.into_any(),
-            (120, 30),
-            KeyBatch::each(vec![key(KeyCode::Esc)]),
-        )
-        .await;
-        assert_eq!(
-            selected.lock().unwrap().as_slice(),
-            &[EnterPlanModePermissionOptionValue::No]
+    /// Shows what `on_select` received and the store's overlays, so a test
+    /// can wait for the frame that carries them.
+    #[component]
+    fn EnterPlanModeSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
         );
+        let mut calls = hooks.use_state(Vec::<EnterPlanModePermissionOptionValue>::new);
+        let overlays = {
+            let mut overlays = store
+                .get()
+                .active_overlays
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            overlays.sort();
+            overlays.join(",")
+        };
+        let shown = format!(
+            "overlays=[{overlays}] calls=[{}]",
+            calls
+                .read()
+                .iter()
+                .map(|value| value.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            EnterPlanModePermissionRequest(
+                                on_select: move |value| calls.write().push(value),
+                            )
+                            Text(content: shown)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The harness's last frame once `batches` have been played, each key
+    /// waiting for the visible change its predecessor led to.
+    fn answer_enter_plan_mode(batches: Vec<KeyBatch>) -> String {
+        let played = play_keys(
+            element!(EnterPlanModeSelectHarness).into_any(),
+            (120, 40),
+            batches,
+        );
+        played.frames.last().expect("a frame").to_string()
+    }
+
+    /// The overlay is up: the dialog is ready for keys.
+    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
+        KeyBatch::after("overlays=[select]", keys)
+    }
+
+    /// CC `:70-77`: the shared Select — numbered, under its `select` overlay
+    /// — with Esc answering `no` through `onCancel={() => handleResponse('no')}`.
+    #[test]
+    fn enter_plan_mode_answers_through_the_shared_select() {
+        let first = answer_enter_plan_mode(vec![ready(Vec::new())]);
+        assert!(
+            first.contains("❯ 1. Yes, enter plan mode")
+                && first.contains("2. No, start implementing now"),
+            "frame=\n{first}"
+        );
+        assert!(
+            first.contains("overlays=[select] calls=[]"),
+            "frame=\n{first}"
+        );
+        let enter = answer_enter_plan_mode(vec![ready(vec![key(KeyCode::Enter)])]);
+        assert!(enter.contains("calls=[yes]"), "frame=\n{enter}");
+        let arrows = answer_enter_plan_mode(vec![
+            ready(vec![key(KeyCode::Down)]),
+            KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+        ]);
+        assert!(arrows.contains("calls=[no]"), "frame=\n{arrows}");
+        let digit = answer_enter_plan_mode(vec![ready(vec![key(KeyCode::Char('2'))])]);
+        assert!(digit.contains("calls=[no]"), "frame=\n{digit}");
+        let esc = answer_enter_plan_mode(vec![ready(vec![key(KeyCode::Esc)])]);
+        assert!(esc.contains("calls=[no]"), "frame=\n{esc}");
     }
 }
