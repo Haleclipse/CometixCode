@@ -623,6 +623,14 @@ fn upgrade_enabled() -> bool {
     crate::utils::auth::get_subscription_type().as_deref() != Some("enterprise")
 }
 
+/// Maps to: CC `commands/passes/index.ts` `description` getter.
+fn passes_description() -> String {
+    if crate::services::api::referral::get_cached_referrer_reward().is_some() {
+        return "Share a free week of Claude Code with friends and earn extra usage".to_string();
+    }
+    "Share a free week of Claude Code with friends".to_string()
+}
+
 /// Maps to: CC `commands/passes/index.ts` `isHidden` getter.
 fn passes_hidden() -> bool {
     let cached = crate::services::api::referral::check_cached_passes_eligibility();
@@ -886,13 +894,8 @@ fn commands() -> Vec<Command> {
     }
 
     result.push(
-        // CC's `description` getter adds "and earn extra usage" when the
-        // cache holds a reward (`commands/passes/index.ts`). Suggestions read
-        // every visible command's description on each `/` frame, and the
-        // reward lookup goes through `getOauthAccountInfo()`'s auth check,
-        // whose keychain read CC memoizes (`auth.ts:1051`) and this port does
-        // not; the fixed text stays until it does.
         Command::local_ui("passes", "Share a free week of Claude Code with friends")
+            .description_when(passes_description)
             .hidden_when(passes_hidden),
     );
     result.push(
@@ -1525,6 +1528,34 @@ mod tests {
             serde_json::json!({}),
         );
         assert!(is_command_hidden(&passes()));
+    }
+
+    /// CC `commands/passes/index.ts` `description`: "and earn extra usage"
+    /// when the cache holds a referrer reward.
+    #[test]
+    fn passes_description_follows_the_cached_reward() {
+        use crate::components::logo_v2::guest_passes_upsell::tests::{PassesHome, eligible_entry};
+        let description = || {
+            let passes = commands()
+                .into_iter()
+                .find(|command| command.name == "passes")
+                .expect("/passes is declared");
+            command_description(&passes).into_owned()
+        };
+        {
+            let _home = PassesHome::with(eligible_entry(0), serde_json::json!({}));
+            assert_eq!(
+                description(),
+                "Share a free week of Claude Code with friends and earn extra usage"
+            );
+        }
+        let mut no_reward = eligible_entry(0);
+        no_reward.as_object_mut().unwrap().remove("referrer_reward");
+        let _home = PassesHome::with(no_reward, serde_json::json!({}));
+        assert_eq!(
+            description(),
+            "Share a free week of Claude Code with friends"
+        );
     }
 
     #[test]

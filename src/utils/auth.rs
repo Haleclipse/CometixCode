@@ -183,7 +183,6 @@ fn is_managed_oauth_context() -> bool {
 
 /// Maps to: CC `utils/auth.ts:355-363` `getConfiguredApiKeyHelper`.
 pub fn get_configured_api_key_helper() -> Option<String> {
-    record_auth_io(AuthIoOperation::SettingsFileRead);
     let helper = if crate::utils::env_utils::is_bare_mode() {
         crate::utils::settings::get_settings_for_source(SettingSource::Flag)
             .and_then(|settings| settings.api_key_helper)
@@ -198,16 +197,10 @@ fn is_api_key_helper_from_project_or_local_settings() -> bool {
     let Some(helper) = get_configured_api_key_helper() else {
         return false;
     };
-    let project_helper = {
-        record_auth_io(AuthIoOperation::SettingsFileRead);
-        crate::utils::settings::get_settings_for_source(SettingSource::Project)
-            .and_then(|settings| settings.api_key_helper)
-    };
-    let local_helper = {
-        record_auth_io(AuthIoOperation::SettingsFileRead);
-        crate::utils::settings::get_settings_for_source(SettingSource::Local)
-            .and_then(|settings| settings.api_key_helper)
-    };
+    let project_helper = crate::utils::settings::get_settings_for_source(SettingSource::Project)
+        .and_then(|settings| settings.api_key_helper);
+    let local_helper = crate::utils::settings::get_settings_for_source(SettingSource::Local)
+        .and_then(|settings| settings.api_key_helper);
     project_helper.as_deref() == Some(helper.as_str())
         || local_helper.as_deref() == Some(helper.as_str())
 }
@@ -494,8 +487,52 @@ pub struct TokenAccount {
     pub organization_uuid: Option<String>,
 }
 
-/// Maps to CC `getApiKeyFromConfigOrMacOSKeychain()`.
+/// The memo of [`get_api_key_from_config_or_macos_keychain`] (CC's
+/// `memoize`, `utils/auth.ts:1051`): the result, `None` included, until
+/// `saveApiKey`/`removeApiKey` clear it (`:1157-1159`, `:1180-1182`).
+static API_KEY_FROM_CONFIG_OR_MACOS_KEYCHAIN: std::sync::Mutex<
+    Option<Option<AnthropicApiKeyWithSource>>,
+> = std::sync::Mutex::new(None);
+
+/// `saveApiKey`/`removeApiKey`'s `getApiKeyFromConfigOrMacOSKeychain.cache.clear?.()`
+/// then `clearLegacyApiKeyPrefetch()` (`:1157-1159`, `:1180-1182`), both under
+/// the memo's lock: the memoized read takes the prefetch under that lock, so a
+/// read on another thread (the render thread while a logout runs off it)
+/// cannot refill the memo from the prefetch between the two clears — an
+/// interleaving CC's single thread cannot have.
+fn clear_api_key_memo_and_legacy_prefetch() {
+    let mut memo = API_KEY_FROM_CONFIG_OR_MACOS_KEYCHAIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *memo = None;
+    crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+}
+
+/// Test-only clear of the memo, for tests that swap the global config it was
+/// read from.
+#[cfg(test)]
+pub(crate) fn clear_api_key_from_config_or_macos_keychain_cache() {
+    *API_KEY_FROM_CONFIG_OR_MACOS_KEYCHAIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Maps to CC `getApiKeyFromConfigOrMacOSKeychain()` (`utils/auth.ts:1051-1087`),
+/// memoized as CC's is.
 pub fn get_api_key_from_config_or_macos_keychain() -> Option<AnthropicApiKeyWithSource> {
+    let mut cache = API_KEY_FROM_CONFIG_OR_MACOS_KEYCHAIN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = cache.as_ref() {
+        return cached.clone();
+    }
+    let result = read_api_key_from_config_or_macos_keychain();
+    *cache = Some(result.clone());
+    result
+}
+
+/// The body CC's `memoize` wraps (`utils/auth.ts:1052-1086`).
+fn read_api_key_from_config_or_macos_keychain() -> Option<AnthropicApiKeyWithSource> {
     if crate::utils::env_utils::is_bare_mode() {
         return None;
     }
@@ -584,9 +621,9 @@ fn is_valid_api_key(api_key: &str) -> bool {
 /// whatever its exit: only a throw falls back to `primaryApiKey`, as off
 /// macOS — one before the process (the service name reads the OAuth config)
 /// or a spawn failure Node throws synchronously. The key's
-/// last twenty characters are then approved. CC also clears
-/// `getApiKeyFromConfigOrMacOSKeychain`'s memo, which has no counterpart here:
-/// [`get_api_key_from_config_or_macos_keychain`] reads every time.
+/// last twenty characters are then approved, and the memo of
+/// [`get_api_key_from_config_or_macos_keychain`] and the legacy prefetch are
+/// cleared (`:1157-1159`).
 ///
 /// Deviations: the keychain delete and write refuse Claude Code's keychain
 /// (L2 `Claude Code credential stores read-only`) and are closed by the L2
@@ -646,7 +683,8 @@ pub async fn save_api_key(api_key: &str) -> anyhow::Result<()> {
         record_saved_api_key(current, api_key, &normalized_key, saved_to_keychain)
     })?;
 
-    crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+    // Clear memo cache
+    clear_api_key_memo_and_legacy_prefetch();
     Ok(())
 }
 
@@ -738,8 +776,10 @@ fn record_saved_api_key(
 }
 
 /// Maps to: CC `utils/auth.ts:1170-1183` `removeApiKey`: the keychain item,
-/// then the config's `primaryApiKey`. Deviation: the config write is closed by
-/// the L2 OAuth gate, as in [`save_api_key`].
+/// then the config's `primaryApiKey`, then the memo of
+/// [`get_api_key_from_config_or_macos_keychain`] and the legacy prefetch.
+/// Deviation: the config write is closed by the L2 OAuth gate, as in
+/// [`save_api_key`].
 pub async fn remove_api_key() -> anyhow::Result<()> {
     maybe_remove_api_key_from_macos_keychain().await?;
 
@@ -750,7 +790,8 @@ pub async fn remove_api_key() -> anyhow::Result<()> {
     }
     crate::utils::config::save_global_config(|current| current.primary_api_key = None)?;
 
-    crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+    // Clear memo cache
+    clear_api_key_memo_and_legacy_prefetch();
     Ok(())
 }
 
@@ -3393,6 +3434,83 @@ mod tests {
                 "Invalid API key format. API key must contain only alphanumeric characters, dashes, and underscores."
             );
             assert_eq!(std::fs::read(file).unwrap(), before);
+        });
+    }
+
+    /// CC `memoize` (`:1051`): the first read is kept — a key written to the
+    /// config afterwards and the prefetch cleared do not change what the next
+    /// read returns.
+    #[test]
+    fn the_config_or_keychain_api_key_is_memoized_like_official() {
+        with_stored_api_key(|file| {
+            let first = get_api_key_from_config_or_macos_keychain();
+            std::fs::write(
+                file,
+                serde_json::json!({ "primaryApiKey": "changed-key" }).to_string(),
+            )
+            .unwrap();
+            crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+            assert_eq!(get_api_key_from_config_or_macos_keychain(), first);
+        });
+    }
+
+    /// CC `saveApiKey`/`removeApiKey` (`:1157-1159`, `:1180-1182`) clear the
+    /// memo after their write, so the next read sees it. A first read fills
+    /// the memo; then the keychain step is made to fail (its service name
+    /// reads an unapproved OAuth URL, which also suffixes the config file
+    /// name) so both fall through to the config, the gate open so the write
+    /// goes through.
+    #[test]
+    fn saving_and_removing_the_api_key_clear_the_memo_like_official() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+        with_stored_api_key(|_| {
+            let key = || get_api_key_from_config_or_macos_keychain().and_then(|found| found.key);
+            assert!(
+                key().is_some(),
+                "the prefetch or the stored key fills the memo"
+            );
+            let _custom = EnvVarGuard::set("CLAUDE_CODE_CUSTOM_OAUTH_URL", "https://evil.example");
+
+            block_on(save_api_key("sk-ant-new")).unwrap();
+            assert!(!prefetch_is_seeded(), "saving clears the legacy prefetch");
+            assert_eq!(key().as_deref(), Some("sk-ant-new"));
+
+            crate::utils::secure_storage::keychain_prefetch::set_legacy_api_key_prefetch_for_test(
+                Some(Some("legacy-key".to_string())),
+            );
+            block_on(remove_api_key()).unwrap();
+            assert!(!prefetch_is_seeded(), "removing clears the legacy prefetch");
+            assert_eq!(key(), None);
+        });
+    }
+
+    /// The auth IO probe counts a settings file read, and not a lookup the
+    /// settings cache answers.
+    #[test]
+    fn the_auth_io_probe_counts_settings_file_reads_not_cache_hits() {
+        let _isolated = crate::utils::test_env::IsolatedModelOptions::locked();
+        reset_auth_io_probe();
+        let _ = crate::utils::settings::get_settings_for_source(SettingSource::User);
+        assert!(auth_io_probe_snapshot().settings_file_reads >= 1);
+        reset_auth_io_probe();
+        let _ = crate::utils::settings::get_settings_for_source(SettingSource::User);
+        assert_eq!(auth_io_probe_snapshot().settings_file_reads, 0);
+    }
+
+    /// CC `memoize` keeps a `null` result too: with no key anywhere the first
+    /// read is none, and a key written to the config afterwards is not seen.
+    #[test]
+    fn a_missing_api_key_is_memoized_too() {
+        with_stored_api_key(|file| {
+            crate::utils::secure_storage::keychain_prefetch::clear_legacy_api_key_prefetch();
+            std::fs::write(file, "{}").unwrap();
+            assert_eq!(get_api_key_from_config_or_macos_keychain(), None);
+            std::fs::write(
+                file,
+                serde_json::json!({ "primaryApiKey": "late-key" }).to_string(),
+            )
+            .unwrap();
+            assert_eq!(get_api_key_from_config_or_macos_keychain(), None);
         });
     }
 

@@ -1823,16 +1823,23 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Also drops the memoized `getApiKeyFromConfigOrMacOSKeychain` result, which
+/// was read from the config being replaced (a test-only clear).
 #[cfg(test)]
 pub fn set_test_global_config(config: Option<GlobalConfig>) {
     TEST_GLOBAL_CONFIG.with(|cell| *cell.borrow_mut() = config);
+    crate::utils::auth::clear_api_key_from_config_or_macos_keychain_cache();
 }
 
 /// Atomically replaces the thread-local test override and returns its previous
-/// value so global-config tests can restore nested state with RAII.
+/// value so global-config tests can restore nested state with RAII. Drops the
+/// API key memo, as [`set_test_global_config`] does.
 #[cfg(test)]
 pub fn replace_test_global_config(config: Option<GlobalConfig>) -> Option<GlobalConfig> {
-    TEST_GLOBAL_CONFIG.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), config))
+    let previous =
+        TEST_GLOBAL_CONFIG.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), config));
+    crate::utils::auth::clear_api_key_from_config_or_macos_keychain_cache();
+    previous
 }
 
 pub fn load_global_config() -> GlobalConfig {

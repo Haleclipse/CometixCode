@@ -5,6 +5,9 @@ use crate::utils::fs_operations::{get_fs_implementation, safe_resolve_path};
 use std::path::Path;
 
 pub(super) fn parse_settings_file_uncached(path: &Path) -> settings_cache::ParsedSettings {
+    // A settings file read, which the auth hot-path probe counts; lookups the
+    // settings cache answers are not IO.
+    crate::utils::auth::record_auth_io(crate::utils::auth::AuthIoOperation::SettingsFileRead);
     let resolved = safe_resolve_path(get_fs_implementation().as_ref(), path).resolved_path;
     let content = match crate::utils::file_read::read_file_sync(&resolved) {
         Ok(content) => content,
