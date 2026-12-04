@@ -56,6 +56,9 @@ pub struct FilePermissionDialogProps {
     pub content_children: Vec<AnyElement<'static>>,
     pub path: String,
     pub operation_type: FileOperationType,
+    /// The row's `toolUseID`, the part of CC's `toolUseConfirm` the dialog
+    /// reads itself (`usePermissionRequestLogging`, `:91`).
+    pub tool_use_id: String,
     pub worker_badge: Option<WorkerBadgeProps>,
     /// The chosen option's response, shaped as CC's `onChange` hands the
     /// option to its permission handler (`useFilePermissionDialog.ts:89-136`).
@@ -254,6 +257,8 @@ pub fn FilePermissionDialog(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // CC `:91`.
+    super::hooks::use_permission_request_logging(&mut hooks, &props.tool_use_id);
     // CC `:93-104`, memoized on `[path, operationType]`.
     let symlink_target = hooks.use_memo(
         || symlink_target_for_dialog(&props.path, props.operation_type),

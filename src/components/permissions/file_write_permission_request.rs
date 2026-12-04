@@ -154,6 +154,7 @@ pub fn FileWritePermissionRequest(
             // CC `:95` passes no `operationType`: the dialog's default
             // `'write'`, for a new file too.
             path: path,
+            tool_use_id: request.tool_use_id.clone(),
             worker_badge: props.worker_badge.clone(),
             on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);

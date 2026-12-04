@@ -197,10 +197,12 @@ pub fn skill_permission_option_to_prompt_response(
 #[component]
 pub fn SkillPermissionRequest(
     props: &SkillPermissionRequestProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let request = props.request.clone().unwrap_or_else(default_request);
+    // CC `SkillPermissionRequest.tsx:62`.
+    super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
     let skill = skill_name_from_permission_input(&request.input);
     let original_cwd = original_cwd_for_label();
     // CC :65 `shouldShowAlwaysAllowOptions()`.
@@ -433,9 +435,12 @@ mod tests {
         let request = skill_request(Some(command_metadata("Deploys the app")), "");
 
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 SkillPermissionRequest(
                     request: Some(request),                )
+            }
             }
         }
         .render(Some(120))
@@ -465,9 +470,11 @@ mod tests {
     fn skill_permission_request_matches_official_metadata_command_description() {
         let render = |request: PermissionRequestData| {
             element! {
+                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     SkillPermissionRequest(
                         request: Some(request),                    )
+                }
                 }
             }
             .render(Some(120))

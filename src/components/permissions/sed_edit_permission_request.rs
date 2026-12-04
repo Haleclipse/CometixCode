@@ -210,6 +210,7 @@ pub fn SedEditPermissionRequest(
             question: Some(question),
             content: Some(content),
             path: file_path,
+            tool_use_id: request.tool_use_id.clone(),
             operation_type: FileOperationType::Write,
             worker_badge: props.worker_badge.clone(),
             on_select: move |mut response: PermissionPromptResponse| {

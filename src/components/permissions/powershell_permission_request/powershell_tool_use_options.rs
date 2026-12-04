@@ -2,8 +2,9 @@
 //! `components/permissions/PowerShellPermissionRequest/powershellToolUseOptions.tsx`.
 //!
 //! Keeps PowerShell permission option construction separate from rendering.
-//! Runtime hooks such as `shouldShowAlwaysAllowOptions()` and editable input
-//! callbacks are supplied as explicit props by the caller.
+//! As CC's does, it reads the managed-only policy itself
+//! (`shouldShowAlwaysAllowOptions()`, `:56`); the dialog's input state is
+//! supplied by the caller.
 
 use crate::components::custom_select::SelectOptionData;
 use crate::components::permissions::shell_permission_helpers::generate_shell_suggestions_label;
@@ -123,7 +124,6 @@ pub struct PowerShellToolUseOptionsInput {
     pub no_input_mode: bool,
     pub editable_prefix: Option<String>,
     pub editable_prefix_input_enabled: bool,
-    pub show_always_allow_options: bool,
     pub current_cwd: String,
 }
 
@@ -161,7 +161,11 @@ pub fn powershell_tool_use_options(
         ));
     }
 
-    if input.show_always_allow_options && !input.suggestions.is_empty() {
+    // CC `powershellToolUseOptions.tsx:56`: "always allow" options only when
+    // not restricted by allowManagedPermissionRulesOnly.
+    if crate::utils::permissions::permissions_loader::should_show_always_allow_options()
+        && !input.suggestions.is_empty()
+    {
         if input.editable_prefix.is_some()
             && input.editable_prefix_input_enabled
             && !has_non_powershell_suggestions(&input.suggestions)
@@ -230,7 +234,6 @@ mod tests {
 
     fn base_input() -> PowerShellToolUseOptionsInput {
         PowerShellToolUseOptionsInput {
-            show_always_allow_options: true,
             current_cwd: "C:/repo".to_string(),
             ..PowerShellToolUseOptionsInput::default()
         }
@@ -280,6 +283,42 @@ mod tests {
             }
         );
         assert_eq!(options[2].value, PowerShellToolUseOptionValue::No);
+    }
+
+    /// CC `powershellToolUseOptions.tsx:56`: under the managed-only policy
+    /// (`allowManagedPermissionRulesOnly`) no "don't ask again" option, the
+    /// options builder reading the policy itself.
+    #[test]
+    fn powershell_tool_use_options_hide_always_allow_under_the_managed_only_policy() {
+        let (home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let managed = home.config_dir().join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"allowManagedPermissionRulesOnly": true}"#,
+        )
+        .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        let options = powershell_tool_use_options(PowerShellToolUseOptionsInput {
+            suggestions: vec![add_rules(vec![PermissionRuleValue::new(
+                POWERSHELL_TOOL_NAME,
+                Some("Get-Process:*".to_string()),
+            )])],
+            editable_prefix: Some("Get-Process:*".to_string()),
+            editable_prefix_input_enabled: true,
+            ..base_input()
+        });
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec![
+                PowerShellToolUseOptionValue::Yes,
+                PowerShellToolUseOptionValue::No
+            ]
+        );
     }
 
     #[test]

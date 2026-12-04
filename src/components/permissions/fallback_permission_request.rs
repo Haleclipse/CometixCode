@@ -242,10 +242,12 @@ pub fn truncate_to_lines(input: &str, max_lines: usize) -> String {
 #[component]
 pub fn FallbackPermissionRequest(
     props: &FallbackPermissionRequestProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let request = props.request.clone().unwrap_or_else(default_request);
+    // CC `FallbackPermissionRequest.tsx:45`.
+    super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
     let (user_facing_name, _) = fallback_user_facing_names(&request);
     let original_cwd = original_cwd_for_label();
     // CC :124 `shouldShowAlwaysAllowOptions()`.
@@ -448,9 +450,12 @@ mod tests {
     #[test]
     fn fallback_permission_request_renders_preview_rule_and_truncated_description() {
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(fallback_request()),                )
+            }
             }
         }
         .render(Some(120))
@@ -473,9 +478,12 @@ mod tests {
         assert_eq!(request.description, "Launch a new agent");
 
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(request),                )
+            }
             }
         }
         .render(Some(140))
@@ -512,9 +520,12 @@ mod tests {
         );
 
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(agent_request(explore_input())),                )
+            }
             }
         }
         .render(Some(200))
@@ -584,9 +595,12 @@ mod tests {
         let passthrough_ask = agent_request(explore_input());
         assert!(passthrough_ask.decision_reason.is_none());
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(passthrough_ask),                )
+            }
             }
         }
         .render(Some(140))
@@ -608,9 +622,12 @@ mod tests {
             },
         );
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(matched),                )
+            }
             }
         }
         .render(Some(140))
@@ -653,9 +670,12 @@ mod tests {
         assert!(preview.ends_with(") (MCP)"), "preview={preview}");
 
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(request),                )
+            }
             }
         }
         .render(Some(160))
@@ -686,9 +706,12 @@ mod tests {
 
         assert_eq!(request.description, "Launch a new agent");
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 FallbackPermissionRequest(
                     request: Some(request),                )
+            }
             }
         }
         .render(Some(140))
@@ -708,10 +731,12 @@ mod tests {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
+                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     FallbackPermissionRequest(
                         request: Some(fallback_request()),                        on_select: Handler::from(move |response| selected_clone.lock().unwrap().push(response)),
                     )
+                }
                 }
             }
         };

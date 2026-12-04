@@ -231,6 +231,8 @@ pub fn WebFetchPermissionRequest<'a>(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let request = props.request.clone().unwrap_or_else(default_request);
+    // CC `:48`.
+    super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
     // Re-derived 2026-08-26 (#134): CC `WebFetchPermissionRequest.tsx:120-129`
     // passes the component's `verbose` PROP, not a literal `true`. The port
     // hardcoded `true` only because no producer existed above this component.
@@ -379,11 +381,14 @@ mod tests {
 
     fn render_web_fetch(props: WebFetchPermissionRequestProps<'static>) -> String {
         element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 WebFetchPermissionRequest(
                     request: props.request,
                     worker_badge: props.worker_badge,
                 )
+            }
             }
         }
         .render(Some(120))

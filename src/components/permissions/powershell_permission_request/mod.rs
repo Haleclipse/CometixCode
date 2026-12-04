@@ -53,7 +53,6 @@ pub struct PowerShellPermissionRequestProps<'a> {
     pub explainer_enabled: bool,
     pub explainer_load_state: PermissionExplanationLoadState,
     pub messages: Arc<Vec<Message>>,
-    pub show_always_allow_options: bool,
     pub editable_prefix: Option<String>,
     pub editable_prefix_input_enabled: bool,
     pub yes_input_mode: bool,
@@ -233,7 +232,6 @@ fn build_options(
         no_input_mode,
         editable_prefix,
         editable_prefix_input_enabled: props.editable_prefix_input_enabled,
-        show_always_allow_options: props.show_always_allow_options,
         current_cwd: current_cwd(props),
     })
 }
@@ -270,6 +268,8 @@ pub fn PowerShellPermissionRequest<'a>(
         },
     );
     let request = props.request.clone().unwrap_or_else(default_request);
+    // CC `PowerShellPermissionRequest.tsx:119`.
+    super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
     let explanation = use_permission_explanation(
         &mut hooks,
         props.explainer_enabled,
@@ -604,6 +604,8 @@ mod tests {
 
     fn render_powershell(props: PowerShellPermissionRequestProps<'static>) -> String {
         element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 PowerShellPermissionRequest(
                     request: props.request,
@@ -613,13 +615,13 @@ mod tests {
                     explainer_visible: props.explainer_visible,
                     explainer_enabled: props.explainer_enabled,
                     explainer_load_state: props.explainer_load_state,
-                    show_always_allow_options: props.show_always_allow_options,
                     editable_prefix: props.editable_prefix,
                     editable_prefix_input_enabled: props.editable_prefix_input_enabled,
                     yes_input_mode: props.yes_input_mode,
                     no_input_mode: props.no_input_mode,
                     current_cwd: props.current_cwd,
                 )
+            }
             }
         }
         .render(Some(120))
@@ -762,7 +764,6 @@ mod tests {
                 name: "builder".to_string(),
                 color: None,
             }),
-            show_always_allow_options: true,
             current_cwd: Some("C:/repo".to_string()),
             suggestions: vec![PermissionUpdate::AddRules {
                 destination: PermissionUpdateDestination::LocalSettings,
@@ -945,6 +946,7 @@ mod tests {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
+                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     PowerShellPermissionRequest(
                     request: Some(powershell_request("Get-Process", "List processes")),
@@ -952,6 +954,7 @@ mod tests {
                         selected_for_handler.lock().expect("selected mutex").push(value);
                     },
                     )
+                }
                 }
             }
         };

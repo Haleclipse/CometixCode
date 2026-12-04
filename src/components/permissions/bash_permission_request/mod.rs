@@ -75,7 +75,6 @@ pub struct BashPermissionRequestProps<'a> {
     pub explainer_enabled: bool,
     pub explainer_load_state: PermissionExplanationLoadState,
     pub messages: Arc<Vec<Message>>,
-    pub show_always_allow_options: bool,
     pub editable_prefix: Option<String>,
     pub editable_prefix_input_enabled: bool,
     pub classifier_review_options_enabled: bool,
@@ -318,7 +317,6 @@ fn build_options(
         no_input_mode,
         editable_prefix,
         editable_prefix_input_enabled: props.editable_prefix_input_enabled,
-        show_always_allow_options: props.show_always_allow_options,
         current_cwd: current_cwd(props),
         ..BashToolUseOptionsInput::default()
     })
@@ -360,6 +358,8 @@ pub fn BashPermissionRequest<'a>(
         },
     );
     let request = props.request.clone().unwrap_or_else(default_request);
+    // CC `BashPermissionRequest.tsx:306`.
+    super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
     let explanation = use_permission_explanation(
         &mut hooks,
         props.explainer_enabled,
@@ -761,7 +761,6 @@ mod tests {
                         explainer_visible: props.explainer_visible,
                         explainer_enabled: props.explainer_enabled,
                         explainer_load_state: props.explainer_load_state,
-                        show_always_allow_options: props.show_always_allow_options,
                         editable_prefix: props.editable_prefix,
                         editable_prefix_input_enabled: props.editable_prefix_input_enabled,
                         classifier_review_options_enabled: props.classifier_review_options_enabled,
@@ -827,7 +826,6 @@ mod tests {
         crate::bootstrap::state::set_cwd_state("/projects/original/sub");
         let text = render_bash(BashPermissionRequestProps {
             request: Some(bash_request("cargo test --all", "Run the test suite")),
-            show_always_allow_options: true,
             suggestions: vec![PermissionUpdate::AddRules {
                 destination: PermissionUpdateDestination::LocalSettings,
                 behavior: PermissionBehavior::Allow,
@@ -854,7 +852,6 @@ mod tests {
                 name: "builder".to_string(),
                 color: None,
             }),
-            show_always_allow_options: true,
             current_cwd: Some("/repo".to_string()),
             suggestions: vec![PermissionUpdate::AddRules {
                 destination: PermissionUpdateDestination::LocalSettings,
@@ -1166,7 +1163,6 @@ mod tests {
                             BashPermissionRequest(
                                 request: Some(bash_request("cargo test --all", "Run the test suite")),
                                 suggestions: cargo_suggestions(),
-                                show_always_allow_options: true,
                                 editable_prefix_input_enabled: editable_prefix.is_some(),
                                 editable_prefix: editable_prefix,
                                 current_cwd: Some("/repo".to_string()),
@@ -1231,7 +1227,6 @@ mod tests {
     fn bash_permission_options_are_numbered_like_the_shared_select() {
         let text = render_bash(BashPermissionRequestProps {
             request: Some(bash_request("cargo test --all", "Run the test suite")),
-            show_always_allow_options: true,
             current_cwd: Some("/repo".to_string()),
             suggestions: cargo_suggestions(),
             ..BashPermissionRequestProps::default()

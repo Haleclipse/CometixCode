@@ -274,7 +274,6 @@ pub fn PermissionRequest(
                 request: Some(request),
                 suggestions: suggestions,
                 worker_badge: props.worker_badge.clone(),
-                show_always_allow_options: true,
                 sandboxing_enabled: sandboxing_enabled,
                 is_sandboxed: is_sandboxed,
                 destructive_warning: destructive_warning,
@@ -341,7 +340,6 @@ pub fn PermissionRequest(
                 request: Some(request),
                 suggestions: suggestions,
                 worker_badge: props.worker_badge.clone(),
-                show_always_allow_options: true,
                 destructive_warning: destructive_warning,
                 editable_prefix: editable_prefix,
                 editable_prefix_input_enabled: true,
@@ -1011,6 +1009,113 @@ mod tests {
         }
     }
 
+    #[derive(Default, Props)]
+    struct CountedDialogProps {
+        request: Option<PermissionRequestData>,
+        store: Option<crate::state::store::AppStore>,
+    }
+
+    /// The dispatcher keyed by its row, as the REPL mounts it (CC
+    /// `REPL.tsx:6034-6035`); F5 remounts it under a new key, as a row
+    /// shown again would be.
+    #[component]
+    fn CountedDialog(
+        props: &CountedDialogProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let store = props.store.clone().expect("a store");
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        let mut mounts = hooks.use_state(|| 0u32);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(KeyEvent {
+                code: KeyCode::F(5),
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                mounts.set(mounts.get() + 1);
+            }
+        });
+        let request = props.request.clone().expect("a request");
+        let key = format!("{}-{}", request.tool_use_id, mounts.get());
+        element! {
+            ContextProvider(value: Context::owned(store)) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            PermissionRequest(key: key, request: Some(request))
+                            Text(content: format!("mounts={}", mounts.get()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// CC `hooks.ts:101-209`: `usePermissionRequestLogging` is mounted by the
+    /// Bash, PowerShell, WebFetch, Skill and Fallback dialogs and by
+    /// FilePermissionDialog (so once for each file dialog, the sed edit
+    /// included), and by no other — each counts its row once; a row mounted
+    /// again counts again (`:112-113`).
+    #[test]
+    fn permission_dialogs_count_their_prompt_where_cc_logs_it() {
+        let sed_path = std::env::temp_dir().join(format!(
+            "cometix-permission-count-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut sed = bash_request();
+        let sed_command = format!("sed -i 's/old/new/' {}", sed_path.display());
+        sed.input = serde_json::json!({ "command": sed_command });
+        let cases = [
+            (bash_request(), "Bash command", 1),
+            (sed, "Edit file", 1),
+            (powershell_request(), "PowerShell command", 1),
+            (web_fetch_request(), "Fetch", 1),
+            (skill_request(), "Use skill", 1),
+            (custom_tool_request(), "Tool use", 1),
+            (read_request(), "Read file", 1),
+            (edit_request(), "Edit file", 1),
+            (write_request(), "Create file", 1),
+            (notebook_request(), "Edit notebook", 1),
+            (ask_user_question_request(), "Proceed?", 0),
+            (enter_plan_request(), "Enter plan mode?", 0),
+            (exit_plan_request(), "Exit plan mode?", 0),
+        ];
+        for (request, title, expected) in cases {
+            let tool = request.tool_name.clone();
+            let store = store();
+            crate::utils::test_render::play_keys(
+                element!(CountedDialog(request: Some(request), store: Some(store.clone())))
+                    .into_any(),
+                (120, 40),
+                vec![crate::utils::test_render::KeyBatch::after(
+                    title,
+                    Vec::new(),
+                )],
+            );
+            assert_eq!(
+                store.get().attribution.permission_prompt_count,
+                expected,
+                "{tool} ({title})"
+            );
+        }
+
+        // The same row mounted again under a new key counts again.
+        let store = store();
+        crate::utils::test_render::play_keys(
+            element!(CountedDialog(request: Some(web_fetch_request()), store: Some(store.clone())))
+                .into_any(),
+            (120, 40),
+            vec![
+                crate::utils::test_render::KeyBatch::after("Fetch", vec![key(KeyCode::F(5))]),
+                crate::utils::test_render::KeyBatch::after("mounts=1", Vec::new()),
+            ],
+        );
+        assert_eq!(store.get().attribution.permission_prompt_count, 2);
+    }
+
     /// The dialogs that kept a Ctrl+C reject of their own, which CC's never
     /// had: under Cometix's binding (Ctrl+C → `app:exit`, which no permission
     /// dialog takes) Ctrl+C now answers nothing in them, while a key bound to
@@ -1508,12 +1613,15 @@ mod tests {
     fn permission_request_delegates_powershell_to_official_powershell_permission_dialog() {
         let current_theme = *theme::current();
         let text = element! {
+            // The dialog writes AppState (`usePermissionRequestLogging`).
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(current_theme)) {
                 PermissionRequest(
                     request: Some(powershell_request()),
                     on_select: move |_| {},
                     on_cancel: move |_| {},
                 )
+            }
             }
         }
         .render(Some(125))
@@ -1540,6 +1648,7 @@ mod tests {
         let current_theme = *theme::current();
         let render = |verbose: bool| {
             element! {
+                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
                 ContextProvider(value: Context::owned(current_theme)) {
                     PermissionRequest(
                         request: Some(web_fetch_request()),
@@ -1547,6 +1656,7 @@ mod tests {
                         on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
+                }
                 }
             }
             .render(Some(125))
@@ -1711,12 +1821,14 @@ mod tests {
     fn permission_request_uses_official_fallback_for_unknown_tools() {
         let current_theme = *theme::current();
         let text = element! {
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(current_theme)) {
                 PermissionRequest(
                     request: Some(custom_tool_request()),
                     on_select: move |_| {},
                     on_cancel: move |_| {},
                 )
+            }
             }
         }
         .render(Some(125))

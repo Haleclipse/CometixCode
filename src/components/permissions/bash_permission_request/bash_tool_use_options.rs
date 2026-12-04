@@ -2,9 +2,9 @@
 //! `components/permissions/BashPermissionRequest/bashToolUseOptions.tsx`.
 //!
 //! This keeps the official Bash permission option construction separate from
-//! rendering. Runtime-only pieces (`shouldShowAlwaysAllowOptions`, classifier
-//! feature flags, editable input callbacks) are supplied as explicit inputs so
-//! the UI remains a pure projection of the permission decision state.
+//! rendering. As CC's does, it reads the managed-only policy itself
+//! (`shouldShowAlwaysAllowOptions()`, `:89-90`); the classifier feature
+//! flags and the dialog's input state are supplied as explicit inputs.
 
 use crate::components::custom_select::SelectOptionData;
 use crate::components::permissions::shell_permission_helpers::generate_shell_suggestions_label;
@@ -133,7 +133,6 @@ pub struct BashToolUseOptionsInput {
     pub no_input_mode: bool,
     pub editable_prefix: Option<String>,
     pub editable_prefix_input_enabled: bool,
-    pub show_always_allow_options: bool,
     pub current_cwd: String,
 }
 
@@ -196,7 +195,9 @@ pub fn bash_tool_use_options(input: BashToolUseOptionsInput) -> Vec<BashPermissi
         ));
     }
 
-    if input.show_always_allow_options {
+    // CC `bashToolUseOptions.tsx:89-90`: "always allow" options only when
+    // not restricted by allowManagedPermissionRulesOnly.
+    if crate::utils::permissions::permissions_loader::should_show_always_allow_options() {
         if input.editable_prefix.is_some()
             && input.editable_prefix_input_enabled
             && !has_non_bash_suggestions(&input.suggestions)
@@ -290,7 +291,6 @@ mod tests {
 
     fn base_input() -> BashToolUseOptionsInput {
         BashToolUseOptionsInput {
-            show_always_allow_options: true,
             current_cwd: "/repo".to_string(),
             ..BashToolUseOptionsInput::default()
         }
@@ -356,6 +356,39 @@ mod tests {
             }
         );
         assert_eq!(options[2].value, BashToolUseOptionValue::No);
+    }
+
+    /// CC `bashToolUseOptions.tsx:89-90`: under the managed-only policy
+    /// (`allowManagedPermissionRulesOnly`) no "don't ask again" option, the
+    /// options builder reading the policy itself.
+    #[test]
+    fn bash_tool_use_options_hide_always_allow_under_the_managed_only_policy() {
+        let (home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let managed = home.config_dir().join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("managed-settings.json"),
+            r#"{"allowManagedPermissionRulesOnly": true}"#,
+        )
+        .unwrap();
+        crate::utils::settings::settings_cache::reset_settings_cache();
+
+        let options = bash_tool_use_options(BashToolUseOptionsInput {
+            suggestions: vec![add_rules(vec![PermissionRuleValue::new(
+                BASH_TOOL_NAME,
+                Some("npm run:*".to_string()),
+            )])],
+            editable_prefix: Some("npm run:*".to_string()),
+            editable_prefix_input_enabled: true,
+            ..base_input()
+        });
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec![BashToolUseOptionValue::Yes, BashToolUseOptionValue::No]
+        );
     }
 
     #[test]

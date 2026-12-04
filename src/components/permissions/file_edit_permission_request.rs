@@ -143,6 +143,7 @@ pub fn FileEditPermissionRequest(
                 FileEditToolDiff(file_path: path.clone(), edits: vec![edit])
             }.into_any()],
             path: path,
+            tool_use_id: request.tool_use_id.clone(),
             operation_type: FileOperationType::Write,
             worker_badge: props.worker_badge.clone(),
             on_select: move |response: PermissionPromptResponse| {

@@ -343,8 +343,9 @@ pub struct AppState {
     /// P4 identity: Arc mirrors JS reference semantics — CC
     /// `updateAttributionState` (REPL.tsx:3229-3236) early-returns when
     /// `updated === prev.attribution`, so a wired Rust write site must guard
-    /// with `Arc::ptr_eq` (the counter write sites are currently unwired; an
-    /// existing seam orthogonal to the Arc migration). Inner `file_states`
+    /// with `Arc::ptr_eq` (of the counter write sites, the permission
+    /// dialogs' escape count and permission prompt count are wired; the
+    /// rest are an existing seam orthogonal to the Arc migration). Inner `file_states`
     /// stays by-value: the high-frequency writer is ant-only and unwired, so
     /// `Arc::make_mut`'s O(files) copy bound is acceptable (seam).
     pub attribution: Arc<crate::utils::commit_attribution::AttributionState>,

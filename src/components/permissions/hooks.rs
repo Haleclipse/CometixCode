@@ -1,8 +1,10 @@
 //! Maps to: CC `components/permissions/hooks.ts`.
 //!
-//! Official React hooks log permission prompt analytics and unary events. This
-//! port keeps the event names, metadata, and decision-log formatting as pure
-//! values. Telemetry side effects remain intentionally disabled.
+//! Official React hooks log permission prompt analytics and unary events.
+//! This port keeps the event names, metadata and decision-log formatting as
+//! pure values, its telemetry side effects disabled; the one effect that is
+//! not analytics — the permission prompt count — is
+//! [`use_permission_request_logging`].
 
 use crate::types::permissions::{PermissionBehavior, PromptDecision, ToolUseConfirm};
 use crate::utils::permissions::permission_rule_parser::permission_rule_value_to_string;
@@ -66,7 +68,8 @@ fn permission_suggestions_log(permission_result: &PromptDecision) -> String {
     }
 }
 
-/// Maps to: CC `usePermissionRequestLogging(...)`.
+/// Maps to: CC `usePermissionRequestLogging`'s analytics payload
+/// (`hooks.ts:131-140`, `tengu_tool_use_show_permission_request`).
 ///
 /// Safety behavior: telemetry/analytics are disabled; this returns the record
 /// that would have been logged and marks `telemetry_sent=false`.
@@ -91,6 +94,37 @@ pub fn permission_request_logging_record(
     }
 }
 
+/// Maps to: CC `usePermissionRequestLogging` (`hooks.ts:101-209`), the part
+/// that is not analytics: once per mounted dialog — the REPL keys the dialog
+/// by its row, and a row mounted again counts again (`:112-113`) — the
+/// attribution's permission prompt count goes up by one. CC's effect
+/// depends on the `toolUseConfirm` object and dedupes re-fires with a ref
+/// holding the last `toolUseID` (`:113-120`); this effect depends on the
+/// `toolUseID` itself, the same rule. The `tengu_tool_use_show_permission_request`,
+/// internal and unary events are not sent (see
+/// [`permission_request_logging_record`]), so CC's `unaryEvent` argument has
+/// nothing to feed here.
+pub fn use_permission_request_logging(hooks: &mut iocraft::prelude::Hooks, tool_use_id: &str) {
+    use iocraft::prelude::UseEffect;
+    let store = crate::state::app_state::use_set_app_state(hooks);
+    hooks.use_effect(
+        move || {
+            // Increment permission prompt count for attribution tracking
+            store.set_state(|prev| {
+                let mut attribution = (*prev.attribution).clone();
+                attribution.permission_prompt_count += 1;
+                let mut next = (**prev).clone();
+                next.attribution = std::sync::Arc::new(attribution);
+                crate::state::store::UpdateDecision::Replace {
+                    next: std::sync::Arc::new(next),
+                    result: (),
+                }
+            });
+        },
+        tool_use_id.to_string(),
+    );
+}
+
 /// Maps to: CC ant-only `tengu_internal_tool_use_permission_request_no_always_allow` guard.
 pub fn should_log_no_always_allow_event(
     audience: crate::utils::build_profile::BuildAudience,
@@ -112,6 +146,88 @@ mod tests {
         PermissionMode, PermissionPromptChoice, PermissionRequest, PermissionRuleValue,
         PermissionUpdate, PermissionUpdateDestination,
     };
+
+    use crate::utils::test_render::{KeyBatch, play_keys};
+    use iocraft::prelude::*;
+
+    #[derive(Default, Props)]
+    struct LoggingProbeProps {
+        tool_use_id: String,
+    }
+
+    /// Mounts the hook for `tool_use_id` and draws the store's count.
+    #[component]
+    fn LoggingProbe(props: &LoggingProbeProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        use_permission_request_logging(&mut hooks, &props.tool_use_id);
+        let count = crate::state::app_state::use_app_state(&mut hooks, |state| {
+            state.attribution.permission_prompt_count
+        });
+        element!(Text(content: format!("count={count}")))
+    }
+
+    /// `n` moves the probe to another row; `r` re-renders it on the same one.
+    #[component]
+    fn LoggingHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let mut row = hooks.use_state(|| "toolu_a".to_string());
+        let mut renders = hooks.use_state(|| 0u32);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(KeyEvent {
+                code: KeyCode::Char(ch),
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                match ch {
+                    'n' => row.set("toolu_b".to_string()),
+                    'r' => renders.set(renders.get() + 1),
+                    _ => {}
+                }
+            }
+        });
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                View(flex_direction: FlexDirection::Column) {
+                    LoggingProbe(tool_use_id: row.read().clone())
+                    Text(content: format!("renders={}", renders.get()))
+                }
+            }
+        }
+    }
+
+    fn key(ch: char) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Char(ch)))
+    }
+
+    /// CC `hooks.ts:113-130`: the permission prompt count goes up once per
+    /// row — re-rendering the same row adds nothing, another row adds one.
+    #[test]
+    fn permission_request_logging_counts_each_row_once() {
+        let played = play_keys(
+            element!(LoggingHarness).into_any(),
+            (40, 5),
+            vec![
+                KeyBatch::after("count=1", vec![key('r')]),
+                KeyBatch::after("renders=1", vec![key('n')]),
+                // The new row's effect writes the store after its render.
+                KeyBatch::after("count=2", Vec::new()),
+            ],
+        );
+        let after_rerender = played.settled[1].to_string();
+        assert!(
+            after_rerender.contains("count=1") && after_rerender.contains("renders=1"),
+            "frame=\n{after_rerender}"
+        );
+        let after_new_row = played.settled.last().expect("a frame").to_string();
+        assert!(after_new_row.contains("count=2"), "frame=\n{after_new_row}");
+        let last = played.frames.last().expect("a frame").to_string();
+        assert!(last.contains("count=2"), "frame=\n{last}");
+    }
 
     fn confirm(tool_name: &str) -> ToolUseConfirm {
         ToolUseConfirm::new(PermissionRequest {
