@@ -676,8 +676,8 @@ pub async fn recheck_permission(
     // carries no `permissionUpdates` — the rules that made it allow are already
     // in the context. The explicit-empty marker is how this port says
     // "permissionUpdates was passed, and it was `[]`", which keeps
-    // `decision_for_response` from substituting the choice's default updates
-    // (`plan_mode_updates_for_choice`, a `setMode` for Enter/ExitPlanMode).
+    // `decision_for_response` from substituting the choice's own updates
+    // (`decision_for_choice`; an AllowOnce has none).
     response.permission_updates_explicit = true;
     // CC `:227` `ctx.removeFromQueue()` / `:321-323`, in CC's order: the
     // withdrawal comes after the claim and BEFORE `resolveOnce`, and it is

@@ -4,9 +4,7 @@ use super::ask_user_question_permission_request::AskUserQuestionPermissionReques
 use super::bash_permission_request::{
     BashPermissionRequest, bash_command_from_request, bash_tool_use_selection_to_prompt_response,
 };
-use super::enter_plan_mode_permission_request::{
-    EnterPlanModePermissionRequest, enter_plan_mode_permission_option_to_prompt_choice,
-};
+use super::enter_plan_mode_permission_request::EnterPlanModePermissionRequest;
 use super::exit_plan_mode_permission_request::ExitPlanModePermissionRequest;
 use super::fallback_permission_request::FallbackPermissionRequest;
 use super::file_edit_permission_request::FileEditPermissionRequest;
@@ -18,15 +16,13 @@ use super::powershell_permission_request::{
 };
 use super::sed_edit_permission_request::SedEditPermissionRequest;
 use super::skill_permission_request::SkillPermissionRequest;
-use super::web_fetch_permission_request::{
-    WebFetchPermissionRequest, web_fetch_permission_option_to_prompt_response,
-};
+use super::web_fetch_permission_request::WebFetchPermissionRequest;
 use super::worker_badge::WorkerBadgeProps;
 use crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command;
 use crate::types::message::Message;
 use crate::types::permissions::{
-    PermissionBehavior, PermissionPromptChoice, PermissionPromptResponse,
-    PermissionRequest as PermissionRequestData, PermissionUpdate, PermissionUpdateDestination,
+    PermissionBehavior, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
+    PermissionUpdate, PermissionUpdateDestination,
 };
 use iocraft::prelude::*;
 use std::sync::Arc;
@@ -34,7 +30,6 @@ use std::sync::Arc;
 #[derive(Default, Props)]
 pub struct PermissionRequestProps {
     pub request: Option<PermissionRequestData>,
-    pub on_select: Handler<PermissionPromptChoice>,
     /// Maps to CC `ToolUseConfirm.onAllow(updatedInput, ...)` for interactive
     /// permission UIs that update the tool input before execution.
     ///
@@ -84,24 +79,6 @@ pub struct PermissionRequestProps {
     /// dialogs call it on their reject paths, and `app:interrupt` does
     /// (`:206-214`).
     pub on_reject: Handler<()>,
-}
-
-fn emit_prompt_choice(
-    on_select: &Handler<PermissionPromptChoice>,
-    on_select_response: &Handler<PermissionPromptResponse>,
-    choice: PermissionPromptChoice,
-) {
-    (on_select)(choice);
-    (on_select_response)(PermissionPromptResponse::new(choice));
-}
-
-fn emit_prompt_response(
-    on_select: &Handler<PermissionPromptChoice>,
-    on_select_response: &Handler<PermissionPromptResponse>,
-    response: PermissionPromptResponse,
-) {
-    (on_select)(response.choice);
-    (on_select_response)(response);
 }
 
 #[component]
@@ -196,7 +173,6 @@ pub fn PermissionRequest(
     );
 
     if request.tool_name.eq_ignore_ascii_case("bash") {
-        let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
         let command = bash_command_from_request(&request);
         // Maps to CC `BashPermissionRequest` top-level sed delegation. Rust
@@ -210,9 +186,7 @@ pub fn PermissionRequest(
                     sed_info: Some(sed_info),
                     worker_badge: props.worker_badge.clone(),
                     on_reject: props.on_reject.clone(),
-                    on_select: move |response| {
-                        emit_prompt_response(&on_select, &on_select_response, response);
-                    },
+                    on_select: on_select_response.clone(),
                 )
             }
             .into_any();
@@ -292,22 +266,17 @@ pub fn PermissionRequest(
                 messages: Arc::clone(&props.messages),
                 on_reject: props.on_reject.clone(),
                 on_select: move |selection| {
-                    emit_prompt_response(
-                        &on_select,
-                        &on_select_response,
-                        bash_tool_use_selection_to_prompt_response(
-                            &selection,
-                            &response_request,
-                            &response_suggestions,
-                        ),
-                    );
+                    (on_select_response)(bash_tool_use_selection_to_prompt_response(
+                        &selection,
+                        &response_request,
+                        &response_suggestions,
+                    ));
                 },
             )
         }
         .into_any();
     }
     if request.tool_name.eq_ignore_ascii_case("powershell") {
-        let on_select = props.on_select.clone();
         let on_select_response = on_select_response.clone();
         let suggestions = request
             .rule
@@ -357,42 +326,30 @@ pub fn PermissionRequest(
                 messages: Arc::clone(&props.messages),
                 on_reject: props.on_reject.clone(),
                 on_select: move |selection| {
-                    emit_prompt_response(
-                        &on_select,
-                        &on_select_response,
-                        powershell_tool_use_selection_to_prompt_response(
-                            &selection,
-                            &response_request,
-                            &response_suggestions,
-                        ),
-                    );
+                    (on_select_response)(powershell_tool_use_selection_to_prompt_response(
+                        &selection,
+                        &response_request,
+                        &response_suggestions,
+                    ));
                 },
             )
         }
         .into_any();
     }
+    // The other dialogs answer the row themselves (CC `toolUseConfirm.onAllow`
+    // / `onReject` in each); here that answer goes up, stamped with its row.
     if request.tool_name == "AskUserQuestion" {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             AskUserQuestionPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: move |response| {
-                    emit_prompt_response(&on_select, &on_select_response, response);
-                },
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if request.tool_name.eq_ignore_ascii_case("webfetch") {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
-        let response_request = request.clone();
-
         return element! {
             WebFetchPermissionRequest(
                 request: Some(request),
@@ -400,54 +357,34 @@ pub fn PermissionRequest(
                 on_reject: props.on_reject.clone(),
                 // CC `PermissionRequest.tsx:227` forwards the prop unchanged.
                 verbose: props.verbose,
-                on_select: move |value| {
-                    emit_prompt_response(
-                        &on_select,
-                        &on_select_response,
-                        web_fetch_permission_option_to_prompt_response(value, &response_request),
-                    );
-                },
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if request.tool_name == "EnterPlanMode" {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             EnterPlanModePermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: move |value| {
-                    emit_prompt_choice(&on_select, &on_select_response, enter_plan_mode_permission_option_to_prompt_choice(value));
-                },
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if request.tool_name == "ExitPlanMode" {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             ExitPlanModePermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                // Maps to: CC `hooks/toolPermission/PermissionContext.ts:269-316` single callback resolution.
-                on_select: move |response| {
-                    emit_prompt_response(&on_select, &on_select_response, response);
-                },
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if matches!(request.tool_name.as_str(), "Read" | "Glob" | "Grep") {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             FilesystemPermissionRequest(
                 request: Some(request.clone()),
@@ -455,8 +392,7 @@ pub fn PermissionRequest(
                 on_reject: props.on_reject.clone(),
                 // CC `PermissionRequest.tsx:227` forwards the prop unchanged.
                 verbose: props.verbose,
-                on_select: on_select,
-                on_select_response: on_select_response,
+                on_select: on_select_response,
             )
         }
         .into_any();
@@ -465,39 +401,28 @@ pub fn PermissionRequest(
         request.tool_name.as_str(),
         "Edit" | "FileEdit" | "MultiEdit"
     ) {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             FileEditPermissionRequest(
                 request: Some(request.clone()),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: on_select,
-                on_select_response: on_select_response,
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if matches!(request.tool_name.as_str(), "Write" | "FileWrite") {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             FileWritePermissionRequest(
                 request: Some(request.clone()),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: on_select,
-                on_select_response: on_select_response,
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if request.tool_name == "NotebookEdit" {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             NotebookEditPermissionRequest(
                 request: Some(request.clone()),
@@ -509,39 +434,29 @@ pub fn PermissionRequest(
                 verbose: props.verbose,
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: on_select,
-                on_select_response: on_select_response,
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if request.tool_name == "Skill" {
-        let on_select = props.on_select.clone();
-        let on_select_response = on_select_response.clone();
-
         return element! {
             SkillPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: Handler::from(move |response| {
-                    emit_prompt_response(&on_select, &on_select_response, response);
-                }),
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
-
-    let on_select = props.on_select.clone();
 
     element! {
         FallbackPermissionRequest(
             request: Some(request),
             worker_badge: props.worker_badge.clone(),
             on_reject: props.on_reject.clone(),
-            on_select: Handler::from(move |response| {
-                emit_prompt_response(&on_select, &on_select_response, response);
-            }),
+            on_select: on_select_response,
         )
     }
     .into_any()
@@ -553,7 +468,7 @@ mod tests {
     use crate::components::messages_list::Messages;
     use crate::components::prompt_input::PromptInput;
     use crate::types::message::RenderableMessage;
-    use crate::types::permissions::{PermissionMode, PermissionRuleValue};
+    use crate::types::permissions::{PermissionMode, PermissionPromptChoice, PermissionRuleValue};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::StreamExt;
@@ -1404,7 +1319,6 @@ mod tests {
                 ContextProvider(value: Context::owned(store())) {
                     PermissionRequest(
                         request: Some(bash_request()),
-                        on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
                 }
@@ -1427,7 +1341,6 @@ mod tests {
                     ContextProvider(value: Context::owned(store())) {
                         PermissionRequest(
                             request: Some(bash_request()),
-                            on_select: move |_| {},
                             on_cancel: move |_| {},
                         )
                     }
@@ -1469,7 +1382,6 @@ mod tests {
                     PermissionRequest(
                         request: Some(bash_request()),
                         worker_badge: Some(WorkerBadgeProps { name: "reviewer".to_string(), color: None }),
-                        on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
                 }
@@ -1490,7 +1402,6 @@ mod tests {
                     View(flex_direction: FlexDirection::Column, width: 240u32) {
                         PermissionRequest(
                             request: Some(bash_request()),
-                            on_select: move |_| {},
                             on_cancel: move |_| {},
                         )
                     }
@@ -1518,7 +1429,6 @@ mod tests {
                             Messages(messages: Arc::clone(&messages), is_loading: false)
                             PermissionRequest(
                                 request: Some(bash_request()),
-                                on_select: move |_| {},
                                 on_cancel: move |_| {},
                             )
                         }
@@ -1651,7 +1561,6 @@ mod tests {
                 ContextProvider(value: Context::owned(store())) {
                     PermissionRequest(
                         request: Some(bash_request()),
-                        on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
                 }
@@ -1718,7 +1627,6 @@ mod tests {
                 ContextProvider(value: Context::owned(store())) {
                     PermissionRequest(
                         request: Some(request),
-                        on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
                 }
@@ -1767,7 +1675,6 @@ mod tests {
                     children: crate::state::app_state::ProviderChildren::new(move || element! {
                         PermissionRequest(
                             request: Some(request.clone()),
-                            on_select: move |_| {},
                             on_cancel: move |_| {},
                         )
                     }.into_any()),
@@ -1815,7 +1722,6 @@ mod tests {
             ContextProvider(value: Context::owned(current_theme)) {
                 PermissionRequest(
                     request: Some(powershell_request()),
-                    on_select: move |_| {},
                     on_cancel: move |_| {},
                 )
             }
@@ -1850,7 +1756,6 @@ mod tests {
                     PermissionRequest(
                         request: Some(web_fetch_request()),
                         verbose: verbose,
-                        on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
                 }
@@ -1897,7 +1802,6 @@ mod tests {
             ContextProvider(value: Context::owned(current_theme)) {
                 PermissionRequest(
                     request: Some(ask_user_question_request()),
-                    on_select: move |_| {},
                     on_cancel: move |_| {},
                 )
             }
@@ -1953,7 +1857,6 @@ mod tests {
                         children: crate::state::app_state::ProviderChildren::new(move || element! {
                             PermissionRequest(
                                 request: Some(request.clone()),
-                                on_select: move |_| {},
                                 on_cancel: move |_| {},
                             )
                         }.into_any()),
@@ -1974,13 +1877,15 @@ mod tests {
     #[test]
     fn permission_request_delegates_plan_mode_tools_to_official_plan_dialogs() {
         let current_theme = *theme::current();
+        // EnterPlanMode reads the permission mode (`:20-22`).
         let enter = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(enter_plan_request()),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
-                )
+            ContextProvider(value: Context::owned(store())) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    PermissionRequest(
+                        request: Some(enter_plan_request()),
+                        on_cancel: move |_| {},
+                    )
+                }
             }
         }
         .render(Some(125))
@@ -2001,7 +1906,6 @@ mod tests {
                 ContextProvider(value: Context::owned(current_theme)) {
                     PermissionRequest(
                         request: Some(exit_plan_request()),
-                        on_select: move |_| {},
                         on_cancel: move |_| {},
                     )
                 }
@@ -2022,7 +1926,6 @@ mod tests {
             ContextProvider(value: Context::owned(current_theme)) {
                 PermissionRequest(
                     request: Some(custom_tool_request()),
-                    on_select: move |_| {},
                     on_cancel: move |_| {},
                 )
             }

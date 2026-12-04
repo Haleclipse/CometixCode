@@ -3933,10 +3933,10 @@ pub(crate) fn set_tool_permission_context(
 /// that carries its own updates, [`claim_permission_answer`] already ran both
 /// halves of `persistPermissions` (disk, then the context), so there is
 /// nothing left to do here. What remains is the teammate row's write, and the
-/// updates a bare choice stands for (`decision_for_choice`: the
-/// EnterPlanMode/ExitPlanMode `setMode`, the session rule of "don't ask
-/// again"), which CC's dialogs pass to `onAllow` themselves. The query that
-/// asked reads the store after the answer and applies nothing of its own.
+/// update a bare choice stands for (`decision_for_choice`: the session rule
+/// of a bare "don't ask again", which no dialog sends any more — CC's dialogs
+/// pass their updates to `onAllow` themselves). The query that asked reads
+/// the store after the answer and applies nothing of its own.
 ///
 /// The read and the write share one store turn: the asking query's thread can
 /// write the same context (a hook's `updatedPermissions`, a tool's

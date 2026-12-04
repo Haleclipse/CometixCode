@@ -12,7 +12,7 @@ use super::file_permission_dialog::{
 use super::file_write_tool_diff::FileWriteToolDiff;
 use super::worker_badge::WorkerBadgeProps;
 use crate::types::permissions::{
-    PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
+    PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
 use iocraft::prelude::*;
 
@@ -20,8 +20,8 @@ use iocraft::prelude::*;
 pub struct FileWritePermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
-    pub on_select: Handler<PermissionPromptChoice>,
-    pub on_select_response: Handler<PermissionPromptResponse>,
+    /// The row's answer, from FilePermissionDialog.
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -137,9 +137,6 @@ pub fn FileWritePermissionRequest(
     let question = file_permission_question(&format!("Do you want to {action_text} "), &basename);
     let new_content = file_write_permission_content(&request.input);
 
-    let on_select = props.on_select.clone();
-    let on_select_response = props.on_select_response.clone();
-
     element! {
         FilePermissionDialog(
             title: title.to_string(),
@@ -159,10 +156,7 @@ pub fn FileWritePermissionRequest(
             tool_use_id: request.tool_use_id.clone(),
             on_reject: props.on_reject.clone(),
             worker_badge: props.worker_badge.clone(),
-            on_select: move |response: PermissionPromptResponse| {
-                (on_select)(response.choice);
-                (on_select_response)(response);
-            },
+            on_select: props.on_select.clone(),
         )
     }
 }

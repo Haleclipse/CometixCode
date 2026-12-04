@@ -11,7 +11,7 @@ use super::file_permission_dialog::{
 };
 use super::worker_badge::WorkerBadgeProps;
 use crate::types::permissions::{
-    PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
+    PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
 use iocraft::prelude::*;
 
@@ -28,8 +28,8 @@ pub struct FilesystemPermissionRequestProps {
     /// `PermissionRequest.tsx:227`. It was a named seam until #134 wired that
     /// chain; `FileReadTool/UI.tsx:53-62` gates the ` · lines N-M` suffix on it.
     pub verbose: bool,
-    pub on_select: Handler<PermissionPromptChoice>,
-    pub on_select_response: Handler<PermissionPromptResponse>,
+    /// The row's answer, from FilePermissionDialog or the fallback.
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -100,17 +100,12 @@ pub fn FilesystemPermissionRequest(
     // Maps to: CC `FilesystemPermissionRequest.tsx:47-58` — no path means the
     // generic dialog, not an empty-path file dialog.
     let Some(path) = filesystem_permission_path(&request) else {
-        let on_select = props.on_select.clone();
-        let on_select_response = props.on_select_response.clone();
         return element! {
             super::fallback_permission_request::FallbackPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
-                on_select: Handler::from(move |response: PermissionPromptResponse| {
-                    (on_select)(response.choice);
-                    (on_select_response)(response);
-                }),
+                on_select: props.on_select.clone(),
             )
         }
         .into_any();
@@ -126,9 +121,6 @@ pub fn FilesystemPermissionRequest(
             FileOperationType::Write
         };
 
-    let on_select = props.on_select.clone();
-    let on_select_response = props.on_select_response.clone();
-
     element! {
         FilePermissionDialog(
             title: title,
@@ -138,10 +130,7 @@ pub fn FilesystemPermissionRequest(
             on_reject: props.on_reject.clone(),
             operation_type: operation_type,
             worker_badge: props.worker_badge.clone(),
-            on_select: move |response: PermissionPromptResponse| {
-                (on_select)(response.choice);
-                (on_select_response)(response);
-            },
+            on_select: props.on_select.clone(),
         )
     }
     .into_any()

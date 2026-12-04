@@ -2655,39 +2655,12 @@ fn has_matching_rule(
     })
 }
 
-fn plan_mode_updates_for_choice(
-    request: &PermissionRequest,
-    choice: PermissionPromptChoice,
-) -> Option<Vec<PermissionUpdate>> {
-    match (request.tool_name.as_str(), choice) {
-        // Maps to: CC `EnterPlanModePermissionRequest.handleResponse('yes')`
-        // `{ type: 'setMode', mode: 'plan', destination: 'session' }`.
-        ("EnterPlanMode", PermissionPromptChoice::AllowOnce)
-        | ("EnterPlanMode", PermissionPromptChoice::AlwaysAllow) => {
-            Some(vec![PermissionUpdate::SetMode {
-                destination: PermissionUpdateDestination::Session,
-                mode: PermissionMode::Plan,
-            }])
-        }
-        // Maps to the ported ExitPlanMode dialog subset:
-        // - `Yes, auto-accept edits` -> acceptEdits
-        // - `Yes, manually approve edits` -> default
-        ("ExitPlanMode", PermissionPromptChoice::AlwaysAllow) => {
-            Some(vec![PermissionUpdate::SetMode {
-                destination: PermissionUpdateDestination::Session,
-                mode: PermissionMode::AcceptEdits,
-            }])
-        }
-        ("ExitPlanMode", PermissionPromptChoice::AllowOnce) => {
-            Some(vec![PermissionUpdate::SetMode {
-                destination: PermissionUpdateDestination::Session,
-                mode: PermissionMode::Default,
-            }])
-        }
-        _ => None,
-    }
-}
-
+/// The decision a bare choice makes. CC's `onAllow(input, permissionUpdates)`
+/// takes its updates from the caller only: an allow carries none of its own
+/// (EnterPlanMode's and ExitPlanMode's dialogs pass their `setMode`
+/// explicitly, and their tools switch the mode themselves on other paths).
+/// AlwaysAllow without explicit updates still adds the request's rule for the
+/// session.
 pub fn decision_for_choice(
     request: &PermissionRequest,
     choice: PermissionPromptChoice,
@@ -2696,20 +2669,18 @@ pub fn decision_for_choice(
         PermissionPromptChoice::AllowOnce => PromptDecision {
             behavior: PermissionBehavior::Allow,
             choice,
-            updates: plan_mode_updates_for_choice(request, choice).unwrap_or_default(),
+            updates: Vec::new(),
             transcript: String::new(),
             updated_input: None,
         },
         PermissionPromptChoice::AlwaysAllow => PromptDecision {
             behavior: PermissionBehavior::Allow,
             choice,
-            updates: plan_mode_updates_for_choice(request, choice).unwrap_or_else(|| {
-                vec![PermissionUpdate::AddRules {
-                    destination: PermissionUpdateDestination::Session,
-                    behavior: PermissionBehavior::Allow,
-                    rules: vec![request.rule.clone()],
-                }]
-            }),
+            updates: vec![PermissionUpdate::AddRules {
+                destination: PermissionUpdateDestination::Session,
+                behavior: PermissionBehavior::Allow,
+                rules: vec![request.rule.clone()],
+            }],
             transcript: String::new(),
             updated_input: None,
         },
@@ -3089,8 +3060,14 @@ mod tests {
         assert!(!has_in_memory_allow_rule(&ctx, &request.rule));
     }
 
+    /// CC `onAllow(input, permissionUpdates)` takes its updates from the
+    /// caller: a bare allow of EnterPlanMode or ExitPlanMode changes no mode
+    /// (their dialogs pass `setMode` explicitly; their tools switch the mode
+    /// on other paths, `EnterPlanModeTool.ts:77-93`,
+    /// `ExitPlanModeV2Tool.ts:357-403`), and the dialog's explicit update is
+    /// what applies.
     #[test]
-    fn plan_mode_permission_choices_apply_official_mode_updates() {
+    fn plan_mode_permission_choices_carry_no_mode_update_of_their_own() {
         let enter = mock_permission_request(
             "p-enter",
             "toolu_enter",
@@ -3103,15 +3080,11 @@ mod tests {
             &enter,
             PermissionPromptChoice::AllowOnce,
         );
-        assert_eq!(ctx.mode, PermissionMode::Plan);
-        assert_eq!(
-            decision.updates,
-            vec![PermissionUpdate::SetMode {
-                destination: PermissionUpdateDestination::Session,
-                mode: PermissionMode::Plan,
-            }]
-        );
+        assert_eq!(ctx.mode, PermissionMode::Default);
+        assert!(decision.updates.is_empty(), "{:?}", decision.updates);
 
+        let mut plan = ToolPermissionContext::default();
+        plan.mode = PermissionMode::Plan;
         let exit = mock_permission_request(
             "p-exit",
             "toolu_exit",
@@ -3119,15 +3092,22 @@ mod tests {
             "",
             PermissionMode::Plan,
         );
-        let (ctx, decision) = apply_prompt_choice(&ctx, &exit, PermissionPromptChoice::AlwaysAllow);
-        assert_eq!(ctx.mode, PermissionMode::AcceptEdits);
-        assert_eq!(
-            decision.updates,
-            vec![PermissionUpdate::SetMode {
-                destination: PermissionUpdateDestination::Session,
-                mode: PermissionMode::AcceptEdits,
-            }]
+        let (ctx, decision) = apply_prompt_choice(&plan, &exit, PermissionPromptChoice::AllowOnce);
+        assert_eq!(ctx.mode, PermissionMode::Plan);
+        assert!(decision.updates.is_empty(), "{:?}", decision.updates);
+
+        let set_plan = vec![PermissionUpdate::SetMode {
+            destination: PermissionUpdateDestination::Session,
+            mode: PermissionMode::Plan,
+        }];
+        let (ctx, decision) = apply_prompt_response(
+            &ToolPermissionContext::default(),
+            &enter,
+            &PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+                .with_permission_updates(set_plan.clone()),
         );
+        assert_eq!(ctx.mode, PermissionMode::Plan);
+        assert_eq!(decision.updates, set_plan);
     }
 
     #[test]

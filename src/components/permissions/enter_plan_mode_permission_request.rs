@@ -1,9 +1,11 @@
 //! Maps to: CC
 //! `components/permissions/EnterPlanModePermissionRequest/EnterPlanModePermissionRequest.tsx`.
 //!
-//! Ports the official enter-plan-mode confirmation dialog. The UI dispatches
-//! through the existing Rust permission choice seam; applying the mode update is
-//! handled in `utils/permissions/permissions.rs` for this tool.
+//! Ports the official enter-plan-mode confirmation dialog. It answers the row
+//! itself, as CC's `handleResponse` (`:24-41`) does: yes moves the plan-mode
+//! attachment state out of the current mode and allows with an explicit
+//! session `setMode plan`; no rejects. The `tengu_plan_enter` event is not
+//! sent.
 
 use super::permission_dialog::PermissionDialog;
 use super::worker_badge::WorkerBadgeProps;
@@ -12,7 +14,8 @@ use crate::components::custom_select::{
     use_select_input, use_select_state,
 };
 use crate::types::permissions::{
-    PermissionPromptChoice, PermissionRequest as PermissionRequestData,
+    PermissionMode, PermissionPromptChoice, PermissionPromptResponse,
+    PermissionRequest as PermissionRequestData, PermissionUpdate, PermissionUpdateDestination,
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
@@ -59,10 +62,12 @@ impl EnterPlanModePermissionOption {
 }
 
 #[derive(Default, Props)]
-pub struct EnterPlanModePermissionRequestProps<'a> {
+pub struct EnterPlanModePermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
-    pub on_select: HandlerMut<'a, EnterPlanModePermissionOptionValue>,
+    /// The row's answer: CC `toolUseConfirm.onAllow({}, [setMode plan])` or
+    /// `toolUseConfirm.onReject()`.
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -81,22 +86,38 @@ pub fn enter_plan_mode_permission_options() -> Vec<EnterPlanModePermissionOption
     ]
 }
 
-pub fn enter_plan_mode_permission_option_to_prompt_choice(
+/// Maps to: CC `handleResponse`'s answers (`:24-41`): yes is
+/// `onAllow({}, [{ type: 'setMode', mode: 'plan', destination: 'session' }])`,
+/// no is `onReject()`.
+pub fn enter_plan_mode_permission_response(
     value: EnterPlanModePermissionOptionValue,
-) -> PermissionPromptChoice {
+) -> PermissionPromptResponse {
     match value {
-        EnterPlanModePermissionOptionValue::Yes => PermissionPromptChoice::AllowOnce,
-        EnterPlanModePermissionOptionValue::No => PermissionPromptChoice::Deny,
+        EnterPlanModePermissionOptionValue::Yes => {
+            PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+                .with_permission_updates(vec![PermissionUpdate::SetMode {
+                    destination: PermissionUpdateDestination::Session,
+                    mode: PermissionMode::Plan,
+                }])
+        }
+        EnterPlanModePermissionOptionValue::No => {
+            PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+        }
     }
 }
 
 /// Maps to: CC `EnterPlanModePermissionRequest` render path.
 #[component]
-pub fn EnterPlanModePermissionRequest<'a>(
-    props: &mut EnterPlanModePermissionRequestProps<'a>,
+pub fn EnterPlanModePermissionRequest(
+    props: &mut EnterPlanModePermissionRequestProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // CC `:20-22`.
+    let tool_permission_context_mode =
+        crate::state::app_state::use_app_state(&mut hooks, |state| {
+            state.tool_permission_context.mode
+        });
     let options = enter_plan_mode_permission_options();
     let select_options = options
         .iter()
@@ -143,11 +164,22 @@ pub fn EnterPlanModePermissionRequest<'a>(
         })
         .or(cancelled.then_some(EnterPlanModePermissionOptionValue::No));
     if let Some(value) = chosen {
-        // CC `:35-40`: `onDone(); onReject(); toolUseConfirm.onReject()`.
-        if value == EnterPlanModePermissionOptionValue::No {
-            (props.on_reject)(());
+        match value {
+            // CC `:25-35`: `handlePlanModeTransition(toolPermissionContextMode,
+            // 'plan')` (`:31`) before the allow, from the mode the dialog
+            // reads; the tool's own call runs once the mode is already plan.
+            EnterPlanModePermissionOptionValue::Yes => {
+                crate::bootstrap::state::handle_plan_mode_transition(
+                    crate::utils::permissions::permission_mode::permission_mode_internal_name(
+                        tool_permission_context_mode,
+                    ),
+                    "plan",
+                );
+            }
+            // CC `:35-40`: `onDone(); onReject(); toolUseConfirm.onReject()`.
+            EnterPlanModePermissionOptionValue::No => (props.on_reject)(()),
         }
-        (props.on_select)(value);
+        (props.on_select)(enter_plan_mode_permission_response(value));
     }
     let navigation = state.navigation.snapshot();
 
@@ -196,8 +228,11 @@ mod tests {
     #[test]
     fn enter_plan_mode_permission_request_renders_official_copy() {
         let text = element! {
+            // The dialog reads the permission mode from AppState.
+            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 EnterPlanModePermissionRequest()
+            }
             }
         }
         .render(Some(120))
@@ -219,20 +254,29 @@ mod tests {
         );
     }
 
+    #[derive(Default, Props)]
+    struct EnterPlanModeSelectHarnessProps {
+        /// The store's permission mode.
+        mode: PermissionMode,
+    }
+
     /// Shows what `on_select` received and the store's overlays, so a test
     /// can wait for the frame that carries them.
     #[component]
-    fn EnterPlanModeSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            )
+    fn EnterPlanModeSelectHarness(
+        props: &EnterPlanModeSelectHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let mode = props.mode;
+        let store = hooks.use_const(move || {
+            let mut state = crate::state::app_state_store::AppState::default();
+            std::sync::Arc::make_mut(&mut state.tool_permission_context).mode = mode;
+            crate::state::store::AppStore::new(state, None)
         });
         let runtime = hooks.use_const(
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
         );
-        let mut calls = hooks.use_state(Vec::<EnterPlanModePermissionOptionValue>::new);
+        let calls = hooks.use_state(Vec::<String>::new);
         let overlays = {
             let mut overlays = store
                 .get()
@@ -243,22 +287,31 @@ mod tests {
             overlays.sort();
             overlays.join(",")
         };
-        let shown = format!(
-            "overlays=[{overlays}] calls=[{}]",
-            calls
-                .read()
-                .iter()
-                .map(|value| value.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let shown = format!("overlays=[{overlays}] calls=[{}]", calls.read().join(","));
         element! {
             ContextProvider(value: Context::owned(store.clone())) {
                 ContextProvider(value: Context::owned(runtime.clone())) {
                     ContextProvider(value: Context::owned(*theme::current())) {
                         View(flex_direction: FlexDirection::Column) {
                             EnterPlanModePermissionRequest(
-                                on_select: move |value| calls.write().push(value),
+                                // Each answer as `<choice>` or, with a mode
+                                // update, `<choice>:<mode>@<destination>`.
+                                on_select: move |response: PermissionPromptResponse| {
+                                    let set_mode = response.permission_updates.iter().find_map(|update| match update {
+                                        PermissionUpdate::SetMode { mode, destination } => Some((*mode, *destination)),
+                                        _ => None,
+                                    });
+                                    let shown = match set_mode {
+                                        Some((mode, destination)) => format!(
+                                            "{:?}:{}@{destination:?}",
+                                            response.choice,
+                                            crate::utils::permissions::permission_mode::permission_mode_internal_name(mode)
+                                        ),
+                                        None => format!("{:?}", response.choice),
+                                    };
+                                    let mut calls = calls;
+                                    calls.write().push(shown);
+                                },
                             )
                             Text(content: shown)
                         }
@@ -271,8 +324,13 @@ mod tests {
     /// The harness's last frame once `batches` have been played, each key
     /// waiting for the visible change its predecessor led to.
     fn answer_enter_plan_mode(batches: Vec<KeyBatch>) -> String {
+        answer_enter_plan_mode_in(PermissionMode::Default, batches)
+    }
+
+    /// [`answer_enter_plan_mode`] with the store in `mode`.
+    fn answer_enter_plan_mode_in(mode: PermissionMode, batches: Vec<KeyBatch>) -> String {
         let played = play_keys(
-            element!(EnterPlanModeSelectHarness).into_any(),
+            element!(EnterPlanModeSelectHarness(mode: mode)).into_any(),
             (120, 40),
             batches,
         );
@@ -299,15 +357,52 @@ mod tests {
             "frame=\n{first}"
         );
         let enter = answer_enter_plan_mode(vec![ready(vec![key(KeyCode::Enter)])]);
-        assert!(enter.contains("calls=[yes]"), "frame=\n{enter}");
+        assert!(
+            enter.contains("calls=[AllowOnce:plan@Session]"),
+            "frame=\n{enter}"
+        );
         let arrows = answer_enter_plan_mode(vec![
             ready(vec![key(KeyCode::Down)]),
             KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
         ]);
-        assert!(arrows.contains("calls=[no]"), "frame=\n{arrows}");
+        assert!(arrows.contains("calls=[Deny]"), "frame=\n{arrows}");
         let digit = answer_enter_plan_mode(vec![ready(vec![key(KeyCode::Char('2'))])]);
-        assert!(digit.contains("calls=[no]"), "frame=\n{digit}");
+        assert!(digit.contains("calls=[Deny]"), "frame=\n{digit}");
         let esc = answer_enter_plan_mode(vec![ready(vec![key(KeyCode::Esc)])]);
-        assert!(esc.contains("calls=[no]"), "frame=\n{esc}");
+        assert!(esc.contains("calls=[Deny]"), "frame=\n{esc}");
+    }
+
+    /// CC `:25-35`: yes runs `handlePlanModeTransition(mode, 'plan')` (`:31`)
+    /// from the mode the dialog reads (`:20-22`), which clears a
+    /// plan_mode_exit attachment still pending from leaving plan mode
+    /// (`bootstrap/state.ts:1353-1357`); from plan itself it changes nothing.
+    /// No leaves it. (The attachment builder would also drop a stale flag
+    /// once the mode is plan, `attachments.ts:1252-1260`; the call is CC's.)
+    #[test]
+    fn entering_plan_mode_clears_a_pending_plan_mode_exit_attachment() {
+        for (mode, key_code, answer, pending_after) in [
+            (
+                PermissionMode::Plan,
+                KeyCode::Enter,
+                "calls=[AllowOnce:plan@Session]",
+                true,
+            ),
+            (
+                PermissionMode::Default,
+                KeyCode::Enter,
+                "calls=[AllowOnce:plan@Session]",
+                false,
+            ),
+            (PermissionMode::Default, KeyCode::Esc, "calls=[Deny]", true),
+        ] {
+            crate::bootstrap::state::set_needs_plan_mode_exit_attachment(true);
+            let frame = answer_enter_plan_mode_in(mode, vec![ready(vec![key(key_code)])]);
+            assert_eq!(
+                crate::bootstrap::state::needs_plan_mode_exit_attachment(),
+                pending_after,
+                "{mode:?} {key_code:?}"
+            );
+            assert!(frame.contains(answer), "frame=\n{frame}");
+        }
     }
 }

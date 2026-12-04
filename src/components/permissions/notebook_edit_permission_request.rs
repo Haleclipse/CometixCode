@@ -12,7 +12,7 @@ use super::notebook_edit_tool_diff::{
 };
 use super::worker_badge::WorkerBadgeProps;
 use crate::types::permissions::{
-    PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
+    PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
 use iocraft::prelude::*;
 
@@ -21,8 +21,8 @@ pub struct NotebookEditPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub verbose: bool,
-    pub on_select: Handler<PermissionPromptChoice>,
-    pub on_select_response: Handler<PermissionPromptResponse>,
+    /// The row's answer, from FilePermissionDialog.
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -132,9 +132,6 @@ pub fn NotebookEditPermissionRequest(
     let question = notebook_edit_permission_question(&request.input);
     let diff_input = notebook_edit_permission_diff_input(&request.input, props.verbose);
 
-    let on_select = props.on_select.clone();
-    let on_select_response = props.on_select_response.clone();
-
     element! {
         FilePermissionDialog(
             title: "Edit notebook".to_string(),
@@ -155,10 +152,7 @@ pub fn NotebookEditPermissionRequest(
             on_reject: props.on_reject.clone(),
             operation_type: FileOperationType::Write,
             worker_badge: props.worker_badge.clone(),
-            on_select: move |response: PermissionPromptResponse| {
-                (on_select)(response.choice);
-                (on_select_response)(response);
-            },
+            on_select: props.on_select.clone(),
         )
     }
 }

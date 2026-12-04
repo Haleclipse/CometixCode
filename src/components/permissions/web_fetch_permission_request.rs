@@ -75,7 +75,7 @@ impl WebFetchPermissionOption {
 }
 
 #[derive(Default, Props)]
-pub struct WebFetchPermissionRequestProps<'a> {
+pub struct WebFetchPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
     /// Maps to: CC `PermissionRequestProps.verbose`
@@ -84,7 +84,9 @@ pub struct WebFetchPermissionRequestProps<'a> {
     /// `UI.tsx:17-20` returns the bare url unless verbose, in which case it
     /// returns `url: "…", prompt: "…"`.
     pub verbose: bool,
-    pub on_select: HandlerMut<'a, WebFetchPermissionOptionValue>,
+    /// The row's answer, CC `onChange`'s `toolUseConfirm.onAllow(...)` or
+    /// `toolUseConfirm.onReject()` (`:83-117`).
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -205,13 +207,18 @@ pub fn web_fetch_permission_option_to_prompt_choice(
     }
 }
 
-/// Maps to CC `WebFetchPermissionRequest.tsx#onChange` domain allow update.
+/// Maps to CC `WebFetchPermissionRequest.tsx#onChange` (`:83-117`): yes is
+/// `onAllow(input, [])`, the domain option `onAllow(input, [addRules
+/// localSettings])`, no `onReject()`.
 pub fn web_fetch_permission_option_to_prompt_response(
     value: WebFetchPermissionOptionValue,
     request: &PermissionRequestData,
 ) -> PermissionPromptResponse {
     let choice = web_fetch_permission_option_to_prompt_choice(value);
     let mut response = PermissionPromptResponse::new(choice);
+    if value == WebFetchPermissionOptionValue::Yes {
+        response = response.with_permission_updates(Vec::new());
+    }
     if value == WebFetchPermissionOptionValue::YesDontAskAgainDomain {
         response = response.with_permission_updates(vec![PermissionUpdate::AddRules {
             destination: PermissionUpdateDestination::LocalSettings,
@@ -227,8 +234,8 @@ pub fn web_fetch_permission_option_to_prompt_response(
 
 /// Maps to: CC `WebFetchPermissionRequest` render path.
 #[component]
-pub fn WebFetchPermissionRequest<'a>(
-    props: &mut WebFetchPermissionRequestProps<'a>,
+pub fn WebFetchPermissionRequest(
+    props: &mut WebFetchPermissionRequestProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
@@ -307,7 +314,9 @@ pub fn WebFetchPermissionRequest<'a>(
         if value == WebFetchPermissionOptionValue::No {
             (props.on_reject)(());
         }
-        (props.on_select)(value);
+        (props.on_select)(web_fetch_permission_option_to_prompt_response(
+            value, &request,
+        ));
     }
     let navigation = state.navigation.snapshot();
 
@@ -388,7 +397,7 @@ mod tests {
         }
     }
 
-    fn render_web_fetch(props: WebFetchPermissionRequestProps<'static>) -> String {
+    fn render_web_fetch(props: WebFetchPermissionRequestProps) -> String {
         element! {
             // The dialog writes AppState (`usePermissionRequestLogging`).
             ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
@@ -404,6 +413,33 @@ mod tests {
         .to_string()
     }
 
+    /// An answer as `<choice>`, or with explicit updates
+    /// `<choice>[<destination>:<rule content>;…]` (`[]` for CC's `onAllow(input, [])`).
+    fn describe_response(response: &PermissionPromptResponse) -> String {
+        if !response.permission_updates_explicit {
+            return format!("{:?}", response.choice);
+        }
+        let rules = response
+            .permission_updates
+            .iter()
+            .flat_map(|update| match update {
+                PermissionUpdate::AddRules {
+                    destination, rules, ..
+                } => rules
+                    .iter()
+                    .map(|rule| {
+                        format!(
+                            "{destination:?}:{}",
+                            rule.rule_content.clone().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                other => vec![format!("{other:?}")],
+            })
+            .collect::<Vec<_>>();
+        format!("{:?}[{}]", response.choice, rules.join(";"))
+    }
+
     /// Shows what `on_select` received and the store's overlays, so a test
     /// can wait for the frame that carries them.
     #[component]
@@ -417,7 +453,7 @@ mod tests {
         let runtime = hooks.use_const(
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
         );
-        let mut calls = hooks.use_state(Vec::<WebFetchPermissionOptionValue>::new);
+        let calls = hooks.use_state(Vec::<String>::new);
         let overlays = {
             let mut overlays = store
                 .get()
@@ -428,15 +464,7 @@ mod tests {
             overlays.sort();
             overlays.join(",")
         };
-        let shown = format!(
-            "overlays=[{overlays}] calls=[{}]",
-            calls
-                .read()
-                .iter()
-                .map(|value| value.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let shown = format!("overlays=[{overlays}] calls=[{}]", calls.read().join(","));
         element! {
             ContextProvider(value: Context::owned(store.clone())) {
                 ContextProvider(value: Context::owned(runtime.clone())) {
@@ -444,7 +472,10 @@ mod tests {
                         View(flex_direction: FlexDirection::Column) {
                             WebFetchPermissionRequest(
                                 request: Some(web_fetch_request()),
-                                on_select: move |value| calls.write().push(value),
+                                on_select: move |response: PermissionPromptResponse| {
+                                    let mut calls = calls;
+                                    calls.write().push(describe_response(&response));
+                                },
                             )
                             Text(content: shown)
                         }
@@ -705,18 +736,22 @@ mod tests {
             "frame=\n{first}"
         );
 
+        // CC `:85-87`: `onAllow(input, [])`.
+        let enter = answer_web_fetch(vec![ready(vec![key(KeyCode::Enter)])]);
+        assert!(enter.contains("calls=[AllowOnce[]]"), "frame=\n{enter}");
+        // CC `:89-105`: the domain rule, to local settings.
         let arrows = answer_web_fetch(vec![
             ready(vec![key(KeyCode::Down)]),
             KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
         ]);
         assert!(
-            arrows.contains("calls=[yes-dont-ask-again-domain]"),
+            arrows.contains("calls=[AlwaysAllow[LocalSettings:domain:example.com]]"),
             "frame=\n{arrows}"
         );
         let digit = answer_web_fetch(vec![ready(vec![key(KeyCode::Char('3'))])]);
-        assert!(digit.contains("calls=[no]"), "frame=\n{digit}");
+        assert!(digit.contains("calls=[Deny]"), "frame=\n{digit}");
         let esc = answer_web_fetch(vec![ready(vec![key(KeyCode::Esc)])]);
-        assert!(esc.contains("calls=[no]"), "frame=\n{esc}");
+        assert!(esc.contains("calls=[Deny]"), "frame=\n{esc}");
     }
 
     /// CC `:51` `shouldShowAlwaysAllowOptions()`: with the managed-only
