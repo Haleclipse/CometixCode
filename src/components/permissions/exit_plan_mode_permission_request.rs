@@ -1,95 +1,214 @@
 //! Maps to: CC
 //! `components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.tsx`.
 //!
-//! Ports the plan-approval shell, empty-plan branch, feedback input, requested
-//! permission preview, configurable external-editor handoff, and rejected-plan
-//! clipboard images through model-visible permission content blocks.
-//! Analytics/session naming and networked Ultraplan remain outside this component.
+//! The plan-approval dialog: the plan (V2 reads the plan file), the shared
+//! Select with the "No, keep planning" input row and pasted images, Ctrl+G to
+//! edit the plan and Shift+Tab to approve with auto-accept edits, and the
+//! empty-plan branch. The dialog answers as CC's `handleResponse` does —
+//! writing the plan-exit and auto-mode state itself and handing up the
+//! response `toolUseConfirm.onAllow`/`onReject` would get.
+//!
+//! Not here: the clear-context options (`showClearContextOnPlanAccept`, the
+//! context-used percentage and `AppState.initialMessage`), naming the
+//! session from the plan, and resizing rejected images (permission-dialog
+//! series PD-3b); Ultraplan (`feature('ULTRAPLAN')`, off in the build); the
+//! fullscreen sticky footer; the `tengu_plan_exit` and
+//! `tengu_plan_external_editor_used` events.
 
 use super::permission_dialog::PermissionDialog;
 use super::permission_rule_explanation::{PermissionRuleExplanation, PermissionRuleToolType};
 use super::worker_badge::WorkerBadgeProps;
 use crate::components::custom_select::{
-    Select, SelectInputOptionData, SelectLayout, SelectOptionData,
+    Select, SelectInputOptionData, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions,
+    UseSelectStateProps, use_select_input, use_select_state,
 };
 use crate::components::markdown::Markdown;
 use crate::components::prompt_input::input_paste::PastedContent;
+use crate::tool::ToolPermissionContext;
+use crate::tools::exit_plan_mode_tool::AllowedPrompt;
+use crate::tools::exit_plan_mode_tool::constants::EXIT_PLAN_MODE_V2_TOOL_NAME;
 use crate::types::permissions::{
-    PermissionContentBlock, PermissionMode, PermissionPromptChoice, PermissionPromptResponse,
-    PermissionRequest as PermissionRequestData, PermissionRuleValue,
+    PermissionBehavior, PermissionContentBlock, PermissionMode, PermissionPromptChoice,
+    PermissionPromptResponse, PermissionRequest as PermissionRequestData, PermissionRuleValue,
+    PermissionUpdate, PermissionUpdateDestination,
 };
+use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 use crate::utils::prompt_editor::{EditorResult, ExternalEditorRuntime};
+use crate::utils::string_utils::JsTrim;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+/// Maps to: CC `ResponseValue` (`:106-114`), the values this port reaches:
+/// the clear-context ones come only from options PD-3b adds, and Ultraplan is
+/// built off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExitPlanModePermissionOptionValue {
+pub enum ResponseValue {
     YesAcceptEditsKeepContext,
     YesDefaultKeepContext,
+    YesResumeAutoMode,
     No,
 }
 
-impl ExitPlanModePermissionOptionValue {
+impl ResponseValue {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::YesAcceptEditsKeepContext => "yes-accept-edits-keep-context",
             Self::YesDefaultKeepContext => "yes-default-keep-context",
+            Self::YesResumeAutoMode => "yes-resume-auto-mode",
             Self::No => "no",
         }
     }
+
+    fn from_value(value: &str) -> Option<Self> {
+        [
+            Self::YesAcceptEditsKeepContext,
+            Self::YesDefaultKeepContext,
+            Self::YesResumeAutoMode,
+            Self::No,
+        ]
+        .into_iter()
+        .find(|candidate| candidate.as_str() == value)
+    }
 }
 
+/// A plan-approval option (CC `OptionWithDescription<ResponseValue>`); the
+/// "No" row is an input (`type: 'input'`) whose text is the plan feedback.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExitPlanModePermissionOption {
+pub struct PlanApprovalOption {
     pub label: String,
-    pub value: ExitPlanModePermissionOptionValue,
+    pub value: ResponseValue,
+    pub placeholder: Option<String>,
     pub description: Option<String>,
 }
 
-impl ExitPlanModePermissionOption {
-    fn select(label: impl Into<String>, value: ExitPlanModePermissionOptionValue) -> Self {
+impl PlanApprovalOption {
+    fn select(label: &str, value: ResponseValue) -> Self {
         Self {
-            label: label.into(),
+            label: label.to_string(),
             value,
+            placeholder: None,
             description: None,
         }
     }
 
-    fn with_description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    pub fn to_select_option(&self) -> SelectOptionData {
+    fn to_select_option(&self) -> SelectOptionData {
         SelectOptionData {
             label: self.label.clone(),
             description: self.description.clone(),
             dim_description: true,
             value: self.value.as_str().to_string(),
             disabled: false,
-            input: None,
+            input: self
+                .placeholder
+                .as_ref()
+                .map(|placeholder| SelectInputOptionData {
+                    placeholder: Some(placeholder.clone()),
+                    value: String::new(),
+                    show_label_with_value: false,
+                    label_value_separator: None,
+                }),
         }
     }
 }
 
-#[derive(Default, Props)]
-pub struct ExitPlanModePermissionRequestProps<'a> {
-    pub request: Option<PermissionRequestData>,
-    pub worker_badge: Option<WorkerBadgeProps>,
-    pub on_select: HandlerMut<'a, ExitPlanModePermissionOptionValue>,
-    pub on_select_detail: HandlerMut<'a, ExitPlanModePermissionSelection>,
-    /// Deterministic adapter seam for permission image-paste tests.
-    pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
+/// Maps to: CC `buildPlanApprovalOptions` (`:935-1012`) without the
+/// clear-context slot (`showClearContext` false until PD-3b) and Ultraplan
+/// (built off): the keep-context slot by priority auto > bypass > edits, the
+/// manual option, and the "No" input row.
+pub fn build_plan_approval_options(
+    is_auto_mode_available: Option<bool>,
+    is_bypass_permissions_mode_available: bool,
+) -> Vec<PlanApprovalOption> {
+    let mut options = Vec::new();
+    // Slot 2: keep-context with elevated mode (same priority: auto > bypass > edits).
+    if feature_enabled(FeatureFlag::TranscriptClassifier) && is_auto_mode_available == Some(true) {
+        options.push(PlanApprovalOption::select(
+            "Yes, and use auto mode",
+            ResponseValue::YesResumeAutoMode,
+        ));
+    } else if is_bypass_permissions_mode_available {
+        options.push(PlanApprovalOption::select(
+            "Yes, and bypass permissions",
+            ResponseValue::YesAcceptEditsKeepContext,
+        ));
+    } else {
+        options.push(PlanApprovalOption::select(
+            "Yes, auto-accept edits",
+            ResponseValue::YesAcceptEditsKeepContext,
+        ));
+    }
+    options.push(PlanApprovalOption::select(
+        "Yes, manually approve edits",
+        ResponseValue::YesDefaultKeepContext,
+    ));
+    options.push(PlanApprovalOption {
+        label: "No, keep planning".to_string(),
+        value: ResponseValue::No,
+        placeholder: Some("Tell Claude what to change".to_string()),
+        description: Some("shift+tab to approve with this feedback".to_string()),
+    });
+    options
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExitPlanModePermissionSelection {
-    pub value: ExitPlanModePermissionOptionValue,
-    pub plan: String,
-    pub feedback: Option<String>,
-    pub content_blocks: Vec<PermissionContentBlock>,
+/// Maps to: CC `buildPermissionUpdates` (`:120-150`): the session mode, as
+/// its external mode (`auto` becomes `default`), and with classifier
+/// permissions on, a session allow rule per requested prompt.
+pub fn build_permission_updates(
+    mode: PermissionMode,
+    allowed_prompts: Option<&[AllowedPrompt]>,
+) -> Vec<PermissionUpdate> {
+    let mut updates = vec![PermissionUpdate::SetMode {
+        destination: PermissionUpdateDestination::Session,
+        mode: crate::utils::permissions::permission_mode::permission_mode_from_string(
+            crate::utils::permissions::permission_mode::to_external_permission_mode(mode),
+        ),
+    }];
+    if crate::utils::permissions::bash_classifier::is_classifier_permissions_enabled()
+        && let Some(prompts) = allowed_prompts.filter(|prompts| !prompts.is_empty())
+    {
+        updates.push(PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::Session,
+            behavior: PermissionBehavior::Allow,
+            rules: prompts
+                .iter()
+                .map(|prompt| {
+                    PermissionRuleValue::new(
+                        prompt.tool.clone(),
+                        Some(
+                            crate::utils::permissions::bash_classifier::create_prompt_rule_content(
+                                &prompt.prompt,
+                            ),
+                        ),
+                    )
+                })
+                .collect(),
+        });
+    }
+    updates
+}
+
+/// CC `toolUseConfirm.input.allowedPrompts as AllowedPrompt[] | undefined`
+/// (`:300-302`): the input's entries as given.
+fn allowed_prompts_from_request(request: &PermissionRequestData) -> Option<Vec<AllowedPrompt>> {
+    request
+        .input
+        .get("allowedPrompts")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(AllowedPrompt {
+                        tool: item.get("tool")?.as_str()?.to_string(),
+                        prompt: item.get("prompt")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
 }
 
 fn default_request() -> PermissionRequestData {
@@ -114,77 +233,8 @@ fn default_request() -> PermissionRequestData {
     }
 }
 
-/// Maps to: CC `buildPlanApprovalOptions(...)` for the currently ported
-/// non-clear-context, non-Ultraplan subset.
-pub fn build_plan_approval_options() -> Vec<ExitPlanModePermissionOption> {
-    vec![
-        ExitPlanModePermissionOption::select(
-            "Yes, auto-accept edits",
-            ExitPlanModePermissionOptionValue::YesAcceptEditsKeepContext,
-        ),
-        ExitPlanModePermissionOption::select(
-            "Yes, manually approve edits",
-            ExitPlanModePermissionOptionValue::YesDefaultKeepContext,
-        ),
-        ExitPlanModePermissionOption::select(
-            "No, keep planning",
-            ExitPlanModePermissionOptionValue::No,
-        )
-        .with_description("shift+tab to approve with this feedback"),
-    ]
-}
-
-pub fn empty_plan_options() -> Vec<ExitPlanModePermissionOption> {
-    vec![
-        ExitPlanModePermissionOption::select(
-            "Yes",
-            ExitPlanModePermissionOptionValue::YesDefaultKeepContext,
-        ),
-        ExitPlanModePermissionOption::select("No", ExitPlanModePermissionOptionValue::No),
-    ]
-}
-
-pub fn exit_plan_mode_permission_option_to_prompt_choice(
-    value: ExitPlanModePermissionOptionValue,
-) -> PermissionPromptChoice {
-    match value {
-        ExitPlanModePermissionOptionValue::YesAcceptEditsKeepContext => {
-            PermissionPromptChoice::AlwaysAllow
-        }
-        ExitPlanModePermissionOptionValue::YesDefaultKeepContext => {
-            PermissionPromptChoice::AllowOnce
-        }
-        ExitPlanModePermissionOptionValue::No => PermissionPromptChoice::Deny,
-    }
-}
-
-/// Maps to: CC `components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.tsx:390-680`.
-pub fn exit_plan_mode_selection_to_prompt_response(
-    selection: ExitPlanModePermissionSelection,
-) -> PermissionPromptResponse {
-    let choice = exit_plan_mode_permission_option_to_prompt_choice(selection.value);
-    let approved = matches!(
-        choice,
-        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
-    );
-    let mut response = PermissionPromptResponse::new(choice);
-    if approved {
-        response.updated_input = Some(serde_json::json!({ "plan": selection.plan }));
-        if let Some(feedback) = selection.feedback {
-            response = response.with_feedback(feedback);
-        }
-    } else {
-        let feedback = selection.feedback.or_else(|| {
-            (!selection.content_blocks.is_empty()).then(|| "(See attached image)".to_string())
-        });
-        if let Some(feedback) = feedback {
-            response = response.with_feedback(feedback);
-        }
-        response = response.with_content_blocks(selection.content_blocks);
-    }
-    response
-}
-
+/// The pasted images as the reject's content blocks (CC `:653-671`, without
+/// `maybeResizeAndDownsampleImageBlock` — PD-3b).
 fn permission_image_blocks(
     pasted_contents: &BTreeMap<usize, PastedContent>,
 ) -> Vec<PermissionContentBlock> {
@@ -206,7 +256,7 @@ fn permission_image_blocks(
         .collect()
 }
 
-/// Maps to: CC `components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.tsx:255-274`.
+/// Maps to: CC `ExitPlanModePermissionRequest.tsx:255-274`.
 fn cache_and_store_permission_image(id: usize, image: &crate::utils::image_paste::ClipboardImage) {
     let stored = crate::utils::image_store::PastedImageContent {
         id: id as u64,
@@ -219,80 +269,295 @@ fn cache_and_store_permission_image(id: usize, image: &crate::utils::image_paste
     });
 }
 
-pub fn plan_content_from_request(request: &PermissionRequestData) -> String {
-    request
-        .input
-        .get("plan")
-        .and_then(serde_json::Value::as_str)
-        .filter(|plan| !plan.trim().is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            (!request.input_summary.trim().is_empty()).then(|| request.input_summary.clone())
-        })
-        .unwrap_or_default()
+/// The two places Ctrl+G edits (CC `:346-375`).
+#[derive(Clone, Debug)]
+enum EditRequest {
+    /// V2: the plan file itself (`editFileInEditor(planFilePath)`).
+    File(PathBuf),
+    /// V1: the plan text (`editPromptInEditor(currentPlan)`).
+    Prompt(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AllowedPromptPreview {
-    pub tool: String,
-    pub prompt: String,
+/// What `handleResponse` and `handleCancel` read, as of this render.
+struct ResponseContext<'a> {
+    store: &'a crate::state::store::AppStore,
+    tool_permission_context: &'a ToolPermissionContext,
+    plan_feedback: &'a str,
+    current_plan: &'a str,
+    plan_edited_locally: bool,
+    is_v2: bool,
+    allowed_prompts: Option<&'a [AllowedPrompt]>,
+    image_blocks: Vec<PermissionContentBlock>,
 }
 
-/// Maps to: CC `allowedPrompts` requested-permissions preview.
-pub fn allowed_prompts_from_request(request: &PermissionRequestData) -> Vec<AllowedPromptPreview> {
-    request
-        .input
-        .get("allowedPrompts")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let tool = item.get("tool")?.as_str()?.trim();
-                    let prompt = item.get("prompt")?.as_str()?.trim();
-                    if tool.is_empty() || prompt.is_empty() {
-                        None
-                    } else {
-                        Some(AllowedPromptPreview {
-                            tool: tool.to_string(),
-                            prompt: prompt.to_string(),
-                        })
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// CC `:441-451`, `:775-788`: leaving plan mode for anything but auto ends
+/// the auto mode used during the plan and restores the permissions it
+/// stripped.
+fn end_auto_mode_used_during_plan(store: &crate::state::store::AppStore) {
+    crate::utils::permissions::auto_mode_state::set_auto_mode_active(false);
+    crate::bootstrap::state::set_needs_auto_mode_exit_attachment(true);
+    store.replace_with(|state| {
+        let mut context =
+            crate::utils::permissions::permission_setup::restore_dangerous_permissions(
+                &state.tool_permission_context,
+            );
+        context.pre_plan_mode = None;
+        state.set_tool_permission_context(context);
+    });
 }
 
-/// Maps to: CC `ExitPlanModePermissionRequest` render path.
+/// Maps to: CC `handleResponse` (`:390-680`) for the values this port
+/// reaches. `None` is CC's early return: "No" with neither feedback nor an
+/// image keeps the dialog up.
+fn handle_response(
+    value: ResponseValue,
+    cx: &ResponseContext<'_>,
+) -> Option<PermissionPromptResponse> {
+    let trimmed_feedback = cx.plan_feedback.js_trim().to_string();
+    let accept_feedback = (!trimmed_feedback.is_empty()).then(|| trimmed_feedback.clone());
+    let has_images = !cx.image_blocks.is_empty();
+    // CC `:427`: V2 with no local edit passes no plan; the tool reads the file.
+    let updated_input = if cx.is_v2 && !cx.plan_edited_locally {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "plan": cx.current_plan })
+    };
+    let transcript_classifier = feature_enabled(FeatureFlag::TranscriptClassifier);
+    let auto_mode_gate_enabled =
+        crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled();
+
+    // CC `:431-452`.
+    if transcript_classifier {
+        let going_to_auto = value == ResponseValue::YesResumeAutoMode && auto_mode_gate_enabled;
+        let auto_was_used_during_plan =
+            crate::utils::permissions::auto_mode_state::is_auto_mode_active();
+        if value != ResponseValue::No && !going_to_auto && auto_was_used_during_plan {
+            end_auto_mode_used_during_plan(cx.store);
+        }
+    }
+
+    // CC `:457-540`: every value this port reaches but "No" keeps the
+    // context, so the clear-context branch (PD-3b) is not entered; nor is
+    // `autoNameSessionFromPlan` (`:465-467`, PD-3b) called.
+    let answer = |updates: Vec<PermissionUpdate>| {
+        let response = PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+            .with_permission_updates(updates);
+        let mut response = match &accept_feedback {
+            Some(feedback) => response.with_feedback(feedback.clone()),
+            None => response,
+        };
+        response.updated_input = Some(updated_input.clone());
+        response
+    };
+
+    // CC `:545-573`.
+    if transcript_classifier && value == ResponseValue::YesResumeAutoMode && auto_mode_gate_enabled
+    {
+        crate::bootstrap::state::set_has_exited_plan_mode(true);
+        crate::bootstrap::state::set_needs_plan_mode_exit_attachment(true);
+        crate::utils::permissions::auto_mode_state::set_auto_mode_active(true);
+        cx.store.replace_with(|state| {
+            let mut context = (*state.tool_permission_context).clone();
+            context.mode = PermissionMode::Auto;
+            context.pre_plan_mode = None;
+            state.set_tool_permission_context(
+                crate::utils::permissions::permission_setup::strip_dangerous_permissions_for_auto_mode(
+                    &context,
+                ),
+            );
+        });
+        return Some(answer(Vec::new()));
+    }
+
+    // CC `:580-610`; the resume-auto option lands here when the auto-mode
+    // gate closed after the dialog rendered.
+    let keep_context_mode = match value {
+        ResponseValue::YesAcceptEditsKeepContext => Some(
+            if cx
+                .tool_permission_context
+                .is_bypass_permissions_mode_available
+            {
+                PermissionMode::BypassPermissions
+            } else {
+                PermissionMode::AcceptEdits
+            },
+        ),
+        ResponseValue::YesDefaultKeepContext => Some(PermissionMode::Default),
+        ResponseValue::YesResumeAutoMode if transcript_classifier => Some(PermissionMode::Default),
+        ResponseValue::YesResumeAutoMode | ResponseValue::No => None,
+    };
+    if let Some(mode) = keep_context_mode {
+        crate::bootstrap::state::set_has_exited_plan_mode(true);
+        crate::bootstrap::state::set_needs_plan_mode_exit_attachment(true);
+        return Some(answer(build_permission_updates(mode, cx.allowed_prompts)));
+    }
+
+    // CC `:639-679`.
+    if value == ResponseValue::No {
+        if trimmed_feedback.is_empty() && !has_images {
+            // No feedback yet - user is still on the input field
+            return None;
+        }
+        let feedback = if trimmed_feedback.is_empty() {
+            "(See attached image)".to_string()
+        } else {
+            trimmed_feedback
+        };
+        return Some(
+            PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+                .with_feedback(feedback)
+                .with_content_blocks(cx.image_blocks.clone()),
+        );
+    }
+    None
+}
+
+/// Maps to: CC `handleCancelRef.current` (`:693-705`) and the empty plan's
+/// `onCancel` (`:824-835`): a reject with nothing attached.
+fn handle_cancel() -> PermissionPromptResponse {
+    PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+}
+
+/// Maps to: CC `handleEmptyPlanResponse` (`:765-807`).
+fn handle_empty_plan_response(
+    approve: bool,
+    store: &crate::state::store::AppStore,
+) -> PermissionPromptResponse {
+    if !approve {
+        return handle_cancel();
+    }
+    if feature_enabled(FeatureFlag::TranscriptClassifier)
+        && crate::utils::permissions::auto_mode_state::is_auto_mode_active()
+    {
+        end_auto_mode_used_during_plan(store);
+    }
+    crate::bootstrap::state::set_has_exited_plan_mode(true);
+    crate::bootstrap::state::set_needs_plan_mode_exit_attachment(true);
+    let mut response = PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
+        .with_permission_updates(vec![PermissionUpdate::SetMode {
+            destination: PermissionUpdateDestination::Session,
+            mode: PermissionMode::Default,
+        }]);
+    response.updated_input = Some(serde_json::json!({}));
+    response
+}
+
+/// CC `getExternalEditor()` shown through `toIDEDisplayName` (`:682-683`).
+fn external_editor_display_name() -> Option<String> {
+    let (program, args) = crate::utils::prompt_editor::external_editor_command()?;
+    let editor = std::iter::once(program)
+        .chain(args)
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(crate::utils::ide::to_ide_display_name(Some(&editor)))
+}
+
+#[derive(Default, Props)]
+pub struct ExitPlanModePermissionRequestProps {
+    pub request: Option<PermissionRequestData>,
+    pub worker_badge: Option<WorkerBadgeProps>,
+    /// The answer, shaped as CC's `toolUseConfirm.onAllow`/`onReject` calls.
+    pub on_select: Handler<PermissionPromptResponse>,
+    /// Deterministic adapter seam for permission image-paste tests.
+    pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
+}
+
+/// Maps to: CC `ExitPlanModePermissionRequest` (`:199-932`).
 #[component]
-pub fn ExitPlanModePermissionRequest<'a>(
-    props: &mut ExitPlanModePermissionRequestProps<'a>,
+pub fn ExitPlanModePermissionRequest(
+    props: &mut ExitPlanModePermissionRequestProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let request = props.request.clone().unwrap_or_else(default_request);
-    let initial_plan = plan_content_from_request(&request);
-    let mut current_plan = hooks.use_state(|| initial_plan.clone());
+    // CC `:206-209`.
+    let tool_permission_context = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        Arc::clone(&state.tool_permission_context)
+    });
+    let store = crate::state::app_state::use_app_state_store(&mut hooks);
+    let notifications = crate::context::notifications::use_notifications(&mut hooks);
+    // CC `:213-217`.
     let plan_feedback = hooks.use_state(String::new);
-    // Maps to: CC `components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.tsx:210-217`.
     let pasted_contents = hooks.use_state(BTreeMap::<usize, PastedContent>::new);
     let next_paste_id = hooks.use_state(|| 0usize);
-    let mut editor_error = hooks.use_state(|| Option::<String>::None);
+
+    // CC `:233-253`, without the clear-context inputs (PD-3b).
+    let is_auto_mode_available = tool_permission_context.is_auto_mode_available;
+    let is_bypass_permissions_mode_available =
+        tool_permission_context.is_bypass_permissions_mode_available;
+    let options = hooks.use_memo(
+        || {
+            build_plan_approval_options(
+                is_auto_mode_available,
+                is_bypass_permissions_mode_available,
+            )
+        },
+        (is_auto_mode_available, is_bypass_permissions_mode_available),
+    );
+    let pasted_contents_snapshot = pasted_contents.read().clone();
+    let image_blocks = permission_image_blocks(&pasted_contents_snapshot);
+    let has_images = !image_blocks.is_empty();
+
+    // CC `:293-306`: V2 is told apart by the tool's name, and reads its plan
+    // from the plan file.
+    let is_v2 = request.tool_name == EXIT_PLAN_MODE_V2_TOOL_NAME;
+    let input_plan = (!is_v2)
+        .then(|| {
+            request
+                .input
+                .get("plan")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .flatten();
+    let plan_file_path = is_v2.then(|| crate::utils::plans::get_plan_file_path(None));
+    let allowed_prompts = allowed_prompts_from_request(&request);
+    let raw_plan = input_plan
+        .clone()
+        .or_else(|| crate::utils::plans::get_plan(None));
+    let is_empty = raw_plan
+        .as_deref()
+        .is_none_or(|plan| plan.js_trim().is_empty());
+
+    // CC `:318-329`.
+    let mut current_plan = hooks.use_state(|| {
+        input_plan
+            .clone()
+            .filter(|plan| !plan.is_empty())
+            .or_else(|| crate::utils::plans::get_plan(None))
+            .unwrap_or_else(|| {
+                "No plan found. Please write your plan to the plan file first.".to_string()
+            })
+    });
     let mut show_save_message = hooks.use_state(|| false);
+    let mut plan_edited_locally = hooks.use_state(|| false);
+
+    // CC `:331-337`: an effect on `showSaveMessage` hides it 5 s after it
+    // turns on; setting it again while shown is the same value, which starts
+    // no new timer. The editor result below signals only that turn.
+    let save_message_shown = hooks.use_const(|| Arc::new(async_channel::unbounded::<()>()));
+    let shown_receiver = save_message_shown.1.clone();
+    hooks.use_future(async move {
+        while let Ok(()) = shown_receiver.recv().await {
+            futures_timer::Delay::new(Duration::from_secs(5)).await;
+            show_save_message.set(false);
+        }
+    });
+
+    // CC `:340-378`: the editor runs off the render; its result comes back
+    // to the next one.
     let mut editor_result = hooks.use_state(|| Option::<EditorResult>::None);
     let editor_runtime = hooks
         .try_use_context::<ExternalEditorRuntime>()
         .map(|runtime| *runtime);
-    let external_editor_available = editor_runtime.is_some()
-        && crate::utils::prompt_editor::external_editor_command().is_some();
-    let editor_channel = hooks.use_const(|| Arc::new(async_channel::unbounded::<String>()));
+    let editor_channel = hooks.use_const(|| Arc::new(async_channel::unbounded::<EditRequest>()));
     let editor_receiver = editor_channel.1.clone();
     hooks.use_future(async move {
-        while let Ok(plan) = editor_receiver.recv().await {
-            let result = match editor_runtime {
-                Some(runtime) => runtime.edit_prompt(&plan).await,
-                None => EditorResult {
+        while let Ok(edit) = editor_receiver.recv().await {
+            let result = match (editor_runtime, edit) {
+                (Some(runtime), EditRequest::File(path)) => runtime.edit_file(&path).await,
+                (Some(runtime), EditRequest::Prompt(plan)) => runtime.edit_prompt(&plan).await,
+                (None, _) => EditorResult {
                     content: None,
                     error: Some("External editor is unavailable".to_string()),
                 },
@@ -300,175 +565,204 @@ pub fn ExitPlanModePermissionRequest<'a>(
             editor_result.set(Some(result));
         }
     });
-    let keybinding_runtime = hooks
-        .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
-        .map(|runtime| runtime.clone());
-    let editor_action_active = external_editor_available && !current_plan.read().trim().is_empty();
-    let editor_action_plan = current_plan.read().clone();
-    let editor_sender_for_action = editor_channel.0.clone();
-    crate::keybindings::use_keybinding::use_keybinding(
-        &mut hooks,
-        keybinding_runtime,
-        "chat:externalEditor",
-        crate::keybindings::types::ContextName::Chat,
-        move || editor_action_active,
-        move || {
-            let _ = editor_sender_for_action.try_send(editor_action_plan.clone());
-            true
-        },
-    );
     let completed_editor = { editor_result.read().clone() };
     if let Some(result) = completed_editor {
         editor_result.set(None);
         if let Some(error) = result.error {
-            editor_error.set(Some(error));
-        } else if let Some(content) = result.content {
-            if content != *current_plan.read() {
+            let mut notifications = notifications.clone();
+            notifications.add_notification(
+                crate::context::notifications::Notification::text(
+                    "external-editor-error",
+                    error,
+                    crate::context::notifications::NotificationPriority::High,
+                )
+                .with_color(crate::context::notifications::NotificationColor::Warning),
+            );
+        }
+        if let Some(content) = result.content {
+            let changed = content != *current_plan.read();
+            // CC `:356-360` (V2): a read-back counts as saved even unchanged;
+            // `:371-374` (V1): only a change does.
+            if is_v2 || changed {
+                if is_v2 && changed {
+                    plan_edited_locally.set(true);
+                }
                 current_plan.set(content);
-                show_save_message.set(true);
+                if !show_save_message.get() {
+                    show_save_message.set(true);
+                    let _ = save_message_shown.0.try_send(());
+                }
             }
-            editor_error.set(None);
         }
     }
-    let plan = current_plan.read().clone();
-    let feedback = plan_feedback.read().clone();
-    let is_empty = plan.trim().is_empty();
-    let allowed_prompts = allowed_prompts_from_request(&request);
-    let mut options = if is_empty {
-        empty_plan_options()
-    } else {
-        build_plan_approval_options()
-    };
-    if !is_empty {
-        if let Some(no) = options
-            .iter_mut()
-            .find(|option| option.value == ExitPlanModePermissionOptionValue::No)
-        {
-            no.description = None;
-        }
-    }
-    let option_count = options.len();
-    let focused_index = hooks.use_state(|| 0usize);
-    // The bool distinguishes Select.onChange (feedback/images included) from
-    // Select.onCancel (plain rejection), matching CC's separate callbacks.
-    let mut pending_select =
-        hooks.use_state(|| Option::<(ExitPlanModePermissionOptionValue, bool)>::None);
-    let pasted_contents_snapshot = pasted_contents.read().clone();
-    let content_blocks = permission_image_blocks(&pasted_contents_snapshot);
-    let image_count = content_blocks.len();
 
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_select = pending_select;
-        let mut plan_feedback = plan_feedback;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent {
-                code,
-                kind,
-                modifiers,
-                ..
-            }) = event
-            else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
+    // The empty plan has its own two-option Select (CC `:818-836`); the hook
+    // slots are the same either way.
+    let select_options = if is_empty {
+        vec![
+            SelectOptionData {
+                label: "Yes".to_string(),
+                value: "yes".to_string(),
+                ..Default::default()
+            },
+            SelectOptionData {
+                label: "No".to_string(),
+                value: "no".to_string(),
+                ..Default::default()
+            },
+        ]
+    } else {
+        options
+            .iter()
+            .map(PlanApprovalOption::to_select_option)
+            .collect()
+    };
+    let feedback_text = plan_feedback.read().clone();
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    is_input: option.input.is_some(),
+                    input_has_value: option.input.is_some() && !feedback_text.js_trim().is_empty(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    let mut input_submitted = hooks.use_state(|| None::<String>);
+    let mut input_cancelled = hooks.use_state(|| false);
+
+    // CC `:848` `onKeyDown={handleKeyDown}` on the plan view's root Box: the
+    // empty-plan view has none. Each key it acts on is its own request, so
+    // both arriving in one read are both carried out.
+    let mut edit_requested = hooks.use_state(|| false);
+    let mut accept_edits_requested = hooks.use_state(|| false);
+    hooks.use_terminal_events(move |event| {
+        if is_empty {
+            return;
+        }
+        let TerminalEvent::Key(KeyEvent {
+            code,
+            kind,
+            modifiers,
+            ..
+        }) = event
+        else {
+            return;
+        };
+        if kind == KeyEventKind::Release {
+            return;
+        }
+        match code {
+            KeyCode::Char('g') if modifiers.contains(KeyModifiers::CONTROL) => {
+                edit_requested.set(true);
             }
-            let current = focused_index.get().min(options.len().saturating_sub(1));
-            let feedback_focused = options
-                .get(current)
-                .is_some_and(|option| option.value == ExitPlanModePermissionOptionValue::No)
-                && !is_empty;
-            match code {
-                KeyCode::BackTab => {
-                    if let Some(option) = options.iter().find(|option| {
-                        option.value == ExitPlanModePermissionOptionValue::YesAcceptEditsKeepContext
-                    }) {
-                        pending_select.set(Some((option.value, true)));
-                    }
-                }
-                KeyCode::Up | KeyCode::Char('k')
-                    if !feedback_focused || matches!(code, KeyCode::Up) =>
-                {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j')
-                    if !feedback_focused || matches!(code, KeyCode::Down) =>
-                {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Backspace if feedback_focused => {
-                    let mut feedback = plan_feedback.read().clone();
-                    feedback.pop();
-                    plan_feedback.set(feedback);
-                }
-                KeyCode::Char(c)
-                    if feedback_focused
-                        && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    let mut feedback = plan_feedback.read().clone();
-                    feedback.push(c);
-                    plan_feedback.set(feedback);
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()) {
-                        if option.value == ExitPlanModePermissionOptionValue::No
-                            && plan_feedback.read().trim().is_empty()
-                            && image_count == 0
-                        {
-                            return;
-                        }
-                        pending_select.set(Some((option.value, true)));
-                    }
-                }
-                KeyCode::Esc => {
-                    // CC Select.onCancel rejects without feedback/images.
-                    pending_select.set(Some((ExitPlanModePermissionOptionValue::No, false)));
-                }
-                // No Ctrl+C here: CC's is PermissionRequest's app:interrupt,
-                // and Cometix binds Ctrl+C to app:exit (2.0.x semantics).
-                _ => {}
-            }
+            KeyCode::BackTab => accept_edits_requested.set(true),
+            _ => {}
         }
     });
 
-    let selected = { pending_select.read().clone() };
-    if let Some((value, include_details)) = selected {
-        pending_select.set(None);
-        (props.on_select)(value);
-        (props.on_select_detail)(ExitPlanModePermissionSelection {
-            value,
-            plan: current_plan.read().clone(),
-            feedback: (include_details && !plan_feedback.read().trim().is_empty())
-                .then(|| plan_feedback.read().trim().to_string()),
-            content_blocks: include_details
-                .then(|| content_blocks.clone())
-                .unwrap_or_default(),
-        });
+    let submitted = input_submitted.read().clone();
+    if submitted.is_some() {
+        input_submitted.set(None);
+    }
+    let accepted = events.take_accepted();
+    let cancelled = events.take_cancelled() || input_cancelled.get();
+    if input_cancelled.get() {
+        input_cancelled.set(false);
+    }
+    let accept_edits = accept_edits_requested.get();
+    if accept_edits {
+        accept_edits_requested.set(false);
+    }
+    if edit_requested.get() {
+        edit_requested.set(false);
+        // CC `:341-377`.
+        let edit = match &plan_file_path {
+            Some(path) => EditRequest::File(path.clone()),
+            None => EditRequest::Prompt(current_plan.read().clone()),
+        };
+        let _ = editor_channel.0.try_send(edit);
     }
 
-    let focused = focused_index.get().min(option_count.saturating_sub(1));
-    let select_options = options
-        .iter()
-        .map(|option| {
-            let mut select_option = option.to_select_option();
-            if !is_empty && option.value == ExitPlanModePermissionOptionValue::No {
-                select_option.input = Some(SelectInputOptionData {
-                    placeholder: Some("Tell Claude what to change".to_string()),
-                    value: feedback.clone(),
-                    show_label_with_value: true,
-                    label_value_separator: Some(", ".to_string()),
-                });
+    let plan = current_plan.read().clone();
+    if is_empty {
+        // CC `:823-835`.
+        if let Some(value) = accepted {
+            (props.on_select)(handle_empty_plan_response(value == "yes", &store));
+        } else if cancelled {
+            (props.on_select)(handle_cancel());
+        }
+    } else {
+        let cx = ResponseContext {
+            store: &store,
+            tool_permission_context: &tool_permission_context,
+            plan_feedback: &feedback_text,
+            current_plan: &plan,
+            plan_edited_locally: plan_edited_locally.get(),
+            is_v2,
+            allowed_prompts: allowed_prompts.as_deref(),
+            image_blocks: image_blocks.clone(),
+        };
+        // One answer per render: a Select answer or cancel first, Shift+Tab
+        // only without one (CC answers each key as it arrives).
+        let response = if let Some(value) = accepted.as_deref().and_then(ResponseValue::from_value)
+        {
+            handle_response(value, &cx)
+        } else if submitted.is_some() {
+            // CC `select.tsx:787-799` (the default compact layout): an input row's Enter answers when it
+            // has text or images and cancels when it has neither (the "No"
+            // row sets no `allowEmptySubmitToCancel`).
+            if !feedback_text.js_trim().is_empty() || has_images {
+                handle_response(ResponseValue::No, &cx)
+            } else {
+                Some(handle_cancel())
             }
-            select_option
-        })
-        .collect::<Vec<_>>();
+        } else if cancelled {
+            Some(handle_cancel())
+        } else if accept_edits {
+            // CC `:381-386`, with `showClearContext` false.
+            handle_response(ResponseValue::YesAcceptEditsKeepContext, &cx)
+        } else {
+            None
+        };
+        if let Some(response) = response {
+            (props.on_select)(response);
+        }
+    }
+
+    let navigation = state.navigation.snapshot();
+    let on_input_change = Handler::from(move |(_key, text): (String, String)| {
+        // CC `onFeedbackChange: setPlanFeedback` (`:243`).
+        let mut plan_feedback = plan_feedback;
+        plan_feedback.set(text);
+    });
+    let on_input_submit = Handler::from(move |(key, _text): (String, String)| {
+        let mut input_submitted = input_submitted;
+        input_submitted.set(Some(key));
+    });
+    let on_cancel = Handler::from(move |()| {
+        let mut input_cancelled = input_cancelled;
+        input_cancelled.set(true);
+    });
     let on_image_paste = Handler::from(move |image: crate::utils::image_paste::ClipboardImage| {
         let mut next_paste_id = next_paste_id;
         let mut pasted_contents = pasted_contents;
@@ -508,10 +802,10 @@ pub fn ExitPlanModePermissionRequest<'a>(
                     View(margin_top: 1u32) {
                         Select(
                             options: select_options,
-                            focused_index: focused,
-                            visible_option_count: option_count,
-                            layout: SelectLayout::Compact,
-                            hide_indexes: true,
+                            focused_index: navigation.focused_index().unwrap_or(0),
+                            visible_from_index: navigation.visible_from_index,
+                            visible_option_count: navigation.visible_option_count,
+                            selected_value: state.committed_value(),
                         )
                     }
                 }
@@ -519,6 +813,26 @@ pub fn ExitPlanModePermissionRequest<'a>(
         }
         .into_any();
     }
+
+    // CC `:878-889`.
+    let requested_permissions = allowed_prompts.clone().filter(|prompts| {
+        crate::utils::permissions::bash_classifier::is_classifier_permissions_enabled()
+            && !prompts.is_empty()
+    });
+    // CC `:682-683`, `:911-929`.
+    let editor_name = external_editor_display_name();
+    let editor_footer = editor_name.map(|editor_name| {
+        let mut editor = StyledSegment::new(editor_name);
+        editor.styles.bold = Some(true);
+        let mut segments = vec![StyledSegment::new("ctrl-g to edit in "), editor];
+        if let Some(path) = &plan_file_path {
+            segments.push(StyledSegment::new(format!(
+                " · {}",
+                crate::utils::file::get_display_path(&path.display().to_string())
+            )));
+        }
+        segments
+    });
 
     element! {
         View(flex_direction: FlexDirection::Column) {
@@ -530,7 +844,7 @@ pub fn ExitPlanModePermissionRequest<'a>(
             ) {
                 View(flex_direction: FlexDirection::Column, margin_top: 1u32) {
                     View(padding_left: 1u32, padding_right: 1u32, flex_direction: FlexDirection::Column) {
-                        Text(content: "Here is Claude's plan:".to_string(), wrap: TextWrap::NoWrap)
+                        Text(content: "Here is Claude's plan:".to_string(), wrap: TextWrap::Wrap)
                     }
                     View(
                         border_style: BorderStyle::Dashed,
@@ -541,6 +855,7 @@ pub fn ExitPlanModePermissionRequest<'a>(
                         padding_left: 1u32,
                         padding_right: 1u32,
                         margin_bottom: 1u32,
+                        overflow: Overflow::Hidden,
                     ) {
                         Markdown(content: plan.clone())
                     }
@@ -550,50 +865,64 @@ pub fn ExitPlanModePermissionRequest<'a>(
                             tool_type: PermissionRuleToolType::Tool,
                             permission_mode: request.mode,
                         )
-                        #(if allowed_prompts.is_empty() {
-                            None
-                        } else {
-                            Some(element! {
-                                View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
-                                    Text(content: "Requested permissions:".to_string(), weight: Weight::Bold, wrap: TextWrap::NoWrap)
-                                    #(allowed_prompts.iter().map(|prompt| element! {
-                                        Text(
-                                            content: format!("  · {}(prompt {})", prompt.tool, prompt.prompt),
-                                            color: theme.inactive,
-                                            wrap: TextWrap::Wrap,
-                                        )
-                                    }))
-                                }
-                            })
-                        })
+                        #(requested_permissions.map(|prompts| element! {
+                            View(flex_direction: FlexDirection::Column, margin_bottom: 1u32) {
+                                Text(content: "Requested permissions:".to_string(), weight: Weight::Bold, wrap: TextWrap::Wrap)
+                                #(prompts.iter().map(|prompt| element! {
+                                    Text(
+                                        content: format!(
+                                            "  · {}({} {})",
+                                            prompt.tool,
+                                            crate::utils::permissions::bash_classifier::PROMPT_PREFIX,
+                                            prompt.prompt
+                                        ),
+                                        color: theme.inactive,
+                                        wrap: TextWrap::Wrap,
+                                    )
+                                }))
+                            }
+                        }))
                         Text(content: "Claude has written up a plan and is ready to execute. Would you like to proceed?".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                         View(margin_top: 1u32) {
                             Select(
                                 options: select_options,
-                                focused_index: focused,
-                                visible_option_count: option_count,
-                                layout: SelectLayout::Compact,
-                                hide_indexes: true,
+                                focused_index: navigation.focused_index().unwrap_or(0),
+                                visible_from_index: navigation.visible_from_index,
+                                visible_option_count: navigation.visible_option_count,
+                                selected_value: state.committed_value(),
                                 pasted_contents: pasted_contents_snapshot,
                                 on_remove_image: on_remove_image,
                                 on_image_paste: on_image_paste,
                                 clipboard_image_override: props.clipboard_image_override.clone(),
+                                on_input_change: on_input_change,
+                                on_input_submit: on_input_submit,
+                                on_cancel: on_cancel,
                             )
                         }
                     }
                 }
             }
-            #(external_editor_available.then(|| element! {
+            #(editor_footer.map(|segments| element! {
                 View(flex_direction: FlexDirection::Row, column_gap: 1u32, padding_left: 1u32, padding_right: 1u32, margin_top: 1u32) {
-                    Text(content: "ctrl-g to edit in external editor".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                    View {
+                        Text(segments: Some(segments), color: theme.inactive, wrap: TextWrap::Wrap)
+                    }
                     #(show_save_message.get().then(|| element! {
-                        Text(content: " · ✓ Plan saved!".to_string(), color: theme.success, wrap: TextWrap::NoWrap)
+                        View {
+                            Text(
+                                segments: Some(vec![
+                                    StyledSegment::new(" · "),
+                                    {
+                                        let mut saved = StyledSegment::new(format!("{}Plan saved!", crate::constants::figures::figures().tick));
+                                        saved.styles.color = Some(theme.success);
+                                        saved
+                                    },
+                                ]),
+                                color: theme.inactive,
+                                wrap: TextWrap::Wrap,
+                            )
+                        }
                     }))
-                }
-            }))
-            #(editor_error.read().clone().map(|error| element! {
-                View(padding_left: 1u32, padding_right: 1u32) {
-                    Text(content: error, color: theme.warning, wrap: TextWrap::Wrap)
                 }
             }))
         }
@@ -604,9 +933,9 @@ pub fn ExitPlanModePermissionRequest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys_async};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -618,7 +947,11 @@ mod tests {
         TerminalEvent::Key(event)
     }
 
-    fn exit_request(plan: &str) -> PermissionRequestData {
+    fn chars(text: &str) -> Vec<TerminalEvent> {
+        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+    }
+
+    fn exit_request() -> PermissionRequestData {
         PermissionRequestData {
             permission_result: None,
             id: "req".to_string(),
@@ -630,11 +963,10 @@ mod tests {
             message: String::new(),
             input_summary: String::new(),
             input: serde_json::json!({
-                "plan": plan,
-                "allowedPrompts": [{"tool":"Bash", "prompt":"run tests"}]
+                "allowedPrompts": [{"tool": "Bash", "prompt": "run tests"}]
             }),
             call_input: None,
-            rule: PermissionRuleValue::new("ExitPlanMode", Some("plan".to_string())),
+            rule: PermissionRuleValue::new("ExitPlanMode", None),
             suggestions: Vec::new(),
             blocked_path: None,
             metadata: None,
@@ -643,164 +975,807 @@ mod tests {
         }
     }
 
-    #[test]
-    fn build_plan_approval_options_matches_ported_official_order() {
-        let options = build_plan_approval_options();
-        assert_eq!(options[0].label, "Yes, auto-accept edits");
-        assert_eq!(options[1].label, "Yes, manually approve edits");
-        assert_eq!(options[2].label, "No, keep planning");
-    }
-
-    #[test]
-    fn exit_plan_mode_permission_request_renders_plan_and_requested_permissions() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ExitPlanModePermissionRequest(request: Some(exit_request("## Plan\n- edit files")))
-            }
+    /// An isolated config home whose session plan file holds `plan` (none
+    /// when `None`), as `getPlan()` reads it.
+    fn plan_home(
+        plan: Option<&str>,
+    ) -> (
+        crate::utils::test_env::IsolatedModelOptions,
+        crate::utils::test_env::TestEnvGuard<'static>,
+    ) {
+        let (home, lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        crate::utils::plans::clear_plans_directory_cache();
+        if let Some(plan) = plan {
+            let path = crate::utils::plans::get_plan_file_path(None);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, plan).unwrap();
         }
-        .render(Some(120))
-        .to_string();
-
-        assert!(text.contains("Ready to code?"), "canvas=\n{text}");
-        assert!(text.contains("Here is Claude's plan:"), "canvas=\n{text}");
-        assert!(text.contains("edit files"), "canvas=\n{text}");
-        assert!(text.contains("Requested permissions:"), "canvas=\n{text}");
-        assert!(text.contains("Bash(prompt run tests)"), "canvas=\n{text}");
-        assert!(text.contains("Yes, auto-accept edits"), "canvas=\n{text}");
+        (home, lock)
     }
 
-    #[test]
-    fn exit_plan_mode_permission_request_renders_empty_plan_branch() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ExitPlanModePermissionRequest(request: Some(exit_request("")))
-            }
-        }
-        .render(Some(100))
-        .to_string();
+    #[derive(Default, Props)]
+    struct ExitPlanHarnessProps {
+        bypass_available: bool,
+        /// The store to mount under, for a test that reads it back; else one
+        /// in plan mode with `bypass_available`.
+        store: Option<crate::state::store::AppStore>,
+        /// Provide the external-editor runtime (`$VISUAL` names the editor).
+        with_editor: bool,
+        sink: Option<Arc<Mutex<Vec<PermissionPromptResponse>>>>,
+        clipboard_image: Option<crate::utils::image_paste::ClipboardImage>,
+    }
 
-        assert!(text.contains("Exit plan mode?"), "canvas=\n{text}");
-        assert!(
-            text.contains("Claude wants to exit plan mode"),
-            "canvas=\n{text}"
+    /// A store in plan mode with `context` applied to its permission context.
+    fn plan_store(
+        context: impl FnOnce(&mut ToolPermissionContext),
+    ) -> crate::state::store::AppStore {
+        let mut state = crate::state::app_state_store::AppState::default();
+        let permission_context = Arc::make_mut(&mut state.tool_permission_context);
+        permission_context.mode = PermissionMode::Plan;
+        context(permission_context);
+        crate::state::store::AppStore::new(state, None)
+    }
+
+    /// Draws the store's overlays, the current notification's key and every
+    /// answer (`Choice` or `Choice:feedback`); `sink` keeps the answers whole.
+    #[component]
+    fn ExitPlanHarness(
+        props: &ExitPlanHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let bypass_available = props.bypass_available;
+        let given_store = props.store.clone();
+        let store = hooks.use_const(move || {
+            given_store.unwrap_or_else(|| {
+                plan_store(|context| {
+                    context.is_bypass_permissions_mode_available = bypass_available;
+                })
+            })
+        });
+        let editor_runtime = ExternalEditorRuntime::new(hooks.use_app());
+        let with_editor = props.with_editor;
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
         );
-        assert!(text.contains("Yes"), "canvas=\n{text}");
-        assert!(text.contains("No"), "canvas=\n{text}");
-    }
-
-    #[test]
-    fn plan_approval_response_carries_updated_plan_and_accept_feedback() {
-        let response =
-            exit_plan_mode_selection_to_prompt_response(ExitPlanModePermissionSelection {
-                value: ExitPlanModePermissionOptionValue::YesDefaultKeepContext,
-                plan: "Edited plan".to_string(),
-                feedback: Some("also update the README".to_string()),
-                // Maps to: CC `ExitPlanModePermissionRequest.tsx:604-634` (approval omits image blocks).
-                content_blocks: vec![PermissionContentBlock::image_base64("image/png", "AAAA")],
-            });
-
-        assert_eq!(response.choice, PermissionPromptChoice::AllowOnce);
-        assert_eq!(
-            response.updated_input.as_ref().unwrap()["plan"],
-            "Edited plan"
-        );
-        assert_eq!(response.feedback.as_deref(), Some("also update the README"));
-        assert!(response.content_blocks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_escape_dispatches_no() {
-        let selected = Arc::new(Mutex::new(Vec::new()));
-        let selected_clone = selected.clone();
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ExitPlanModePermissionRequest(
-                    request: Some(exit_request("Plan body")),
-                    on_select: move |value| selected_clone.lock().unwrap().push(value),
-                )
-            }
+        let calls = hooks.use_state(Vec::<String>::new);
+        let snapshot = store.get();
+        let overlays = {
+            let mut overlays = snapshot.active_overlays.iter().cloned().collect::<Vec<_>>();
+            overlays.sort();
+            overlays.join(",")
         };
-        play_keys_async(
-            app.into_any(),
-            (120, 30),
-            KeyBatch::each(vec![key(KeyCode::Esc)]),
-        )
-        .await;
-        assert_eq!(
-            selected.lock().unwrap().as_slice(),
-            &[ExitPlanModePermissionOptionValue::No]
+        let notification = snapshot
+            .notifications
+            .current
+            .as_ref()
+            .map(|notification| notification.key.clone())
+            .unwrap_or_default();
+        let shown = format!(
+            "overlays=[{overlays}] notification=[{notification}] calls=[{}]",
+            calls.read().join(",")
         );
-    }
-
-    #[tokio::test]
-    async fn plan_rejection_detail_carries_feedback_and_current_plan() {
-        let details = Arc::new(Mutex::new(Vec::<ExitPlanModePermissionSelection>::new()));
-        let details_for_handler = Arc::clone(&details);
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
+        let sink = props.sink.clone();
+        let dialog = element! {
+            View(flex_direction: FlexDirection::Column) {
                 ExitPlanModePermissionRequest(
-                    request: Some(exit_request("Plan body")),
-                    on_select_detail: move |detail| details_for_handler.lock().unwrap().push(detail),
+                    request: Some(exit_request()),
+                    clipboard_image_override: props.clipboard_image.clone(),
+                    on_select: move |response: PermissionPromptResponse| {
+                        let mut calls = calls;
+                        calls.write().push(match &response.feedback {
+                            Some(feedback) => format!("{:?}:{feedback}", response.choice),
+                            None => format!("{:?}", response.choice),
+                        });
+                        if let Some(sink) = &sink {
+                            sink.lock().unwrap().push(response);
+                        }
+                    },
                 )
-            }
-        };
-        let events = vec![
-            key(KeyCode::Down),
-            key(KeyCode::Down),
-            key(KeyCode::Char('r')),
-            key(KeyCode::Char('e')),
-            key(KeyCode::Char('v')),
-            key(KeyCode::Enter),
-        ];
-        play_keys_async(app.into_any(), (120, 30), KeyBatch::each(events)).await;
-        let details = details.lock().unwrap();
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].value, ExitPlanModePermissionOptionValue::No);
-        assert_eq!(details[0].plan, "Plan body");
-        assert_eq!(details[0].feedback.as_deref(), Some("rev"));
-        assert!(details[0].content_blocks.is_empty());
-    }
-
-    #[tokio::test]
-    async fn plan_rejection_image_paste_reaches_permission_response() {
-        let details = Arc::new(Mutex::new(Vec::<ExitPlanModePermissionSelection>::new()));
-        let details_for_handler = Arc::clone(&details);
-        let child = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ExitPlanModePermissionRequest(
-                    request: Some(exit_request("Plan body")),
-                    clipboard_image_override: Some(crate::utils::image_paste::ClipboardImage {
-                        base64: "BBBB".to_string(),
-                        media_type: "image/jpeg".to_string(),
-                        dimensions: None,
-                    }),
-                    on_select_detail: move |detail| details_for_handler.lock().unwrap().push(detail),
-                )
+                Text(content: shown)
             }
         }
         .into_any();
-        let app = crate::keybindings::keybinding_provider_setup::test_keybinding_root(child);
-        // The clipboard is read on a thread and the image attaches a render
-        // later (CC `select-input-option.tsx:150-166` awaits it too), so
-        // Enter waits for its reference to show.
-        let mut batches = KeyBatch::each(vec![
-            key(KeyCode::Down),
-            key(KeyCode::Down),
-            modified_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
-        ]);
-        batches.push(KeyBatch::after("[Image #0]", vec![key(KeyCode::Enter)]));
-        play_keys_async(app, (120, 30), batches).await;
+        let dialog = if with_editor {
+            element! {
+                ContextProvider(value: Context::owned(editor_runtime)) {
+                    #(dialog)
+                }
+            }
+            .into_any()
+        } else {
+            dialog
+        };
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        #(dialog)
+                    }
+                }
+            }
+        }
+    }
 
-        let detail = details.lock().unwrap().first().cloned().expect("selection");
-        assert_eq!(detail.value, ExitPlanModePermissionOptionValue::No);
+    /// What the harness drew: the end state (`settled.last()`) and the last
+    /// frame, whose answer list also shows an answer repeated on exit.
+    struct Played {
+        settled: String,
+        last: String,
+    }
+
+    fn harness(props: ExitPlanHarnessProps) -> AnyElement<'static> {
+        element!(ExitPlanHarness(
+            bypass_available: props.bypass_available,
+            store: props.store,
+            with_editor: props.with_editor,
+            sink: props.sink,
+            clipboard_image: props.clipboard_image,
+        ))
+        .into_any()
+    }
+
+    fn played(played: crate::utils::test_render::Played) -> Played {
+        Played {
+            settled: played.settled.last().expect("a frame").to_string(),
+            last: played.frames.last().expect("a frame").to_string(),
+        }
+    }
+
+    fn play(props: ExitPlanHarnessProps, batches: Vec<KeyBatch>) -> Played {
+        played(play_keys(harness(props), (120, 40), batches))
+    }
+
+    /// The overlay is up: the dialog is ready for keys.
+    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
+        KeyBatch::after("overlays=[select]", keys)
+    }
+
+    /// The process-wide plan-exit and auto-mode state, cleared before a
+    /// test answers so what it reads afterwards is what the dialog wrote.
+    fn clear_exit_state() {
+        crate::bootstrap::state::set_has_exited_plan_mode(false);
+        crate::bootstrap::state::set_needs_plan_mode_exit_attachment(false);
+        crate::bootstrap::state::set_needs_auto_mode_exit_attachment(false);
+        crate::utils::permissions::auto_mode_state::set_auto_mode_active(false);
+    }
+
+    /// `(hasExitedPlanMode, needsPlanModeExitAttachment)`.
+    fn exit_state() -> (bool, bool) {
+        (
+            crate::bootstrap::state::has_exited_plan_mode_in_session(),
+            crate::bootstrap::state::needs_plan_mode_exit_attachment(),
+        )
+    }
+
+    fn session_mode(mode: PermissionMode) -> PermissionUpdate {
+        PermissionUpdate::SetMode {
+            destination: PermissionUpdateDestination::Session,
+            mode,
+        }
+    }
+
+    /// CC `:972-1009`: the keep-context slot by priority auto > bypass >
+    /// edits, then the manual option and the "No" input row.
+    #[test]
+    fn build_plan_approval_options_matches_official_slots() {
+        let labels = |options: Vec<PlanApprovalOption>| {
+            options
+                .into_iter()
+                .map(|option| (option.label, option.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(build_plan_approval_options(Some(true), true)),
+            vec![
+                (
+                    "Yes, and use auto mode".to_string(),
+                    ResponseValue::YesResumeAutoMode
+                ),
+                (
+                    "Yes, manually approve edits".to_string(),
+                    ResponseValue::YesDefaultKeepContext
+                ),
+                ("No, keep planning".to_string(), ResponseValue::No),
+            ]
+        );
+        assert_eq!(
+            labels(build_plan_approval_options(None, true))[0],
+            (
+                "Yes, and bypass permissions".to_string(),
+                ResponseValue::YesAcceptEditsKeepContext
+            )
+        );
+        assert_eq!(
+            labels(build_plan_approval_options(Some(false), false))[0],
+            (
+                "Yes, auto-accept edits".to_string(),
+                ResponseValue::YesAcceptEditsKeepContext
+            )
+        );
+        let no = build_plan_approval_options(None, false).remove(2);
+        assert_eq!(
+            no,
+            PlanApprovalOption {
+                label: "No, keep planning".to_string(),
+                value: ResponseValue::No,
+                placeholder: Some("Tell Claude what to change".to_string()),
+                description: Some("shift+tab to approve with this feedback".to_string()),
+            }
+        );
+    }
+
+    /// CC `:120-150`: the session mode as its external mode — `auto`
+    /// becomes `default` — and, with classifier permissions off (an
+    /// external build), no prompt rules.
+    #[test]
+    fn build_permission_updates_matches_official_external_mode() {
+        let prompts = [AllowedPrompt {
+            tool: "Bash".to_string(),
+            prompt: "run tests".to_string(),
+        }];
+        assert!(!crate::utils::permissions::bash_classifier::is_classifier_permissions_enabled());
+        assert_eq!(
+            build_permission_updates(PermissionMode::AcceptEdits, Some(&prompts)),
+            vec![session_mode(PermissionMode::AcceptEdits)]
+        );
+        assert_eq!(
+            build_permission_updates(PermissionMode::Auto, None),
+            vec![session_mode(PermissionMode::Default)]
+        );
+    }
+
+    /// CC `:293-306`, `:850-909`: the V2 plan comes from the plan file; the
+    /// options are the shared Select's, numbered under its overlay, the "No"
+    /// row showing its placeholder (no `inlineDescriptions`) and the
+    /// shift+tab hint; requested permissions show only with classifier
+    /// permissions on.
+    #[test]
+    fn exit_plan_mode_renders_the_plan_file_and_the_shared_select() {
+        let _home = plan_home(Some("## Plan\n- edit files"));
+        let first = play(ExitPlanHarnessProps::default(), vec![ready(Vec::new())]);
+        for line in [
+            "Ready to code?",
+            "Here is Claude's plan:",
+            "edit files",
+            "❯ 1. Yes, auto-accept edits",
+            "2. Yes, manually approve edits",
+            "3. Tell Claude what to change",
+            "shift+tab to approve with this feedback",
+        ] {
+            assert!(
+                first.settled.contains(line),
+                "{line}\nframe=\n{}",
+                first.settled
+            );
+        }
+        assert!(
+            !first.settled.contains("No, keep planning"),
+            "frame=\n{}",
+            first.settled
+        );
+        assert!(
+            !first.settled.contains("Requested permissions:"),
+            "frame=\n{}",
+            first.settled
+        );
+        assert!(
+            first.last.contains("overlays=[select]") && first.last.contains("calls=[]"),
+            "frame=\n{}",
+            first.last
+        );
+    }
+
+    /// CC `:580-610`: a keep-context approval writes the plan-exit state
+    /// and answers with the session mode — acceptEdits, or bypass when it
+    /// is available — an empty input for V2 (the tool reads the file), and
+    /// no feedback.
+    #[test]
+    fn exit_plan_mode_approval_sets_the_session_mode_and_the_exit_state() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let played = play(
+            ExitPlanHarnessProps {
+                sink: Some(Arc::clone(&sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert!(
+            played.last.contains("calls=[AllowOnce]"),
+            "frame=\n{}",
+            played.last
+        );
+        let answer = sink.lock().unwrap().remove(0);
+        assert_eq!(
+            answer.permission_updates,
+            vec![session_mode(PermissionMode::AcceptEdits)]
+        );
+        assert_eq!(answer.updated_input, Some(serde_json::json!({})));
+        assert!(crate::bootstrap::state::has_exited_plan_mode_in_session());
+        assert!(crate::bootstrap::state::needs_plan_mode_exit_attachment());
+
+        let manual_sink = Arc::new(Mutex::new(Vec::new()));
+        play(
+            ExitPlanHarnessProps {
+                sink: Some(Arc::clone(&manual_sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Char('2'))])],
+        );
+        assert_eq!(
+            manual_sink.lock().unwrap()[0].permission_updates,
+            vec![session_mode(PermissionMode::Default)]
+        );
+
+        let bypass_sink = Arc::new(Mutex::new(Vec::new()));
+        let bypass = play(
+            ExitPlanHarnessProps {
+                bypass_available: true,
+                sink: Some(Arc::clone(&bypass_sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert!(
+            bypass.settled.contains("1. Yes, and bypass permissions"),
+            "frame=\n{}",
+            bypass.settled
+        );
+        assert_eq!(
+            bypass_sink.lock().unwrap()[0].permission_updates,
+            vec![session_mode(PermissionMode::BypassPermissions)]
+        );
+    }
+
+    /// CC `:639-679`, `select.tsx:787-799`, `:693-705`: "No" with feedback
+    /// rejects with it; Enter on the empty row cancels; Esc rejects with
+    /// nothing.
+    #[test]
+    fn exit_plan_mode_rejects_with_feedback_or_cancels() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let to_no = || {
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+            ]
+        };
+        let mut typed = to_no();
+        typed.push(KeyBatch::after("❯ 3.", chars("rev")));
+        typed.push(KeyBatch::after("rev", vec![key(KeyCode::Enter)]));
+        let feedback = play(ExitPlanHarnessProps::default(), typed);
+        assert!(
+            feedback.last.contains("calls=[Deny:rev]"),
+            "frame=\n{}",
+            feedback.last
+        );
+
+        let mut empty = to_no();
+        empty.push(KeyBatch::after("❯ 3.", vec![key(KeyCode::Enter)]));
+        let empty = play(ExitPlanHarnessProps::default(), empty);
+        assert!(
+            empty.last.contains("calls=[Deny]"),
+            "frame=\n{}",
+            empty.last
+        );
+
+        let esc = play(
+            ExitPlanHarnessProps::default(),
+            vec![ready(vec![key(KeyCode::Esc)])],
+        );
+        assert!(esc.last.contains("calls=[Deny]"), "frame=\n{}", esc.last);
+        assert_eq!(exit_state(), (false, false), "a reject stays in plan mode");
+    }
+
+    /// CC `:380-386`, `:390-392`: Shift+Tab approves with auto-accept edits,
+    /// carrying what was typed in the "No" row ("approve with this
+    /// feedback").
+    #[test]
+    fn exit_plan_mode_shift_tab_approves_with_the_typed_feedback() {
+        let _home = plan_home(Some("Plan body"));
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let played = play(
+            ExitPlanHarnessProps {
+                sink: Some(Arc::clone(&sink)),
+                ..Default::default()
+            },
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 3.", chars("also docs")),
+                KeyBatch::after("also docs", vec![key(KeyCode::BackTab)]),
+            ],
+        );
+        assert!(
+            played.last.contains("calls=[AllowOnce:also docs]"),
+            "frame=\n{}",
+            played.last
+        );
+        assert_eq!(
+            sink.lock().unwrap()[0].permission_updates,
+            vec![session_mode(PermissionMode::AcceptEdits)]
+        );
+    }
+
+    /// CC `:763-840`: with no plan, "Exit plan mode?" and a Yes/No Select;
+    /// Yes writes the plan-exit state and sets the session mode to default
+    /// with an empty input; No and Esc reject.
+    #[test]
+    fn exit_plan_mode_empty_plan_answers_through_its_own_select() {
+        let _home = plan_home(None);
+        clear_exit_state();
+        let no = play(
+            ExitPlanHarnessProps::default(),
+            vec![ready(vec![key(KeyCode::Char('2'))])],
+        );
+        assert!(no.last.contains("calls=[Deny]"), "frame=\n{}", no.last);
+        let esc = play(
+            ExitPlanHarnessProps::default(),
+            vec![ready(vec![key(KeyCode::Esc)])],
+        );
+        assert!(esc.last.contains("calls=[Deny]"), "frame=\n{}", esc.last);
+        assert_eq!(exit_state(), (false, false), "a reject leaves plan mode");
+
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let yes = play(
+            ExitPlanHarnessProps {
+                sink: Some(Arc::clone(&sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert!(
+            yes.settled.contains("Exit plan mode?")
+                && yes.settled.contains("Claude wants to exit plan mode"),
+            "frame=\n{}",
+            yes.settled
+        );
+        assert!(
+            yes.last.contains("calls=[AllowOnce]"),
+            "frame=\n{}",
+            yes.last
+        );
+        let answer = sink.lock().unwrap().remove(0);
+        assert_eq!(
+            answer.permission_updates,
+            vec![session_mode(PermissionMode::Default)]
+        );
+        assert_eq!(answer.updated_input, Some(serde_json::json!({})));
+        assert_eq!(exit_state(), (true, true));
+    }
+
+    fn ctrl_g() -> TerminalEvent {
+        modified_key(KeyCode::Char('g'), KeyModifiers::CONTROL)
+    }
+
+    /// A fake `$VISUAL`: a shell script running `body` with the file to edit
+    /// as `$1`. `$VISUAL` must be set before the editor is first resolved
+    /// (`external_editor_command` is resolved once per process, and nextest
+    /// runs each test in its own).
+    #[cfg(unix)]
+    fn fake_editor(body: &str) -> (PathBuf, crate::utils::test_env::EnvVarGuard) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!(
+            "cometix-plan-editor-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        let visual = crate::utils::test_env::EnvVarGuard::set("VISUAL", &script);
+        (script, visual)
+    }
+
+    /// Mounts the harness with the editor runtime, sends Ctrl+G once the
+    /// overlay is up, and returns the first frame after it that `holds`
+    /// (`None` if the render loop ends first). After the terminal comes back
+    /// from the editor the key path does not resume under the mock terminal,
+    /// so no key can follow the edit (`play_keys` ends there); what the edit
+    /// leads to is read from the frames. 300 columns keep the footer — the
+    /// editor name, the plan file's temp path and "Plan saved!" — on one line.
+    async fn frame_after_ctrl_g(holds: impl Fn(&str) -> bool) -> Option<String> {
+        use futures::StreamExt as _;
+        let (keys, events) = futures::channel::mpsc::unbounded();
+        let mut app = element!(ExitPlanHarness(with_editor: true));
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(300, 40),
+            ));
+        let mut sent = false;
+        eprintln!("waiting for: the overlay, then the frame after the edit");
+        while let Some(frame) = frames.next().await {
+            let text = frame.to_string();
+            if !sent && text.contains("overlays=[select]") {
+                keys.unbounded_send(ctrl_g()).expect("send Ctrl+G");
+                sent = true;
+            } else if sent && holds(&text) {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    /// CC `:348-354`: a failed V2 edit is a warning notification keyed
+    /// `external-editor-error` (here the editor exits non-zero), and no
+    /// "Plan saved!". Notification timers need the multi-thread runtime.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exit_plan_mode_ctrl_g_reports_an_editor_failure_as_a_notification() {
+        let _home = plan_home(Some("Plan body"));
+        let (_script, _visual) = fake_editor("exit 1");
+        let frame =
+            frame_after_ctrl_g(|text| text.contains("notification=[external-editor-error]"))
+                .await
+                .expect("the editor failure notified");
+        assert!(!frame.contains("Plan saved!"), "frame=\n{frame}");
+        assert!(frame.contains("calls=[]"), "frame=\n{frame}");
+    }
+
+    /// CC `:346-360`, `:911-929`: Ctrl+G edits the plan file; a read-back
+    /// shows "Plan saved!" in the footer, which names the editor and the
+    /// plan file, even when nothing changed.
+    #[cfg(unix)]
+    #[test]
+    fn exit_plan_mode_ctrl_g_saves_an_unchanged_plan() {
+        let _home = plan_home(Some("Plan body"));
+        let (_script, _visual) = fake_editor("exit 0");
+        let frame =
+            futures::executor::block_on(frame_after_ctrl_g(|text| text.contains("Plan saved!")))
+                .expect("the read-back showed Plan saved!");
+        assert!(frame.contains("Plan body"), "frame=\n{frame}");
+        let compact = frame.split_whitespace().collect::<String>();
+        let plan_path = crate::utils::file::get_display_path(
+            &crate::utils::plans::get_plan_file_path(None)
+                .display()
+                .to_string(),
+        )
+        .split_whitespace()
+        .collect::<String>();
+        assert!(
+            compact.contains("ctrl-gtoeditin") && compact.contains(&format!("·{plan_path}")),
+            "frame=\n{frame}"
+        );
+    }
+
+    /// CC `:356-360`: a changed read-back replaces the plan shown.
+    #[cfg(unix)]
+    #[test]
+    fn exit_plan_mode_ctrl_g_edit_replaces_the_plan() {
+        let _home = plan_home(Some("Plan body"));
+        let (_script, _visual) = fake_editor("printf 'Edited plan\\n' > \"$1\"");
+        let frame = futures::executor::block_on(frame_after_ctrl_g(|text| {
+            text.contains("Edited plan") && text.contains("Plan saved!")
+        }))
+        .expect("the edited plan shown");
+        assert!(!frame.contains("Plan body"), "frame=\n{frame}");
+    }
+
+    /// CC `:427`: V2 passes the plan only when it was edited locally.
+    #[test]
+    fn exit_plan_mode_approval_passes_the_plan_only_when_edited_locally() {
+        let _home = plan_home(Some("Plan body"));
+        let store = plan_store(|_| {});
+        let context = ToolPermissionContext::default();
+        let answer = |plan_edited_locally| {
+            handle_response(
+                ResponseValue::YesDefaultKeepContext,
+                &ResponseContext {
+                    store: &store,
+                    tool_permission_context: &context,
+                    plan_feedback: "",
+                    current_plan: "Edited plan\n",
+                    plan_edited_locally,
+                    is_v2: true,
+                    allowed_prompts: None,
+                    image_blocks: Vec::new(),
+                },
+            )
+            .expect("an approval")
+            .updated_input
+        };
+        assert_eq!(answer(false), Some(serde_json::json!({})));
+        assert_eq!(
+            answer(true),
+            Some(serde_json::json!({ "plan": "Edited plan\n" }))
+        );
+    }
+
+    /// A dangerous allow rule auto mode strips (`permissionSetup.ts`
+    /// `findDangerousClassifierPermissions`).
+    fn python_rule() -> PermissionRuleValue {
+        PermissionRuleValue::new("Bash", Some("python:*".to_string()))
+    }
+
+    fn allow_rules(store: &crate::state::store::AppStore) -> Vec<PermissionRuleValue> {
+        store
+            .get()
+            .tool_permission_context
+            .always_allow_rules
+            .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// CC `:575-590`: with the auto-mode gate closed after the dialog
+    /// rendered, "Yes, and use auto mode" falls back to the default mode
+    /// instead of leaving the row unanswered.
+    #[test]
+    fn exit_plan_mode_resume_auto_falls_back_to_default_with_the_gate_closed() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let _model = crate::utils::test_env::EnvVarGuard::set(
+            "ANTHROPIC_MODEL",
+            "claude-3-5-haiku-20241022",
+        );
+        assert!(!crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled());
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let played = play(
+            ExitPlanHarnessProps {
+                store: Some(plan_store(|context| {
+                    context.is_auto_mode_available = Some(true);
+                })),
+                sink: Some(Arc::clone(&sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert!(
+            played.settled.contains("1. Yes, and use auto mode"),
+            "frame=\n{}",
+            played.settled
+        );
+        assert_eq!(
+            sink.lock().unwrap()[0].permission_updates,
+            vec![session_mode(PermissionMode::Default)]
+        );
+        assert_eq!(exit_state(), (true, true));
+        assert!(!crate::utils::permissions::auto_mode_state::is_auto_mode_active());
+    }
+
+    /// CC `:545-573`: with the gate open, "Yes, and use auto mode" turns
+    /// auto mode on, sets the mode to auto with the dangerous rules
+    /// stripped, and answers with no updates.
+    #[test]
+    fn exit_plan_mode_resume_auto_turns_auto_mode_on_with_the_gate_open() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let _model =
+            crate::utils::test_env::EnvVarGuard::set("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+        assert!(crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled());
+        let store = plan_store(|context| {
+            context.is_auto_mode_available = Some(true);
+            context.pre_plan_mode = Some(PermissionMode::Default);
+            context.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::LocalSettings,
+                vec![python_rule()],
+            );
+        });
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        play(
+            ExitPlanHarnessProps {
+                store: Some(store.clone()),
+                sink: Some(Arc::clone(&sink)),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        let answer = sink.lock().unwrap().remove(0);
+        assert!(answer.permission_updates.is_empty() && answer.permission_updates_explicit);
+        assert_eq!(exit_state(), (true, true));
+        assert!(crate::utils::permissions::auto_mode_state::is_auto_mode_active());
+        let context = store.get().tool_permission_context.clone();
+        assert_eq!(context.mode, PermissionMode::Auto);
+        assert_eq!(context.pre_plan_mode, None);
+        assert!(allow_rules(&store).is_empty());
+        assert!(
+            context
+                .stripped_dangerous_rules
+                .as_ref()
+                .is_some_and(|stripped| {
+                    stripped
+                        .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+                        .is_some_and(|rules| rules == &vec![python_rule()])
+                })
+        );
+    }
+
+    /// The store of a plan entered from auto mode: auto active, the
+    /// dangerous rule stripped and kept aside.
+    fn store_after_auto_during_plan() -> crate::state::store::AppStore {
+        crate::utils::permissions::auto_mode_state::set_auto_mode_active(true);
+        plan_store(|context| {
+            context.pre_plan_mode = Some(PermissionMode::Auto);
+            context.stripped_dangerous_rules = Some(std::collections::HashMap::from([(
+                crate::types::permissions::PermissionRuleSource::LocalSettings,
+                vec![python_rule()],
+            )]));
+        })
+    }
+
+    fn assert_auto_mode_ended(store: &crate::state::store::AppStore) {
+        assert!(!crate::utils::permissions::auto_mode_state::is_auto_mode_active());
+        assert!(crate::bootstrap::state::needs_auto_mode_exit_attachment());
+        let context = store.get().tool_permission_context.clone();
+        assert_eq!(context.pre_plan_mode, None);
+        assert_eq!(context.stripped_dangerous_rules, None);
+        assert_eq!(allow_rules(store), vec![python_rule()]);
+    }
+
+    /// CC `:431-452`: approving a plan for anything but auto, after auto
+    /// mode was used during it, turns auto off, flags its exit and restores
+    /// the stripped rules.
+    #[test]
+    fn exit_plan_mode_approval_ends_auto_mode_used_during_the_plan() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let store = store_after_auto_during_plan();
+        play(
+            ExitPlanHarnessProps {
+                store: Some(store.clone()),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert_auto_mode_ended(&store);
+    }
+
+    /// CC `:774-788`: the empty plan's Yes does the same.
+    #[test]
+    fn exit_plan_mode_empty_plan_yes_ends_auto_mode_used_during_the_plan() {
+        let _home = plan_home(None);
+        clear_exit_state();
+        let store = store_after_auto_during_plan();
+        play(
+            ExitPlanHarnessProps {
+                store: Some(store.clone()),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert_auto_mode_ended(&store);
+    }
+
+    /// CC `:653-678`: a pasted image goes with the reject, as
+    /// "(See attached image)" when nothing was typed.
+    #[test]
+    fn exit_plan_mode_rejects_with_a_pasted_image() {
+        let _home = plan_home(Some("Plan body"));
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let played = play(
+            ExitPlanHarnessProps {
+                sink: Some(Arc::clone(&sink)),
+                clipboard_image: Some(crate::utils::image_paste::ClipboardImage {
+                    base64: "BBBB".to_string(),
+                    media_type: "image/jpeg".to_string(),
+                    dimensions: None,
+                }),
+                ..Default::default()
+            },
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after(
+                    "❯ 3.",
+                    vec![modified_key(KeyCode::Char('v'), KeyModifiers::CONTROL)],
+                ),
+                // The clipboard is read on a thread and the image attaches a
+                // render later (CC `select-input-option.tsx:150-166` awaits
+                // it too), so Enter waits for its reference to show.
+                KeyBatch::after("[Image #0]", vec![key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            played.last.contains("calls=[Deny:(See attached image)]"),
+            "frame=\n{}",
+            played.last
+        );
+        let answer = sink.lock().unwrap().remove(0);
         assert!(matches!(
-            detail.content_blocks.as_slice(),
+            answer.content_blocks.as_slice(),
             [PermissionContentBlock::Image { source }]
                 if source.media_type == "image/jpeg" && source.data == "BBBB"
         ));
-        let response = exit_plan_mode_selection_to_prompt_response(detail);
-        assert_eq!(response.choice, PermissionPromptChoice::Deny);
-        assert_eq!(response.feedback.as_deref(), Some("(See attached image)"));
-        assert_eq!(response.content_blocks.len(), 1);
     }
 }

@@ -7,9 +7,7 @@ use super::bash_permission_request::{
 use super::enter_plan_mode_permission_request::{
     EnterPlanModePermissionRequest, enter_plan_mode_permission_option_to_prompt_choice,
 };
-use super::exit_plan_mode_permission_request::{
-    ExitPlanModePermissionRequest, exit_plan_mode_selection_to_prompt_response,
-};
+use super::exit_plan_mode_permission_request::ExitPlanModePermissionRequest;
 use super::fallback_permission_request::FallbackPermissionRequest;
 use super::file_edit_permission_request::FileEditPermissionRequest;
 use super::file_write_permission_request::FileWritePermissionRequest;
@@ -426,12 +424,8 @@ pub fn PermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
                 // Maps to: CC `hooks/toolPermission/PermissionContext.ts:269-316` single callback resolution.
-                on_select_detail: move |selection| {
-                    emit_prompt_response(
-                        &on_select,
-                        &on_select_response,
-                        exit_plan_mode_selection_to_prompt_response(selection),
-                    );
+                on_select: move |response| {
+                    emit_prompt_response(&on_select, &on_select_response, response);
                 },
             )
         }
@@ -797,7 +791,8 @@ mod tests {
             description: String::new(),
             message: String::new(),
             input_summary: String::new(),
-            input: serde_json::json!({ "plan": "## Plan\n- make the change" }),
+            // V2 reads the plan from the plan file, not the input.
+            input: serde_json::json!({}),
             call_input: None,
             rule: PermissionRuleValue::new("ExitPlanMode", Some("plan".to_string())),
             suggestions: Vec::new(),
@@ -1022,6 +1017,13 @@ mod tests {
     /// `app:interrupt` still reaches the dispatcher (CC :206-214).
     #[tokio::test]
     async fn ctrl_c_answers_nothing_in_the_tool_dialogs() {
+        // ExitPlanMode's plan view, not its empty-plan one: the V2 dialog
+        // reads the session's plan file.
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        crate::utils::plans::clear_plans_directory_cache();
+        let plan_path = crate::utils::plans::get_plan_file_path(None);
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(&plan_path, "## Plan\n- make the change").unwrap();
         for request in [
             bash_request(),
             powershell_request(),
@@ -1679,18 +1681,29 @@ mod tests {
         assert!(enter.contains("Enter plan mode?"), "canvas=\n{enter}");
         assert!(enter.contains("Yes, enter plan mode"), "canvas=\n{enter}");
 
+        // The V2 dialog reads the session's plan file and subscribes to the
+        // permission context (`ExitPlanModePermissionRequest.tsx:206`, `:305`).
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        crate::utils::plans::clear_plans_directory_cache();
+        let plan_path = crate::utils::plans::get_plan_file_path(None);
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(&plan_path, "## Plan\n- make the change").unwrap();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
         let exit = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(exit_plan_request()),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
-                )
+            ContextProvider(value: Context::owned(store)) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    PermissionRequest(
+                        request: Some(exit_plan_request()),
+                        on_select: move |_| {},
+                        on_cancel: move |_| {},
+                    )
+                }
             }
         }
         .render(Some(125))
         .to_string();
         assert!(exit.contains("Ready to code?"), "canvas=\n{exit}");
+        assert!(exit.contains("make the change"), "canvas=\n{exit}");
         assert!(exit.contains("Yes, auto-accept edits"), "canvas=\n{exit}");
     }
 

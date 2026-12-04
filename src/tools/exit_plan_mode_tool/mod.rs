@@ -10,6 +10,14 @@ pub mod constants;
 pub mod prompt;
 pub mod ui;
 
+/// Maps to: CC `ExitPlanModeV2Tool.ts:75` `AllowedPrompt`, an entry of the
+/// input's `allowedPrompts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowedPrompt {
+    pub tool: String,
+    pub prompt: String,
+}
+
 /// Maps to: CC `ExitPlanModeV2Tool.ts:64-73` `allowedPromptSchema`.
 fn allowed_prompt_schema() -> crate::utils::zod::Schema {
     use crate::utils::zod;
