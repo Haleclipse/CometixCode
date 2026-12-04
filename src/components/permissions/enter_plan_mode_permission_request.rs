@@ -63,6 +63,8 @@ pub struct EnterPlanModePermissionRequestProps<'a> {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: HandlerMut<'a, EnterPlanModePermissionOptionValue>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 /// Maps to: CC `<Select options={[...]}>` in EnterPlanModePermissionRequest.
@@ -141,6 +143,10 @@ pub fn EnterPlanModePermissionRequest<'a>(
         })
         .or(cancelled.then_some(EnterPlanModePermissionOptionValue::No));
     if let Some(value) = chosen {
+        // CC `:35-40`: `onDone(); onReject(); toolUseConfirm.onReject()`.
+        if value == EnterPlanModePermissionOptionValue::No {
+            (props.on_reject)(());
+        }
         (props.on_select)(value);
     }
     let navigation = state.navigation.snapshot();

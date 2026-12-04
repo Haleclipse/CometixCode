@@ -63,6 +63,8 @@ pub struct FilePermissionDialogProps {
     /// The chosen option's response, shaped as CC's `onChange` hands the
     /// option to its permission handler (`useFilePermissionDialog.ts:89-136`).
     pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 /// A file option as the shared Select takes it: an input row (Tab-to-amend)
@@ -271,6 +273,7 @@ pub fn FilePermissionDialog(
             file_path: props.path.clone(),
             operation_type: props.operation_type,
             on_select: props.on_select.clone(),
+            on_reject: props.on_reject.clone(),
         },
     );
     let options = file_dialog_result.options.clone();

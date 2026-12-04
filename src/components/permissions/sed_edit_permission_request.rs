@@ -26,6 +26,8 @@ pub struct SedEditPermissionRequestProps {
     pub sed_info: Option<SedEditInfo>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +213,7 @@ pub fn SedEditPermissionRequest(
             content: Some(content),
             path: file_path,
             tool_use_id: request.tool_use_id.clone(),
+            on_reject: props.on_reject.clone(),
             operation_type: FileOperationType::Write,
             worker_badge: props.worker_badge.clone(),
             on_select: move |mut response: PermissionPromptResponse| {

@@ -458,6 +458,9 @@ pub struct ExitPlanModePermissionRequestProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     /// The answer, shaped as CC's `toolUseConfirm.onAllow`/`onReject` calls.
     pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`: every reject
+    /// here calls it first (`:672-678`, `:702-704`, `:803-805`, `:832-834`).
+    pub on_reject: Handler<()>,
     /// Deterministic adapter seam for permission image-paste tests.
     pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
 }
@@ -704,12 +707,19 @@ pub fn ExitPlanModePermissionRequest(
     }
 
     let plan = current_plan.read().clone();
+    // Each reject here is `onDone(); onReject(); toolUseConfirm.onReject(…)`.
+    let answer = |response: PermissionPromptResponse| {
+        if response.choice == PermissionPromptChoice::Deny {
+            (props.on_reject)(());
+        }
+        (props.on_select)(response);
+    };
     if is_empty {
         // CC `:823-835`.
         if let Some(value) = accepted {
-            (props.on_select)(handle_empty_plan_response(value == "yes", &store));
+            answer(handle_empty_plan_response(value == "yes", &store));
         } else if cancelled {
-            (props.on_select)(handle_cancel());
+            answer(handle_cancel());
         }
     } else {
         let cx = ResponseContext {
@@ -745,7 +755,7 @@ pub fn ExitPlanModePermissionRequest(
             None
         };
         if let Some(response) = response {
-            (props.on_select)(response);
+            answer(response);
         }
     }
 

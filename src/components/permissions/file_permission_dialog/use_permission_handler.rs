@@ -3,7 +3,9 @@
 //! CC's handlers answer the row themselves (`onDone()`, then
 //! `toolUseConfirm.onAllow(...)` or `onReject(); toolUseConfirm.onReject(...)`).
 //! Here the answer is the `PermissionPromptResponse` each handler returns,
-//! which the dialog hands up for the REPL to apply. The unary and analytics
+//! which the dialog hands up for the REPL to apply; `handleReject`'s
+//! `onReject()` is called by `use_file_permission_dialog`'s `on_change`
+//! before it hands the answer up. The unary and analytics
 //! events (`logPermissionEvent`, `tengu_accept_submitted`,
 //! `tengu_reject_submitted`) are not sent.
 
@@ -73,7 +75,8 @@ fn handle_accept_session(
 }
 
 /// Maps to: CC `handleReject` (`:141-176`):
-/// `toolUseConfirm.onReject(options?.feedback)`.
+/// `toolUseConfirm.onReject(options?.feedback)` (its `onReject()` is the
+/// hook's, see the module doc).
 fn handle_reject(
     _params: &PermissionHandlerParams<'_>,
     options: PermissionHandlerOptions,

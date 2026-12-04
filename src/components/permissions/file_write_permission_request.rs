@@ -22,6 +22,8 @@ pub struct FileWritePermissionRequestProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -155,6 +157,7 @@ pub fn FileWritePermissionRequest(
             // `'write'`, for a new file too.
             path: path,
             tool_use_id: request.tool_use_id.clone(),
+            on_reject: props.on_reject.clone(),
             worker_badge: props.worker_badge.clone(),
             on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);

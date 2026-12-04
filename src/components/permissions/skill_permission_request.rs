@@ -52,6 +52,8 @@ pub struct SkillPermissionRequestProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     /// CC `handleSelect`'s decisions; Esc is a `Deny` here too.
     pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -214,6 +216,7 @@ pub fn SkillPermissionRequest(
     // CC :123-215 `handleSelect`: "yes" and "no" carry the amend feedback.
     let handle_select = {
         let on_select = props.on_select.clone();
+        let on_reject = props.on_reject.clone();
         let skill = skill.clone();
         Handler::from(move |(value, feedback): (String, Option<String>)| {
             let Some(value) = SkillPermissionOptionValue::from_value(&value) else {
@@ -227,13 +230,23 @@ pub fn SkillPermissionRequest(
                 ) => response.with_feedback(feedback),
                 _ => response,
             };
+            // CC :208-209: `toolUseConfirm.onReject(feedback)`, then
+            // `onReject()`. The answer here wakes the turn's thread at once,
+            // where CC's promise lets the turn go on only after both calls,
+            // so `on_reject` goes first: the queue is popped before the turn
+            // can read it.
+            if value == SkillPermissionOptionValue::No {
+                on_reject(());
+            }
             on_select(response);
         })
     };
     // CC :217-230 `handleCancel`: the rejection without feedback.
     let handle_cancel = {
         let on_select = props.on_select.clone();
+        let on_reject = props.on_reject.clone();
         Handler::from(move |()| {
+            on_reject(());
             on_select(PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         })
     };

@@ -5901,6 +5901,48 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         }
         snapshot.set(text);
     };
+    // Maps to: CC `REPL.tsx:2883-2899` `handleQueuedCommandOnCancel`, the
+    // permission dialogs' `onReject` (`:6037`): the editable queued commands
+    // go back to the input (`popAllEditable(inputValue, 0)`), the input to
+    // prompt mode, and their images among the pasted contents. PromptInput
+    // takes them as an owner update; it is unmounted under the dialog, so it
+    // remounts with the cursor at the end of the text (`PromptInput.tsx:372`).
+    let handle_queued_command_on_cancel = Handler::<()>::from(move |()| {
+        let input_value = prompt_input_snapshot.read().clone();
+        let Some(result) = crate::utils::message_queue_manager::pop_all_editable(&input_value, 0)
+        else {
+            return;
+        };
+        set_input_value(result.text.clone());
+        let mut restored_input = restored_input;
+        let previous = restored_input.read().clone();
+        let revision = previous
+            .as_ref()
+            .map_or(1, |update| update.revision.wrapping_add(1));
+        // CC's pastedContents is REPL state the update leaves alone unless
+        // there are images to add (`setPastedContents(prev => …)`). Here it is
+        // PromptInput's, echoed into the previous update each frame: this
+        // update replaces that one, so it carries it on, images added.
+        let mut pasted_contents = previous
+            .as_ref()
+            .and_then(|update| update.pasted_contents.clone());
+        if !result.images.is_empty() {
+            // Restore images from queued commands to pastedContents
+            let contents = pasted_contents.get_or_insert_with(Default::default);
+            for image in result.images {
+                contents.insert(image.id(), image);
+            }
+        }
+        restored_input.set(Some(
+            crate::components::prompt_input::PromptInputTextUpdate {
+                revision,
+                text: result.text,
+                mode: Some(crate::components::prompt_input::input_modes::PromptInputMode::Prompt),
+                pasted_contents,
+                cursor_offset: None,
+            },
+        ));
+    });
     hooks.use_future({
         let app_store = app_store.clone();
         let haiku_title_attempted_for_resume = Arc::clone(&haiku_title_attempted);
@@ -10469,6 +10511,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     messages: Arc::clone(&model_messages),
                     on_select_response: on_permission_response,
                     on_cancel: on_permission_cancel,
+                    // CC `REPL.tsx:6037` `onReject={handleQueuedCommandOnCancel}`.
+                    on_reject: handle_queued_command_on_cancel.clone(),
                 )
             }
             .into_any(),
@@ -26806,6 +26850,280 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// CC `REPL.tsx:2883-2899` `handleQueuedCommandOnCancel`, the dialogs'
+    /// `onReject` (`:6037`): rejecting the Bash dialog during a turn takes the
+    /// editable queued commands back into the input (`popAllEditable(inputValue,
+    /// 0)`) and the input back to prompt mode. The queue is empty afterwards
+    /// though the turn is still running, so nothing else dequeued it.
+    #[tokio::test]
+    async fn rejecting_a_permission_dialog_takes_queued_commands_back_into_the_input() {
+        let text = reject_the_bash_dialog_in_bash_mode(RejectScript {
+            queued: Some(crate::utils::message_queue_manager::QueuedCommand::new(
+                "queued follow-up",
+                "prompt",
+            )),
+            restored: Box::new(|text| prompt_input_row_reads(text, "❯ queued follow-up")),
+            ..RejectScript::default()
+        })
+        .await;
+        assert_eq!(
+            crate::utils::message_queue_manager::get_command_queue_length(),
+            0,
+            "the queued command went back into the input"
+        );
+        assert!(
+            !text.contains("! queued follow-up") && !text.contains("! for bash mode"),
+            "the input is back in prompt mode:\n{text}"
+        );
+    }
+
+    /// With nothing editable queued, `handleQueuedCommandOnCancel` returns
+    /// before `setInputMode('prompt')` (`REPL.tsx:2885`): the input keeps bash
+    /// mode across the dialog, as CC's REPL-owned `inputMode` does.
+    #[tokio::test]
+    async fn rejecting_a_permission_dialog_with_nothing_queued_keeps_the_input_mode() {
+        let text = reject_the_bash_dialog_in_bash_mode(RejectScript {
+            restored: Box::new(|text| text.contains("! for bash mode")),
+            ..RejectScript::default()
+        })
+        .await;
+        assert!(!text.contains("Do you want to proceed?"), "{text}");
+    }
+
+    /// CC `REPL.tsx:2890-2897`: with no images among the popped commands the
+    /// pasted contents stay as they were — here a paste truncated before the
+    /// dialog (`useMaybeTruncateInput`), its placeholder kept in the restored
+    /// input. Submitting during the turn queues the input
+    /// (`handlePromptSubmit.ts:336-343`) with the paste expanded back.
+    #[tokio::test]
+    async fn rejecting_a_permission_dialog_keeps_the_pasted_contents() {
+        let pasted = long_paste();
+        let submitted = reject_with_a_paste_then_submit(
+            &pasted,
+            crate::utils::message_queue_manager::QueuedCommand::new("queued follow-up", "prompt"),
+        )
+        .await;
+        // `popAllEditable` puts the queued text above the input.
+        assert!(
+            submitted.value == format!("queued follow-up\n{pasted}"),
+            "the paste is expanded back: {:?}",
+            submitted.value.lines().take(3).collect::<Vec<_>>()
+        );
+    }
+
+    /// CC `REPL.tsx:2890-2897`: the popped commands' images join the pasted
+    /// contents already there (`setPastedContents(prev => …)`): the submitted
+    /// input has both the paste expanded back and the image.
+    #[tokio::test]
+    async fn rejecting_a_permission_dialog_adds_the_queued_images_to_the_pasted_contents() {
+        use crate::components::prompt_input::input_paste::PastedContent;
+        let pasted = long_paste();
+        let mut queued = crate::utils::message_queue_manager::QueuedCommand::new(
+            "queued follow-up [Image #7]",
+            "prompt",
+        );
+        queued.pasted_contents = std::collections::BTreeMap::from([(
+            7,
+            PastedContent::Image {
+                id: 7,
+                media_type: Some("image/png".to_string()),
+                data: Some("AAAA".to_string()),
+                filename: None,
+                dimensions: None,
+                source_path: None,
+            },
+        )]);
+        let submitted = reject_with_a_paste_then_submit(&pasted, queued).await;
+        assert!(
+            submitted.value == format!("queued follow-up [Image #7]\n{pasted}"),
+            "the paste is expanded back: {:?}",
+            submitted.value.lines().take(3).collect::<Vec<_>>()
+        );
+        assert!(
+            matches!(
+                submitted.pasted_contents.get(&7),
+                Some(PastedContent::Image { .. })
+            ),
+            "{:?}",
+            submitted.pasted_contents.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// Past the truncation threshold (`inputPaste.ts`), so the input holds a
+    /// `[...Truncated text #1 …]` reference and the text is a pasted content.
+    fn long_paste() -> String {
+        (0..200)
+            .map(|line| format!("pasted line {line:03} {}", "x".repeat(40)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Pastes `pasted` in bash mode, rejects the Bash dialog with `queued`
+    /// queued, submits the restored input during the turn, and returns the
+    /// command that submission queued.
+    async fn reject_with_a_paste_then_submit(
+        pasted: &str,
+        queued: crate::utils::message_queue_manager::QueuedCommand,
+    ) -> crate::utils::message_queue_manager::QueuedCommand {
+        reject_the_bash_dialog_in_bash_mode(RejectScript {
+            before: vec![TerminalEvent::Paste(pasted.to_string())],
+            ready: Box::new(|text| text.contains("[...Truncated text #1 +")),
+            queued: Some(queued),
+            restored: Box::new(|text| prompt_input_row_reads(text, "❯ queued follow-up")),
+            after: vec![key(KeyCode::Enter)],
+            done: Box::new(|_| {
+                crate::utils::message_queue_manager::get_command_queue_length() == 1
+            }),
+        })
+        .await;
+        crate::utils::message_queue_manager::get_command_queue().remove(0)
+    }
+
+    /// Whether the prompt input's first row reads `row`: the row under the
+    /// input box's top border. A queued command's preview row, above the box
+    /// after a blank line, draws the same `❯ text`.
+    fn prompt_input_row_reads(text: &str, row: &str) -> bool {
+        let lines = text.lines().collect::<Vec<_>>();
+        lines.windows(2).any(|window| {
+            window[0].trim_start().starts_with('─') && window[1].trim_start().starts_with(row)
+        })
+    }
+
+    /// What [`reject_the_bash_dialog_in_bash_mode`] plays around the dialog.
+    struct RejectScript {
+        /// Sent in bash mode, before the dialog; the dialog is asked once a
+        /// frame for which `ready` holds.
+        before: Vec<TerminalEvent>,
+        ready: Box<dyn Fn(&str) -> bool>,
+        /// Enqueued once the dialog shows.
+        queued: Option<crate::utils::message_queue_manager::QueuedCommand>,
+        /// The frame without the dialog that the rejection leads to.
+        restored: Box<dyn Fn(&str) -> bool>,
+        /// Sent once `restored` holds; the run ends on a frame for which
+        /// `done` holds.
+        after: Vec<TerminalEvent>,
+        done: Box<dyn Fn(&str) -> bool>,
+    }
+
+    impl Default for RejectScript {
+        fn default() -> Self {
+            Self {
+                before: Vec::new(),
+                ready: Box::new(|_| true),
+                queued: None,
+                restored: Box::new(|_| true),
+                after: Vec::new(),
+                done: Box::new(|_| true),
+            }
+        }
+    }
+
+    /// Enters bash mode during a held turn, plays `script.before`, asks the
+    /// Bash dialog through the REPL's queue, enqueues `script.queued` once
+    /// the dialog shows, rejects with Esc, waits for `script.restored`, plays
+    /// `script.after` and waits for `script.done`. Returns the `restored`
+    /// frame.
+    async fn reject_the_bash_dialog_in_bash_mode(script: RejectScript) -> String {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _guard = env_lock().lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (handle, _query_events, _query_commands) = held_query_handle("asking-query");
+        let query_abort = handle.abort_controller.clone();
+        let probe = ReplActiveQueryProbe {
+            start_active: true,
+            started_queries: Arc::new(Mutex::new(Vec::new())),
+            handle,
+            snapshot: Arc::new(Mutex::new(None)),
+            later_handles: Arc::default(),
+        };
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    IsolatedRepl(app_store: Some(store.clone()))
+                }
+            }
+        };
+        let (keys, events) = async_channel::unbounded();
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+
+        frames.next().await.expect("the REPL ended");
+        keys.try_send(key(KeyCode::Char('!'))).unwrap();
+        eprintln!("queued restore: waiting for bash mode");
+        let mut last = String::new();
+        while !last.contains("! for bash mode") {
+            last = canvas_lines(&frames.next().await.expect("the REPL ended")).join("\n");
+        }
+        for event in script.before {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("queued restore: waiting for the input before the dialog");
+        while !(script.ready)(&last) {
+            last = canvas_lines(&frames.next().await.expect("the REPL ended")).join("\n");
+        }
+        let setter =
+            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+                .expect("the mounted REPL registers its queue setter");
+        let mut asking_context =
+            crate::tool::ToolUseContext::default().with_app_store(store.clone());
+        asking_context.abort_controller = query_abort.clone();
+        let ask = tokio::spawn(async move {
+            crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
+                &setter,
+                crate::hooks::tool_permission::handlers::interactive_handler::InteractivePermissionAsk::new(
+                    racing_bash_request("toolu_asking"),
+                )
+                .with_asking_tool_use_context(&asking_context),
+            )
+            .await
+        });
+        eprintln!("queued restore: waiting for the dialog");
+        loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            if canvas_lines(&frame)
+                .join("\n")
+                .contains("Do you want to proceed?")
+            {
+                break;
+            }
+        }
+        if let Some(queued) = script.queued {
+            crate::utils::message_queue_manager::enqueue(queued);
+        }
+        keys.try_send(key(KeyCode::Esc)).unwrap();
+        eprintln!("queued restore: waiting for the input after the dialog");
+        let text = loop {
+            let frame = frames.next().await.expect("the REPL ended");
+            let text = canvas_lines(&frame).join("\n");
+            if !text.contains("Do you want to proceed?") && (script.restored)(&text) {
+                break text;
+            }
+        };
+        let answer = ask.await.unwrap().expect("the dialog answers the row");
+        assert_eq!(answer.choice, PermissionPromptChoice::Deny);
+        let sent_after = !script.after.is_empty();
+        for event in script.after {
+            keys.try_send(event).unwrap();
+        }
+        eprintln!("queued restore: waiting for the end of the script");
+        // Keys sent after the `restored` frame show in a later one.
+        let mut last = if sent_after {
+            canvas_lines(&frames.next().await.expect("the REPL ended")).join("\n")
+        } else {
+            text.clone()
+        };
+        while !(script.done)(&last) {
+            last = canvas_lines(&frames.next().await.expect("the REPL ended")).join("\n");
+        }
+        text
     }
 
     #[tokio::test]

@@ -55,6 +55,8 @@ pub struct AskUserQuestionPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
     /// Deterministic adapter seam for permission image-paste tests.
     pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
 }
@@ -307,10 +309,14 @@ pub fn AskUserQuestionPermissionRequest(
     let all_answered = all_questions_answered(&questions, &answers);
     let hide_submit = hide_submit_tab(&questions);
 
-    // CC :256-278 `handleCancel`.
+    // CC :256-278 `handleCancel`: `onReject()`, then
+    // `toolUseConfirm.onReject()` (:269-270). Responding to Claude and
+    // finishing the plan interview (:280-368) answer without `onReject()`.
     let handle_cancel = {
         let on_select = props.on_select.clone();
+        let on_reject = props.on_reject.clone();
         Handler::from(move |()| {
+            on_reject(());
             on_select(PermissionPromptResponse::new(PermissionPromptChoice::Deny));
         })
     };

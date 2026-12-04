@@ -84,6 +84,8 @@ pub struct BashPermissionRequestProps<'a> {
     pub no_input_mode: bool,
     pub current_cwd: Option<String>,
     pub on_select: HandlerMut<'a, BashPermissionSelection>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -535,6 +537,14 @@ pub fn BashPermissionRequest<'a>(
         {
             count_shell_permission_escape(store);
         }
+        // CC `handleReject` (`useShellPermissionFeedback.ts:108-115`) calls
+        // `onReject()` after `toolUseConfirm.onReject(...)`, whose promise
+        // lets the turn go on only once this handler has returned. The
+        // answer here wakes the turn's thread at once, so `on_reject` goes
+        // first: the queue is popped before the turn can read it, as in CC.
+        if value == BashToolUseOptionValue::No {
+            (props.on_reject)(());
+        }
         (props.on_select)(selection);
     } else if cancelled {
         // CC `onCancel={() => handleReject()}`: no feedback, whatever was
@@ -542,6 +552,7 @@ pub fn BashPermissionRequest<'a>(
         if let Some(store) = app_store.as_ref() {
             count_shell_permission_escape(store);
         }
+        (props.on_reject)(());
         (props.on_select)(BashPermissionSelection::new(BashToolUseOptionValue::No));
     }
 

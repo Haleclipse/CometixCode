@@ -30,6 +30,8 @@ pub struct FilesystemPermissionRequestProps {
     pub verbose: bool,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -104,6 +106,7 @@ pub fn FilesystemPermissionRequest(
             super::fallback_permission_request::FallbackPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: Handler::from(move |response: PermissionPromptResponse| {
                     (on_select)(response.choice);
                     (on_select_response)(response);
@@ -132,6 +135,7 @@ pub fn FilesystemPermissionRequest(
             content: Some(content),
             path: path,
             tool_use_id: request.tool_use_id.clone(),
+            on_reject: props.on_reject.clone(),
             operation_type: operation_type,
             worker_badge: props.worker_badge.clone(),
             on_select: move |response: PermissionPromptResponse| {

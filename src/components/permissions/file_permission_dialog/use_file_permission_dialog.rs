@@ -30,6 +30,9 @@ pub struct UseFilePermissionDialogProps {
     pub file_path: String,
     pub operation_type: FileOperationType,
     pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`, which
+    /// `handleReject` calls (`usePermissionHandler.ts:173-175`).
+    pub on_reject: Handler<()>,
 }
 
 /// The hook's `useState` slots (`:64-71`).
@@ -60,6 +63,7 @@ pub struct UseFilePermissionDialogResult {
     operation_type: FileOperationType,
     tool_permission_context: Arc<ToolPermissionContext>,
     on_select: Handler<PermissionPromptResponse>,
+    on_reject: Handler<()>,
 }
 
 impl UseFilePermissionDialogResult {
@@ -91,6 +95,10 @@ impl UseFilePermissionDialogResult {
                 scope,
             },
         );
+        // CC `handleReject`: `onDone(); onReject(); toolUseConfirm.onReject(…)`.
+        if matches!(option, PermissionOption::Reject) {
+            (self.on_reject)(());
+        }
         (self.on_select)(response);
     }
 
@@ -258,5 +266,6 @@ pub fn use_file_permission_dialog(
         operation_type: props.operation_type,
         tool_permission_context,
         on_select: props.on_select,
+        on_reject: props.on_reject,
     }
 }

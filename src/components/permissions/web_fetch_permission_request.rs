@@ -85,6 +85,8 @@ pub struct WebFetchPermissionRequestProps<'a> {
     /// returns `url: "…", prompt: "…"`.
     pub verbose: bool,
     pub on_select: HandlerMut<'a, WebFetchPermissionOptionValue>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -298,6 +300,13 @@ pub fn WebFetchPermissionRequest<'a>(
         })
         .or(cancelled.then_some(WebFetchPermissionOptionValue::No));
     if let Some(value) = chosen {
+        // CC `:110-115`: `toolUseConfirm.onReject(); onReject()`. The
+        // answer here wakes the turn's thread at once, where CC's promise
+        // lets the turn go on only after both calls, so `on_reject` goes
+        // first: the queue is popped before the turn can read it.
+        if value == WebFetchPermissionOptionValue::No {
+            (props.on_reject)(());
+        }
         (props.on_select)(value);
     }
     let navigation = state.navigation.snapshot();

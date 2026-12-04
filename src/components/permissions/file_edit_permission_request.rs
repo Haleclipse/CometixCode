@@ -23,6 +23,8 @@ pub struct FileEditPermissionRequestProps {
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
 }
 
 fn default_request() -> PermissionRequestData {
@@ -144,6 +146,7 @@ pub fn FileEditPermissionRequest(
             }.into_any()],
             path: path,
             tool_use_id: request.tool_use_id.clone(),
+            on_reject: props.on_reject.clone(),
             operation_type: FileOperationType::Write,
             worker_badge: props.worker_badge.clone(),
             on_select: move |response: PermissionPromptResponse| {

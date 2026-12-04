@@ -79,6 +79,11 @@ pub struct PermissionRequestProps {
     /// Carries the `toolUseID` of the row this dialog was handed, for the same
     /// reason `on_select_response` does.
     pub on_cancel: Handler<String>,
+    /// Maps to: CC `PermissionRequestProps.onReject` (`:120`), the REPL's
+    /// `handleQueuedCommandOnCancel` (`REPL.tsx:2883-2899`, `:6037`): the
+    /// dialogs call it on their reject paths, and `app:interrupt` does
+    /// (`:206-214`).
+    pub on_reject: Handler<()>,
 }
 
 fn emit_prompt_choice(
@@ -180,7 +185,10 @@ pub fn PermissionRequest(
         || true,
         {
             let on_cancel = on_cancel.clone();
+            let on_reject = props.on_reject.clone();
+            // CC `onDone(); onReject(); toolUseConfirm.onReject()`.
             move || {
+                on_reject(());
                 on_cancel(());
                 true
             }
@@ -201,6 +209,7 @@ pub fn PermissionRequest(
                     request: Some(request.clone()),
                     sed_info: Some(sed_info),
                     worker_badge: props.worker_badge.clone(),
+                    on_reject: props.on_reject.clone(),
                     on_select: move |response| {
                         emit_prompt_response(&on_select, &on_select_response, response);
                     },
@@ -281,6 +290,7 @@ pub fn PermissionRequest(
                 editable_prefix_input_enabled: true,
                 explainer_enabled: permission_explainer_enabled,
                 messages: Arc::clone(&props.messages),
+                on_reject: props.on_reject.clone(),
                 on_select: move |selection| {
                     emit_prompt_response(
                         &on_select,
@@ -345,6 +355,7 @@ pub fn PermissionRequest(
                 editable_prefix_input_enabled: true,
                 explainer_enabled: permission_explainer_enabled,
                 messages: Arc::clone(&props.messages),
+                on_reject: props.on_reject.clone(),
                 on_select: move |selection| {
                     emit_prompt_response(
                         &on_select,
@@ -368,6 +379,7 @@ pub fn PermissionRequest(
             AskUserQuestionPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: move |response| {
                     emit_prompt_response(&on_select, &on_select_response, response);
                 },
@@ -385,6 +397,7 @@ pub fn PermissionRequest(
             WebFetchPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 // CC `PermissionRequest.tsx:227` forwards the prop unchanged.
                 verbose: props.verbose,
                 on_select: move |value| {
@@ -406,6 +419,7 @@ pub fn PermissionRequest(
             EnterPlanModePermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: move |value| {
                     emit_prompt_choice(&on_select, &on_select_response, enter_plan_mode_permission_option_to_prompt_choice(value));
                 },
@@ -421,6 +435,7 @@ pub fn PermissionRequest(
             ExitPlanModePermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 // Maps to: CC `hooks/toolPermission/PermissionContext.ts:269-316` single callback resolution.
                 on_select: move |response| {
                     emit_prompt_response(&on_select, &on_select_response, response);
@@ -437,6 +452,7 @@ pub fn PermissionRequest(
             FilesystemPermissionRequest(
                 request: Some(request.clone()),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 // CC `PermissionRequest.tsx:227` forwards the prop unchanged.
                 verbose: props.verbose,
                 on_select: on_select,
@@ -456,6 +472,7 @@ pub fn PermissionRequest(
             FileEditPermissionRequest(
                 request: Some(request.clone()),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
             )
@@ -470,6 +487,7 @@ pub fn PermissionRequest(
             FileWritePermissionRequest(
                 request: Some(request.clone()),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
             )
@@ -490,6 +508,7 @@ pub fn PermissionRequest(
                 // because no producer existed above this component.
                 verbose: props.verbose,
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
             )
@@ -504,6 +523,7 @@ pub fn PermissionRequest(
             SkillPermissionRequest(
                 request: Some(request),
                 worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
                 on_select: Handler::from(move |response| {
                     emit_prompt_response(&on_select, &on_select_response, response);
                 }),
@@ -518,6 +538,7 @@ pub fn PermissionRequest(
         FallbackPermissionRequest(
             request: Some(request),
             worker_badge: props.worker_badge.clone(),
+            on_reject: props.on_reject.clone(),
             on_select: Handler::from(move |response| {
                 emit_prompt_response(&on_select, &on_select_response, response);
             }),
@@ -1114,6 +1135,182 @@ mod tests {
             ],
         );
         assert_eq!(store.get().attribution.permission_prompt_count, 2);
+    }
+
+    /// Plays `batches` against the dispatcher, its answer (`answer:<choice>`),
+    /// `onReject` (`reject`) and `app:interrupt` cancel (`cancel`) writing to
+    /// one log, and returns the log.
+    async fn answer_log(
+        request: PermissionRequestData,
+        batches: Vec<crate::utils::test_render::KeyBatch>,
+    ) -> Vec<String> {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (answers, rejects, cancels) = (log.clone(), log.clone(), log.clone());
+        let app = element! {
+            ContextProvider(value: Context::owned(runtime_with_interrupt_key())) {
+                ContextProvider(value: Context::owned(store())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        PermissionRequest(
+                            request: Some(request),
+                            on_select_response: move |response: PermissionPromptResponse| {
+                                answers.lock().unwrap().push(format!("answer:{:?}", response.choice));
+                            },
+                            on_reject: move |()| rejects.lock().unwrap().push("reject".to_string()),
+                            on_cancel: move |_| cancels.lock().unwrap().push("cancel".to_string()),
+                        )
+                    }
+                }
+            }
+        }
+        .into_any();
+        crate::utils::test_render::play_keys_async(app, (120, 40), batches).await;
+        let log = log.lock().unwrap().clone();
+        log
+    }
+
+    /// Plays each way of answering the dialog for `request` once its `title`
+    /// shows, and returns every way whose log differs from CC's: Esc and
+    /// choosing No (the last option, which Up wraps to; not for
+    /// AskUserQuestion, whose options answer the question) call `onReject`
+    /// and reject the row; `app:interrupt` is the dispatcher's `onDone();
+    /// onReject(); toolUseConfirm.onReject()` (`PermissionRequest.tsx:206-214`),
+    /// so `reject` then `cancel`; Enter approves and calls no `onReject`.
+    ///
+    /// `onReject` comes first everywhere. Where CC calls it after the row's
+    /// rejection (Bash, PowerShell, WebFetch, Skill, the fallback), that
+    /// rejection settles a promise whose turn goes on only once the handler
+    /// has returned, so CC's queue is popped before the turn reads it; this
+    /// port's answer wakes the turn at once, so the dialogs call `on_reject`
+    /// first to keep that.
+    async fn on_reject_mismatches(
+        request: PermissionRequestData,
+        title: &'static str,
+    ) -> Vec<String> {
+        use crate::utils::test_render::KeyBatch;
+        let rejected = ["reject", "answer:Deny"];
+        let tool = request.tool_name.clone();
+        let mut mismatches = Vec::new();
+        let esc = answer_log(
+            request.clone(),
+            vec![KeyBatch::after(title, vec![key(KeyCode::Esc)])],
+        )
+        .await;
+        if esc != rejected {
+            mismatches.push(format!("{tool} ({title}) Esc: {esc:?}"));
+        }
+        if tool != "AskUserQuestion" {
+            let no = answer_log(
+                request.clone(),
+                vec![
+                    KeyBatch::after(title, vec![key(KeyCode::Up)]),
+                    KeyBatch::new(vec![key(KeyCode::Enter)]),
+                ],
+            )
+            .await;
+            if no != rejected {
+                mismatches.push(format!("{tool} ({title}) No: {no:?}"));
+            }
+        }
+        let interrupted = answer_log(
+            request.clone(),
+            vec![KeyBatch::after(title, vec![key(KeyCode::F(6))])],
+        )
+        .await;
+        if interrupted != ["reject", "cancel"] {
+            mismatches.push(format!("{tool} ({title}) app:interrupt: {interrupted:?}"));
+        }
+        let approved = answer_log(
+            request,
+            vec![KeyBatch::after(title, vec![key(KeyCode::Enter)])],
+        )
+        .await;
+        if !(approved.len() == 1
+            && approved[0].starts_with("answer:")
+            && approved[0] != "answer:Deny")
+        {
+            mismatches.push(format!("{tool} ({title}) Enter: {approved:?}"));
+        }
+        mismatches
+    }
+
+    /// Maps to: CC `REPL.tsx:6037` `onReject={handleQueuedCommandOnCancel}`,
+    /// called by Bash and PowerShell's `handleReject`
+    /// (`useShellPermissionFeedback.ts:108-115`) and by the sed edit, a file
+    /// dialog (`usePermissionHandler.ts:173-175`).
+    #[tokio::test]
+    async fn the_shell_dialogs_call_on_reject_where_cc_rejects() {
+        let mut sed = bash_request();
+        sed.input = serde_json::json!({
+            "command": format!(
+                "sed -i 's/old/new/' {}",
+                std::env::temp_dir()
+                    .join(format!("cometix-on-reject-{}.txt", uuid::Uuid::new_v4().simple()))
+                    .display()
+            )
+        });
+        let mut mismatches = Vec::new();
+        for (request, title) in [
+            (bash_request(), "Bash command"),
+            (sed, "Edit file"),
+            (powershell_request(), "PowerShell command"),
+        ] {
+            mismatches.extend(on_reject_mismatches(request, title).await);
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// CC `onReject()` in WebFetch (`:112-113`), Skill (`:208-209`,
+    /// `:227-228`) and the fallback (`:99-100`, `:118-119`).
+    #[tokio::test]
+    async fn the_prompt_dialogs_call_on_reject_where_cc_rejects() {
+        let mut mismatches = Vec::new();
+        for (request, title) in [
+            (web_fetch_request(), "Fetch"),
+            (skill_request(), "Use skill"),
+            (custom_tool_request(), "Tool use"),
+        ] {
+            mismatches.extend(on_reject_mismatches(request, title).await);
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// CC `onReject()` in FilePermissionDialog's reject
+    /// (`usePermissionHandler.ts:173-175`), for each file dialog.
+    #[tokio::test]
+    async fn the_file_dialogs_call_on_reject_where_cc_rejects() {
+        let mut mismatches = Vec::new();
+        for (request, title) in [
+            (read_request(), "Read file"),
+            (edit_request(), "Edit file"),
+            (write_request(), "Create file"),
+            (notebook_request(), "Edit notebook"),
+        ] {
+            mismatches.extend(on_reject_mismatches(request, title).await);
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// CC `onReject()` in AskUserQuestion's cancel (`:268-270`),
+    /// EnterPlanMode (`:38-39`) and ExitPlanMode — the empty plan's No and
+    /// cancel (`:803-805`, `:832-834`), then, once the session has a plan
+    /// file, the plan view's No and cancel (`:673-677`, `:702-704`).
+    #[tokio::test]
+    async fn the_question_and_plan_dialogs_call_on_reject_where_cc_rejects() {
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        crate::utils::plans::clear_plans_directory_cache();
+        let mut mismatches = Vec::new();
+        for (request, title) in [
+            (ask_user_question_request(), "Proceed?"),
+            (enter_plan_request(), "Enter plan mode?"),
+            (exit_plan_request(), "Exit plan mode?"),
+        ] {
+            mismatches.extend(on_reject_mismatches(request, title).await);
+        }
+        let plan_path = crate::utils::plans::get_plan_file_path(None);
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(&plan_path, "## Plan\n- make the change").unwrap();
+        mismatches.extend(on_reject_mismatches(exit_plan_request(), "Ready to code?").await);
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     /// The dialogs that kept a Ctrl+C reject of their own, which CC's never
