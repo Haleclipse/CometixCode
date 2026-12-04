@@ -185,9 +185,10 @@ impl crate::tool::ToolCall for SyntheticOutputTool {
             // schema; the hook instance (`hookHelpers.ts:40-43`) keeps the
             // base `call()`, its own `inputSchema` already enforced by the
             // execution parse.
-            let caller_schema = crate::types::tools::find_tool_by_name(&context.tools, SYNTHETIC_OUTPUT_TOOL_NAME)
-                .filter(|tool| tool.input_zod_schema.is_none())
-                .map(|tool| &tool.input_schema);
+            let caller_schema =
+                crate::types::tools::find_tool_by_name(&context.tools, SYNTHETIC_OUTPUT_TOOL_NAME)
+                    .filter(|tool| tool.input_zod_schema.is_none())
+                    .map(|tool| &tool.input_schema);
             if let Some(Err(error)) =
                 caller_schema.map(|schema| validate_structured_output(schema, args))
             {
@@ -369,14 +370,18 @@ mod tests {
         });
         let pool = vec![super::create_synthetic_output_tool(schema).unwrap()];
 
-        let result =
-            call_with_pool(pool.clone(), serde_json::json!({"kind": "counted", "count": 0})).await;
+        let result = call_with_pool(
+            pool.clone(),
+            serde_json::json!({"kind": "counted", "count": 0}),
+        )
+        .await;
         let crate::tool::ToolOutput::Composed { content, status } = &result.data else {
             panic!("a mismatch is a thrown call error");
         };
         assert_eq!(*status, crate::types::message::ToolResultStatus::Error);
         assert!(
-            content.starts_with("Output does not match required schema: ") && content.contains("/count: "),
+            content.starts_with("Output does not match required schema: ")
+                && content.contains("/count: "),
             "{content}"
         );
         assert_eq!(
@@ -385,7 +390,10 @@ mod tests {
         );
 
         let result = call_with_pool(pool, serde_json::json!({"kind": "counted", "count": 2})).await;
-        assert!(matches!(result.data, crate::tool::ToolOutput::SyntheticOutput(_)));
+        assert!(matches!(
+            result.data,
+            crate::tool::ToolOutput::SyntheticOutput(_)
+        ));
     }
 
     /// Maps to: CC `hookHelpers.ts:40-43` — the hook instance spreads the base
@@ -395,6 +403,9 @@ mod tests {
     async fn the_hook_instance_keeps_the_base_call() {
         let pool = vec![crate::utils::hooks::hook_helpers::create_structured_output_tool()];
         let result = call_with_pool(pool, serde_json::json!({"anything": 1})).await;
-        assert!(matches!(result.data, crate::tool::ToolOutput::SyntheticOutput(_)));
+        assert!(matches!(
+            result.data,
+            crate::tool::ToolOutput::SyntheticOutput(_)
+        ));
     }
 }

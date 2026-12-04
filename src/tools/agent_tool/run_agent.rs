@@ -869,9 +869,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
     // the same computation from this function's entry read.
     let available_tools = match input.available_tools.clone() {
         Some(tools) => tools,
-        None => {
-            assemble_worker_tools(&app_state, input.agent_definition).await?
-        }
+        None => assemble_worker_tools(&app_state, input.agent_definition).await?,
     };
     // Maps to: CC `runAgent.ts:500-502` `const resolvedTools = useExactTools
     // ? availableTools : resolveAgentTools(agentDefinition, availableTools,
@@ -1702,9 +1700,8 @@ pub(crate) async fn assemble_worker_tools(
     let mcp = std::sync::Arc::clone(&app_state.mcp);
     let async_context = crate::utils::process_runtime::AsyncContextSnapshot::capture();
     Ok(tokio::task::spawn_blocking(move || {
-        async_context.sync_scope(|| {
-            crate::tools::assemble_tool_pool(&worker_permission_context, &mcp.tools)
-        })
+        async_context
+            .sync_scope(|| crate::tools::assemble_tool_pool(&worker_permission_context, &mcp.tools))
     })
     .await?)
 }
@@ -1973,12 +1970,12 @@ pub fn get_agent_system_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::permissions::{
-        PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
-    };
     use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
     use crate::types::message::{
         AssistantContent, AssistantMessage, StopReason, ToolResult, ToolUseBlock, UserMessage,
+    };
+    use crate::types::permissions::{
+        PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
     };
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::io::Write;
@@ -3010,8 +3007,10 @@ mod tests {
             ..crate::state::app_state_store::McpState::default()
         };
 
-        let initialized =
-            futures::executor::block_on(initialize_agent_mcp_servers(&agent, &parent_state.clients));
+        let initialized = futures::executor::block_on(initialize_agent_mcp_servers(
+            &agent,
+            &parent_state.clients,
+        ));
 
         let _ = std::fs::remove_dir_all(root);
         assert_eq!(initialized.mcp_clients, parent_state.clients);
@@ -3507,7 +3506,8 @@ mod tests {
         initial.set_tool_permission_context(permission_context);
         // The pool's only inputs are the caller's state read and the agent:
         // a parent narrowed to a few tools by its frontmatter has no way in.
-        let agent = AgentDefinition::new("custom", "Use custom", AgentDefinitionSource::UserSettings);
+        let agent =
+            AgentDefinition::new("custom", "Use custom", AgentDefinitionSource::UserSettings);
 
         let names = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3983,13 +3983,14 @@ mod tests {
         let background =
             agent_get_app_state(parent.app_store.clone(), None, None, true, true, None);
         let read = background.0.as_ref().unwrap()();
-        assert!(
-            read.tool_permission_context
-                .should_avoid_permission_prompts
-        );
+        assert!(read.tool_permission_context.should_avoid_permission_prompts);
         // Avoiding prompts and waiting for automated checks exclude each other
         // (`:458` `isAsync && !shouldAvoidPrompts`).
-        assert!(!read.tool_permission_context.await_automated_checks_before_dialog);
+        assert!(
+            !read
+                .tool_permission_context
+                .await_automated_checks_before_dialog
+        );
         assert!(
             !store
                 .get()

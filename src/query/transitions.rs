@@ -166,19 +166,18 @@ mod tests {
         .into_iter()
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
-        let actual = std::fs::read_dir(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query"),
-        )
-            .expect("read src/query")
-            .filter_map(|entry| {
-                let entry = entry.expect("read src/query entry");
-                entry
-                    .file_type()
-                    .expect("read src/query file type")
-                    .is_file()
-                    .then(|| entry.file_name().to_string_lossy().to_string())
-            })
-            .collect::<std::collections::BTreeSet<_>>();
+        let actual =
+            std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query"))
+                .expect("read src/query")
+                .filter_map(|entry| {
+                    let entry = entry.expect("read src/query entry");
+                    entry
+                        .file_type()
+                        .expect("read src/query file type")
+                        .is_file()
+                        .then(|| entry.file_name().to_string_lossy().to_string())
+                })
+                .collect::<std::collections::BTreeSet<_>>();
 
         assert_eq!(
             actual, expected,

@@ -2804,7 +2804,10 @@ pub(crate) fn wrapped_can_use_tool(
                 };
                 pending.settled = true;
                 let decision = result?;
-                if !matches!(decision, crate::types::permissions::PermissionDecision::Allow { .. }) {
+                if !matches!(
+                    decision,
+                    crate::types::permissions::PermissionDecision::Allow { .. }
+                ) {
                     permission_denials.push(&tool.name, tool_use_id, input);
                 }
                 Ok(decision)
@@ -3220,10 +3223,23 @@ mod tests {
             }
         };
 
-        assert_eq!(decide(&context, &bash, "allow", "toolu_allow").await, Ok(Some("allow")));
-        assert_eq!(decide(&context, &agent, "deny", "toolu_agent").await, Ok(Some("deny")));
-        assert_eq!(decide(&child, &bash, "deny", "toolu_child").await, Ok(Some("deny")));
-        assert!(decide(&context, &bash, "reject", "toolu_reject").await.is_err());
+        assert_eq!(
+            decide(&context, &bash, "allow", "toolu_allow").await,
+            Ok(Some("allow"))
+        );
+        assert_eq!(
+            decide(&context, &agent, "deny", "toolu_agent").await,
+            Ok(Some("deny"))
+        );
+        assert_eq!(
+            decide(&child, &bash, "deny", "toolu_child").await,
+            Ok(Some("deny"))
+        );
+        assert!(
+            decide(&context, &bash, "reject", "toolu_reject")
+                .await
+                .is_err()
+        );
         // Never polled: nothing started, nothing recorded.
         drop(decide(&context, &bash, "pending", "toolu_unstarted"));
         // Started, then dropped by the interrupt.
@@ -4034,9 +4050,15 @@ mod tests {
 
         let result = engine.submit_message("/help".to_string(), None).await;
         assert_eq!(result, Ok(()));
-        let context = engine.ask_context.as_ref().expect("the ask built its context");
+        let context = engine
+            .ask_context
+            .as_ref()
+            .expect("the ask built its context");
         assert!(
-            context.tools.iter().any(|tool| tool.name == "mcp__docs__search"),
+            context
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__docs__search"),
             "the ask's tool pool"
         );
         assert!(
@@ -4173,7 +4195,10 @@ mod tests {
         let result = engine.submit_message("/help".to_string(), None).await;
 
         assert_eq!(result, Ok(()));
-        let context = engine.ask_context.as_ref().expect("the ask built its context");
+        let context = engine
+            .ask_context
+            .as_ref()
+            .expect("the ask built its context");
         let read = context.get_app_state();
         assert_eq!(
             (read.effort_value.clone(), read.fast_mode),
@@ -4223,9 +4248,16 @@ mod tests {
             engine.submit_message("/help".to_string(), None).await,
             Ok(())
         );
-        let second = engine.ask_context.clone().expect("the second ask's context");
+        let second = engine
+            .ask_context
+            .clone()
+            .expect("the second ask's context");
 
-        assert!(second.read_file_state.same_identity(&engine.read_file_state));
+        assert!(
+            second
+                .read_file_state
+                .same_identity(&engine.read_file_state)
+        );
         assert!(second.read_file_state.same_identity(&first.read_file_state));
         assert!(
             !second

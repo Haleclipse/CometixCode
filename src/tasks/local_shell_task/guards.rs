@@ -67,9 +67,7 @@ impl Eq for LocalShellTaskState {}
 
 /// Maps to CC `isLocalShellTask(task)`; Rust's enum discriminant supplies the
 /// runtime guard, so this helper preserves the source name for consumers.
-pub fn is_local_shell_task(
-    task: &crate::tasks::types::TaskState,
-) -> Option<&LocalShellTaskState> {
+pub fn is_local_shell_task(task: &crate::tasks::types::TaskState) -> Option<&LocalShellTaskState> {
     match task {
         crate::tasks::types::TaskState::LocalShell(task) => Some(task),
         _ => None,

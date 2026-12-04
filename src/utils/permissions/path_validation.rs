@@ -610,10 +610,8 @@ mod tests {
     #[test]
     fn accept_edits_allows_safe_working_directory_writes_but_not_claude_config() {
         // "Working directory" is judged against the project dir.
-        let project = TempProjectDir::with_files(&[
-            ("src/main.rs", ""),
-            (".claude/settings.json", "{}"),
-        ]);
+        let project =
+            TempProjectDir::with_files(&[("src/main.rs", ""), (".claude/settings.json", "{}")]);
         let cwd = project.path();
         let mut context = ToolPermissionContext {
             mode: PermissionMode::AcceptEdits,

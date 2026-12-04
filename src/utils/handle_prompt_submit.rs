@@ -1051,14 +1051,11 @@ mod tests {
             Some(500_000)
         );
         assert_eq!(
-            result
-                .query_params
-                .as_ref()
-                .map(|params| (*params
-                    .tool_use_context
-                    .get_app_state()
-                    .tool_permission_context)
-                    .clone()),
+            result.query_params.as_ref().map(|params| (*params
+                .tool_use_context
+                .get_app_state()
+                .tool_permission_context)
+                .clone()),
             Some(permission_context)
         );
         assert!(result.pending.is_empty());
@@ -1100,7 +1097,8 @@ mod tests {
         assert!(
             params
                 .tool_use_context
-                .get_app_state().tool_permission_context
+                .get_app_state()
+                .tool_permission_context
                 .always_allow_rules
                 .get(&crate::types::permissions::PermissionRuleSource::Command)
                 .is_none()
@@ -1201,7 +1199,8 @@ mod tests {
                 .as_ref()
                 .expect("plan query")
                 .tool_use_context
-                .get_app_state().tool_permission_context
+                .get_app_state()
+                .tool_permission_context
                 .mode,
             crate::types::permissions::PermissionMode::Plan
         );

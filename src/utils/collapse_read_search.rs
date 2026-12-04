@@ -377,7 +377,6 @@ pub(crate) fn collapse_read_search_groups(
         }
     }
 
-
     fn is_read_search_skippable(message: &RenderableMessage) -> bool {
         if let RenderableMessageKind::Assistant { message } = &message.kind {
             return matches!(

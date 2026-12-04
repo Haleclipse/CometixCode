@@ -90,7 +90,8 @@ fn prepare_if_condition_matcher(
     let pattern_matcher = tool_input.and_then(|tool_input| {
         let tool = crate::services::tools::tool_execution::find_tool_call(tool_name)?;
         let normalized_input = tool.normalize_input(tool_input);
-        let parsed_input = crate::utils::zod::safe_parse(tool.input_schema(), &normalized_input).ok()?;
+        let parsed_input =
+            crate::utils::zod::safe_parse(tool.input_schema(), &normalized_input).ok()?;
         tool.prepare_permission_matcher(&parsed_input)
     });
 

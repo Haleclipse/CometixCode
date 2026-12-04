@@ -1363,14 +1363,15 @@ pub async fn run_in_process_teammate(config: InProcessRunnerConfig) -> anyhow::R
     // Maps to CC `utils/swarm/inProcessRunner.ts` `teammateReplacementState`:
     // in-process teammates reset from the parent gate once, then carry the same
     // state across prompt-loop iterations for stable replacement decisions.
-    let mut teammate_replacement_state = tool_use_context
-        .content_replacement_state
-        .as_ref()
-        .map(|_| {
-            crate::utils::tool_result_storage::SharedContentReplacementState::new(
-                crate::utils::tool_result_storage::ContentReplacementState::new(),
-            )
-        });
+    let mut teammate_replacement_state =
+        tool_use_context
+            .content_replacement_state
+            .as_ref()
+            .map(|_| {
+                crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                    crate::utils::tool_result_storage::ContentReplacementState::new(),
+                )
+            });
 
     let _ = try_claim_next_task(&identity.parent_session_id, &identity.agent_name);
 

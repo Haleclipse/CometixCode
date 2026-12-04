@@ -193,9 +193,7 @@ pub fn default_binding_blocks() -> Vec<KeybindingBlock> {
 
     block(
         ContextName::Task,
-        &[
-            ("ctrl+b", "task:background"),
-        ],
+        &[("ctrl+b", "task:background")],
         &mut bindings,
     );
 

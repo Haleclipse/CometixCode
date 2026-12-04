@@ -173,7 +173,9 @@ pub fn function_hook_without_messages(
     hook_event: super::HookEvent,
 ) -> super::HookResult {
     super::HookResult {
-        hook: Some(crate::schemas::hooks::RegisteredHook::Function(hook.clone())),
+        hook: Some(crate::schemas::hooks::RegisteredHook::Function(
+            hook.clone(),
+        )),
         message: Some(crate::types::message::AttachmentMessage::new(
             crate::utils::attachments::Attachment::HookErrorDuringExecution {
                 content: "Messages not provided for function hook".to_string(),

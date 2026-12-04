@@ -592,7 +592,8 @@ mod persistence_tests {
         );
         assert!(!fixture.root.join("settings.json").exists());
         assert_eq!(
-            store.get().tool_permission_context.always_allow_rules[&PermissionRuleSource::UserSettings],
+            store.get().tool_permission_context.always_allow_rules
+                [&PermissionRuleSource::UserSettings],
             vec![PermissionRuleValue::new("Read", None)]
         );
     }

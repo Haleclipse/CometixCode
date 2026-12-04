@@ -1167,26 +1167,24 @@ fn has_permissions_to_use_tool_inner<'a>(
         // and Bash's allows hand that parsed input back as `updatedInput`. A
         // parse failure (an unknown key, a field the coercions cannot read)
         // is logged and leaves the passthrough seed.
-        let result = match parse_tool_permission_input(
-            &crate::tools::bash_tool::BashTool,
-            params.input,
-        ) {
-            Ok(parsed_input) => crate::tool::ToolCall::check_permissions(
-                &crate::tools::bash_tool::BashTool,
-                &parsed_input,
-                tool_context,
-            ),
-            Err(error) => {
-                log_tool_permission_parse_error(&error);
-                PermissionResult::Passthrough {
-                    message: request.message.clone(),
-                    decision_reason: None,
-                    suggestions: Vec::new(),
-                    blocked_path: None,
-                    pending_classifier_check: None,
+        let result =
+            match parse_tool_permission_input(&crate::tools::bash_tool::BashTool, params.input) {
+                Ok(parsed_input) => crate::tool::ToolCall::check_permissions(
+                    &crate::tools::bash_tool::BashTool,
+                    &parsed_input,
+                    tool_context,
+                ),
+                Err(error) => {
+                    log_tool_permission_parse_error(&error);
+                    PermissionResult::Passthrough {
+                        message: request.message.clone(),
+                        decision_reason: None,
+                        suggestions: Vec::new(),
+                        blocked_path: None,
+                        pending_classifier_check: None,
+                    }
                 }
-            }
-        };
+            };
         return process_tool_permission_result(params, result);
     }
 
@@ -1377,10 +1375,12 @@ fn mcp_auth_tool_permission(
         crate::utils::zod::ZodError,
     >,
 > {
-    let Some(crate::types::tools::McpToolConnection::Authenticate { server_name, config }) =
-        tool_use_context
-            .and_then(|context| crate::types::tools::find_tool_by_name(&context.tools, tool_name))
-            .and_then(|definition| definition.mcp_connection.as_ref())
+    let Some(crate::types::tools::McpToolConnection::Authenticate {
+        server_name,
+        config,
+    }) = tool_use_context
+        .and_then(|context| crate::types::tools::find_tool_by_name(&context.tools, tool_name))
+        .and_then(|definition| definition.mcp_connection.as_ref())
     else {
         return None;
     };
@@ -2392,8 +2392,7 @@ fn load_denial_tracking(
     if let Some(local) = local {
         return local.get();
     }
-    if let Some(state) = app_store.and_then(|app_store| app_store.get_app_state().denial_tracking)
-    {
+    if let Some(state) = app_store.and_then(|app_store| app_store.get_app_state().denial_tracking) {
         return state;
     }
     create_denial_tracking_state()
@@ -2930,7 +2929,10 @@ mod tests {
             "command": "echo hi",
             "_simulatedSedEdit": { "filePath": "x", "newContent": "y" }
         });
-        assert!(matches!(check(&unknown), HasPermissionsToUseToolResult::Ask(_)));
+        assert!(matches!(
+            check(&unknown),
+            HasPermissionsToUseToolResult::Ask(_)
+        ));
     }
 
     /// Maps to: CC `permissions.ts:1184-1203` (step 1b) vs `:1299-1310` (step
@@ -4339,7 +4341,10 @@ mod tests {
 
         let input = serde_json::json!({"file_path": "/tmp/hooked.txt", "content": "x"});
         let result = has_permissions_to_use_tool_async_with_context(
-            headless_write_params(&input, &tool_use_context.get_app_state().tool_permission_context),
+            headless_write_params(
+                &input,
+                &tool_use_context.get_app_state().tool_permission_context,
+            ),
             Some(&tool_use_context),
         )
         .await;
@@ -7807,41 +7812,42 @@ mod tests {
                 "new_string": "b"
             }),
         );
-        let decide = |(tool_name, input): &(&str, serde_json::Value),
-                      mode: PermissionMode,
-                      rules: &[(PermissionRuleSource, PermissionBehavior, &str)]| {
-            let mut context = ToolPermissionContext {
-                mode,
-                ..ToolPermissionContext::default()
-            };
-            for (source, behavior, rule) in rules {
-                let rule = crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string(rule);
-                let lists = match behavior {
-                    PermissionBehavior::Allow => &mut context.always_allow_rules,
-                    PermissionBehavior::Deny => &mut context.always_deny_rules,
-                    PermissionBehavior::Ask => &mut context.always_ask_rules,
+        let decide =
+            |(tool_name, input): &(&str, serde_json::Value),
+             mode: PermissionMode,
+             rules: &[(PermissionRuleSource, PermissionBehavior, &str)]| {
+                let mut context = ToolPermissionContext {
+                    mode,
+                    ..ToolPermissionContext::default()
                 };
-                lists.entry(*source).or_default().push(rule);
-            }
-            let summary = input
-                .get("file_path")
-                .or_else(|| input.get("notebook_path"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            has_permissions_to_use_tool(HasPermissionsToUseToolParams {
-                tool_use_id: "toolu-rule-name",
-                tool_name,
-                mcp_info: None,
-                input_summary: &summary,
-                input,
-                context: &context,
-                messages: &[],
-                app_store: None,
-                local_denial_tracking: None,
-                abort_signal: None,
-            })
-        };
+                for (source, behavior, rule) in rules {
+                    let rule = crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string(rule);
+                    let lists = match behavior {
+                        PermissionBehavior::Allow => &mut context.always_allow_rules,
+                        PermissionBehavior::Deny => &mut context.always_deny_rules,
+                        PermissionBehavior::Ask => &mut context.always_ask_rules,
+                    };
+                    lists.entry(*source).or_default().push(rule);
+                }
+                let summary = input
+                    .get("file_path")
+                    .or_else(|| input.get("notebook_path"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                has_permissions_to_use_tool(HasPermissionsToUseToolParams {
+                    tool_use_id: "toolu-rule-name",
+                    tool_name,
+                    mcp_info: None,
+                    input_summary: &summary,
+                    input,
+                    context: &context,
+                    messages: &[],
+                    app_store: None,
+                    local_denial_tracking: None,
+                    abort_signal: None,
+                })
+            };
         let kind = |result: &HasPermissionsToUseToolResult| match result {
             HasPermissionsToUseToolResult::Allow { .. } => "allow",
             HasPermissionsToUseToolResult::Ask(_) => "ask",
@@ -7860,19 +7866,73 @@ mod tests {
         let accept_edits = PermissionMode::AcceptEdits;
 
         for (case, tool, mode, rules, expected) in [
-            ("N1", &write, default, vec![(session, allow, "Write")], "allow"),
+            (
+                "N1",
+                &write,
+                default,
+                vec![(session, allow, "Write")],
+                "allow",
+            ),
             ("N2", &write, default, vec![(session, allow, "Edit")], "ask"),
             ("N3", &write, default, vec![(session, deny, "Edit")], "ask"),
-            ("Write deny", &write, default, vec![(session, deny, "Write")], "deny"),
-            ("N6", &write, accept_edits, vec![(session, ask, "Edit")], "allow"),
+            (
+                "Write deny",
+                &write,
+                default,
+                vec![(session, deny, "Write")],
+                "deny",
+            ),
+            (
+                "N6",
+                &write,
+                accept_edits,
+                vec![(session, ask, "Edit")],
+                "allow",
+            ),
             ("N7", &write, default, vec![(cli, allow, "Edit")], "ask"),
             ("N8", &write, default, vec![(cli, deny, "Edit")], "ask"),
-            ("N11", &write, default, vec![(session, allow, content_rule.as_str())], "allow"),
-            ("NotebookEdit allow", &notebook, default, vec![(session, allow, "NotebookEdit")], "allow"),
-            ("NotebookEdit under Edit allow", &notebook, default, vec![(session, allow, "Edit")], "ask"),
-            ("NotebookEdit under Edit deny", &notebook, default, vec![(session, deny, "Edit")], "ask"),
-            ("Edit under Write allow", &edit, default, vec![(session, allow, "Write")], "ask"),
-            ("Edit allow", &edit, default, vec![(session, allow, "Edit")], "allow"),
+            (
+                "N11",
+                &write,
+                default,
+                vec![(session, allow, content_rule.as_str())],
+                "allow",
+            ),
+            (
+                "NotebookEdit allow",
+                &notebook,
+                default,
+                vec![(session, allow, "NotebookEdit")],
+                "allow",
+            ),
+            (
+                "NotebookEdit under Edit allow",
+                &notebook,
+                default,
+                vec![(session, allow, "Edit")],
+                "ask",
+            ),
+            (
+                "NotebookEdit under Edit deny",
+                &notebook,
+                default,
+                vec![(session, deny, "Edit")],
+                "ask",
+            ),
+            (
+                "Edit under Write allow",
+                &edit,
+                default,
+                vec![(session, allow, "Write")],
+                "ask",
+            ),
+            (
+                "Edit allow",
+                &edit,
+                default,
+                vec![(session, allow, "Edit")],
+                "allow",
+            ),
         ] {
             assert_eq!(kind(&decide(tool, mode, &rules)), expected, "{case}");
         }
@@ -7905,15 +7965,22 @@ mod tests {
         let tool = crate::tools::file_write_tool::file_write_tool_schema();
         let recheck = |rule: &str| {
             let context = crate::tool::ToolUseContext::default();
-            context.tool_permission_context_mut().always_deny_rules.insert(
-                PermissionRuleSource::Session,
-                vec![PermissionRuleValue::new(rule, None)],
-            );
+            context
+                .tool_permission_context_mut()
+                .always_deny_rules
+                .insert(
+                    PermissionRuleSource::Session,
+                    vec![PermissionRuleValue::new(rule, None)],
+                );
             context
         };
 
         let edit_denied = recheck("Edit");
-        assert!(check_rule_based_permissions(&tool, &input, &edit_denied).await.is_none());
+        assert!(
+            check_rule_based_permissions(&tool, &input, &edit_denied)
+                .await
+                .is_none()
+        );
         let write_denied = recheck("Write");
         assert!(matches!(
             check_rule_based_permissions(&tool, &input, &write_denied).await,

@@ -7,10 +7,7 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanCall {
-    Enabled {
-        output: String,
-        should_query: bool,
-    },
+    Enabled { output: String, should_query: bool },
     Inspect(PlanInspectionRequest),
 }
 

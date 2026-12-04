@@ -1062,7 +1062,8 @@ fn apply_repl_query_turn_context(
     // .additionalWorkingDirectories.keys()), freshMcpClients)`.
     let additional_working_directories: Vec<String> = params
         .tool_use_context
-        .get_app_state().tool_permission_context
+        .get_app_state()
+        .tool_permission_context
         .additional_working_directories
         .keys()
         .cloned()
@@ -3947,10 +3948,8 @@ fn apply_permission_answer_to_leader_context(
     response: &PermissionPromptResponse,
 ) {
     let preserve_mode = confirm.preserves_leader_permission_mode();
-    let decision = crate::utils::permissions::permissions::decision_for_response(
-        effective_request,
-        response,
-    );
+    let decision =
+        crate::utils::permissions::permissions::decision_for_response(effective_request, response);
     // CC `PermissionContext.ts:140` `if (updates.length === 0) return false`
     // and `inProcessRunner.ts:265` `if (permissionUpdates.length > 0)`.
     if decision.updates.is_empty() {
@@ -7182,7 +7181,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let _turn = crate::state::store::enter_store_turn_segment();
         let (next_mode, mut next_context) =
             crate::utils::permissions::get_next_permission_mode::cycle_permission_mode(
-                &permission_context_for_mode_cycle.get().tool_permission_context,
+                &permission_context_for_mode_cycle
+                    .get()
+                    .tool_permission_context,
             );
         // Maps to: CC PromptInput.tsx:1969-2000: the caller installs the
         // selected mode after cyclePermissionMode prepares the context —
@@ -12666,7 +12667,12 @@ mod tests {
             .await
         });
         let row = loop {
-            let queue = fixture.leader.versions.recv().await.expect("the ask queues a row");
+            let queue = fixture
+                .leader
+                .versions
+                .recv()
+                .await
+                .expect("the ask queues a row");
             if let Some(row) = queue
                 .into_iter()
                 .find(|entry| entry.tool_use_id() == "toolu_repl_owned")
@@ -13310,15 +13316,17 @@ mod tests {
         let probe = hooks.use_context::<ForkRestoreCommitProbe>().clone();
         let mut pending = hooks.use_state(Vec::new);
         let mut replacement = hooks.use_ref(|| {
-            Some(crate::utils::tool_result_storage::SharedContentReplacementState::new(
-                crate::utils::tool_result_storage::ContentReplacementState {
-                    seen_ids: std::collections::HashSet::from(["frozen-tool-id".into()]),
-                    replacements: std::collections::HashMap::from([(
-                        "frozen-tool-id".into(),
-                        "live frozen preview".into(),
-                    )]),
-                },
-            ))
+            Some(
+                crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                    crate::utils::tool_result_storage::ContentReplacementState {
+                        seen_ids: std::collections::HashSet::from(["frozen-tool-id".into()]),
+                        replacements: std::collections::HashMap::from([(
+                            "frozen-tool-id".into(),
+                            "live frozen preview".into(),
+                        )]),
+                    },
+                ),
+            )
         });
         let mut stores = hooks.use_state(ResumeRestoreStores::default);
         let mut read_file_state = hooks.use_ref(|| {
@@ -13350,9 +13358,7 @@ mod tests {
                 let kept = kept.snapshot();
                 assert!(kept.seen_ids.contains("frozen-tool-id"));
                 assert_eq!(
-                    kept.replacements
-                        .get("frozen-tool-id")
-                        .map(String::as_str),
+                    kept.replacements.get("frozen-tool-id").map(String::as_str),
                     Some("live frozen preview")
                 );
                 assert!(!kept.seen_ids.contains("recorded-tool-id"));
@@ -13365,9 +13371,7 @@ mod tests {
                         .read()
                         .snapshot()
                         .iter()
-                        .map(|entry| {
-                            (entry.path.clone(), entry.content.clone().unwrap())
-                        })
+                        .map(|entry| { (entry.path.clone(), entry.content.clone().unwrap()) })
                         .collect::<Vec<_>>(),
                     vec![
                         ("/live.txt".to_string(), "live".to_string()),
@@ -14371,8 +14375,10 @@ mod tests {
                         stage = 3;
                     }
                     3 if text.contains("zq") => {
-                        before_hooks =
-                            (PROMPT_SHELL_COMMANDS_STARTED.load(Ordering::SeqCst), shown_shell());
+                        before_hooks = (
+                            PROMPT_SHELL_COMMANDS_STARTED.load(Ordering::SeqCst),
+                            shown_shell(),
+                        );
                         hooks_done
                             .take()
                             .unwrap()
@@ -14601,7 +14607,10 @@ mod tests {
             (0, 1),
             "the prompt runs once the command's output is in"
         );
-        assert_eq!(seen.progress_after, None, "the command's end clears its progress");
+        assert_eq!(
+            seen.progress_after, None,
+            "the command's end clears its progress"
+        );
         assert_eq!(seen.commands_started, 1);
     }
 
@@ -16152,7 +16161,11 @@ mod tests {
                 .loaded_nested_memory_paths
                 .same_identity(&loaded_nested_memory_paths)
         );
-        assert!(shell.read_file_state.same_identity(&builder.read_file_state));
+        assert!(
+            shell
+                .read_file_state
+                .same_identity(&builder.read_file_state)
+        );
         assert!(shell.read_file_state.same_identity(&read_file_state));
         // …and so must every other field the owner writes. The permission
         // context is not a field: both shapes read it through the session's
@@ -16193,8 +16206,14 @@ mod tests {
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>();
-        assert_eq!(pool_names(shell.refresh_tools.refresh()), Some(builder_pool.clone()));
-        assert_eq!(pool_names(builder.refresh_tools.refresh()), Some(builder_pool));
+        assert_eq!(
+            pool_names(shell.refresh_tools.refresh()),
+            Some(builder_pool.clone())
+        );
+        assert_eq!(
+            pool_names(builder.refresh_tools.refresh()),
+            Some(builder_pool)
+        );
         assert_eq!(shell.thinking_config, builder.thinking_config);
         assert_eq!(shell.main_loop_model, builder.main_loop_model);
         assert_eq!(shell_params.messages, builder_params.messages);
@@ -16505,7 +16524,10 @@ mod tests {
 
         let mut restricted = vec![
             (builder_shape(Some(&lead)), None),
-            (shell_shape(), Some((read_file_state.clone(), loaded_nested_memory_paths.clone()))),
+            (
+                shell_shape(),
+                Some((read_file_state.clone(), loaded_nested_memory_paths.clone())),
+            ),
         ];
 
         // The store gains a definition AFTER the builders above ran and BEFORE
@@ -16575,7 +16597,10 @@ mod tests {
         // `s.agentDefinitions` itself, so the owner must not manufacture a copy.
         let mut unrestricted = vec![
             (builder_shape(None), None),
-            (shell_shape(), Some((read_file_state.clone(), loaded_nested_memory_paths.clone()))),
+            (
+                shell_shape(),
+                Some((read_file_state.clone(), loaded_nested_memory_paths.clone())),
+            ),
         ];
         for (params, shell_context_seed) in &mut unrestricted {
             apply_repl_query_turn_context(
@@ -17247,9 +17272,7 @@ mod tests {
                 );
             Arc::make_mut(&mut state.tasks).insert(
                 task.task_id.clone(),
-                Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
-                    task,
-                )),
+                Arc::new(crate::tasks::types::TaskState::InProcessTeammate(task)),
             );
             crate::state::store::AppStore::new(state, None)
         });
@@ -20310,7 +20333,10 @@ mod tests {
         assert_eq!(stores.bash_tools, vec!["git".to_string()]);
         assert_eq!(stores.attribution_snapshots.len(), 1);
         assert_eq!(
-            result.content_replacements.as_ref().map(|records| records.len()),
+            result
+                .content_replacements
+                .as_ref()
+                .map(|records| records.len()),
             Some(1)
         );
         assert_eq!(stores.context_collapse.commits.len(), 1);
@@ -22332,10 +22358,17 @@ mod tests {
                 }
             });
 
-        assert!(seen_by_second_turn, "the second turn ran on a different cache");
+        assert!(
+            seen_by_second_turn,
+            "the second turn ran on a different cache"
+        );
         let (first, second, third) = (started(0), started(1), started(2));
         for context in [&second, &third] {
-            assert!(context.read_file_state.same_identity(&first.read_file_state));
+            assert!(
+                context
+                    .read_file_state
+                    .same_identity(&first.read_file_state)
+            );
             assert!(
                 context
                     .loaded_nested_memory_paths
@@ -25043,7 +25076,10 @@ mod tests {
     async fn bash_command_holds_the_guard_until_its_output_like_official() {
         let (_rendered, started, model_messages, shell_still_running) =
             run_gated_bash_then_prompt(|gate| gate.send(()).unwrap()).await;
-        assert!(!shell_still_running, "the command's end clears its progress");
+        assert!(
+            !shell_still_running,
+            "the command's end clears its progress"
+        );
         assert_eq!(started, ["after bash"]);
         let output_at = model_messages
             .iter()
@@ -25073,7 +25109,10 @@ mod tests {
         let (_rendered, started, model_messages, shell_still_running) =
             run_gated_bash_then_prompt(drop).await;
         // The finally clears the progress after a dead worker too.
-        assert!(!shell_still_running, "the command's end clears its progress");
+        assert!(
+            !shell_still_running,
+            "the command's end clears its progress"
+        );
         assert_eq!(started, ["after bash"]);
         assert!(
             !model_messages
@@ -26131,8 +26170,9 @@ mod tests {
         // The query's ask reaches the dialog the way the REPL's `canUseTool`
         // sends it: `handleInteractivePermission` over the queue setter the
         // mounted REPL registered.
-        let setter = crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
-            .expect("the mounted REPL registers its queue setter");
+        let setter =
+            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+                .expect("the mounted REPL registers its queue setter");
         let _ask = tokio::spawn(async move {
             crate::hooks::tool_permission::handlers::interactive_handler::ask_through_permission_queue(
                 &setter,
@@ -26692,8 +26732,9 @@ mod tests {
         // `canUseTool` sends it: `handleInteractivePermission` over the queue
         // setter the mounted REPL registered.
         frames.next().await.expect("the REPL ended");
-        let setter = crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
-            .expect("the mounted REPL registers its queue setter");
+        let setter =
+            crate::utils::swarm::leader_permission_bridge::get_leader_tool_use_confirm_queue()
+                .expect("the mounted REPL registers its queue setter");
         let mut asking_context =
             crate::tool::ToolUseContext::default().with_app_store(store.clone());
         asking_context.abort_controller = query_abort.clone();

@@ -2774,21 +2774,21 @@ mod tests {
             let read_only =
                 super::super::read_only_validation::check_read_only_constraints(command, &cwd);
             let input = serde_json::json!({ "command": command });
-            let (behavior, message, reason) =
-                match bash_tool_has_permission(&input, &context, &cwd) {
-                    PermissionResult::Ask {
-                        message,
-                        decision_reason: Some(PermissionDecisionReason::Other { reason }),
-                        ..
-                    } => ("ask", message, reason),
-                    PermissionResult::Passthrough {
-                        message,
-                        decision_reason: Some(PermissionDecisionReason::Other { reason }),
-                        ..
-                    } => ("passthrough", message, reason),
-                    PermissionResult::Allow { .. } => ("allow", String::new(), String::new()),
-                    other => ("other", format!("{other:?}"), String::new()),
-                };
+            let (behavior, message, reason) = match bash_tool_has_permission(&input, &context, &cwd)
+            {
+                PermissionResult::Ask {
+                    message,
+                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                    ..
+                } => ("ask", message, reason),
+                PermissionResult::Passthrough {
+                    message,
+                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                    ..
+                } => ("passthrough", message, reason),
+                PermissionResult::Allow { .. } => ("allow", String::new(), String::new()),
+                other => ("other", format!("{other:?}"), String::new()),
+            };
             (command, read_only, behavior, message, reason)
         };
         let ask = |command, message: &str| {
@@ -3254,22 +3254,21 @@ mod tests {
     #[test]
     fn sandbox_auto_allow_keeps_untrimmed_input_as_official() {
         let context = ToolPermissionContext::default();
-        let updated_command =
-            |command: &'static str| match check_sandbox_auto_allow(
-                &serde_json::json!({ "command": command }),
-                &context,
-            ) {
-                PermissionResult::Allow {
-                    updated_input: Some(input),
-                    decision_reason: Some(PermissionDecisionReason::Other { reason }),
-                    ..
-                } => (
-                    command,
-                    input["command"].as_str().map(str::to_string),
-                    reason,
-                ),
-                other => (command, None, format!("{other:?}")),
-            };
+        let updated_command = |command: &'static str| match check_sandbox_auto_allow(
+            &serde_json::json!({ "command": command }),
+            &context,
+        ) {
+            PermissionResult::Allow {
+                updated_input: Some(input),
+                decision_reason: Some(PermissionDecisionReason::Other { reason }),
+                ..
+            } => (
+                command,
+                input["command"].as_str().map(str::to_string),
+                reason,
+            ),
+            other => (command, None, format!("{other:?}")),
+        };
         let reason = "Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)";
         assert_eq!(
             ["  echo hi  ", "echo hi\u{a0}", " rm -rf build "].map(updated_command),

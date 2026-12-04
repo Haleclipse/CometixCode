@@ -554,7 +554,8 @@ pub fn TaskListV2(props: &TaskListV2Props, mut hooks: Hooks) -> impl Into<AnyEle
                 }
                 #(Some(content))
             }
-        }.into_any()
+        }
+        .into_any()
     } else {
         content.into_any()
     }

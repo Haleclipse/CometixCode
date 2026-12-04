@@ -944,7 +944,6 @@ async fn execute_tool_worker(
     }
 }
 
-
 /// Maps to: CC `services/tools/StreamingToolExecutor.ts#markToolUseAsComplete`.
 fn mark_tool_use_as_complete(tool_use_context: &mut ToolUseContext, tool_use_id: &str) {
     tool_use_context.mark_complete(tool_use_id);
@@ -1896,14 +1895,19 @@ pub(crate) mod streaming_hook_decision_tests {
                 crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn::new(
                     move |updater| {
                         let mut queue = dialog_queue.lock().unwrap();
-                        let before: Vec<String> =
-                            queue.iter().map(|row| row.tool_use_id().to_string()).collect();
+                        let before: Vec<String> = queue
+                            .iter()
+                            .map(|row| row.tool_use_id().to_string())
+                            .collect();
                         *queue = updater(std::mem::take(&mut *queue));
                         for row in queue.iter() {
                             if before.iter().any(|id| id == row.tool_use_id()) {
                                 continue;
                             }
-                            dialog_rows.lock().unwrap().push(row.tool_use_id().to_string());
+                            dialog_rows
+                                .lock()
+                                .unwrap()
+                                .push(row.tool_use_id().to_string());
                             if let Some(answer) = dialog_answer.lock().unwrap().clone() {
                                 row.responder.respond(answer);
                             }
@@ -1913,7 +1917,9 @@ pub(crate) mod streaming_hook_decision_tests {
                 // The REPL's setter, writing this context's store.
                 crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new({
                     let store = context.app_store.store_for_tasks().clone();
-                    move |next, _| store.replace_with(|state| state.set_tool_permission_context(next))
+                    move |next, _| {
+                        store.replace_with(|state| state.set_tool_permission_context(next))
+                    }
                 }),
             );
             context
@@ -2168,7 +2174,13 @@ pub(crate) mod streaming_hook_decision_tests {
                 stop_reason: None,
                 usage: None,
             };
-            let completion = execute_tool_worker(block, assistant, context.clone(), context.abort_controller.clone()).await;
+            let completion = execute_tool_worker(
+                block,
+                assistant,
+                context.clone(),
+                context.abort_controller.clone(),
+            )
+            .await;
             assert!(
                 !context.abort_controller.is_aborted(),
                 "the losing deny cannot interrupt"
@@ -2181,7 +2193,8 @@ pub(crate) mod streaming_hook_decision_tests {
             assert!(!final_context.abort_controller.is_aborted());
             assert!(
                 final_context
-                    .get_app_state().tool_permission_context
+                    .get_app_state()
+                    .tool_permission_context
                     .always_ask_rules
                     .get(&PermissionRuleSource::Session)
                     .is_some_and(|rules| rules.contains(&PermissionRuleValue::new("Read", None))),
@@ -2227,7 +2240,8 @@ pub(crate) mod streaming_hook_decision_tests {
                 assert!(!fixture.local_settings().exists());
                 assert!(
                     final_context
-                        .get_app_state().tool_permission_context
+                        .get_app_state()
+                        .tool_permission_context
                         .always_allow_rules
                         .is_empty()
                 );
@@ -2255,7 +2269,8 @@ pub(crate) mod streaming_hook_decision_tests {
             )), "the final decision retains its PermissionRequest Hook reason");
             assert_eq!(
                 final_context
-                    .get_app_state().tool_permission_context
+                    .get_app_state()
+                    .tool_permission_context
                     .always_allow_rules
                     .get(&PermissionRuleSource::LocalSettings),
                 Some(&vec![PermissionRuleValue::new("Read", None)])
@@ -2326,7 +2341,9 @@ pub(crate) mod streaming_hook_decision_tests {
                 ),
                 crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn::new({
                     let store = context.app_store.store_for_tasks().clone();
-                    move |next, _| store.replace_with(|state| state.set_tool_permission_context(next))
+                    move |next, _| {
+                        store.replace_with(|state| state.set_tool_permission_context(next))
+                    }
                 }),
             );
             let block = ToolUseBlock {
@@ -2342,7 +2359,13 @@ pub(crate) mod streaming_hook_decision_tests {
                 stop_reason: None,
                 usage: None,
             };
-            let completion = execute_tool_worker(block, assistant, context.clone(), context.abort_controller.clone()).await;
+            let completion = execute_tool_worker(
+                block,
+                assistant,
+                context.clone(),
+                context.abort_controller.clone(),
+            )
+            .await;
             assert!(
                 completion
                     .results
@@ -2477,7 +2500,13 @@ pub(crate) mod streaming_hook_decision_tests {
                 crate::types::permissions::PermissionPromptChoice::AllowOnce
             );
             assert_eq!(baseline.request.message, "");
-            let completion = execute_tool_worker(block, assistant, context.clone(), context.abort_controller.clone()).await;
+            let completion = execute_tool_worker(
+                block,
+                assistant,
+                context.clone(),
+                context.abort_controller.clone(),
+            )
+            .await;
             assert!(
                 completion
                     .results

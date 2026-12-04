@@ -92,10 +92,7 @@ pub struct GetAppStateCallback(
 impl GetAppStateCallback {
     pub fn new<F>(callback: F) -> Self
     where
-        F: Fn() -> std::sync::Arc<crate::state::app_state_store::AppState>
-            + Send
-            + Sync
-            + 'static,
+        F: Fn() -> std::sync::Arc<crate::state::app_state_store::AppState> + Send + Sync + 'static,
     {
         Self(Some(std::sync::Arc::new(callback)))
     }
@@ -953,7 +950,8 @@ impl UpdateFileHistoryState {
         &self,
         updater: &mut dyn FnMut(
             &std::sync::Arc<crate::utils::file_history::FileHistoryState>,
-        ) -> std::sync::Arc<crate::utils::file_history::FileHistoryState>,
+        )
+            -> std::sync::Arc<crate::utils::file_history::FileHistoryState>,
     ) {
         if let Some(callback) = &self.0 {
             callback(updater);
@@ -1809,7 +1807,6 @@ impl ToolUseContext {
     pub fn get_app_state(&self) -> std::sync::Arc<crate::state::app_state_store::AppState> {
         self.app_store.get_app_state()
     }
-
 
     /// Maps to: CC wrapping `getAppState` on a context copy —
     ///
@@ -3506,8 +3503,12 @@ mod tests {
         );
         // Another context's state is another store.
         assert!(
-            session_allow_rules(&ToolUseContext::default().get_app_state().tool_permission_context)
-                .is_empty()
+            session_allow_rules(
+                &ToolUseContext::default()
+                    .get_app_state()
+                    .tool_permission_context
+            )
+            .is_empty()
         );
     }
 
@@ -3517,7 +3518,9 @@ mod tests {
     /// store.
     #[test]
     fn wrap_get_app_state_projects_every_read_and_chains() {
-        use crate::types::permissions::{PermissionMode, PermissionRuleSource, PermissionRuleValue};
+        use crate::types::permissions::{
+            PermissionMode, PermissionRuleSource, PermissionRuleValue,
+        };
 
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),

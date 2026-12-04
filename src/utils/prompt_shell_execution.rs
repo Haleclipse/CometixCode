@@ -357,13 +357,16 @@ mod tests {
         use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
 
         let context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().always_allow_rules.insert(
-            PermissionRuleSource::Command,
-            specs
-                .iter()
-                .map(|spec| permission_rule_value_from_string(spec))
-                .collect(),
-        );
+        context
+            .tool_permission_context_mut()
+            .always_allow_rules
+            .insert(
+                PermissionRuleSource::Command,
+                specs
+                    .iter()
+                    .map(|spec| permission_rule_value_from_string(spec))
+                    .collect(),
+            );
         context
     }
 

@@ -1268,9 +1268,7 @@ fn direct_agent_suggestions(
     cursor_offset: usize,
     team_context: Option<&crate::hooks::use_inbox_poller::InboxPollerTeamContext>,
     agent_name_registry: Option<&indexmap::IndexMap<String, crate::types::ids::AgentId>>,
-    active_tasks: Option<
-        &std::collections::BTreeMap<String, Arc<crate::tasks::types::TaskState>>,
-    >,
+    active_tasks: Option<&std::collections::BTreeMap<String, Arc<crate::tasks::types::TaskState>>>,
 ) -> Vec<SuggestionItem> {
     let cursor = crate::utils::cursor::clamp_cursor(input, cursor_offset);
     let before = &input[..cursor];

@@ -434,7 +434,12 @@ pub fn can_use_tool(params: CanUseToolParams<'_>) -> CanUseToolResult {
     }
     let tool_name = can_use_tool_name(&params);
     let result = if let Some(decision) = params.force_decision.clone() {
-        forced_decision_to_can_use_tool_result(decision, tool_name, params.tool_use, &params.context)
+        forced_decision_to_can_use_tool_result(
+            decision,
+            tool_name,
+            params.tool_use,
+            &params.context,
+        )
     } else if let Some(tool) = params.tool {
         let mut canonical_tool_use = params.tool_use.clone();
         canonical_tool_use.tool_name = tool.name.clone();
@@ -471,7 +476,12 @@ pub async fn can_use_tool_async(params: CanUseToolParams<'_>) -> CanUseToolResul
     }
     let tool_name = can_use_tool_name(&params);
     let result = if let Some(decision) = params.force_decision.clone() {
-        forced_decision_to_can_use_tool_result(decision, tool_name, params.tool_use, &params.context)
+        forced_decision_to_can_use_tool_result(
+            decision,
+            tool_name,
+            params.tool_use,
+            &params.context,
+        )
     } else {
         let tool_use = if let Some(tool) = params.tool {
             let mut canonical = params.tool_use.clone();
@@ -512,7 +522,9 @@ fn can_use_tool_name<'a>(params: &CanUseToolParams<'a>) -> &'a str {
 /// the sync path — keeps the `AbortError`, as print's bare
 /// `hasPermissionsToUseTool` does (`print.ts:4276-4293`); the REPL's own
 /// `canUseTool` cancels for every asker ([`use_can_use_tool`]).
-fn interactive_context<'a>(params: &CanUseToolParams<'a>) -> Option<&'a crate::tool::ToolUseContext> {
+fn interactive_context<'a>(
+    params: &CanUseToolParams<'a>,
+) -> Option<&'a crate::tool::ToolUseContext> {
     params.tool_use_context.filter(|context| {
         !context
             .get_app_state()
@@ -996,7 +1008,8 @@ pub fn use_can_use_tool(
                 // the catch at `:330-343`: whatever asks — an async agent
                 // included — an abort before, during or right after the
                 // decision is `cancelAndAbort(undefined, true)`.
-                let cancelled = || cancel_and_abort_decision(&tool.name, context, None, true, Vec::new());
+                let cancelled =
+                    || cancel_and_abort_decision(&tool.name, context, None, true, Vec::new());
                 if context.abort_controller.is_aborted() {
                     return Ok(cancelled());
                 }
@@ -1010,7 +1023,9 @@ pub fn use_can_use_tool(
                     force_decision,
                 ))
                 .await;
-                if matches!(result, CanUseToolResult::Aborted(_)) || context.abort_controller.is_aborted() {
+                if matches!(result, CanUseToolResult::Aborted(_))
+                    || context.abort_controller.is_aborted()
+                {
                     return Ok(cancelled());
                 }
                 let request = match result {
@@ -1184,12 +1199,17 @@ pub(crate) fn decision_for_dialog_answer(
     match response.choice {
         PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow => {
             let user_modified = response.user_modified.unwrap_or_else(|| {
-                response.updated_input.as_ref().is_some_and(|updated_input| {
-                    crate::services::tools::tool_execution::find_tool_call(&request.tool_name)
-                        .and_then(|tool| tool.inputs_equivalent(input, updated_input, context).ok())
-                        .flatten()
-                        .is_some_and(|equivalent| !equivalent)
-                })
+                response
+                    .updated_input
+                    .as_ref()
+                    .is_some_and(|updated_input| {
+                        crate::services::tools::tool_execution::find_tool_call(&request.tool_name)
+                            .and_then(|tool| {
+                                tool.inputs_equivalent(input, updated_input, context).ok()
+                            })
+                            .flatten()
+                            .is_some_and(|equivalent| !equivalent)
+                    })
             });
             PermissionDecision::Allow {
                 updated_input: response.updated_input,
@@ -1204,7 +1224,8 @@ pub(crate) fn decision_for_dialog_answer(
                     .collect(),
             }
         }
-        PermissionPromptChoice::Deny => match (response.decision_message, response.decision_reason) {
+        PermissionPromptChoice::Deny => match (response.decision_message, response.decision_reason)
+        {
             (Some(message), Some(decision_reason)) => PermissionDecision::Deny {
                 message,
                 decision_reason,
@@ -1460,18 +1481,27 @@ mod tests {
                 crate::utils::messages::REJECT_MESSAGE_WITH_REASON_PREFIX
             )
         );
-        assert!(!context.abort_controller.is_aborted(), "a reason keeps the turn");
+        assert!(
+            !context.abort_controller.is_aborted(),
+            "a reason keeps the turn"
+        );
 
         let no_reason =
             swarm_worker_answer_decision("Bash", answer(PermissionBehavior::Deny, ""), &context);
         assert_eq!(message(&no_reason), crate::utils::messages::REJECT_MESSAGE);
-        assert!(context.abort_controller.is_aborted(), "no reason aborts the turn");
+        assert!(
+            context.abort_controller.is_aborted(),
+            "no reason aborts the turn"
+        );
 
         let aborted = crate::tool::ToolUseContext::default();
         aborted.abort_controller.abort();
         let on_abort = swarm_worker_answer_decision(
             "Bash",
-            answer(PermissionBehavior::Deny, "Cancelled while waiting for team lead approval"),
+            answer(
+                PermissionBehavior::Deny,
+                "Cancelled while waiting for team lead approval",
+            ),
             &aborted,
         );
         assert_eq!(message(&on_abort), crate::utils::messages::REJECT_MESSAGE);
@@ -1565,7 +1595,10 @@ mod tests {
         assert!(leader.join().unwrap(), "the ask reached the leader's inbox");
 
         assert!(matches!(result, CanUseToolResult::Deny(_)), "{result:?}");
-        assert!(queue.is_empty(), "the worker's ask goes to its leader, not a dialog");
+        assert!(
+            queue.is_empty(),
+            "the worker's ask goes to its leader, not a dialog"
+        );
 
         crate::utils::teammate::clear_dynamic_team_context();
         crate::utils::teammate_mailbox::clear_mailboxes_for_test();

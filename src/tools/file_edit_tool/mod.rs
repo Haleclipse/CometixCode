@@ -1176,13 +1176,16 @@ mod tests {
     fn relative_permission_rules_use_the_agents_cwd_override() {
         let root = temp_root("permission-cwd");
         let context = ToolUseContext::default();
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                "Edit",
-                Some("nested/**".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Edit",
+                    Some("nested/**".to_string()),
+                )],
+            );
         let input = FileEditInput {
             file_path: "nested/file.txt".to_string(),
             old_string: String::new(),

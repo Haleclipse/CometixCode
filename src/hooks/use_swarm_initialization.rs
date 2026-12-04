@@ -151,10 +151,14 @@ mod tests {
         )
         .get(&HookEvent::Stop)
         .map_or(0, Vec::len);
-        element!(Text(content: format!(
-            "rules={rules} stop_hooks={stop_hooks} team={}",
-            team.unwrap_or_else(|| "none".to_string())
-        )))
+        element!(
+            Text(
+                content: format!(
+                    "rules={rules} stop_hooks={stop_hooks} team={}",
+                    team.unwrap_or_else(|| "none".to_string())
+                ),
+            )
+        )
     }
 
     fn member(name: &str, agent_id: &str) -> TeamMemberRecord {
@@ -236,9 +240,8 @@ mod tests {
             )
         }
         .into_any();
-        let mut frames = Box::pin(
-            app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 2)),
-        );
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 2)));
         // Hooks the effect never sets up leave the test to the harness
         // timeout.
         eprintln!("swarm initialization: waiting for the teammate hooks");
@@ -308,9 +311,8 @@ mod tests {
             )
         }
         .into_any();
-        let mut frames = Box::pin(
-            app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 2)),
-        );
+        let mut frames =
+            Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 2)));
         // A team context the effect never sets leaves the test to the harness
         // timeout.
         eprintln!("swarm initialization: waiting for the team context");

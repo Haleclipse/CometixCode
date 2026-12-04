@@ -323,9 +323,11 @@ pub(crate) async fn run_hooks_on_disk(
     crate::services::tools::tool_execution::enter_missing_cwd_override(
         context,
         &request.tool_name,
-        Box::pin(crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
-            request, context,
-        )),
+        Box::pin(
+            crate::services::tools::tool_execution::prepare_permission_prompt_hooks(
+                request, context,
+            ),
+        ),
     )
     .await
 }
@@ -595,7 +597,9 @@ mod tests {
         apply_permission_updates_to_live_context(&store, |next| received.push(next), &updates);
         assert_eq!(received.len(), 1);
         assert_eq!(
-            received[0].always_allow_rules.get(&PermissionRuleSource::Session),
+            received[0]
+                .always_allow_rules
+                .get(&PermissionRuleSource::Session),
             Some(&vec![rule])
         );
         assert!(

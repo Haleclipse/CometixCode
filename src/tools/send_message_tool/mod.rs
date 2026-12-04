@@ -1603,11 +1603,14 @@ mod tests {
             .unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _guards = seed_team_for_send_message("alpha");
-        let output = super::send_message_output(&serde_json::json!({
-            "to": "reviewer",
-            "summary": "review request",
-            "message": "please review this patch"
-        }), &leader_context("alpha"));
+        let output = super::send_message_output(
+            &serde_json::json!({
+                "to": "reviewer",
+                "summary": "review request",
+                "message": "please review this patch"
+            }),
+            &leader_context("alpha"),
+        );
 
         assert!(output.success);
         assert_eq!(output.message, "Message sent to reviewer's inbox");
@@ -1637,11 +1640,14 @@ mod tests {
             .unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _guards = seed_team_for_send_message("alpha");
-        let output = super::send_message_output(&serde_json::json!({
-            "to": "*",
-            "summary": "team update",
-            "message": "stand by for review"
-        }), &leader_context("alpha"));
+        let output = super::send_message_output(
+            &serde_json::json!({
+                "to": "*",
+                "summary": "team update",
+                "message": "stand by for review"
+            }),
+            &leader_context("alpha"),
+        );
 
         assert!(output.success);
         assert_eq!(
@@ -1674,10 +1680,13 @@ mod tests {
             .unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _guards = seed_team_for_send_message("alpha");
-        let output = super::send_message_output(&serde_json::json!({
-            "to": "reviewer",
-            "message": {"type":"shutdown_request", "reason":"done"}
-        }), &leader_context("alpha"));
+        let output = super::send_message_output(
+            &serde_json::json!({
+                "to": "reviewer",
+                "message": {"type":"shutdown_request", "reason":"done"}
+            }),
+            &leader_context("alpha"),
+        );
 
         assert!(output.success);
         assert_ne!(output.request_id.as_deref(), Some("mock-request"));
@@ -1701,10 +1710,13 @@ mod tests {
             .unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _guards = seed_team_for_send_message("alpha");
-        let output = super::send_message_output(&serde_json::json!({
-            "to": "reviewer",
-            "message": {"type":"plan_approval_response", "request_id":"plan-1", "approve": true}
-        }), &leader_context("alpha"));
+        let output = super::send_message_output(
+            &serde_json::json!({
+                "to": "reviewer",
+                "message": {"type":"plan_approval_response", "request_id":"plan-1", "approve": true}
+            }),
+            &leader_context("alpha"),
+        );
 
         assert!(output.success);
         assert!(output.message.contains("Plan approved for reviewer"));
@@ -1740,10 +1752,8 @@ mod tests {
                 "message": {"type":"plan_approval_response", "request_id":"plan-1", "approve": approve}
             })
         };
-        let approve_refusal =
-            "Only the team lead can approve plans. Teammates cannot approve their own or other plans.";
-        let reject_refusal =
-            "Only the team lead can reject plans. Teammates cannot reject their own or other plans.";
+        let approve_refusal = "Only the team lead can approve plans. Teammates cannot approve their own or other plans.";
+        let reject_refusal = "Only the team lead can reject plans. Teammates cannot reject their own or other plans.";
 
         let no_team = crate::tool::ToolUseContext::default();
         let output = super::send_message_output(&answer(true), &no_team);
@@ -1801,11 +1811,14 @@ mod tests {
             },
         ));
 
-        let output = super::send_message_output(&serde_json::json!({
-            "to": "tester",
-            "summary": "status update",
-            "message": "I found the failing test"
-        }), &crate::tool::ToolUseContext::default());
+        let output = super::send_message_output(
+            &serde_json::json!({
+                "to": "tester",
+                "summary": "status update",
+                "message": "I found the failing test"
+            }),
+            &crate::tool::ToolUseContext::default(),
+        );
 
         assert!(output.success);
         assert_eq!(
@@ -1971,7 +1984,8 @@ mod tests {
 
     #[test]
     fn shutdown_response_from_pane_teammate_includes_pane_backend_for_leader_lifecycle() {
-        let (output, inbox) = approve_shutdown_as_reviewer("tmux", &crate::tool::ToolUseContext::default());
+        let (output, inbox) =
+            approve_shutdown_as_reviewer("tmux", &crate::tool::ToolUseContext::default());
 
         assert!(output.success);
         assert_eq!(inbox.len(), 1);

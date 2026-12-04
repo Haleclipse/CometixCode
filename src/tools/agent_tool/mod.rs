@@ -1094,15 +1094,12 @@ fn continue_backgrounded_agent(
             model_override: model_override_owned.as_deref(),
             context: &background_context,
             // Maps to: CC `AgentTool.tsx:881-886`.
-            query_source: background_context
-                .query_source
-                .clone()
-                .unwrap_or_else(|| {
-                    crate::utils::prompt_category::get_query_source_for_agent(
-                        Some(background_agent.agent_type.as_str()),
-                        load_agents_dir::is_built_in_agent(&background_agent),
-                    )
-                }),
+            query_source: background_context.query_source.clone().unwrap_or_else(|| {
+                crate::utils::prompt_category::get_query_source_for_agent(
+                    Some(background_agent.agent_type.as_str()),
+                    load_agents_dir::is_built_in_agent(&background_agent),
+                )
+            }),
             // Maps to CC `AgentTool.tsx:1239-1241`: the backgrounded
             // continuation re-invokes runAgent with an explicit
             // `isAsync: true` override ("Agent is now running in
@@ -1424,16 +1421,12 @@ fn selected_agent_definition(
         // again, recursively. `run_agent.rs`'s `agent_options.query_source`
         // writes the primary check's operand onto the child's context options,
         // which no compaction touches.
-        let is_fork_child_query_source =
-            context
-                .query_source
-                .as_ref()
-                .is_some_and(|source| {
-                    *source
-                        == crate::constants::query_source::QuerySource::agent_builtin(
-                            fork_subagent::FORK_SUBAGENT_TYPE,
-                        )
-                });
+        let is_fork_child_query_source = context.query_source.as_ref().is_some_and(|source| {
+            *source
+                == crate::constants::query_source::QuerySource::agent_builtin(
+                    fork_subagent::FORK_SUBAGENT_TYPE,
+                )
+        });
         if is_fork_child_query_source || fork_subagent::is_in_fork_child(&context.messages) {
             return Err(
                 "Fork is not available inside a forked worker. Complete your task directly using your tools."
@@ -1759,15 +1752,12 @@ fn launch_background_agent(
                     model_override: model_override_owned.as_deref(),
                     context: &background_context,
                     // Maps to: CC `AgentTool.tsx:881-886`.
-                    query_source: background_context
-                        .query_source
-                        .clone()
-                        .unwrap_or_else(|| {
-                            crate::utils::prompt_category::get_query_source_for_agent(
-                                Some(background_agent.agent_type.as_str()),
-                                load_agents_dir::is_built_in_agent(&background_agent),
-                            )
-                        }),
+                    query_source: background_context.query_source.clone().unwrap_or_else(|| {
+                        crate::utils::prompt_category::get_query_source_for_agent(
+                            Some(background_agent.agent_type.as_str()),
+                            load_agents_dir::is_built_in_agent(&background_agent),
+                        )
+                    }),
                     // Maps to CC `AgentTool.tsx:875-880` `runAgentParams` on the
                     // async spawn branch: `isAsync: shouldRunAsync` is true here.
                     is_async: true,
@@ -3182,9 +3172,10 @@ mod tests {
                 .is_ok()
         );
         agent.required_mcp_servers = Some(vec!["docs".to_string(), "linear".to_string()]);
-        let error = validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
-            .await
-            .unwrap_err();
+        let error =
+            validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
+                .await
+                .unwrap_err();
         assert!(error.contains("Agent 'docs-reader' requires MCP servers matching: linear"));
         assert!(error.contains("MCP servers with tools: company-docs, jira-cloud"));
         assert!(error.contains("Use /mcp to configure and authenticate"));
@@ -3212,9 +3203,10 @@ mod tests {
             ..Default::default()
         }];
 
-        let error = validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
-            .await
-            .expect_err("a failed required server is unavailable regardless of stale tools");
+        let error =
+            validate_required_mcp_servers_for_agent(&agent, &context, &context.get_app_state())
+                .await
+                .expect_err("a failed required server is unavailable regardless of stale tools");
         assert!(error.contains("requires MCP servers matching: docs"));
     }
 
@@ -3806,13 +3798,16 @@ mod tests {
         let context = context_with_agent_definitions(vec![
             crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
         ]);
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                constants::AGENT_TOOL_NAME,
-                Some("general-purpose".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    constants::AGENT_TOOL_NAME,
+                    Some("general-purpose".to_string()),
+                )],
+            );
 
         let error = selected_agent_definition(
             &serde_json::json!({
@@ -4125,7 +4120,6 @@ mod tests {
             crate::utils::session_storage::get_agent_transcript_path(&sync_agent_id),
             "one id → one `subagents/<id>.jsonl` and one `<id>.meta.json`"
         );
-
     }
 
     // ─── Agent cwd end-to-end fixtures ───────────────────────────────────────
@@ -4251,19 +4245,22 @@ mod tests {
                 tools: vec![crate::services::tools::tool_execution::cwd_probe_agent_tool()],
                 ..Default::default()
             });
-            context.tool_permission_context_mut().always_allow_rules.insert(
-                crate::types::permissions::PermissionRuleSource::Session,
-                vec![
-                    crate::types::permissions::PermissionRuleValue::new(
-                        "Bash",
-                        Some("pwd".to_string()),
-                    ),
-                    crate::types::permissions::PermissionRuleValue::new(
-                        crate::services::tools::tool_execution::CWD_PROBE_AGENT_TOOL_NAME,
-                        None,
-                    ),
-                ],
-            );
+            context
+                .tool_permission_context_mut()
+                .always_allow_rules
+                .insert(
+                    crate::types::permissions::PermissionRuleSource::Session,
+                    vec![
+                        crate::types::permissions::PermissionRuleValue::new(
+                            "Bash",
+                            Some("pwd".to_string()),
+                        ),
+                        crate::types::permissions::PermissionRuleValue::new(
+                            crate::services::tools::tool_execution::CWD_PROBE_AGENT_TOOL_NAME,
+                            None,
+                        ),
+                    ],
+                );
             context
         }
 
@@ -4581,8 +4578,14 @@ mod tests {
         assert!(matches!(outcome, run_agent::RunAgentOutcome::Completed(_)));
 
         let recorded = holder.snapshot();
-        assert!(recorded.seen_ids.contains(AGENT_CWD_BASH_ID), "{recorded:?}");
-        assert!(recorded.seen_ids.contains(AGENT_CWD_PROBE_ID), "{recorded:?}");
+        assert!(
+            recorded.seen_ids.contains(AGENT_CWD_BASH_ID),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded.seen_ids.contains(AGENT_CWD_PROBE_ID),
+            "{recorded:?}"
+        );
     }
 
     /// CC's external build strips `cwd` from the schema (`AgentTool.tsx:241-243`,
@@ -4652,8 +4655,7 @@ mod tests {
     /// session's state in a store, as it is in every real session, the
     /// agent's query read the store and its tools ran in the SESSION's mode.
     #[tokio::test]
-    async fn a_sync_agents_tools_run_in_the_agents_permission_mode_and_the_session_keeps_its_own()
-    {
+    async fn a_sync_agents_tools_run_in_the_agents_permission_mode_and_the_session_keeps_its_own() {
         use crate::tool::ToolCall;
         use crate::types::permissions::PermissionMode;
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -4676,7 +4678,10 @@ mod tests {
             .clone();
         let store = crate::state::store::AppStore::new(state, None);
         let context = seed.with_app_store(store.clone());
-        assert_eq!(context.get_app_state().tool_permission_context.mode, PermissionMode::Default);
+        assert_eq!(
+            context.get_app_state().tool_permission_context.mode,
+            PermissionMode::Default
+        );
 
         let result = AgentTool
             .call(&request.input, &request, &context, None, None, None)
@@ -4717,13 +4722,16 @@ mod tests {
         let request =
             fixture.agent_request(serde_json::json!({"cwd": agent_cwd.display().to_string()}));
         let context = fixture.context();
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                "Read",
-                Some("config/secrets/**".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Read",
+                    Some("config/secrets/**".to_string()),
+                )],
+            );
 
         let result = AgentTool
             .call(&request.input, &request, &context, None, None, None)
@@ -5259,7 +5267,8 @@ mod tests {
             .with_agent_id(Some("aspawner000000001".to_string()));
         let _spawner_registration =
             crate::utils::cwd::register_agent_cwd("aspawner000000001", Some(&spawner_cwd), None);
-        spawner_context.tools = crate::tools::get_tools(&spawner_context.get_app_state().tool_permission_context);
+        spawner_context.tools =
+            crate::tools::get_tools(&spawner_context.get_app_state().tool_permission_context);
         spawner_context
             .tools
             .push(crate::services::tools::tool_execution::cwd_probe_agent_tool());
@@ -5722,10 +5731,9 @@ mod tests {
             crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
         ]);
         // What `runAgent` writes onto a fork child's options (`:694`).
-        context.query_source =
-            Some(crate::constants::query_source::QuerySource::agent_builtin(
-                fork_subagent::FORK_SUBAGENT_TYPE,
-            ));
+        context.query_source = Some(crate::constants::query_source::QuerySource::agent_builtin(
+            fork_subagent::FORK_SUBAGENT_TYPE,
+        ));
         // Post-autocompact: the boilerplate message is gone, replaced by a
         // summary. The fallback alone answers `false` here.
         context.messages = vec![crate::types::message::Message::User(

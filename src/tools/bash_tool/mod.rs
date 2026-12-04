@@ -1010,9 +1010,8 @@ pub(crate) fn bash_output(
     // context, before `preSpawnError` is thrown.
     let mut cwd_was_reset = false;
     if context.agent_id.is_none() {
-        cwd_was_reset = utils::reset_cwd_if_outside_project(
-            &context.get_app_state().tool_permission_context,
-        )?;
+        cwd_was_reset =
+            utils::reset_cwd_if_outside_project(&context.get_app_state().tool_permission_context)?;
     }
     if let Some(error) = result.pre_spawn_error.as_deref() {
         return Err(error.to_string());
@@ -1708,10 +1707,13 @@ mod tests {
         ));
 
         let denied = crate::tool::ToolUseContext::default();
-        denied.tool_permission_context_mut().always_deny_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new("Bash", Some("eval:*".to_string()))],
-        );
+        denied
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new("Bash", Some("eval:*".to_string()))],
+            );
         assert!(matches!(
             crate::tool::ToolCall::check_permissions(
                 &tool,
@@ -1757,17 +1759,23 @@ mod tests {
         .unwrap();
 
         let context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new(
-                "Bash",
-                Some("git push:*".to_string()),
-            )],
-        );
-        context.tool_permission_context_mut().always_ask_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new("Bash", Some("rm:*".to_string()))],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new(
+                    "Bash",
+                    Some("git push:*".to_string()),
+                )],
+            );
+        context
+            .tool_permission_context_mut()
+            .always_ask_rules
+            .insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new("Bash", Some("rm:*".to_string()))],
+            );
         let tool = BashTool;
         assert!(matches!(
             crate::tool::ToolCall::check_permissions(

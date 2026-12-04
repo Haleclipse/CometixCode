@@ -1084,9 +1084,7 @@ fn parse_jsonl_bun(data: &[u8]) -> Vec<Value> {
 /// the value's end. Bounded at 128 levels, at most 127 starts nested in one
 /// another scan any one byte, so retrying it from every line stays linear.
 fn value_nests_past_serde_limit(text: &str) -> bool {
-    let bytes = text
-        .trim_start_matches([' ', '\t', '\n', '\r'])
-        .as_bytes();
+    let bytes = text.trim_start_matches([' ', '\t', '\n', '\r']).as_bytes();
     if !matches!(bytes.first(), Some(b'[' | b'{')) {
         return false;
     }
@@ -1330,10 +1328,7 @@ mod tests {
         };
         let nested =
             |depth: usize, leaf: &str| format!("{}{leaf}{}", "[".repeat(depth), "]".repeat(depth));
-        assert_eq!(
-            probed(&nested(200_000, "1")),
-            (true, SERDE_NESTING_LIMIT)
-        );
+        assert_eq!(probed(&nested(200_000, "1")), (true, SERDE_NESTING_LIMIT));
         assert_eq!(
             probed(&format!("\n  {}", "[\n".repeat(200_000))),
             (true, 2 * SERDE_NESTING_LIMIT - 1)
@@ -1343,7 +1338,10 @@ mod tests {
         let (deep, read) = probed(&format!("{fits}\n{}", "[".repeat(10_000)));
         assert!(!deep);
         assert_eq!(read, fits.len());
-        assert_eq!(probed(&format!("\"\\ud800\"\n{}", "[".repeat(10_000))), (false, 0));
+        assert_eq!(
+            probed(&format!("\"\\ud800\"\n{}", "[".repeat(10_000))),
+            (false, 0)
+        );
         assert!(!probed(&format!(r#"["{}\"", 1]"#, "[{".repeat(200))).0);
     }
 

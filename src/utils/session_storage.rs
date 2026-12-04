@@ -11062,8 +11062,8 @@ mod tests {
     /// sessionStorage.ts:658 stringify. Delta must not create/reparent a row.
     #[test]
     fn queued_assistant_delta_matches_official_lazy_write_and_drain_race() {
-        let root =
-            crate::utils::node_os::tmpdir().join(format!("cometix-queued-delta-{}", Uuid::new_v4()));
+        let root = crate::utils::node_os::tmpdir()
+            .join(format!("cometix-queued-delta-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("main.jsonl");
         let other = root.join("other.jsonl");

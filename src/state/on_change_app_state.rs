@@ -214,7 +214,9 @@ mod tests {
         let seen_metadata = metadata.clone();
         let seen_modes = modes.clone();
         crate::utils::session_state::set_session_metadata_changed_listener(Some(Arc::new(
-            move |value: &SessionExternalMetadata| seen_metadata.lock().unwrap().push(value.clone()),
+            move |value: &SessionExternalMetadata| {
+                seen_metadata.lock().unwrap().push(value.clone())
+            },
         )));
         crate::utils::session_state::set_permission_mode_changed_listener(Some(Arc::new(
             move |mode| seen_modes.lock().unwrap().push(mode),

@@ -1412,8 +1412,7 @@ pub(crate) fn filter_orphaned_thinking_only_messages<M: TranscriptMessageCarrier
             }
             if message.assistant_message_id().is_some_and(|id| {
                 !id.is_empty() && message_ids_with_non_thinking_content.contains(id)
-            })
-            {
+            }) {
                 return true;
             }
             crate::services::analytics::log_event(

@@ -48,12 +48,12 @@ fn update_task(
     store: &AppStore,
     updater: impl FnOnce(&LocalShellTaskState) -> Option<LocalShellTaskState>,
 ) {
-    crate::utils::task::framework::update_task_state(task_id, store, |task| {
-        match task.as_ref() {
-            TaskState::LocalShell(shell) => updater(shell)
-                .map_or_else(|| Arc::clone(task), |next| Arc::new(TaskState::LocalShell(next))),
-            _ => Arc::clone(task),
-        }
+    crate::utils::task::framework::update_task_state(task_id, store, |task| match task.as_ref() {
+        TaskState::LocalShell(shell) => updater(shell).map_or_else(
+            || Arc::clone(task),
+            |next| Arc::new(TaskState::LocalShell(next)),
+        ),
+        _ => Arc::clone(task),
     });
 }
 
@@ -66,13 +66,15 @@ fn register_kill_cleanup(
 ) -> Arc<crate::utils::cleanup_registry::CleanupRegistration> {
     let task_id = task_id.to_string();
     let store = store.clone();
-    Arc::new(crate::utils::cleanup_registry::register_cleanup(move || {
-        let task_id = task_id.clone();
-        let store = store.clone();
-        async move {
-            kill_shell_tasks::kill_task(&task_id, &store);
-        }
-    }))
+    Arc::new(crate::utils::cleanup_registry::register_cleanup(
+        move || {
+            let task_id = task_id.clone();
+            let store = store.clone();
+            async move {
+                kill_shell_tasks::kill_task(&task_id, &store);
+            }
+        },
+    ))
 }
 
 /// Maps to CC `looksLikePrompt(tail)`.
@@ -304,7 +306,12 @@ fn attach_result_handler(
                 cleanup = task.unregister_cleanup.clone();
             }
             Some(LocalShellTaskState {
-                status: if result.code == 0 { "completed" } else { "failed" }.to_string(),
+                status: if result.code == 0 {
+                    "completed"
+                } else {
+                    "failed"
+                }
+                .to_string(),
                 result: Some(LocalShellTaskResult {
                     code: result.code,
                     interrupted: result.interrupted,
@@ -957,7 +964,10 @@ mod tests {
             .expect("registered with a kill cleanup");
         unregister_foreground(&finished, &store);
         assert!(task_state(&finished, &store).is_none());
-        assert!(!registration.unregister(), "unregister_foreground unregistered it");
+        assert!(
+            !registration.unregister(),
+            "unregister_foreground unregistered it"
+        );
         finished_shell.kill();
         let _ = finished_shell.wait_result();
 
@@ -977,7 +987,10 @@ mod tests {
         let shell = sleeping_shell("30");
         let id = register_foreground(input(&shell), &store);
         crate::utils::cleanup_registry::run_cleanup_functions_sync();
-        assert_eq!(task_state(&id, &store).map(|task| task.status), Some("killed".to_string()));
+        assert_eq!(
+            task_state(&id, &store).map(|task| task.status),
+            Some("killed".to_string())
+        );
         let _ = shell.wait_result();
         let _ = std::fs::remove_file(shell.task_output().path());
     }

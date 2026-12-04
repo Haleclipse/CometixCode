@@ -390,21 +390,19 @@ mod tests {
             ..crate::state::app_state_store::McpState::default()
         };
 
-        let offline_output =
-            super::list_mcp_resources_output(
-                &serde_json::json!({"server":"offline"}),
-                &state.clients,
-            )
-                .await
-                .expect("official list returns an empty result for non-connected selected clients");
+        let offline_output = super::list_mcp_resources_output(
+            &serde_json::json!({"server":"offline"}),
+            &state.clients,
+        )
+        .await
+        .expect("official list returns an empty result for non-connected selected clients");
         assert!(offline_output.is_empty());
-        let missing_error =
-            super::list_mcp_resources_output(
-                &serde_json::json!({"server":"missing"}),
-                &state.clients,
-            )
-                .await
-                .unwrap_err();
+        let missing_error = super::list_mcp_resources_output(
+            &serde_json::json!({"server":"missing"}),
+            &state.clients,
+        )
+        .await
+        .unwrap_err();
         assert!(missing_error.contains("Available servers: offline"));
     }
 

@@ -1326,7 +1326,8 @@ mod tests {
         assert!(!teammates.contains_key("worker@alpha"));
         assert!(teammates.contains_key("reviewer@alpha"));
         assert_eq!(task_status(&next), "completed");
-        let notice: Value = serde_json::from_str(&next.inbox.messages.last().unwrap().text).unwrap();
+        let notice: Value =
+            serde_json::from_str(&next.inbox.messages.last().unwrap().text).unwrap();
         assert_eq!(
             notice,
             serde_json::json!({"type": "teammate_terminated", "message": "worker has shut down."})

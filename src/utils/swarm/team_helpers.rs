@@ -1307,7 +1307,9 @@ mod tests {
         let _lock = TEST_TEAM_HELPERS_LOCK.lock().unwrap();
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let (root, _config_guard, _io_guard) = team_disk_guards("concurrent");
-        let names = (0..4).map(|index| format!("worker-{index}")).collect::<Vec<_>>();
+        let names = (0..4)
+            .map(|index| format!("worker-{index}"))
+            .collect::<Vec<_>>();
         seed_team_file(
             names
                 .iter()
@@ -1324,7 +1326,11 @@ mod tests {
                 std::thread::spawn(move || {
                     start.wait();
                     for round in 0..40 {
-                        let mode = if round % 2 == 0 { "plan" } else { "acceptEdits" };
+                        let mode = if round % 2 == 0 {
+                            "plan"
+                        } else {
+                            "acceptEdits"
+                        };
                         assert!(super::set_member_mode("alpha", &name, mode));
                         assert!(super::set_member_active("alpha", &name, round % 2 == 0));
                     }

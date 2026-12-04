@@ -720,8 +720,10 @@ async fn execute_event(config: &RegisteredHooks, execution: EventExecution<'_>) 
         // (`REPL.tsx:5517-5528`). A function hook yields one only when it
         // could not run (`:2165-2179`): its success, block and cancellation
         // carry none (`:4792-4819`).
-        let counted_done = !matches!(hook.hook, crate::schemas::hooks::RegisteredHook::Function(_))
-            || result.message.is_some();
+        let counted_done = !matches!(
+            hook.hook,
+            crate::schemas::hooks::RegisteredHook::Function(_)
+        ) || result.message.is_some();
         results.push(result);
 
         if let Some(progress) = progress.filter(|_| counted_done) {
@@ -2228,9 +2230,10 @@ mod tests {
     }
 
     fn user_message(text: &str) -> crate::types::message::Message {
-        crate::types::message::Message::User(
-            crate::utils::messages::create_user_message_with_meta(text.to_string(), false),
-        )
+        crate::types::message::Message::User(crate::utils::messages::create_user_message_with_meta(
+            text.to_string(),
+            false,
+        ))
     }
 
     /// Maps to: CC `hooks.ts:2165-2191` and `executeFunctionHook`
@@ -2360,12 +2363,23 @@ mod tests {
             vec![user_message("one")].into();
         let hour = 3_600_000;
 
-        let passed = function_hook(hour, None, std::sync::Arc::new(|_| Box::pin(async { true })));
+        let passed = function_hook(
+            hour,
+            None,
+            std::sync::Arc::new(|_| Box::pin(async { true })),
+        );
         let result = execute_function_hook(&passed, &messages, hour, None).await;
         assert_eq!(result.outcome, HookOutcome::Success);
-        assert!(matches!(result.hook, Some(crate::schemas::hooks::RegisteredHook::Function(_))));
+        assert!(matches!(
+            result.hook,
+            Some(crate::schemas::hooks::RegisteredHook::Function(_))
+        ));
 
-        let failed = function_hook(hour, None, std::sync::Arc::new(|_| Box::pin(async { false })));
+        let failed = function_hook(
+            hour,
+            None,
+            std::sync::Arc::new(|_| Box::pin(async { false })),
+        );
         let result = execute_function_hook(&failed, &messages, hour, None).await;
         assert_eq!(result.outcome, HookOutcome::Blocking);
 

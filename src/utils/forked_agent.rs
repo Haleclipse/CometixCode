@@ -787,8 +787,9 @@ mod tests {
         // stays readable. This child avoids prompts, so its asks never reach
         // the channel relay (`permissions.ts:932-952` denies them first).
         store.replace_with(|state| {
-            state.channel_permission_callbacks =
-                Some(crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default());
+            state.channel_permission_callbacks = Some(
+                crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default(),
+            );
         });
         assert!(child.get_app_state().channel_permission_callbacks.is_some());
         // Maps to CC `forkedAgent.ts:362-374` on the object the permission gate
@@ -796,7 +797,8 @@ mod tests {
         // through an Agent call it makes.
         assert!(
             child
-                .get_app_state().tool_permission_context
+                .get_app_state()
+                .tool_permission_context
                 .should_avoid_permission_prompts
         );
     }
@@ -817,7 +819,8 @@ mod tests {
 
         assert!(
             !child
-                .get_app_state().tool_permission_context
+                .get_app_state()
+                .tool_permission_context
                 .should_avoid_permission_prompts
         );
     }
@@ -1078,9 +1081,8 @@ mod tests {
             }
         }
         let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
-        let _checkpointing = crate::utils::test_env::EnvVarGuard::unset(
-            "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
-        );
+        let _checkpointing =
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING");
         let _restore = Restore {
             interactive: crate::bootstrap::state::get_is_interactive(),
             persistence_disabled: crate::bootstrap::state::is_session_persistence_disabled(),

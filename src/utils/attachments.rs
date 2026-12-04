@@ -746,7 +746,11 @@ pub(crate) async fn generate_file_attachment(
     // CC `getCwd()` for the deny check (`filesystem.ts:993`) and the
     // `relative(getCwd(), filename)` display paths (`attachments.ts:3011` et al).
     let cwd = crate::utils::cwd::get_cwd();
-    if is_file_read_denied(filename, &tool_use_context.get_app_state().tool_permission_context, &cwd) {
+    if is_file_read_denied(
+        filename,
+        &tool_use_context.get_app_state().tool_permission_context,
+        &cwd,
+    ) {
         return None;
     }
     let path = std::path::Path::new(filename);
@@ -1568,7 +1572,11 @@ pub(crate) async fn get_changed_files(context: &mut ToolUseContext) -> Vec<Attac
             }
             let path = crate::utils::path::expand_path(&file_path, Some(cwd)).ok()?;
             let normalized_path = path.to_string_lossy().into_owned();
-            if is_file_read_denied(&normalized_path, &context.get_app_state().tool_permission_context, cwd) {
+            if is_file_read_denied(
+                &normalized_path,
+                &context.get_app_state().tool_permission_context,
+                cwd,
+            ) {
                 return None;
             }
             let metadata = match crate::utils::fs_operations::get_fs_implementation()
@@ -1696,7 +1704,10 @@ fn get_plan_mode_attachments(
     messages: &[Message],
     tool_use_context: &ToolUseContext,
 ) -> Vec<AttachmentContinuation> {
-    if tool_use_context.get_app_state().tool_permission_context.mode
+    if tool_use_context
+        .get_app_state()
+        .tool_permission_context
+        .mode
         != crate::types::permissions::PermissionMode::Plan
     {
         return Vec::new();
@@ -1765,7 +1776,10 @@ fn get_plan_mode_exit_attachment(tool_use_context: &ToolUseContext) -> Vec<Attac
         return Vec::new();
     }
     crate::bootstrap::state::set_needs_plan_mode_exit_attachment(false);
-    if tool_use_context.get_app_state().tool_permission_context.mode
+    if tool_use_context
+        .get_app_state()
+        .tool_permission_context
+        .mode
         == crate::types::permissions::PermissionMode::Plan
     {
         return Vec::new();
@@ -2499,7 +2513,9 @@ fn memory_files_to_attachments(
             content: memory_info,
             display_path,
         });
-        tool_use_context.loaded_nested_memory_paths.add(path.clone());
+        tool_use_context
+            .loaded_nested_memory_paths
+            .add(path.clone());
         tool_use_context.read_file_state.set(
             &cache_path,
             crate::utils::query_helpers::ReadFileStateEntry {
@@ -2541,7 +2557,10 @@ async fn get_nested_memory_attachments(
     // appState.toolPermissionContext)` checks the working directories as they
     // are — the original cwd and the additional ones (`filesystem.ts:667-674`
     // `allWorkingDirectories`); the current cwd is not added.
-    let permission_context = tool_use_context.get_app_state().tool_permission_context.clone();
+    let permission_context = tool_use_context
+        .get_app_state()
+        .tool_permission_context
+        .clone();
     let mut attachments = Vec::new();
     let mut trigger_index = 0;
     // Each iterator step is its own source turn. Filesystem/memory processing
@@ -4226,7 +4245,8 @@ mod tests {
         crate::bootstrap::state::set_needs_plan_mode_exit_attachment(false);
 
         let context = ToolUseContext::default();
-        context.tool_permission_context_mut().mode = crate::types::permissions::PermissionMode::Plan;
+        context.tool_permission_context_mut().mode =
+            crate::types::permissions::PermissionMode::Plan;
         let initial = get_plan_mode_attachments(&[], &context);
         assert_eq!(initial.len(), 1);
         let Message::Attachment(initial_payload) = &initial[0].model_message else {

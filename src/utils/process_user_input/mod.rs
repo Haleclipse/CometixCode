@@ -366,7 +366,11 @@ pub async fn process_user_input(params: ProcessUserInputParams) -> ProcessUserIn
     // CC passes `appState.toolPermissionContext.mode` (`:184`), off the
     // `appState` it read on entry (`:151`).
     let permission_mode = crate::utils::permissions::permission_mode::permission_mode_internal_name(
-        params.tool_use_context.get_app_state().tool_permission_context.mode,
+        params
+            .tool_use_context
+            .get_app_state()
+            .tool_permission_context
+            .mode,
     );
     // CC `hooks.ts:3836`: `toolUseContext.agentId ?? getSessionId()`. Read
     // before the dispatch, which consumes `params`.
@@ -466,7 +470,13 @@ pub fn process_user_input_base(params: ProcessUserInputParams) -> ProcessUserInp
             // `appState.toolPermissionContext.mode`
             // (`processUserInput.ts:151,165`) and threads it into
             // `processTextPrompt`.
-            Some(params.tool_use_context.get_app_state().tool_permission_context.mode),
+            Some(
+                params
+                    .tool_use_context
+                    .get_app_state()
+                    .tool_permission_context
+                    .mode,
+            ),
             params.image_content_blocks,
             params.image_paste_ids,
             params.is_meta,

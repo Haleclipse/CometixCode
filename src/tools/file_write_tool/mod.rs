@@ -1516,13 +1516,16 @@ mod tests {
     fn relative_permission_rules_use_the_agents_cwd_override() {
         let root = std::env::temp_dir().join("cometix-write-permission-cwd");
         let context = ToolUseContext::default();
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new(
-                "Edit",
-                Some("nested/**".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new(
+                    "Edit",
+                    Some("nested/**".to_string()),
+                )],
+            );
         let input = serde_json::json!({
             "file_path": "nested/file.txt",
             "content": "blocked"

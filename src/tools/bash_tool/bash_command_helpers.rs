@@ -289,12 +289,7 @@ where
         .into_iter()
         .map(|segment| build_segment_without_redirections(&segment))
         .collect::<Vec<_>>();
-    segmented_command_permission_result(
-        input,
-        &segments,
-        bash_tool_has_permission_fn,
-        checkers,
-    )
+    segmented_command_permission_result(input, &segments, bash_tool_has_permission_fn, checkers)
 }
 
 #[cfg(test)]

@@ -2960,7 +2960,9 @@ enum ActiveClaudeStreamBlock {
 
 impl ActiveClaudeStreamBlock {
     /// A whole block, as a non-streaming response carries it.
-    fn from_content_block(block: anthropic_sdk::resources::beta::messages::BetaContentBlock) -> Self {
+    fn from_content_block(
+        block: anthropic_sdk::resources::beta::messages::BetaContentBlock,
+    ) -> Self {
         use anthropic_sdk::resources::beta::messages::BetaContentBlock as Block;
         match block {
             Block::Text { text, .. } => Self::Text(text),
@@ -3040,7 +3042,10 @@ impl ActiveClaudeStreamBlock {
     /// Maps to CC `claude.ts:2050-2163` `content_block_delta`. A citations
     /// delta is CC's TODO and a compaction delta has no arm there: both
     /// change nothing.
-    fn push_delta(&mut self, delta: anthropic_sdk::resources::beta::messages::BetaContentBlockDelta) {
+    fn push_delta(
+        &mut self,
+        delta: anthropic_sdk::resources::beta::messages::BetaContentBlockDelta,
+    ) {
         use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
         match (self, delta) {
             (Self::Text(text), Delta::TextDelta { text: delta }) => {
@@ -4189,7 +4194,9 @@ async fn drain_sdk_message_stream_to_channel(
     // is insufficient once the body stream is open).
     let abort_signal = options.abort_signal.clone();
 
-    use anthropic_sdk::resources::beta::messages::{BetaMessageStreamEvent as Event, BetaStopReason};
+    use anthropic_sdk::resources::beta::messages::{
+        BetaMessageStreamEvent as Event, BetaStopReason,
+    };
     use futures::StreamExt;
     loop {
         // Maps to CC `signal.aborted` checks around the stream consumer.
@@ -10454,7 +10461,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let errors = stub_system_errors(
-            vec![StubReply::ContextOverflow, StubReply::ContextWindowExceededMessage],
+            vec![
+                StubReply::ContextOverflow,
+                StubReply::ContextWindowExceededMessage,
+            ],
             "claude-sonnet-4-20250514",
         )
         .await;
@@ -11335,7 +11345,10 @@ mod tests {
                 .content
                 .iter()
                 .filter(|block| {
-                    !matches!(block, crate::types::message::AssistantContent::MessageIdentity(_))
+                    !matches!(
+                        block,
+                        crate::types::message::AssistantContent::MessageIdentity(_)
+                    )
                 })
                 .cloned()
                 .collect::<Vec<_>>(),
@@ -11399,7 +11412,9 @@ mod tests {
         let raw = ActiveClaudeStreamBlock::started(block(serde_json::json!(
             {"type": "container_upload", "file_id": "file_1"}
         )));
-        assert!(matches!(&raw, ActiveClaudeStreamBlock::Raw(value) if value["file_id"] == "file_1"));
+        assert!(
+            matches!(&raw, ActiveClaudeStreamBlock::Raw(value) if value["file_id"] == "file_1")
+        );
         assert!(raw.into_item().is_none());
     }
 

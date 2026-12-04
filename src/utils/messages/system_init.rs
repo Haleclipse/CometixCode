@@ -196,7 +196,8 @@ mod tests {
         let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
         let previous_betas = crate::bootstrap::state::get_sdk_betas();
         let context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().mode = crate::types::permissions::PermissionMode::Auto;
+        context.tool_permission_context_mut().mode =
+            crate::types::permissions::PermissionMode::Auto;
         let skill = |name: &str, user_invocable| {
             let mut command =
                 crate::services::mcp::client::mcp_command_for_test("s", name, None, &[]);

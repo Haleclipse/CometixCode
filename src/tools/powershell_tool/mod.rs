@@ -491,7 +491,7 @@ pub(crate) fn powershell_output(
         if crate::tools::bash_tool::utils::reset_cwd_if_outside_project(
             &context.get_app_state().tool_permission_context,
         )
-            .map_err(PowerShellExecutionError::error)?
+        .map_err(PowerShellExecutionError::error)?
         {
             stderr_for_shell_reset =
                 crate::tools::bash_tool::utils::stderr_append_shell_reset_message("");

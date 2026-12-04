@@ -347,7 +347,13 @@ mod tests {
         );
         let store = AppStore::new(AppState::default(), None);
 
-        initialize_teammate_hooks(&store, "lead-session", "alpha", "team-lead@alpha", "team-lead");
+        initialize_teammate_hooks(
+            &store,
+            "lead-session",
+            "alpha",
+            "team-lead@alpha",
+            "team-lead",
+        );
 
         assert_eq!(
             store.get().tool_permission_context.always_allow_rules[&PermissionRuleSource::Session],
@@ -371,13 +377,22 @@ mod tests {
         let _guards = disk_guards();
         write_team(
             "boss@alpha",
-            vec![member("boss", "boss@alpha"), member("reviewer", "reviewer@alpha")],
+            vec![
+                member("boss", "boss@alpha"),
+                member("reviewer", "reviewer@alpha"),
+            ],
             None,
         );
         set_dynamic_team_context(Some(teammate_context("reviewer")));
         let store = AppStore::new(AppState::default(), None);
 
-        initialize_teammate_hooks(&store, "teammate-session", "alpha", "reviewer@alpha", "reviewer");
+        initialize_teammate_hooks(
+            &store,
+            "teammate-session",
+            "alpha",
+            "reviewer@alpha",
+            "reviewer",
+        );
 
         let hooks = get_session_function_hooks("teammate-session", Some(HookEvent::Stop));
         let matchers = &hooks[&HookEvent::Stop];
@@ -430,14 +445,23 @@ mod tests {
         set_dynamic_team_context(Some(teammate_context("reviewer")));
         let store = AppStore::new(AppState::default(), None);
 
-        initialize_teammate_hooks(&store, "teammate-session", "alpha", "reviewer@alpha", "reviewer");
+        initialize_teammate_hooks(
+            &store,
+            "teammate-session",
+            "alpha",
+            "reviewer@alpha",
+            "reviewer",
+        );
         assert_eq!(run_stop_hooks("teammate-session", Vec::new()), vec![true]);
 
         let inbox = crate::utils::teammate_mailbox::read_mailbox(TEAM_LEAD_NAME, Some("alpha"));
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].from, "reviewer");
         let notice: serde_json::Value = serde_json::from_str(&inbox[0].text).unwrap();
-        assert!(notice.get("summary").is_none(), "no peer DM, no summary key");
+        assert!(
+            notice.get("summary").is_none(),
+            "no peer DM, no summary key"
+        );
 
         clear_dynamic_team_context();
         clear_all_session_hooks();
@@ -453,7 +477,13 @@ mod tests {
         let store = AppStore::new(AppState::default(), None);
         let before = store.get();
 
-        initialize_teammate_hooks(&store, "teammate-session", "alpha", "reviewer@alpha", "reviewer");
+        initialize_teammate_hooks(
+            &store,
+            "teammate-session",
+            "alpha",
+            "reviewer@alpha",
+            "reviewer",
+        );
 
         assert!(Arc::ptr_eq(&before, &store.get()));
         assert!(get_session_function_hooks("teammate-session", None).is_empty());

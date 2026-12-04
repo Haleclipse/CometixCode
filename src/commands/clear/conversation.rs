@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::state::app_state_store::AppState;
-use crate::tasks::types::TaskState;
 use crate::state::store::AppStore;
+use crate::tasks::types::TaskState;
 use crate::types::message::HookResultMessage;
 
 /// Result of [`clear_conversation`] for the REPL to apply to local UI bags

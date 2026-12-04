@@ -1812,13 +1812,16 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Session,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                "Edit",
-                Some("nested/**".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Session,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Edit",
+                    Some("nested/**".to_string()),
+                )],
+            );
         let input = serde_json::json!({
             "notebook_path": "nested/demo.ipynb",
             "cell_id": "cell-a",

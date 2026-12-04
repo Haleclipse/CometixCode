@@ -680,13 +680,16 @@ mod tests {
         use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
 
         let context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new(
-                "WebFetch",
-                Some("domain:example.com".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new(
+                    "WebFetch",
+                    Some("domain:example.com".to_string()),
+                )],
+            );
         let decision = WebFetchTool.check_permissions(
             &serde_json::json!({"url": "https://example.com/docs", "prompt": "p"}),
             &context,
@@ -716,13 +719,16 @@ mod tests {
             WebFetchTool.check_permissions(&input, &context),
             PermissionResult::Allow { .. }
         ));
-        context.tool_permission_context_mut().always_deny_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new(
-                "WebFetch",
-                Some("domain:evil.com".to_string()),
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_deny_rules
+            .insert(
+                PermissionRuleSource::Session,
+                vec![PermissionRuleValue::new(
+                    "WebFetch",
+                    Some("domain:evil.com".to_string()),
+                )],
+            );
         assert!(matches!(
             WebFetchTool.check_permissions(&input, &context),
             PermissionResult::Deny { message, .. }

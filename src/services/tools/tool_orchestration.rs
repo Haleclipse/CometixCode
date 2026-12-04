@@ -219,8 +219,10 @@ fn is_concurrency_safe_tool_use_in_context(
     if definition.is_mcp {
         return tool_use.input.is_object() && definition.mcp_annotations.read_only_hint;
     }
-    let (Some(tool), Some(schema)) = (find_tool_call(&definition.name), tool_input_schema(definition))
-    else {
+    let (Some(tool), Some(schema)) = (
+        find_tool_call(&definition.name),
+        tool_input_schema(definition),
+    ) else {
         return false;
     };
     // `isConcurrencySafe(parsedInput.data)`: the parse result, so a stray key

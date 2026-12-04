@@ -189,7 +189,12 @@ pub fn add_function_hook(
         .unwrap_or_else(|| format!("function-hook-{}", uuid::Uuid::new_v4()));
     let hook = FunctionHook {
         id: Some(id.clone()),
-        timeout: Some(options.timeout.filter(|timeout| *timeout != 0).unwrap_or(5_000)),
+        timeout: Some(
+            options
+                .timeout
+                .filter(|timeout| *timeout != 0)
+                .unwrap_or(5_000),
+        ),
         callback,
         error_message: error_message.into(),
         status_message: options.status_message,
@@ -380,10 +385,11 @@ pub fn merge_session_hooks_into_config(
     // `:1552-1562`: "Merge session function hooks separately (can't be
     // persisted to HookMatcher format)".
     for (event, matchers) in get_session_function_hooks(session_id, None) {
-        config.entry(event.as_str().to_string()).or_default().extend(
-            matchers
-                .into_iter()
-                .map(|matcher| crate::schemas::hooks::RegisteredHookMatcher {
+        config
+            .entry(event.as_str().to_string())
+            .or_default()
+            .extend(matchers.into_iter().map(|matcher| {
+                crate::schemas::hooks::RegisteredHookMatcher {
                     matcher: Some(matcher.matcher),
                     hooks: matcher
                         .hooks
@@ -391,8 +397,8 @@ pub fn merge_session_hooks_into_config(
                         .map(crate::schemas::hooks::RegisteredHook::Function)
                         .collect(),
                     ..Default::default()
-                }),
-        );
+                }
+            }));
     }
 }
 

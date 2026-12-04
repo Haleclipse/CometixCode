@@ -1,10 +1,10 @@
 //! Maps to: CC `components/messages/PlanApprovalMessage.tsx`.
 
 use crate::components::markdown::Markdown;
-use crate::utils::theme::Theme;
 use crate::utils::teammate_mailbox::{
     is_idle_notification, is_plan_approval_request, is_plan_approval_response,
 };
+use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 use serde_json::Value;
 

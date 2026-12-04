@@ -361,8 +361,10 @@ mod tests {
     fn text_input_escape_matches_official_notification_order_history_and_parent_unmount() {
         use futures::StreamExt;
         let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let directory = std::env::temp_dir()
-            .join(format!("cometix-text-input-escape-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!(
+            "cometix-text-input-escape-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&directory).unwrap();
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &directory);
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");

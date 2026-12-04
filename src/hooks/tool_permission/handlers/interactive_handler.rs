@@ -437,7 +437,6 @@ impl InteractivePermissionAsk {
     }
 }
 
-
 /// The row an ask pushed, withdrawn when the ask ends without its answer.
 ///
 /// The asker stops waiting by dropping the ask — an interrupt won the race in
@@ -448,7 +447,8 @@ impl InteractivePermissionAsk {
 /// `inProcessRunner.ts:210-216`): left in the queue it would hold the REPL's
 /// event pump and take an answer that goes nowhere.
 struct WithdrawUnansweredRow {
-    set_tool_use_confirm_queue: crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
+    set_tool_use_confirm_queue:
+        crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
     tool_use_id: Option<String>,
 }
 
@@ -807,13 +807,11 @@ pub fn start_channel_permission_relay(
         return None;
     }
     let allowed_channels = crate::bootstrap::state::get_allowed_channels();
-    let channel_clients = channel_permissions::filter_permission_relay_clients(
-        &app_state.mcp.clients,
-        |name| {
+    let channel_clients =
+        channel_permissions::filter_permission_relay_clients(&app_state.mcp.clients, |name| {
             crate::services::mcp::channel_notification::find_channel_entry(name, &allowed_channels)
                 .is_some()
-        },
-    );
+        });
     if channel_clients.is_empty() {
         return None;
     }
@@ -1026,7 +1024,10 @@ mod tests {
         )
         .await;
         assert!(lost.is_none(), "the user's claim stands");
-        assert!(fixture.local_settings().exists(), "the hook's rule is on disk");
+        assert!(
+            fixture.local_settings().exists(),
+            "the hook's rule is on disk"
+        );
         assert!(
             context
                 .get_app_state()

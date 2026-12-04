@@ -1927,10 +1927,13 @@ mod tests {
         use crate::utils::permissions::permission_rule_parser::permission_rule_value_from_string;
 
         let context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().always_allow_rules.insert(
-            PermissionRuleSource::Command,
-            vec![permission_rule_value_from_string("Bash(printf *)")],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_allow_rules
+            .insert(
+                PermissionRuleSource::Command,
+                vec![permission_rule_value_from_string("Bash(printf *)")],
+            );
 
         let mut command = skill_command_fixture("no-tools");
         command.markdown_content = "Leaked !`printf leaked-grant`".to_string();

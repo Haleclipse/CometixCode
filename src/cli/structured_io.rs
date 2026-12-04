@@ -931,9 +931,8 @@ async fn sdk_tool_permission_response(
         // outlive this request, so it goes on the process runtime with the
         // asker's async context (PORTING A3/A5).
         match crate::utils::process_runtime::runtime_handle_for_detached_work() {
-            Some(handle) => handle.spawn(
-                crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks),
-            ),
+            Some(handle) => handle
+                .spawn(crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(hooks)),
             None => tokio::spawn(hooks),
         }
     };

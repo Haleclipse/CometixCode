@@ -332,10 +332,16 @@ pub async fn apply_required_can_use_tool_after_hooks(
 ) -> Result<RequiredCanUseToolResult, crate::utils::errors::AbortError> {
     let Some(tool) = crate::types::tools::find_tool_by_name(&context.tools, &request.tool_name)
     else {
-        return Ok(resolved_without_can_use_tool(request, PermissionPromptChoice::Deny));
+        return Ok(resolved_without_can_use_tool(
+            request,
+            PermissionPromptChoice::Deny,
+        ));
     };
     if hook_choice == Some(PermissionPromptChoice::Deny) {
-        return Ok(resolved_without_can_use_tool(request, PermissionPromptChoice::Deny));
+        return Ok(resolved_without_can_use_tool(
+            request,
+            PermissionPromptChoice::Deny,
+        ));
     }
     let hook_allowed = matches!(
         hook_choice,
@@ -393,7 +399,10 @@ pub async fn apply_required_can_use_tool_after_hooks(
     let decision = if context.can_use_tool.is_some() {
         let Some(assistant) = assistant_message else {
             // An installed `canUseTool` with no assistant message to call it with.
-            return Ok(resolved_without_can_use_tool(request, PermissionPromptChoice::Deny));
+            return Ok(resolved_without_can_use_tool(
+                request,
+                PermissionPromptChoice::Deny,
+            ));
         };
         context
             .can_use_tool
@@ -449,7 +458,8 @@ fn resolved_without_can_use_tool(
     request: PermissionRequest,
     choice: PermissionPromptChoice,
 ) -> RequiredCanUseToolResult {
-    let response = PermissionPromptResponse::new(choice).with_decision_message(request.message.clone());
+    let response =
+        PermissionPromptResponse::new(choice).with_decision_message(request.message.clone());
     RequiredCanUseToolResult { request, response }
 }
 
@@ -1694,7 +1704,10 @@ pub fn should_ask_permission_request(
     request: &PermissionRequest,
     context: &ToolUseContext,
 ) -> bool {
-    !has_in_memory_allow_rule(&context.get_app_state().tool_permission_context, &request.rule)
+    !has_in_memory_allow_rule(
+        &context.get_app_state().tool_permission_context,
+        &request.rule,
+    )
 }
 
 /// Maps to the pre-permission `runPreToolUseHooks(...)` portion of CC
@@ -4065,12 +4078,16 @@ mod tests {
         // `tools/*/` `inputSchema` roots in CC 2.1.88.
         let expected = |name: &str| match name {
             "Bash" | "PowerShell" | "Read" | "Write" | "Edit" | "NotebookEdit" | "Glob"
-            | "Grep" | "WebFetch" | "WebSearch" | "LSP" | "Config" | "TodoWrite"
-            | "TaskOutput" | "TaskStop" | "TaskCreate" | "TaskGet" | "TaskUpdate"
-            | "TaskList" | "TeamCreate" | "TeamDelete" | "CronCreate" | "CronDelete"
-            | "CronList" | "RemoteTrigger" | "SendUserMessage" | "EnterPlanMode"
-            | "EnterWorktree" | "ExitWorktree" | "AskUserQuestion" => Some(Kind::Strict),
-            "Agent" | "SendMessage" | "Skill" | "ToolSearch" | "ListMcpResourcesTool"
+            | "Grep" | "WebFetch" | "WebSearch" | "LSP" | "Config" | "TodoWrite" | "TaskOutput"
+            | "TaskStop" | "TaskCreate" | "TaskGet" | "TaskUpdate" | "TaskList" | "TeamCreate"
+            | "TeamDelete" | "CronCreate" | "CronDelete" | "CronList" | "RemoteTrigger"
+            | "SendUserMessage" | "EnterPlanMode" | "EnterWorktree" | "ExitWorktree"
+            | "AskUserQuestion" => Some(Kind::Strict),
+            "Agent"
+            | "SendMessage"
+            | "Skill"
+            | "ToolSearch"
+            | "ListMcpResourcesTool"
             | "ReadMcpResourceTool" => Some(Kind::Strip),
             // ExitPlanMode is `z.strictObject({...}).passthrough()`.
             "ExitPlanMode" | "mcp" | "StructuredOutput" => Some(Kind::Passthrough),
@@ -4790,7 +4807,10 @@ mod tests {
             assert_eq!(issues[0]["message"], message.as_str(), "{}", error.raw);
         }
         assert_eq!(
-            parse_tool_input_for_execution(&definition, &serde_json::json!({ "name": "fix-login" })),
+            parse_tool_input_for_execution(
+                &definition,
+                &serde_json::json!({ "name": "fix-login" })
+            ),
             Ok(serde_json::json!({ "name": "fix-login" }))
         );
     }
@@ -7138,14 +7158,13 @@ mod tests {
     /// `synthetic_output_tool::validate_structured_output`), not here.
     #[test]
     fn structured_output_execution_parse_leaves_the_caller_schema_to_call() {
-        let instance = crate::tools::synthetic_output_tool::create_synthetic_output_tool(
-            serde_json::json!({
+        let instance =
+            crate::tools::synthetic_output_tool::create_synthetic_output_tool(serde_json::json!({
                 "type": "object",
                 "properties": {"count": {"type": "integer", "minimum": 1}},
                 "required": ["count"],
-            }),
-        )
-        .unwrap();
+            }))
+            .unwrap();
         assert_eq!(
             parse_tool_input_for_execution(&instance, &serde_json::json!({"count": 0})),
             Ok(serde_json::json!({"count": 0}))
@@ -7393,7 +7412,11 @@ mod tests {
             None,
         );
         assert_eq!(
-            enter_result.new_context.get_app_state().tool_permission_context.mode,
+            enter_result
+                .new_context
+                .get_app_state()
+                .tool_permission_context
+                .mode,
             crate::types::permissions::PermissionMode::Plan
         );
 
@@ -7413,7 +7436,11 @@ mod tests {
             None,
         );
         assert_eq!(
-            exit_result.new_context.get_app_state().tool_permission_context.mode,
+            exit_result
+                .new_context
+                .get_app_state()
+                .tool_permission_context
+                .mode,
             crate::types::permissions::PermissionMode::Default
         );
     }
@@ -9134,10 +9161,7 @@ mod tests {
         .expect("permission check should not abort");
 
         assert!(!saw_force.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
-            required.response.choice,
-            PermissionPromptChoice::AllowOnce
-        );
+        assert_eq!(required.response.choice, PermissionPromptChoice::AllowOnce);
         assert_eq!(
             required
                 .request
@@ -9362,10 +9386,7 @@ mod tests {
         )
         .await
         .expect("permission check should not abort");
-        assert_eq!(
-            allowed.response.choice,
-            PermissionPromptChoice::AllowOnce
-        );
+        assert_eq!(allowed.response.choice, PermissionPromptChoice::AllowOnce);
 
         let safety_checked = apply_required_can_use_tool_after_hooks(
             make_request(&safety),
@@ -9455,7 +9476,10 @@ mod tests {
             .always_deny_rules
             .insert(
                 crate::types::permissions::PermissionRuleSource::Session,
-                vec![PermissionRuleValue::new("Bash", Some("cargo build".to_string()))],
+                vec![PermissionRuleValue::new(
+                    "Bash",
+                    Some("cargo build".to_string()),
+                )],
             );
         let assistant = AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
@@ -9802,10 +9826,7 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("/overlay/file")
         );
-        assert_eq!(
-            required.response.choice,
-            PermissionPromptChoice::AllowOnce
-        );
+        assert_eq!(required.response.choice, PermissionPromptChoice::AllowOnce);
         // CC's allow variant has no `message` (`types/permissions.ts:174-184`),
         // so nothing off the decision may write one onto the request.
         assert!(required.request.message.is_empty());
@@ -11760,8 +11781,7 @@ rl.on('line', line => {
                 assert_eq!(block.content, "ok:s1");
 
                 // `AppState.mcp` only: the tool is not in the pool.
-                let state_only =
-                    crate::tool::ToolUseContext::default().with_mcp_state(mcp_state);
+                let state_only = crate::tool::ToolUseContext::default().with_mcp_state(mcp_state);
                 let block = call(&request, &state_only).await;
                 assert_eq!(block.derived_status(), ToolResultStatus::Error);
                 assert_eq!(
@@ -15534,10 +15554,7 @@ mod permission_request_mutation_tests {
                         "rule-only Ask must not become forceDecision"
                     );
                     assert_eq!(
-                        context
-                            .get_app_state()
-                            .tool_permission_context
-                            .mode,
+                        context.get_app_state().tool_permission_context.mode,
                         crate::types::permissions::PermissionMode::Default
                     );
                     PermissionDecision::Deny {

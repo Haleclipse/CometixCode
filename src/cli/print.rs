@@ -13,12 +13,9 @@
 //! `QueryEngine.ts`; this module only owns CLI startup and wire protocol I/O.
 
 use crate::cli::CliConfig;
-use crate::cli::structured_io::{
-    SdkControlBridge, create_hook_callback, request_sdk_elicitation,
-};
+use crate::cli::structured_io::{SdkControlBridge, create_hook_callback, request_sdk_elicitation};
 use crate::query_engine::{
-    QueryEngine, QueryEngineConfig, QueryEngineReplayInput,
-    QueryEngineResumeSeed,
+    QueryEngine, QueryEngineConfig, QueryEngineReplayInput, QueryEngineResumeSeed,
 };
 #[cfg(test)]
 use crate::types::message::AssistantContent;
@@ -4466,8 +4463,14 @@ fn context_usage_response(context: &crate::tool::ToolUseContext) -> serde_json::
     // (`analyzeContext.ts:944-946`).
     let mut request = crate::commands::context::ContextCommandRequest::new(context);
     request.system_prompt_overrides = crate::utils::system_prompt::CliSystemPromptOverrides {
-        custom: context.custom_system_prompt.as_deref().map(std::sync::Arc::from),
-        append: context.append_system_prompt.as_deref().map(std::sync::Arc::from),
+        custom: context
+            .custom_system_prompt
+            .as_deref()
+            .map(std::sync::Arc::from),
+        append: context
+            .append_system_prompt
+            .as_deref()
+            .map(std::sync::Arc::from),
     };
     let data = crate::commands::context::context::collect_context_data(&request);
     let categories = data
@@ -4718,7 +4721,11 @@ fn set_app_state_mcp_server(
         !crate::services::mcp::utils::command_belongs_to_server(command.name.as_ref(), server_name)
     });
     mcp.commands.extend(result.commands.iter().cloned());
-    match result.resources.as_ref().filter(|resources| !resources.is_empty()) {
+    match result
+        .resources
+        .as_ref()
+        .filter(|resources| !resources.is_empty())
+    {
         Some(resources) => {
             mcp.resources
                 .insert(server_name.to_owned(), resources.clone());
@@ -7605,7 +7612,10 @@ mod tests {
                 // As the API streams it: empty at the start, the text (when
                 // there is any) in deltas, then the signature.
                 events.push(serde_json::json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":"","signature":""}}));
-                if block["thinking"].as_str().is_some_and(|text| !text.is_empty()) {
+                if block["thinking"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty())
+                {
                     events.push(serde_json::json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":block["thinking"]}}));
                 }
                 let signature = block["signature"].as_str().unwrap_or_default();
@@ -7615,13 +7625,12 @@ mod tests {
             }
             events.push(serde_json::json!({"type":"content_block_stop","index":index}));
         }
-        let stop_reason = stop_reason.unwrap_or(
-            if blocks.iter().any(|block| block["type"] == "tool_use") {
+        let stop_reason =
+            stop_reason.unwrap_or(if blocks.iter().any(|block| block["type"] == "tool_use") {
                 "tool_use"
             } else {
                 "end_turn"
-            },
-        );
+            });
         events.push(serde_json::json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":2}}));
         events.push(serde_json::json!({"type":"message_stop"}));
         events
@@ -10082,7 +10091,10 @@ mod tests {
             .find(|message| message["role"] == "assistant")
             .unwrap_or_else(|| panic!("{tool_round:#}"));
         assert_eq!(called["content"][0], thinking, "{tool_round:#}");
-        assert_eq!(called["content"][1]["id"], "toolu_read_sig", "{tool_round:#}");
+        assert_eq!(
+            called["content"][1]["id"], "toolu_read_sig",
+            "{tool_round:#}"
+        );
 
         let alone = run_scripted_ask(CliConfig::default(), move |_| {
             ApiReply::Blocks(vec![thinking.clone()])
@@ -10361,8 +10373,7 @@ mod tests {
         assert_eq!(tool_results.len(), 1, "{emitted:#?}");
         assert_eq!(tool_results[0]["is_error"], true, "{tool_results:#?}");
         assert_eq!(
-            tool_results[0]["content"],
-            "Tool permission request failed: Error: Stream closed",
+            tool_results[0]["content"], "Tool permission request failed: Error: Stream closed",
             "{tool_results:#?}"
         );
         assert!(!target.exists());
@@ -11608,7 +11619,8 @@ mod tests {
         let fixture = PrintResumeFixture::new("hook-allow-interactive-tool");
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         std::env::set_current_dir(&fixture.original).unwrap();
-        let allow = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
+        let allow =
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#;
         crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
             &crate::utils::settings::SettingsJson {
                 hooks: Some(serde_json::json!({
@@ -11663,7 +11675,10 @@ mod tests {
         let tool_results = emitted_tool_results(&emitted);
         assert_eq!(
             (&tool_results[0]["is_error"], &tool_results[0]["content"]),
-            (&serde_json::json!(true), &serde_json::json!("Answer questions?")),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!("Answer questions?")
+            ),
             "{tool_results:#?}"
         );
     }
@@ -11741,7 +11756,10 @@ mod tests {
         let tool_results = emitted_tool_results(&emitted);
         assert_eq!(
             (&tool_results[0]["is_error"], &tool_results[0]["content"]),
-            (&serde_json::json!(true), &serde_json::json!("no from the SDK")),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!("no from the SDK")
+            ),
             "{tool_results:#?}"
         );
     }
@@ -16822,7 +16840,14 @@ mod tests {
         );
         assert_eq!(
             keys(&messages[0]),
-            ["type", "subtype", "status", "permissionMode", "uuid", "session_id"]
+            [
+                "type",
+                "subtype",
+                "status",
+                "permissionMode",
+                "uuid",
+                "session_id"
+            ]
         );
         assert_eq!(messages[0]["subtype"], "status");
         assert_eq!(messages[0]["status"], serde_json::Value::Null);
@@ -16895,7 +16920,10 @@ mod tests {
             ]
         );
         let state = engine.app_state_for_test().unwrap();
-        assert_eq!(state.tool_permission_context.mode, PermissionMode::AcceptEdits);
+        assert_eq!(
+            state.tool_permission_context.mode,
+            PermissionMode::AcceptEdits
+        );
         assert_eq!(state.is_ultraplan_mode, Some(true));
 
         let outcome = runtime.block_on(engine.submit_message("Q".to_string(), None));

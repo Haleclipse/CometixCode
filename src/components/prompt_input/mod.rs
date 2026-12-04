@@ -4255,8 +4255,8 @@ mod tests {
 
     #[test]
     fn shell_badge_matches_official_background_and_terminal_gates() {
-        use crate::tasks::types::TaskState;
         use crate::tasks::local_shell_task::guards::LocalShellTaskState;
+        use crate::tasks::types::TaskState;
         let shell = LocalShellTaskState {
             id: "shell-badge-fixture".into(),
             task_type: "local_bash".into(),

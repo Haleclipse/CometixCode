@@ -115,10 +115,7 @@ impl QueryParams {
     /// drops every MCP tool.
     fn default_tool_pool(&self) -> Vec<crate::types::tools::Tool> {
         let app_state = self.tool_use_context.get_app_state();
-        crate::tools::assemble_tool_pool(
-            &app_state.tool_permission_context,
-            &app_state.mcp.tools,
-        )
+        crate::tools::assemble_tool_pool(&app_state.tool_permission_context, &app_state.mcp.tools)
     }
 
     /// Seed QueryParams from a fully prepared ToolUseContext (CC style).
@@ -1349,173 +1346,173 @@ where
 
         loop {
             let item = tokio::select! {
-                            command = command_rx.recv() => match command {
-                                Ok(QueryCommand::Abort) | Err(_) => {
-                                    abort_controller.abort();
-                                    // The scan list is CC's `assistantMessages`
-                                    // (`query.ts:1015-1052`): the assistants this attempt
-                                    // yielded, so the interrupt tool_results below pair
-                                    // every streamed tool_use. A block whose
-                                    // `content_block_stop` never came was never yielded
-                                    // (CC `claude.ts:2434-2451` rethrows the abort), so
-                                    // it is in neither history nor transcript; the REPL's
-                                    // cancel path promotes its own `streamingText` copy
-                                    // (REPL.tsx:2839-2844).
-                                    let interrupted_assistants =
-                                        attempt_assistant_messages(&assistant_messages, &streamed_assistant_messages);
-                                    if !interrupted_assistants.is_empty() {
-                                        // History flush: streamed per-block assistants are
-                                        // already in the one history (CC REPL.tsx:3496
-                                        // appended them at yield) — skip those.
-                                        // Never-streamed envelopes (legacy injected seam)
-                                        // still flush so history keeps their tool_use
-                                        // halves.
-                                        for interrupted_assistant in &assistant_messages {
-                                            if assistant_message_already_streamed(
-                                                interrupted_assistant,
-                                                &streamed_assistant_messages,
-                                            ) {
-                                                continue;
-                                            }
-                                            if event_tx
-                                                .send(QueryEvent::ModelMessage(Message::Assistant(
-                                                    interrupted_assistant.clone(),
-                                                )))
-                                                .await
-                                                .is_err()
-                                            {
-                                                return Ok(transitions::Terminal::new("aborted_streaming"));
-                                            }
-                                        }
-                                        if let Some(executor) = streaming_tool_executor.as_mut() {
-                                            // Maps to CC `query.ts` abort branch consuming
-                                            // `streamingToolExecutor.getRemainingResults()`
-                                            // so streamed tool_use blocks keep matching
-                                            // tool_result blocks even when interrupted.
-                                            for user_message in &tool_results {
-                                                if event_tx
-                                                    .send(QueryEvent::ModelMessage(Message::User(
-                                                        user_message.clone(),
-                                                    )))
-                                                    .await
-                                                    .is_err()
-                                                {
-                                                    return Ok(transitions::Terminal::new("aborted_streaming"));
-                                                }
-                                            }
-                                            for update in executor.get_remaining_results() {
-                                                if let Some(progress) = update.progress {
-                                                    if event_tx.send(QueryEvent::ToolProgress(progress)).await.is_err() {
-                                                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                                                    }
-                                                }
-                                                if let Some(message) = update.message {
-                                                    if emit_tool_result_renderable_message(&event_tx, message)
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                                                    }
-                                                }
-                                                if let Some(user_message) = update.tool_result {
-                                                    if let Some(tool_use_id) = model_tool_result_tool_use_id(&user_message) {
-                                                        processed_tool_use_ids.insert(tool_use_id);
-                                                    }
-                                                    if event_tx
-                                                        .send(QueryEvent::ModelMessage(Message::User(
-                                                            user_message,
-                                                        )))
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                                                    }
-                                                }
-                                                if let Some(model_message) = update.model_message {
-                                                    if event_tx
-                                                        .send(QueryEvent::ModelMessage(model_message))
-                                                        .await
-                                                        .is_err()
-                                                    {
-                                                        return Ok(transitions::Terminal::new("aborted_streaming"));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        for missing in crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
-                                            &interrupted_assistants,
-                                            "Interrupted by user",
-                                        ) {
-                                            let Some(tool_use_id) = model_tool_result_tool_use_id(&missing.tool_result) else {
-                                                continue;
-                                            };
-                                            if !processed_tool_use_ids.insert(tool_use_id) {
-                                                continue;
-                                            }
-                                            if event_tx
-                                                .send(QueryEvent::Row(missing.message))
-                                                .await
-                                                .is_err()
-                                            {
-                                                return Ok(transitions::Terminal::new("aborted_streaming"));
-                                            }
-                                            if event_tx
-                                                .send(QueryEvent::ModelMessage(Message::User(
-                                                    missing.tool_result,
-                                                )))
-                                                .await
-                                                .is_err()
-                                            {
-                                                return Ok(transitions::Terminal::new("aborted_streaming"));
-                                            }
-                                        }
-                                    }
-                                    // Same marker the `is_aborted()` checkpoint emits (CC
-                                    // `query.ts:1044-1050`). This branch is Rust-only: the
-                                    // actor is woken by the explicit `QueryCommand::Abort`
-                                    // and returns without reaching that checkpoint, so
-                                    // without this a plain Esc during streaming — the most
-                                    // common interrupt of all — would produce no marker.
-                                    if emit_user_interruption_message(&event_tx, &abort_controller, false)
+                command = command_rx.recv() => match command {
+                    Ok(QueryCommand::Abort) | Err(_) => {
+                        abort_controller.abort();
+                        // The scan list is CC's `assistantMessages`
+                        // (`query.ts:1015-1052`): the assistants this attempt
+                        // yielded, so the interrupt tool_results below pair
+                        // every streamed tool_use. A block whose
+                        // `content_block_stop` never came was never yielded
+                        // (CC `claude.ts:2434-2451` rethrows the abort), so
+                        // it is in neither history nor transcript; the REPL's
+                        // cancel path promotes its own `streamingText` copy
+                        // (REPL.tsx:2839-2844).
+                        let interrupted_assistants =
+                            attempt_assistant_messages(&assistant_messages, &streamed_assistant_messages);
+                        if !interrupted_assistants.is_empty() {
+                            // History flush: streamed per-block assistants are
+                            // already in the one history (CC REPL.tsx:3496
+                            // appended them at yield) — skip those.
+                            // Never-streamed envelopes (legacy injected seam)
+                            // still flush so history keeps their tool_use
+                            // halves.
+                            for interrupted_assistant in &assistant_messages {
+                                if assistant_message_already_streamed(
+                                    interrupted_assistant,
+                                    &streamed_assistant_messages,
+                                ) {
+                                    continue;
+                                }
+                                if event_tx
+                                    .send(QueryEvent::ModelMessage(Message::Assistant(
+                                        interrupted_assistant.clone(),
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(transitions::Terminal::new("aborted_streaming"));
+                                }
+                            }
+                            if let Some(executor) = streaming_tool_executor.as_mut() {
+                                // Maps to CC `query.ts` abort branch consuming
+                                // `streamingToolExecutor.getRemainingResults()`
+                                // so streamed tool_use blocks keep matching
+                                // tool_result blocks even when interrupted.
+                                for user_message in &tool_results {
+                                    if event_tx
+                                        .send(QueryEvent::ModelMessage(Message::User(
+                                            user_message.clone(),
+                                        )))
                                         .await
                                         .is_err()
                                     {
                                         return Ok(transitions::Terminal::new("aborted_streaming"));
                                     }
-                                    return Ok(transitions::Terminal::new("aborted_streaming"));
                                 }
-                            },
-                            _ = async {
-                                if let Some(rx) = &streaming_tool_wakeup_rx {
-                                    let _ = rx.recv().await;
-                                } else {
-                                    std::future::pending::<()>().await;
-                                }
-                            } => {
-                                // Maps to CC `StreamingToolExecutor` promise wakeups:
-                                // worker progress/completion should wake the query loop
-                                // even when the Anthropic stream is temporarily idle.
-                                if let Some(executor) = streaming_tool_executor.as_mut() {
-                                    if let Some(terminal) = drain_streaming_executor_updates(
-                                        executor,
-                                        &abort_controller,
-                                        &event_tx,
-                                        &mut tool_results,
-                                        &mut processed_tool_use_ids,
-                                        &mut streaming_deferred_model_messages,
-                                    )
-                                    .await
-                                    {
-                                        return Ok(terminal);
+                                for update in executor.get_remaining_results() {
+                                    if let Some(progress) = update.progress {
+                                        if event_tx.send(QueryEvent::ToolProgress(progress)).await.is_err() {
+                                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                                        }
+                                    }
+                                    if let Some(message) = update.message {
+                                        if emit_tool_result_renderable_message(&event_tx, message)
+                                            .await
+                                            .is_err()
+                                        {
+                                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                                        }
+                                    }
+                                    if let Some(user_message) = update.tool_result {
+                                        if let Some(tool_use_id) = model_tool_result_tool_use_id(&user_message) {
+                                            processed_tool_use_ids.insert(tool_use_id);
+                                        }
+                                        if event_tx
+                                            .send(QueryEvent::ModelMessage(Message::User(
+                                                user_message,
+                                            )))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                                        }
+                                    }
+                                    if let Some(model_message) = update.model_message {
+                                        if event_tx
+                                            .send(QueryEvent::ModelMessage(model_message))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                                        }
                                     }
                                 }
-                                continue;
-                            },
-                            item = stream.recv() => match item {
-                                Some(item) => item,
-                                None => break,
-                            },
-                        };
+                            }
+                            for missing in crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
+                                &interrupted_assistants,
+                                "Interrupted by user",
+                            ) {
+                                let Some(tool_use_id) = model_tool_result_tool_use_id(&missing.tool_result) else {
+                                    continue;
+                                };
+                                if !processed_tool_use_ids.insert(tool_use_id) {
+                                    continue;
+                                }
+                                if event_tx
+                                    .send(QueryEvent::Row(missing.message))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(transitions::Terminal::new("aborted_streaming"));
+                                }
+                                if event_tx
+                                    .send(QueryEvent::ModelMessage(Message::User(
+                                        missing.tool_result,
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Ok(transitions::Terminal::new("aborted_streaming"));
+                                }
+                            }
+                        }
+                        // Same marker the `is_aborted()` checkpoint emits (CC
+                        // `query.ts:1044-1050`). This branch is Rust-only: the
+                        // actor is woken by the explicit `QueryCommand::Abort`
+                        // and returns without reaching that checkpoint, so
+                        // without this a plain Esc during streaming — the most
+                        // common interrupt of all — would produce no marker.
+                        if emit_user_interruption_message(&event_tx, &abort_controller, false)
+                            .await
+                            .is_err()
+                        {
+                            return Ok(transitions::Terminal::new("aborted_streaming"));
+                        }
+                        return Ok(transitions::Terminal::new("aborted_streaming"));
+                    }
+                },
+                _ = async {
+                    if let Some(rx) = &streaming_tool_wakeup_rx {
+                        let _ = rx.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    // Maps to CC `StreamingToolExecutor` promise wakeups:
+                    // worker progress/completion should wake the query loop
+                    // even when the Anthropic stream is temporarily idle.
+                    if let Some(executor) = streaming_tool_executor.as_mut() {
+                        if let Some(terminal) = drain_streaming_executor_updates(
+                            executor,
+                            &abort_controller,
+                            &event_tx,
+                            &mut tool_results,
+                            &mut processed_tool_use_ids,
+                            &mut streaming_deferred_model_messages,
+                        )
+                        .await
+                        {
+                            return Ok(terminal);
+                        }
+                    }
+                    continue;
+                },
+                item = stream.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             // CC `query.ts:712-739`: after the streaming fallback, the next
             // value the stream yields first tombstones what this attempt
             // yielded ("partial messages … have invalid signatures"), and the
@@ -2866,10 +2863,12 @@ where
                             &assistant_messages,
                             &processed_tool_use_ids,
                         );
-                    for missing in crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
-                        &unresolved_assistant_messages,
-                        "Interrupted by user",
-                    ) {
+                    for missing in
+                        crate::services::tools::tool_execution::yield_missing_tool_result_blocks(
+                            &unresolved_assistant_messages,
+                            "Interrupted by user",
+                        )
+                    {
                         if event_tx
                             .send(QueryEvent::Row(missing.message))
                             .await
@@ -2878,9 +2877,7 @@ where
                             return Ok(transitions::Terminal::new("aborted_tools"));
                         }
                         if event_tx
-                            .send(QueryEvent::ModelMessage(Message::User(
-                                missing.tool_result,
-                            )))
+                            .send(QueryEvent::ModelMessage(Message::User(missing.tool_result)))
                             .await
                             .is_err()
                         {
@@ -2912,9 +2909,13 @@ where
                 let required = match required {
                     Ok(required) => required,
                     Err(error) => {
-                        let failed = crate::services::tools::tool_execution::permission_check_error_result(
-                            &permission_error_identity.0, &permission_error_identity.1, assistant_for_tool, &error,
-                        );
+                        let failed =
+                            crate::services::tools::tool_execution::permission_check_error_result(
+                                &permission_error_identity.0,
+                                &permission_error_identity.1,
+                                assistant_for_tool,
+                                &error,
+                            );
                         if let Some(message) = failed.message {
                             if emit_tool_result_renderable_message(&event_tx, message)
                                 .await
@@ -5007,7 +5008,10 @@ mod tests {
 
     /// An ask the test answers through `answer` (or never, to leave it
     /// pending).
-    type PendingAsk = (PermissionRequest, async_channel::Sender<PermissionPromptResponse>);
+    type PendingAsk = (
+        PermissionRequest,
+        async_channel::Sender<PermissionPromptResponse>,
+    );
 
     /// Test support: a host `canUseTool` shaped like the REPL's
     /// (`use_can_use_tool`) — `forceDecision ?? hasPermissionsToUseTool`, and
@@ -5015,10 +5019,13 @@ mod tests {
     /// a dialog answer does. `None` from `dialog` is an entry that went away
     /// unanswered.
     fn dialog_can_use_tool(
-        dialog: impl Fn(PermissionRequest) -> futures::future::BoxFuture<'static, Option<PermissionPromptResponse>>
-            + Send
-            + Sync
-            + 'static,
+        dialog: impl Fn(
+            PermissionRequest,
+        )
+            -> futures::future::BoxFuture<'static, Option<PermissionPromptResponse>>
+        + Send
+        + Sync
+        + 'static,
     ) -> crate::tool::CanUseToolCallback {
         let dialog = std::sync::Arc::new(dialog);
         crate::tool::CanUseToolCallback::new_async_fallible(
@@ -5038,9 +5045,9 @@ mod tests {
                     else {
                         return result.into_decision();
                     };
-                    let response = dialog(request.clone())
-                        .await
-                        .unwrap_or_else(|| PermissionPromptResponse::new(PermissionPromptChoice::Deny));
+                    let response = dialog(request.clone()).await.unwrap_or_else(|| {
+                        PermissionPromptResponse::new(PermissionPromptChoice::Deny)
+                    });
                     Ok(crate::hooks::use_can_use_tool::decision_for_dialog_answer(
                         response, &request, input, context,
                     ))
@@ -5615,7 +5622,8 @@ mod tests {
         assert!(
             params
                 .tool_use_context
-                .get_app_state().tool_permission_context
+                .get_app_state()
+                .tool_permission_context
                 .should_avoid_permission_prompts
         );
     }
@@ -7579,7 +7587,10 @@ mod tests {
         // Nothing carried back: the holder's own object has the decisions.
         let recorded = holder.snapshot();
         assert!(recorded.seen_ids.contains("toolu_large"), "{recorded:?}");
-        assert!(recorded.replacements.contains_key("toolu_large"), "{recorded:?}");
+        assert!(
+            recorded.replacements.contains_key("toolu_large"),
+            "{recorded:?}"
+        );
     }
 
     #[test]
@@ -7663,11 +7674,12 @@ mod tests {
             fallback_model: None,
             max_output_tokens_override: None,
             skip_cache_write: false,
-            tool_use_context: crate::tool::ToolUseContext::default().with_content_replacement_state(
-                Some(crate::utils::tool_result_storage::SharedContentReplacementState::new(
-                    replacement_state,
+            tool_use_context: crate::tool::ToolUseContext::default()
+                .with_content_replacement_state(Some(
+                    crate::utils::tool_result_storage::SharedContentReplacementState::new(
+                        replacement_state,
+                    ),
                 )),
-            ),
         };
         let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (event_tx, _event_rx) = async_channel::unbounded();
@@ -7834,7 +7846,10 @@ mod tests {
         let params = QueryParams {
             turn_id: "turn-query-params-transport".to_string(),
             input: "hello".to_string(),
-            messages: vec![RenderableMessage::user("user-query-params-transport", "hello")],
+            messages: vec![RenderableMessage::user(
+                "user-query-params-transport",
+                "hello",
+            )],
             model_messages: Vec::new(),
             system_prompt: Vec::new(),
             user_context: std::collections::BTreeMap::new(),
@@ -7866,7 +7881,10 @@ mod tests {
         assert_eq!(terminal.reason, "completed");
         let seen = seen.lock().unwrap();
         let request = seen.first().expect("callModel request should be captured");
-        assert_eq!(request.options.fallback_model.as_deref(), Some("claude-fallback"));
+        assert_eq!(
+            request.options.fallback_model.as_deref(),
+            Some("claude-fallback")
+        );
         assert_eq!(request.options.max_output_tokens_override, Some(1_234));
         assert_eq!(request.options.skip_cache_write, Some(true));
     }
@@ -9169,7 +9187,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(results, vec![("toolu_dropped_ask".to_string(), reject, true)]);
+        assert_eq!(
+            results,
+            vec![("toolu_dropped_ask".to_string(), reject, true)]
+        );
     }
 
     #[tokio::test]
@@ -10087,12 +10108,11 @@ mod tests {
         let allowed = allowed
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
-        let entries = std::fs::read_dir(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query"),
-        )
-            .expect("query module directory should exist")
-            .map(|entry| entry.expect("query dir entry should be readable"))
-            .collect::<Vec<_>>();
+        let entries =
+            std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/query"))
+                .expect("query module directory should exist")
+                .map(|entry| entry.expect("query dir entry should be readable"))
+                .collect::<Vec<_>>();
 
         for entry in entries {
             let file_name = entry.file_name().to_string_lossy().to_string();
@@ -11722,16 +11742,18 @@ mod tests {
                     } else {
                         crate::types::message::StopReason::EndTurn
                     };
-                    tx.send(crate::services::api::claude::QueryModelStreamItem::Assistant(
-                        crate::types::message::AssistantMessage {
-                            uuid: uuid::Uuid::new_v4().to_string(),
-                            timestamp: chrono::Utc::now(),
-                            content: vec![content],
-                            model: None,
-                            stop_reason: Some(stop_reason),
-                            usage: None,
-                        },
-                    ))
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![content],
+                                model: None,
+                                stop_reason: Some(stop_reason),
+                                usage: None,
+                            },
+                        ),
+                    )
                     .await
                     .ok();
                     Ok(rx)
@@ -11739,10 +11761,15 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir()
-            .join(format!("cometix-denial-record-{}", uuid::Uuid::new_v4().simple()));
+        let root = std::env::temp_dir().join(format!(
+            "cometix-denial-record-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         for streaming in [false, true] {
-            for choice in [PermissionPromptChoice::Deny, PermissionPromptChoice::AllowOnce] {
+            for choice in [
+                PermissionPromptChoice::Deny,
+                PermissionPromptChoice::AllowOnce,
+            ] {
                 // A fresh file each time: an allowed Write may land, and a
                 // Write over an existing unread file fails validation before
                 // it asks.
@@ -11861,7 +11888,10 @@ mod tests {
 
         let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(true);
         let target = std::env::temp_dir()
-            .join(format!("cometix-denial-interrupt-{}", uuid::Uuid::new_v4().simple()))
+            .join(format!(
+                "cometix-denial-interrupt-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
             .join("out.txt");
         let input = serde_json::json!({
             "file_path": target.display().to_string(),
@@ -11962,18 +11992,20 @@ mod tests {
                     ))
                     .await
                     .ok();
-                    tx.send(crate::services::api::claude::QueryModelStreamItem::Assistant(
-                        crate::types::message::AssistantMessage {
-                            uuid: uuid::Uuid::new_v4().to_string(),
-                            timestamp: chrono::Utc::now(),
-                            content: vec![crate::types::message::AssistantContent::ToolUse(
-                                tool_use,
-                            )],
-                            model: None,
-                            stop_reason: Some(crate::types::message::StopReason::ToolUse),
-                            usage: None,
-                        },
-                    ))
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: uuid::Uuid::new_v4().to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![crate::types::message::AssistantContent::ToolUse(
+                                    tool_use,
+                                )],
+                                model: None,
+                                stop_reason: Some(crate::types::message::StopReason::ToolUse),
+                                usage: None,
+                            },
+                        ),
+                    )
                     .await
                     .ok();
                     Ok(rx)
@@ -11983,7 +12015,10 @@ mod tests {
 
         let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(false);
         let target = std::env::temp_dir()
-            .join(format!("cometix-serial-interrupt-{}", uuid::Uuid::new_v4().simple()))
+            .join(format!(
+                "cometix-serial-interrupt-{}",
+                uuid::Uuid::new_v4().simple()
+            ))
             .join("out.txt");
         let input = serde_json::json!({
             "file_path": target.display().to_string(),
@@ -14994,44 +15029,43 @@ mod tests {
         let (event_tx, event_rx) = async_channel::unbounded();
         let (_command_tx, command_rx) = async_channel::unbounded();
 
-        let (terminal, tool_result_ids) =
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let actor = run_query_actor(params, deps, event_tx, command_rx);
-                    tokio::pin!(actor);
-                    let mut tool_result_ids = Vec::new();
-                    let terminal = loop {
-                        tokio::select! {
-                            terminal = &mut actor => break terminal,
-                            event = event_rx.recv() => match event {
-                                Ok(QueryEvent::Row(message)) => {
-                                    // Old `tool_use_id: Some(..)` guard ⇔
-                                    // non-empty id.
-                                    if let Some(result) = row_user_tool_result(&message) {
-                                        if !result.tool_use_id.0.is_empty() {
-                                            tool_result_ids.push(result.tool_use_id.0.clone());
-                                        }
+        let (terminal, tool_result_ids) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let actor = run_query_actor(params, deps, event_tx, command_rx);
+                tokio::pin!(actor);
+                let mut tool_result_ids = Vec::new();
+                let terminal = loop {
+                    tokio::select! {
+                        terminal = &mut actor => break terminal,
+                        event = event_rx.recv() => match event {
+                            Ok(QueryEvent::Row(message)) => {
+                                // Old `tool_use_id: Some(..)` guard ⇔
+                                // non-empty id.
+                                if let Some(result) = row_user_tool_result(&message) {
+                                    if !result.tool_use_id.0.is_empty() {
+                                        tool_result_ids.push(result.tool_use_id.0.clone());
                                     }
                                 }
-                                Ok(_) => {}
-                                Err(_) => panic!("query event channel closed before terminal"),
                             }
+                            Ok(_) => {}
+                            Err(_) => panic!("query event channel closed before terminal"),
                         }
-                    };
-                    while let Ok(event) = event_rx.try_recv() {
-                        if let QueryEvent::Row(message) = event {
-                            if let Some(result) = row_user_tool_result(&message) {
-                                if !result.tool_use_id.0.is_empty() {
-                                    tool_result_ids.push(result.tool_use_id.0.clone());
-                                }
+                    }
+                };
+                while let Ok(event) = event_rx.try_recv() {
+                    if let QueryEvent::Row(message) = event {
+                        if let Some(result) = row_user_tool_result(&message) {
+                            if !result.tool_use_id.0.is_empty() {
+                                tool_result_ids.push(result.tool_use_id.0.clone());
                             }
                         }
                     }
-                    (terminal, tool_result_ids)
-                });
+                }
+                (terminal, tool_result_ids)
+            });
 
         assert_eq!(terminal.reason, "completed");
         // The second, identical tool use was not asked about: the loop re-read
@@ -15884,7 +15918,10 @@ mod tests {
                 .tool_permission_context
                 .should_avoid_permission_prompts
         );
-        assert_eq!(overlaid.tool_permission_context.mode, PermissionMode::DontAsk);
+        assert_eq!(
+            overlaid.tool_permission_context.mode,
+            PermissionMode::DontAsk
+        );
 
         let run = run_scripted(
             scripted_params("turn-agent-overlay", QuerySource::AgentCustom, child),
@@ -15979,8 +16016,14 @@ mod tests {
             has_search(&requests[1].tools)
         };
 
-        assert!(run(true), "the refreshed pool carries the new server's tool");
-        assert!(!run(false), "without refreshTools the pool is the one the query started with");
+        assert!(
+            run(true),
+            "the refreshed pool carries the new server's tool"
+        );
+        assert!(
+            !run(false),
+            "without refreshTools the pool is the one the query started with"
+        );
     }
 
     #[test]
@@ -16030,7 +16073,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(run.terminal.reason, "completed");
-        assert_eq!(run.prompts, 0, "acceptEdits was live when the Write was checked");
+        assert_eq!(
+            run.prompts, 0,
+            "acceptEdits was live when the Write was checked"
+        );
         assert!(written);
         assert_eq!(
             store.get().tool_permission_context.mode,

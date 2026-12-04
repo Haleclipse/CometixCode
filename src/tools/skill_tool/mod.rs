@@ -1266,7 +1266,8 @@ mod tests {
         context: &crate::tool::ToolUseContext,
     ) -> Vec<crate::types::permissions::PermissionRuleValue> {
         context
-            .get_app_state().tool_permission_context
+            .get_app_state()
+            .tool_permission_context
             .always_allow_rules
             .get(&crate::types::permissions::PermissionRuleSource::Command)
             .cloned()
@@ -1315,12 +1316,15 @@ mod tests {
         // agent's own context, and the inline `!` block override
         // (`loadSkillsDir.ts:377-392`) unconditionally REPLACES `command`.
         let mut context = crate::tool::ToolUseContext::default();
-        context.tool_permission_context_mut().always_allow_rules.insert(
-            crate::types::permissions::PermissionRuleSource::Command,
-            vec![crate::types::permissions::PermissionRuleValue::new(
-                "Read", None,
-            )],
-        );
+        context
+            .tool_permission_context_mut()
+            .always_allow_rules
+            .insert(
+                crate::types::permissions::PermissionRuleSource::Command,
+                vec![crate::types::permissions::PermissionRuleValue::new(
+                    "Read", None,
+                )],
+            );
 
         let modifier = SkillContextModifier::new(
             vec!["Bash(printf *)".to_string(), "Read".to_string()],

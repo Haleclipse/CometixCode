@@ -59,9 +59,7 @@ impl ContentReplacementState {
 ///
 /// Same carrier shape as `tool::SharedDenialTracking`.
 #[derive(Clone)]
-pub struct SharedContentReplacementState(
-    std::sync::Arc<std::sync::Mutex<ContentReplacementState>>,
-);
+pub struct SharedContentReplacementState(std::sync::Arc<std::sync::Mutex<ContentReplacementState>>);
 
 impl SharedContentReplacementState {
     pub fn new(state: ContentReplacementState) -> Self {

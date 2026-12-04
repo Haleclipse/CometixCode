@@ -3626,8 +3626,7 @@ mod tests {
         // A directory where the transcript should be makes the title write
         // (`rename.ts:57` `saveCustomTitle`) fail.
         let _env_lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
-        let _write_enabled =
-            crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let _write_enabled = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         let root =
             std::env::temp_dir().join(format!("cometix-rename-fail-{}", uuid::Uuid::new_v4()));
         struct RestoreSession(String, Option<std::path::PathBuf>, std::path::PathBuf);

@@ -275,7 +275,11 @@ pub async fn handle_stop_hooks_with_config(
     // (`query/stopHooks.ts:178-184`): the mode comes off the app state's
     // `toolPermissionContext` (`:177` `toolUseContext.getAppState()`).
     let permission_mode = crate::utils::permissions::permission_mode::to_external_permission_mode(
-        params.tool_use_context.get_app_state().tool_permission_context.mode,
+        params
+            .tool_use_context
+            .get_app_state()
+            .tool_permission_context
+            .mode,
     )
     .to_string();
     let stop_hook_active = params.stop_hook_active.unwrap_or(false);
@@ -317,7 +321,12 @@ pub async fn handle_stop_hooks_with_config(
     // one array every function hook receives. Moved out of `params`, which
     // needs only its context from here on, so the history is not copied.
     let mut messages = params.messages_for_query;
-    messages.extend(params.assistant_messages.into_iter().map(Message::Assistant));
+    messages.extend(
+        params
+            .assistant_messages
+            .into_iter()
+            .map(Message::Assistant),
+    );
     let messages: std::sync::Arc<[Message]> = messages.into();
     let results = crate::services::hooks::lifecycle::execute_stop_hooks(
         config,
@@ -940,7 +949,13 @@ mod tests {
             .messages_for_query
             .iter()
             .cloned()
-            .chain(params.assistant_messages.iter().cloned().map(Message::Assistant))
+            .chain(
+                params
+                    .assistant_messages
+                    .iter()
+                    .cloned()
+                    .map(Message::Assistant),
+            )
             .collect::<Vec<_>>();
         params.event_tx = Some(event_tx.into());
 
