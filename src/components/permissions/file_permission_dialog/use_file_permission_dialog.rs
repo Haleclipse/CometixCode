@@ -94,9 +94,8 @@ pub fn cycle_mode_session_option(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::permissions::file_permission_dialog::permission_options::{
-        FilePermissionOptionsParams, get_file_permission_options_from_params,
-    };
+    use crate::components::permissions::file_permission_dialog::FileOperationType;
+    use crate::components::permissions::file_permission_dialog::permission_options::get_file_permission_options;
 
     #[test]
     fn focused_option_change_collapses_empty_input_modes_like_official() {
@@ -140,8 +139,13 @@ mod tests {
 
     #[test]
     fn cycle_mode_selects_first_accept_session_option() {
-        let options =
-            get_file_permission_options_from_params(&FilePermissionOptionsParams::default());
+        let options = get_file_permission_options(
+            "notes.txt",
+            &crate::tool::ToolPermissionContext::default(),
+            FileOperationType::Write,
+            false,
+            false,
+        );
         assert!(matches!(
             cycle_mode_session_option(&options),
             Some(PermissionOption::AcceptSession { .. })

@@ -10450,7 +10450,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     if let Some(confirm) = focused_tool_permission {
         let worker_badge = confirm.worker_badge.map(permission_worker_badge_to_ui);
         let request = confirm.request;
-        let permission_context_snapshot = (*permission_store.get().tool_permission_context).clone();
         // Maps to: CC `screens/REPL.tsx:6034-6035` permission overlay remount key.
         let permission_request_key = request.tool_use_id.clone();
         // Maps to: CC `toolPermissionOverlay` (REPL.tsx:6032-6051), handed to
@@ -10461,7 +10460,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 PermissionRequest(
                     key: permission_request_key,
                     request: Some(request),
-                    tool_permission_context: Some(permission_context_snapshot),
                     worker_badge: worker_badge,
                     // Maps to: CC `REPL.tsx:6045` `verbose={verbose}`, read from
                     // `useAppState(s => s.verbose)` at `:973` — the producer the

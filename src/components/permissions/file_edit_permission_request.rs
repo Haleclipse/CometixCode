@@ -6,13 +6,11 @@
 //! callbacks for the dialog runtime.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, FilePermissionOptionValue, IDEDiffConfig,
-    IDEDiffFileEdit, create_single_edit_diff_config, file_permission_basename,
-    file_permission_option_to_prompt_response, file_permission_relative_to_cwd,
+    FileOperationType, FilePermissionDialog, IDEDiffConfig, IDEDiffFileEdit,
+    create_single_edit_diff_config, file_permission_basename, file_permission_relative_to_cwd,
 };
 use super::worker_badge::WorkerBadgeProps;
 use crate::components::file_edit_tool_diff::{FileEdit, FileEditToolDiff};
-use crate::tool::ToolPermissionContext;
 use crate::types::permissions::{
     PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
@@ -21,7 +19,6 @@ use iocraft::prelude::*;
 #[derive(Default, Props)]
 pub struct FileEditPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
-    pub tool_permission_context: Option<ToolPermissionContext>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptChoice>,
     pub on_select_response: Handler<PermissionPromptResponse>,
@@ -133,16 +130,6 @@ pub fn FileEditPermissionRequest(
     let question = format!("Do you want to make this edit to {basename}?");
     let edit = file_edit_permission_edit(&request.input);
 
-    let tool_permission_context =
-        props
-            .tool_permission_context
-            .clone()
-            .unwrap_or_else(|| ToolPermissionContext {
-                mode: request.mode,
-                ..ToolPermissionContext::default()
-            });
-    let path_for_response = path.clone();
-    let context_for_response = tool_permission_context.clone();
     let on_select = props.on_select.clone();
     let on_select_response = props.on_select_response.clone();
     let on_cancel = props.on_cancel.clone();
@@ -157,15 +144,8 @@ pub fn FileEditPermissionRequest(
             }.into_any()],
             path: path,
             operation_type: FileOperationType::Write,
-            tool_permission_context: Some(tool_permission_context),
             worker_badge: props.worker_badge.clone(),
-            on_select: move |value: FilePermissionOptionValue| {
-                let response = file_permission_option_to_prompt_response(
-                    value,
-                    &path_for_response,
-                    FileOperationType::Write,
-                    &context_for_response,
-                );
+            on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);
                 (on_select_response)(response);
             },
@@ -248,7 +228,12 @@ mod tests {
     fn file_edit_permission_request_renders_official_title_and_question() {
         let text = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                FileEditPermissionRequest(request: Some(edit_request()))
+                // The file dialog reads the permission context from AppState.
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        FileEditPermissionRequest(request: Some(edit_request()))
+                    }.into_any()),
+                )
             }
         }
         .render(Some(120))

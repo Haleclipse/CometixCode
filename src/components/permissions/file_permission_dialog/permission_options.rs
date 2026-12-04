@@ -1,12 +1,9 @@
 //! Maps to: CC `components/permissions/FilePermissionDialog/permissionOptions.tsx`.
-//!
-//! Pure option-shaping helpers for file permission dialogs. The top-level
-//! `file_permission_dialog::get_file_permission_options(...)` keeps the current
-//! environment-backed convenience wrapper; this module mirrors the official
-//! parameterized helper shape so callers/tests can exercise input-mode and
-//! working-directory branches without touching global state.
+
+use std::path::{Component, Path, PathBuf};
 
 use super::FileOperationType;
+use crate::tool::ToolPermissionContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionSessionScope {
@@ -54,46 +51,66 @@ impl PermissionOptionWithLabel {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FilePermissionOptionsParams {
-    pub file_path: String,
-    pub operation_type: FileOperationType,
-    pub in_allowed_working_path: bool,
-    pub in_claude_folder: bool,
-    pub in_global_claude_folder: bool,
-    pub directory_name: String,
-    pub yes_input_mode: bool,
-    pub no_input_mode: bool,
+/// Maps to: CC `permissionOptions.tsx:18-35` `isInClaudeFolder`.
+///
+/// `:19` `expandPath(filePath)` (`utils/path.ts`, no `baseDir`). CC throws on
+/// a null byte; the path is compared as given here.
+pub fn is_in_claude_folder(file_path: &str) -> bool {
+    let path = crate::utils::path::expand_path(file_path, None)
+        .unwrap_or_else(|_| PathBuf::from(file_path));
+    let claude_dir = normalize_path(&crate::bootstrap::state::get_original_cwd().join(".claude"));
+    is_descendant_of(&path, &claude_dir)
 }
 
-impl Default for FilePermissionOptionsParams {
-    fn default() -> Self {
-        Self {
-            file_path: String::new(),
-            operation_type: FileOperationType::Write,
-            in_allowed_working_path: true,
-            in_claude_folder: false,
-            in_global_claude_folder: false,
-            directory_name: "this directory".to_string(),
-            yes_input_mode: false,
-            no_input_mode: false,
+/// Maps to: CC `permissionOptions.tsx:42-57` `isInGlobalClaudeFolder`.
+///
+/// `:43` `expandPath(filePath)`, as in [`is_in_claude_folder`].
+pub fn is_in_global_claude_folder(file_path: &str) -> bool {
+    let path = crate::utils::path::expand_path(file_path, None)
+        .unwrap_or_else(|_| PathBuf::from(file_path));
+    let claude_dir = normalize_path(&crate::utils::node_os::homedir().join(".claude"));
+    is_descendant_of(&path, &claude_dir)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
         }
     }
+    normalized
 }
 
-/// Maps to: CC `permissionOptions.tsx#getFilePermissionOptions`.
-pub fn get_file_permission_options_from_params(
-    params: &FilePermissionOptionsParams,
+fn is_descendant_of(path: &Path, parent: &Path) -> bool {
+    path.starts_with(parent) && path != parent
+}
+
+/// Maps to: CC `permissionOptions.tsx:70-201` `getFilePermissionOptions`.
+/// CC shows an input row only when both its input mode and its feedback
+/// callback are given; the Rust dialog has no feedback input yet, so the
+/// input modes stand alone.
+pub fn get_file_permission_options(
+    file_path: &str,
+    tool_permission_context: &ToolPermissionContext,
+    operation_type: FileOperationType,
+    yes_input_mode: bool,
+    no_input_mode: bool,
 ) -> Vec<PermissionOptionWithLabel> {
     let mut options = Vec::new();
-    // CC `permissionOptions.tsx:88-92`.
+    // CC `:88-92`.
     let mode_cycle_shortcut = crate::keybindings::shortcut_format::get_shortcut_display(
         "chat:cycleMode",
         &crate::keybindings::types::ContextName::Chat,
         "shift+tab",
     );
 
-    if params.yes_input_mode {
+    // When in input mode, show input field
+    if yes_input_mode {
         options.push(PermissionOptionWithLabel::input(
             "yes",
             "Yes",
@@ -108,18 +125,27 @@ pub fn get_file_permission_options_from_params(
         ));
     }
 
-    if (params.in_claude_folder || params.in_global_claude_folder)
-        && params.operation_type != FileOperationType::Read
-    {
+    let in_allowed_path = crate::utils::permissions::filesystem::path_in_allowed_working_path(
+        file_path,
+        tool_permission_context,
+        None,
+    );
+
+    // Check if this is a .claude/ folder path (project or global)
+    let in_claude_folder = is_in_claude_folder(file_path);
+    let in_global_claude_folder = is_in_global_claude_folder(file_path);
+
+    // Option 2: For .claude/ folder, show special option instead of generic session option
+    if (in_claude_folder || in_global_claude_folder) && operation_type != FileOperationType::Read {
         options.push(PermissionOptionWithLabel::select(
-            if params.in_global_claude_folder {
+            if in_global_claude_folder {
                 "yes-global-claude-folder"
             } else {
                 "yes-claude-folder"
             },
             "Yes, and allow Claude to edit its own settings for this session",
             PermissionOption::AcceptSession {
-                scope: Some(if params.in_global_claude_folder {
+                scope: Some(if in_global_claude_folder {
                     PermissionSessionScope::GlobalClaudeFolder
                 } else {
                     PermissionSessionScope::ClaudeFolder
@@ -127,22 +153,29 @@ pub fn get_file_permission_options_from_params(
             },
         ));
     } else {
-        let label = if params.in_allowed_working_path {
-            match params.operation_type {
+        // Option 2: Allow all changes/reads during session
+        let label = if in_allowed_path {
+            // Inside working directory
+            match operation_type {
                 FileOperationType::Read => "Yes, during this session".to_string(),
                 FileOperationType::Write | FileOperationType::Create => {
                     format!("Yes, allow all edits during this session ({mode_cycle_shortcut})")
                 }
             }
         } else {
-            match params.operation_type {
-                FileOperationType::Read => format!(
-                    "Yes, allow reading from {}/ during this session",
-                    params.directory_name
-                ),
+            // Outside working directory - include directory name
+            let dir_path = crate::utils::path::get_directory_for_path(file_path);
+            let dir_name = Path::new(&dir_path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or("this directory");
+            match operation_type {
+                FileOperationType::Read => {
+                    format!("Yes, allow reading from {dir_name}/ during this session")
+                }
                 FileOperationType::Write | FileOperationType::Create => format!(
-                    "Yes, allow all edits in {}/ during this session ({mode_cycle_shortcut})",
-                    params.directory_name
+                    "Yes, allow all edits in {dir_name}/ during this session ({mode_cycle_shortcut})"
                 ),
             }
         };
@@ -153,7 +186,8 @@ pub fn get_file_permission_options_from_params(
         ));
     }
 
-    if params.no_input_mode {
+    // When in input mode, show input field for reject
+    if no_input_mode {
         options.push(PermissionOptionWithLabel::input(
             "no",
             "No",
@@ -174,11 +208,18 @@ pub fn get_file_permission_options_from_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
 
-    /// CC `permissionOptions.tsx:88-92`: the session label shows the
-    /// `chat:cycleMode` binding the loaded keybindings give.
+    fn labels(options: &[PermissionOptionWithLabel]) -> Vec<&str> {
+        options.iter().map(|option| option.label.as_str()).collect()
+    }
+
+    /// CC `:88-92`: the session label shows the `chat:cycleMode` binding the
+    /// loaded keybindings give.
     #[test]
     fn session_label_shows_the_configured_mode_cycle_shortcut_like_official() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
         crate::keybindings::load_user_bindings::set_cached_keybindings_for_testing(vec![
             crate::keybindings::types::ParsedBinding {
                 chord: crate::keybindings::parser::parse_chord("ctrl+y"),
@@ -186,31 +227,38 @@ mod tests {
                 context: crate::keybindings::types::ContextName::Chat,
             },
         ]);
-        let options =
-            get_file_permission_options_from_params(&FilePermissionOptionsParams::default());
+        let options = get_file_permission_options(
+            &project.path().join("src/main.rs").display().to_string(),
+            &ToolPermissionContext::default(),
+            FileOperationType::Write,
+            false,
+            false,
+        );
         assert_eq!(
             options[1].label,
             "Yes, allow all edits during this session (ctrl+y)"
         );
     }
 
+    /// CC `:95-111`, `:181-198`: the input modes turn Yes and No into input
+    /// rows with CC's placeholders.
     #[test]
-    fn permission_options_match_official_input_mode_and_session_labels() {
-        let options = get_file_permission_options_from_params(&FilePermissionOptionsParams {
-            yes_input_mode: true,
-            no_input_mode: true,
-            ..FilePermissionOptionsParams::default()
-        });
+    fn permission_options_match_official_input_mode_rows() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let options = get_file_permission_options(
+            &project.path().join("src/main.rs").display().to_string(),
+            &ToolPermissionContext::default(),
+            FileOperationType::Write,
+            true,
+            true,
+        );
         assert_eq!(options[0].value, "yes");
         assert_eq!(
             options[0].input_placeholder.as_deref(),
             Some("and tell Claude what to do next")
         );
         assert_eq!(options[1].value, "yes-session");
-        assert_eq!(
-            options[1].label,
-            "Yes, allow all edits during this session (shift+tab)"
-        );
         assert_eq!(options[2].value, "no");
         assert_eq!(
             options[2].input_placeholder.as_deref(),
@@ -218,29 +266,123 @@ mod tests {
         );
     }
 
+    /// CC `:113-178`: inside the working directory, the session label by
+    /// operation; a project `.claude/` file, the settings option scoped to
+    /// the project folder — but not for a read.
     #[test]
-    fn permission_options_match_official_claude_folder_and_external_read_branches() {
-        let claude = get_file_permission_options_from_params(&FilePermissionOptionsParams {
-            in_claude_folder: true,
-            ..FilePermissionOptionsParams::default()
-        });
+    fn file_permission_options_match_official_read_write_and_claude_folder_labels() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let project =
+            TempProjectDir::with_files(&[("src/main.rs", ""), (".claude/settings.json", "{}")]);
+        let context = ToolPermissionContext::default();
+        let inside = project.path().join("src/main.rs").display().to_string();
+        assert_eq!(
+            labels(&get_file_permission_options(
+                &inside,
+                &context,
+                FileOperationType::Write,
+                false,
+                false
+            )),
+            vec![
+                "Yes",
+                "Yes, allow all edits during this session (shift+tab)",
+                "No"
+            ]
+        );
+        assert_eq!(
+            get_file_permission_options(&inside, &context, FileOperationType::Read, false, false)
+                [1]
+            .label,
+            "Yes, during this session"
+        );
+
+        let settings = project
+            .path()
+            .join(".claude/settings.json")
+            .display()
+            .to_string();
+        let claude = get_file_permission_options(
+            &settings,
+            &context,
+            FileOperationType::Write,
+            false,
+            false,
+        );
         assert_eq!(claude[1].value, "yes-claude-folder");
+        assert_eq!(
+            claude[1].label,
+            "Yes, and allow Claude to edit its own settings for this session"
+        );
         assert_eq!(
             claude[1].option,
             PermissionOption::AcceptSession {
                 scope: Some(PermissionSessionScope::ClaudeFolder)
             }
         );
-
-        let read = get_file_permission_options_from_params(&FilePermissionOptionsParams {
-            operation_type: FileOperationType::Read,
-            in_allowed_working_path: false,
-            directory_name: "outside".to_string(),
-            ..FilePermissionOptionsParams::default()
-        });
         assert_eq!(
-            read[1].label,
-            "Yes, allow reading from outside/ during this session"
+            get_file_permission_options(&settings, &context, FileOperationType::Read, false, false)
+                [1]
+            .value,
+            "yes-session"
+        );
+    }
+
+    /// CC `:151-170`: outside the working directory the label names the
+    /// directory — unless the context's additional working directories take
+    /// it in (`pathInAllowedWorkingPath(filePath, toolPermissionContext)`).
+    #[test]
+    fn file_permission_options_name_the_outside_directory_unless_the_context_allows_it() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _project = TempProjectDir::with_files(&[]);
+        let outside_dir = std::env::temp_dir().join("cometix-file-perm-context");
+        let outside = outside_dir.join("example.txt").display().to_string();
+        assert_eq!(
+            get_file_permission_options(
+                &outside,
+                &ToolPermissionContext::default(),
+                FileOperationType::Read,
+                false,
+                false
+            )[1]
+            .label,
+            "Yes, allow reading from cometix-file-perm-context/ during this session"
+        );
+
+        let mut context = ToolPermissionContext::default();
+        context.additional_working_directories.insert(
+            outside_dir.display().to_string(),
+            crate::types::permissions::AdditionalWorkingDirectory {
+                path: outside_dir.display().to_string(),
+                source: crate::types::permissions::PermissionRuleSource::Session,
+            },
+        );
+        assert_eq!(
+            get_file_permission_options(&outside, &context, FileOperationType::Read, false, false)
+                [1]
+            .label,
+            "Yes, during this session"
+        );
+    }
+
+    /// CC `isInClaudeFolder` (`:18-35`) expands the file path against
+    /// `getCwd()` (`:19` `expandPath(filePath)`) and compares it with the
+    /// `.claude` folder under the original cwd (`:20`). After a main-thread
+    /// `cd .claude` (`Shell.ts:447-464` `setCwd`) a relative `commands/x.md`
+    /// is that folder's file; the process cwd is neither directory here.
+    #[cfg(unix)]
+    #[test]
+    fn is_in_claude_folder_matches_official_get_cwd_expansion() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _project = PinnedProjectDir::at("/projects/original");
+        crate::bootstrap::state::set_cwd_state("/projects/original/.claude");
+
+        assert_eq!(
+            (
+                is_in_claude_folder("commands/x.md"),
+                is_in_claude_folder("../src/main.rs"),
+            ),
+            (true, false)
         );
     }
 }

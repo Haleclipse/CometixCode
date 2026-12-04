@@ -24,7 +24,6 @@ use super::web_fetch_permission_request::{
     WebFetchPermissionRequest, web_fetch_permission_option_to_prompt_response,
 };
 use super::worker_badge::WorkerBadgeProps;
-use crate::tool::ToolPermissionContext;
 use crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command;
 use crate::types::message::Message;
 use crate::types::permissions::{
@@ -51,10 +50,6 @@ pub struct PermissionRequestProps {
     /// render cannot mis-address it. This port's answer is a value travelling
     /// back to the REPL, so it names its row explicitly.
     pub on_select_response: Handler<PermissionPromptResponse>,
-    /// Maps to CC `PermissionRequestProps.toolUseContext.toolPermissionContext`.
-    /// File permission dialogs use it to render/generate the official
-    /// session-scope updates for `Yes, during this session`.
-    pub tool_permission_context: Option<ToolPermissionContext>,
     /// Maps to CC `ToolUseConfirm.workerBadge` forwarded to concrete
     /// permission request UIs.
     pub worker_badge: Option<WorkerBadgeProps>,
@@ -104,16 +99,6 @@ fn emit_prompt_response(
 ) {
     (on_select)(response.choice);
     (on_select_response)(response);
-}
-
-fn tool_permission_context_for_request(
-    request: &PermissionRequestData,
-    context: &Option<ToolPermissionContext>,
-) -> ToolPermissionContext {
-    context.clone().unwrap_or_else(|| ToolPermissionContext {
-        mode: request.mode,
-        ..ToolPermissionContext::default()
-    })
 }
 
 #[component]
@@ -218,7 +203,6 @@ pub fn PermissionRequest(
                 SedEditPermissionRequest(
                     request: Some(request.clone()),
                     sed_info: Some(sed_info),
-                    tool_permission_context: Some(tool_permission_context_for_request(&request, &props.tool_permission_context)),
                     worker_badge: props.worker_badge.clone(),
                     on_select: move |response| {
                         emit_prompt_response(&on_select, &on_select_response, response);
@@ -466,7 +450,6 @@ pub fn PermissionRequest(
         return element! {
             FilesystemPermissionRequest(
                 request: Some(request.clone()),
-                tool_permission_context: Some(tool_permission_context_for_request(&request, &props.tool_permission_context)),
                 worker_badge: props.worker_badge.clone(),
                 // CC `PermissionRequest.tsx:227` forwards the prop unchanged.
                 verbose: props.verbose,
@@ -490,7 +473,6 @@ pub fn PermissionRequest(
         return element! {
             FileEditPermissionRequest(
                 request: Some(request.clone()),
-                tool_permission_context: Some(tool_permission_context_for_request(&request, &props.tool_permission_context)),
                 worker_badge: props.worker_badge.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
@@ -509,7 +491,6 @@ pub fn PermissionRequest(
         return element! {
             FileWritePermissionRequest(
                 request: Some(request.clone()),
-                tool_permission_context: Some(tool_permission_context_for_request(&request, &props.tool_permission_context)),
                 worker_badge: props.worker_badge.clone(),
                 on_select: on_select,
                 on_select_response: on_select_response,
@@ -528,7 +509,6 @@ pub fn PermissionRequest(
         return element! {
             NotebookEditPermissionRequest(
                 request: Some(request.clone()),
-                tool_permission_context: Some(tool_permission_context_for_request(&request, &props.tool_permission_context)),
                 // Re-derived 2026-08-26 (#134): CC
                 // `NotebookEditPermissionRequest.tsx:67-68` passes
                 // `verbose={props.verbose}` (and picks the 120/80 diff width from
@@ -586,6 +566,13 @@ mod tests {
     use crate::utils::theme;
     use futures::StreamExt;
     use std::sync::Mutex;
+
+    /// The store a mounted request reads: the Bash request, its debug info
+    /// and the file dialogs subscribe to its permission context, as CC's
+    /// always mount under the REPL's AppStateProvider.
+    fn store() -> crate::state::store::AppStore {
+        crate::state::store::AppStore::new(Default::default(), None)
+    }
 
     fn bash_request() -> PermissionRequestData {
         PermissionRequestData {
@@ -912,7 +899,9 @@ mod tests {
         // framework's Ctrl+C exit, as production does).
         let app = element! {
             ContextProvider(value: Context::owned(runtime)) {
-                #(vec![app])
+                ContextProvider(value: Context::owned(store())) {
+                    #(vec![app])
+                }
             }
         }
         .into_any();
@@ -1129,11 +1118,13 @@ mod tests {
         let current_theme = *theme::current();
         let canvas = element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(bash_request()),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
-                )
+                ContextProvider(value: Context::owned(store())) {
+                    PermissionRequest(
+                        request: Some(bash_request()),
+                        on_select: move |_| {},
+                        on_cancel: move |_| {},
+                    )
+                }
             }
         }
         .render(Some(125));
@@ -1150,11 +1141,13 @@ mod tests {
         let render = || {
             element! {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    PermissionRequest(
-                        request: Some(bash_request()),
-                        on_select: move |_| {},
-                        on_cancel: move |_| {},
-                    )
+                    ContextProvider(value: Context::owned(store())) {
+                        PermissionRequest(
+                            request: Some(bash_request()),
+                            on_select: move |_| {},
+                            on_cancel: move |_| {},
+                        )
+                    }
                 }
             }
             .render(Some(125))
@@ -1189,12 +1182,14 @@ mod tests {
         let current_theme = *theme::current();
         let text = element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(bash_request()),
-                    worker_badge: Some(WorkerBadgeProps { name: "reviewer".to_string(), color: None }),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
-                )
+                ContextProvider(value: Context::owned(store())) {
+                    PermissionRequest(
+                        request: Some(bash_request()),
+                        worker_badge: Some(WorkerBadgeProps { name: "reviewer".to_string(), color: None }),
+                        on_select: move |_| {},
+                        on_cancel: move |_| {},
+                    )
+                }
             }
         }
         .render(Some(125))
@@ -1208,12 +1203,14 @@ mod tests {
         let current_theme = *theme::current();
         let canvas = element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                View(flex_direction: FlexDirection::Column, width: 240u32) {
-                    PermissionRequest(
-                        request: Some(bash_request()),
-                        on_select: move |_| {},
-                        on_cancel: move |_| {},
-                    )
+                ContextProvider(value: Context::owned(store())) {
+                    View(flex_direction: FlexDirection::Column, width: 240u32) {
+                        PermissionRequest(
+                            request: Some(bash_request()),
+                            on_select: move |_| {},
+                            on_cancel: move |_| {},
+                        )
+                    }
                 }
             }
         }
@@ -1368,11 +1365,13 @@ mod tests {
         let current_theme = *theme::current();
         let text = element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(bash_request()),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
-                )
+                ContextProvider(value: Context::owned(store())) {
+                    PermissionRequest(
+                        request: Some(bash_request()),
+                        on_select: move |_| {},
+                        on_cancel: move |_| {},
+                    )
+                }
             }
         }
         .render(Some(125))
@@ -1433,11 +1432,13 @@ mod tests {
 
         let text = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                PermissionRequest(
-                    request: Some(request),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
-                )
+                ContextProvider(value: Context::owned(store())) {
+                    PermissionRequest(
+                        request: Some(request),
+                        on_select: move |_| {},
+                        on_cancel: move |_| {},
+                    )
+                }
             }
         }
         .render(Some(125))
@@ -1478,10 +1479,15 @@ mod tests {
         let current_theme = *theme::current();
         let mut app = element! {
             ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(request),
-                    on_select: move |_| {},
-                    on_cancel: move |_| {},
+                // The file dialog reads the permission context from AppState.
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        PermissionRequest(
+                            request: Some(request.clone()),
+                            on_select: move |_| {},
+                            on_cancel: move |_| {},
+                        )
+                    }.into_any()),
                 )
             }
         };

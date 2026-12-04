@@ -9,11 +9,10 @@
 //! renders no dialog, matching the source Suspense fallback.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, FilePermissionOptionValue, file_permission_basename,
-    file_permission_option_to_prompt_response, file_permission_relative_to_cwd,
+    FileOperationType, FilePermissionDialog, file_permission_basename,
+    file_permission_relative_to_cwd,
 };
 use super::worker_badge::WorkerBadgeProps;
-use crate::tool::ToolPermissionContext;
 use crate::tools::bash_tool::sed_edit_parser::{SedEditInfo, apply_sed_substitution};
 use crate::types::permissions::{
     PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
@@ -25,7 +24,6 @@ use iocraft::prelude::*;
 pub struct SedEditPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub sed_info: Option<SedEditInfo>,
-    pub tool_permission_context: Option<ToolPermissionContext>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub on_select: Handler<PermissionPromptResponse>,
     pub on_cancel: Handler<()>,
@@ -133,27 +131,6 @@ pub fn sed_edit_updated_input(
     }
 }
 
-fn response_for_file_option(
-    value: FilePermissionOptionValue,
-    updated_input: &serde_json::Value,
-    file_path: &str,
-    tool_permission_context: &ToolPermissionContext,
-) -> PermissionPromptResponse {
-    let mut response = file_permission_option_to_prompt_response(
-        value,
-        file_path,
-        FileOperationType::Write,
-        tool_permission_context,
-    );
-    if matches!(
-        response.choice,
-        PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
-    ) {
-        response.updated_input = Some(updated_input.clone());
-    }
-    response
-}
-
 /// Maps to: CC `SedEditPermissionRequest` / `SedEditPermissionRequestInner`.
 #[component]
 pub fn SedEditPermissionRequest(
@@ -224,16 +201,6 @@ pub fn SedEditPermissionRequest(
         (!file_path.trim().is_empty()).then(|| file_permission_relative_to_cwd(&file_path));
     let question = format!("Do you want to make this edit to {basename}?");
     let updated_input = sed_edit_updated_input(&request.input, &file_path, &new_content);
-    let tool_permission_context =
-        props
-            .tool_permission_context
-            .clone()
-            .unwrap_or_else(|| ToolPermissionContext {
-                mode: request.mode,
-                ..ToolPermissionContext::default()
-            });
-    let file_path_for_response = file_path.clone();
-    let context_for_response = tool_permission_context.clone();
     let on_select = props.on_select.clone();
     let on_cancel = props.on_cancel.clone();
 
@@ -245,15 +212,17 @@ pub fn SedEditPermissionRequest(
             content: Some(content),
             path: file_path,
             operation_type: FileOperationType::Write,
-            tool_permission_context: Some(tool_permission_context),
             worker_badge: props.worker_badge.clone(),
-            on_select: move |value: FilePermissionOptionValue| {
-                (on_select)(response_for_file_option(
-                    value,
-                    &updated_input,
-                    &file_path_for_response,
-                    &context_for_response,
-                ));
+            on_select: move |mut response: PermissionPromptResponse| {
+                // CC `useFilePermissionDialog.ts:103-111`: an approval carries
+                // `parseInput`'s input, here the `_simulatedSedEdit` one.
+                if matches!(
+                    response.choice,
+                    PermissionPromptChoice::AllowOnce | PermissionPromptChoice::AlwaysAllow
+                ) {
+                    response.updated_input = Some(updated_input.clone());
+                }
+                (on_select)(response);
             },
             on_cancel: move |_| {
                 (on_cancel)(());
@@ -329,9 +298,14 @@ mod tests {
         let sed_info = parse_sed_edit_command(&command).unwrap();
         let mut app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                SedEditPermissionRequest(
-                    request: Some(sed_request(&command)),
-                    sed_info: Some(sed_info),
+                // The file dialog reads the permission context from AppState.
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        SedEditPermissionRequest(
+                            request: Some(sed_request(&command)),
+                            sed_info: Some(sed_info.clone()),
+                        )
+                    }.into_any()),
                 )
             }
         };
@@ -361,5 +335,86 @@ mod tests {
         assert!(text.contains("hello new"), "canvas=\n{text}");
         assert!(text.contains("Yes"), "canvas=\n{text}");
         assert!(text.contains("No"), "canvas=\n{text}");
+    }
+
+    /// CC `useFilePermissionDialog.ts:103-111`: approving — once or for the
+    /// session — hands `parseInput`'s input, the command with
+    /// `_simulatedSedEdit`, to `onAllow`; a reject carries no input.
+    #[tokio::test]
+    async fn sed_edit_approval_carries_the_simulated_edit_and_a_reject_does_not() {
+        use crate::utils::test_render::{KeyBatch, play_keys_async};
+        let path = std::env::temp_dir().join(format!(
+            "cometix-sed-answer-{}.txt",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, "hello old\n").unwrap();
+        let command = format!("sed -i 's/old/new/' {}", path.display());
+        let sed_info = parse_sed_edit_command(&command).unwrap();
+        let answer = |key: KeyCode| {
+            let command = command.clone();
+            let sed_info = sed_info.clone();
+            async move {
+                let responses = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let recorded = std::sync::Arc::clone(&responses);
+                let app = element! {
+                    ContextProvider(value: Context::owned(
+                        crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+                    )) {
+                        ContextProvider(value: Context::owned(*theme::current())) {
+                            crate::state::app_state::AppStateProvider(
+                                children: crate::state::app_state::ProviderChildren::new(move || {
+                                    let recorded = std::sync::Arc::clone(&recorded);
+                                    element! {
+                                        SedEditPermissionRequest(
+                                            request: Some(sed_request(&command)),
+                                            sed_info: Some(sed_info.clone()),
+                                            on_select: move |response: PermissionPromptResponse| {
+                                                recorded.lock().unwrap().push(response)
+                                            },
+                                        )
+                                    }
+                                    .into_any()
+                                }),
+                            )
+                        }
+                    }
+                };
+                play_keys_async(
+                    app.into_any(),
+                    (140, 40),
+                    vec![KeyBatch::after(
+                        "hello new",
+                        vec![TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, key))],
+                    )],
+                )
+                .await;
+                std::sync::Arc::try_unwrap(responses)
+                    .unwrap()
+                    .into_inner()
+                    .unwrap()
+            }
+        };
+
+        let approved = answer(KeyCode::Enter).await;
+        // Shift+tab, `confirm:cycleMode` — the session approval (CC
+        // `:139-145` goes through the same `onChange`).
+        let session = answer(KeyCode::BackTab).await;
+        let rejected = answer(KeyCode::Esc).await;
+        let _ = std::fs::remove_file(&path);
+
+        let simulated = Some(sed_edit_updated_input(
+            &serde_json::json!({ "command": command }),
+            &path.display().to_string(),
+            "hello new\n",
+        ));
+        assert_eq!(approved.len(), 1, "{approved:?}");
+        assert_eq!(approved[0].choice, PermissionPromptChoice::AllowOnce);
+        assert_eq!(approved[0].updated_input, simulated);
+        assert_eq!(session.len(), 1, "{session:?}");
+        assert_eq!(session[0].choice, PermissionPromptChoice::AlwaysAllow);
+        assert_eq!(session[0].updated_input, simulated);
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert_eq!(rejected[0].choice, PermissionPromptChoice::Deny);
+        assert_eq!(rejected[0].updated_input, None);
     }
 }

@@ -66,7 +66,6 @@ pub struct BashPermissionRequestProps<'a> {
     pub suggestions: Vec<PermissionUpdate>,
     pub runtime_permission_result:
         Option<crate::utils::permissions::permission_result::PermissionDecision>,
-    pub permission_context: Option<crate::tool::ToolPermissionContext>,
     pub debug_option_enabled: bool,
     pub sandboxing_enabled: bool,
     pub is_sandboxed: bool,
@@ -82,7 +81,6 @@ pub struct BashPermissionRequestProps<'a> {
     pub classifier_review_options_enabled: bool,
     pub classifier_description: Option<String>,
     pub initial_classifier_description_empty: bool,
-    pub existing_allow_descriptions: Vec<String>,
     pub yes_input_mode: bool,
     pub no_input_mode: bool,
     pub current_cwd: Option<String>,
@@ -308,13 +306,14 @@ fn build_options(
     no_input_mode: bool,
     editable_prefix: Option<String>,
     classifier_description: Option<String>,
+    existing_allow_descriptions: Vec<String>,
 ) -> Vec<BashPermissionOption> {
     bash_tool_use_options(BashToolUseOptionsInput {
         suggestions: props.suggestions.clone(),
         classifier_review_options_enabled: props.classifier_review_options_enabled,
         classifier_description,
         initial_classifier_description_empty: props.initial_classifier_description_empty,
-        existing_allow_descriptions: props.existing_allow_descriptions.clone(),
+        existing_allow_descriptions,
         yes_input_mode,
         no_input_mode,
         editable_prefix,
@@ -341,6 +340,10 @@ pub fn BashPermissionRequest<'a>(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
+    // CC `BashPermissionRequest.tsx:144`.
+    let tool_permission_context = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        Arc::clone(&state.tool_permission_context)
+    });
     let mut show_permission_debug = hooks.use_state(|| false);
     let runtime = hooks
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
@@ -405,6 +408,10 @@ pub fn BashPermissionRequest<'a>(
         no_input_mode,
         editable_prefix_for_options,
         classifier_description_for_options,
+        // CC `:308-311`.
+        crate::utils::permissions::bash_classifier::get_bash_prompt_allow_descriptions(
+            &*tool_permission_context,
+        ),
     );
     if classifier_auto_approved {
         for option in &mut options {
@@ -596,8 +603,6 @@ pub fn BashPermissionRequest<'a>(
                 PermissionDecisionDebugInfo(
                     runtime_permission_result: props.runtime_permission_result.clone(),
                     tool_name: Some("Bash".to_string()),
-                    permission_context: props.permission_context.clone(),
-                    sandbox_auto_allow_enabled: props.sandboxing_enabled && props.is_sandboxed,
                 )
                 #(props.debug_option_enabled.then(|| element! {
                     View(justify_content: JustifyContent::FLEX_END, margin_top: 1u32) {
@@ -727,33 +732,46 @@ mod tests {
     }
 
     fn render_bash(props: BashPermissionRequestProps<'static>) -> String {
+        render_bash_in(
+            crate::state::store::AppStore::new(Default::default(), None),
+            props,
+        )
+    }
+
+    /// `render_bash` over `store`, whose permission context the request and
+    /// its debug info read (CC `BashPermissionRequest.tsx:144`,
+    /// `PermissionDecisionDebugInfo.tsx:262`).
+    fn render_bash_in(
+        store: crate::state::store::AppStore,
+        props: BashPermissionRequestProps<'static>,
+    ) -> String {
         element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                BashPermissionRequest(
-                    request: props.request,
-                    worker_badge: props.worker_badge,
-                    suggestions: props.suggestions,
-                    runtime_permission_result: props.runtime_permission_result,
-                    permission_context: props.permission_context,
-                    debug_option_enabled: props.debug_option_enabled,
-                    sandboxing_enabled: props.sandboxing_enabled,
-                    is_sandboxed: props.is_sandboxed,
-                    classifier_status: props.classifier_status,
-                    destructive_warning: props.destructive_warning,
-                    explainer_visible: props.explainer_visible,
-                    explainer_enabled: props.explainer_enabled,
-                    explainer_load_state: props.explainer_load_state,
-                    show_always_allow_options: props.show_always_allow_options,
-                    editable_prefix: props.editable_prefix,
-                    editable_prefix_input_enabled: props.editable_prefix_input_enabled,
-                    classifier_review_options_enabled: props.classifier_review_options_enabled,
-                    classifier_description: props.classifier_description,
-                    initial_classifier_description_empty: props.initial_classifier_description_empty,
-                    existing_allow_descriptions: props.existing_allow_descriptions,
-                    yes_input_mode: props.yes_input_mode,
-                    no_input_mode: props.no_input_mode,
-                    current_cwd: props.current_cwd,
-                )
+                ContextProvider(value: Context::owned(store)) {
+                    BashPermissionRequest(
+                        request: props.request,
+                        worker_badge: props.worker_badge,
+                        suggestions: props.suggestions,
+                        runtime_permission_result: props.runtime_permission_result,
+                        debug_option_enabled: props.debug_option_enabled,
+                        sandboxing_enabled: props.sandboxing_enabled,
+                        is_sandboxed: props.is_sandboxed,
+                        classifier_status: props.classifier_status,
+                        destructive_warning: props.destructive_warning,
+                        explainer_visible: props.explainer_visible,
+                        explainer_enabled: props.explainer_enabled,
+                        explainer_load_state: props.explainer_load_state,
+                        show_always_allow_options: props.show_always_allow_options,
+                        editable_prefix: props.editable_prefix,
+                        editable_prefix_input_enabled: props.editable_prefix_input_enabled,
+                        classifier_review_options_enabled: props.classifier_review_options_enabled,
+                        classifier_description: props.classifier_description,
+                        initial_classifier_description_empty: props.initial_classifier_description_empty,
+                        yes_input_mode: props.yes_input_mode,
+                        no_input_mode: props.no_input_mode,
+                        current_cwd: props.current_cwd,
+                    )
+                }
             }
         }
         .render(Some(120))
@@ -1046,12 +1064,16 @@ mod tests {
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    BashPermissionRequest(
-                    request: Some(bash_request("cargo test", "Run tests")),
-                    on_select: move |value| {
-                        selected_for_handler.lock().expect("selected mutex").push(value);
-                    },
-                    )
+                    ContextProvider(value: Context::owned(
+                        crate::state::store::AppStore::new(Default::default(), None)
+                    )) {
+                        BashPermissionRequest(
+                            request: Some(bash_request("cargo test", "Run tests")),
+                            on_select: move |value| {
+                                selected_for_handler.lock().expect("selected mutex").push(value);
+                            },
+                        )
+                    }
                 }
             }
         };
@@ -1373,11 +1395,15 @@ mod tests {
                 ContextProvider(value: Context::owned(
                     crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
                 )) {
-                    BashPermissionRequest(
-                        request: Some(bash_request("cargo test", "Run tests")),
-                        runtime_permission_result: Some(result),
-                        debug_option_enabled: true,
-                    )
+                    ContextProvider(value: Context::owned(
+                        crate::state::store::AppStore::new(Default::default(), None)
+                    )) {
+                        BashPermissionRequest(
+                            request: Some(bash_request("cargo test", "Run tests")),
+                            runtime_permission_result: Some(result),
+                            debug_option_enabled: true,
+                        )
+                    }
                 }
             }
         };

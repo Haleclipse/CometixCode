@@ -5,14 +5,12 @@
 //! `NotebookEditToolDiff` boundary inside `FilePermissionDialog`.
 
 use super::file_permission_dialog::{
-    FileOperationType, FilePermissionDialog, FilePermissionOptionValue, file_permission_basename,
-    file_permission_option_to_prompt_response,
+    FileOperationType, FilePermissionDialog, file_permission_basename,
 };
 use super::notebook_edit_tool_diff::{
     NotebookEditToolDiff, NotebookEditToolDiffInput, notebook_edit_tool_diff_text,
 };
 use super::worker_badge::WorkerBadgeProps;
-use crate::tool::ToolPermissionContext;
 use crate::types::permissions::{
     PermissionPromptChoice, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
@@ -21,7 +19,6 @@ use iocraft::prelude::*;
 #[derive(Default, Props)]
 pub struct NotebookEditPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
-    pub tool_permission_context: Option<ToolPermissionContext>,
     pub worker_badge: Option<WorkerBadgeProps>,
     pub verbose: bool,
     pub on_select: Handler<PermissionPromptChoice>,
@@ -130,16 +127,6 @@ pub fn NotebookEditPermissionRequest(
     let question = notebook_edit_permission_question(&request.input);
     let diff_input = notebook_edit_permission_diff_input(&request.input, props.verbose);
 
-    let tool_permission_context =
-        props
-            .tool_permission_context
-            .clone()
-            .unwrap_or_else(|| ToolPermissionContext {
-                mode: request.mode,
-                ..ToolPermissionContext::default()
-            });
-    let path_for_response = path.clone();
-    let context_for_response = tool_permission_context.clone();
     let on_select = props.on_select.clone();
     let on_select_response = props.on_select_response.clone();
     let on_cancel = props.on_cancel.clone();
@@ -161,15 +148,8 @@ pub fn NotebookEditPermissionRequest(
             }.into_any()],
             path: path,
             operation_type: FileOperationType::Write,
-            tool_permission_context: Some(tool_permission_context),
             worker_badge: props.worker_badge.clone(),
-            on_select: move |value: FilePermissionOptionValue| {
-                let response = file_permission_option_to_prompt_response(
-                    value,
-                    &path_for_response,
-                    FileOperationType::Write,
-                    &context_for_response,
-                );
+            on_select: move |response: PermissionPromptResponse| {
                 (on_select)(response.choice);
                 (on_select_response)(response);
             },

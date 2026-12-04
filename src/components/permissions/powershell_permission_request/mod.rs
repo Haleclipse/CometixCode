@@ -47,7 +47,6 @@ pub struct PowerShellPermissionRequestProps<'a> {
     pub suggestions: Vec<PermissionUpdate>,
     pub runtime_permission_result:
         Option<crate::utils::permissions::permission_result::PermissionDecision>,
-    pub permission_context: Option<crate::tool::ToolPermissionContext>,
     pub debug_option_enabled: bool,
     pub destructive_warning: Option<String>,
     pub explainer_visible: bool,
@@ -484,7 +483,6 @@ pub fn PowerShellPermissionRequest<'a>(
                 PermissionDecisionDebugInfo(
                     runtime_permission_result: props.runtime_permission_result.clone(),
                     tool_name: Some("PowerShell".to_string()),
-                    permission_context: props.permission_context.clone(),
                 )
                 #(props.debug_option_enabled.then(|| element! {
                     View(justify_content: JustifyContent::FLEX_END, margin_top: 1u32) {

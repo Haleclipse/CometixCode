@@ -1,10 +1,11 @@
 //! Maps to: CC `components/permissions/FilePermissionDialog/*`.
 //!
 //! This module ports the official file-permission dialog boundary shared by
-//! filesystem, edit, write, and notebook permission requests. Runtime-only
-//! slices such as IDE diff tabs, feedback text editing, and applying
-//! `additionalWorkingDirectories` remain outside this UI component; callers
-//! dispatch typed choices and the permission service applies updates.
+//! filesystem, edit, write, and notebook permission requests. The dialog
+//! reads the permission context from AppState and hands up the shaped
+//! `PermissionPromptResponse` (choice plus permission updates), which the
+//! REPL applies. IDE diff tabs and feedback text editing remain outside this
+//! component.
 
 pub mod ide_diff_config;
 pub mod permission_options;
@@ -16,9 +17,7 @@ pub use ide_diff_config::{
     IDEDiffSupport, create_single_edit_diff_config,
 };
 
-use self::permission_options::{
-    FilePermissionOptionsParams, PermissionSessionScope, get_file_permission_options_from_params,
-};
+use self::permission_options::{PermissionSessionScope, get_file_permission_options};
 use super::permission_dialog::PermissionDialog;
 use super::worker_badge::WorkerBadgeProps;
 use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
@@ -28,7 +27,7 @@ use crate::types::permissions::{
 };
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileOperationType {
@@ -96,61 +95,11 @@ pub struct FilePermissionDialogProps {
     pub content_children: Vec<AnyElement<'static>>,
     pub path: String,
     pub operation_type: FileOperationType,
-    pub tool_permission_context: Option<ToolPermissionContext>,
     pub worker_badge: Option<WorkerBadgeProps>,
-    pub on_select: Handler<FilePermissionOptionValue>,
+    /// The chosen option's response, shaped as CC's `onChange` hands the
+    /// option to its permission handler (`useFilePermissionDialog.ts:89-136`).
+    pub on_select: Handler<PermissionPromptResponse>,
     pub on_cancel: Handler<()>,
-}
-
-/// Maps to: CC `FilePermissionDialog/permissionOptions.tsx`
-/// `getFilePermissionOptions(...)`.
-pub fn get_file_permission_options(
-    file_path: &str,
-    operation_type: FileOperationType,
-) -> Vec<FilePermissionOption> {
-    get_file_permission_options_with_context(
-        file_path,
-        operation_type,
-        &ToolPermissionContext::default(),
-    )
-}
-
-/// Maps to: CC `FilePermissionDialog/permissionOptions.tsx`
-/// `getFilePermissionOptions(...)` with the live `ToolPermissionContext` used
-/// by `pathInAllowedWorkingPath`.
-pub fn get_file_permission_options_with_context(
-    file_path: &str,
-    operation_type: FileOperationType,
-    tool_permission_context: &ToolPermissionContext,
-) -> Vec<FilePermissionOption> {
-    let params = FilePermissionOptionsParams {
-        file_path: file_path.to_string(),
-        operation_type,
-        in_allowed_working_path: path_in_allowed_working_path_with_context(
-            file_path,
-            tool_permission_context,
-        ),
-        in_claude_folder: is_in_claude_folder(file_path),
-        in_global_claude_folder: is_in_global_claude_folder(file_path),
-        directory_name: directory_name_for_path(file_path),
-        yes_input_mode: false,
-        no_input_mode: false,
-    };
-
-    get_file_permission_options_from_params(&params)
-        .into_iter()
-        .map(|option| {
-            let value = match option.value.as_str() {
-                "yes" => FilePermissionOptionValue::Yes,
-                "yes-session" => FilePermissionOptionValue::YesSession,
-                "yes-claude-folder" => FilePermissionOptionValue::YesClaudeFolder,
-                "yes-global-claude-folder" => FilePermissionOptionValue::YesGlobalClaudeFolder,
-                "no" => FilePermissionOptionValue::No,
-                _ => FilePermissionOptionValue::No,
-            };
-            FilePermissionOption::select(option.label, value)
-        })
-        .collect()
 }
 
 /// Maps to: CC `FilePermissionDialog/usePermissionHandler.ts`
@@ -226,46 +175,6 @@ pub fn generate_file_permission_suggestions(
     crate::utils::permissions::filesystem::generate_suggestions(
         file_path,
         operation_type,
-        tool_permission_context,
-        None,
-    )
-}
-
-/// Maps to: CC `FilePermissionDialog/permissionOptions.tsx` `isInClaudeFolder`.
-///
-/// `:19` `expandPath(filePath)` (`utils/path.ts`, no `baseDir`). CC throws on
-/// a null byte; the path is compared as given here.
-pub fn is_in_claude_folder(file_path: &str) -> bool {
-    let path = crate::utils::path::expand_path(file_path, None)
-        .unwrap_or_else(|_| PathBuf::from(file_path));
-    let claude_dir = normalize_path(&crate::bootstrap::state::get_original_cwd().join(".claude"));
-    is_descendant_of(&path, &claude_dir)
-}
-
-/// Maps to: CC `FilePermissionDialog/permissionOptions.tsx`
-/// `isInGlobalClaudeFolder`.
-///
-/// `:43` `expandPath(filePath)`, as in [`is_in_claude_folder`].
-pub fn is_in_global_claude_folder(file_path: &str) -> bool {
-    let path = crate::utils::path::expand_path(file_path, None)
-        .unwrap_or_else(|_| PathBuf::from(file_path));
-    let claude_dir = normalize_path(&crate::utils::node_os::homedir().join(".claude"));
-    is_descendant_of(&path, &claude_dir)
-}
-
-/// Maps to: CC `utils/permissions/filesystem.ts` `pathInAllowedWorkingPath`.
-pub fn path_in_allowed_working_path(file_path: &str) -> bool {
-    path_in_allowed_working_path_with_context(file_path, &ToolPermissionContext::default())
-}
-
-/// Maps to: CC `utils/permissions/filesystem.ts` `pathInAllowedWorkingPath`
-/// with `ToolPermissionContext.additionalWorkingDirectories` included.
-pub fn path_in_allowed_working_path_with_context(
-    file_path: &str,
-    tool_permission_context: &ToolPermissionContext,
-) -> bool {
-    crate::utils::permissions::filesystem::path_in_allowed_working_path(
-        file_path,
         tool_permission_context,
         None,
     )
@@ -399,12 +308,31 @@ pub fn FilePermissionDialog(
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let tool_permission_context = props.tool_permission_context.clone().unwrap_or_default();
-    let options = get_file_permission_options_with_context(
+    // CC `useFilePermissionDialog.ts:63`, the hook FilePermissionDialog calls
+    // (`FilePermissionDialog.tsx:106-115`); the Rust dialog has no such hook
+    // yet, so the subscription sits in its body.
+    let tool_permission_context = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        std::sync::Arc::clone(&state.tool_permission_context)
+    }); // CC `:74-86`, the dialog showing no feedback input (both input modes off).
+    let options = get_file_permission_options(
         &props.path,
-        props.operation_type,
         &tool_permission_context,
-    );
+        props.operation_type,
+        false,
+        false,
+    )
+    .into_iter()
+    .map(|option| {
+        let value = match option.value.as_str() {
+            "yes" => FilePermissionOptionValue::Yes,
+            "yes-session" => FilePermissionOptionValue::YesSession,
+            "yes-claude-folder" => FilePermissionOptionValue::YesClaudeFolder,
+            "yes-global-claude-folder" => FilePermissionOptionValue::YesGlobalClaudeFolder,
+            _ => FilePermissionOptionValue::No,
+        };
+        FilePermissionOption::select(option.label, value)
+    })
+    .collect::<Vec<_>>();
     let option_count = options.len().max(1);
     let mut focused_index = hooks.use_state(|| 0usize);
     let mut pending_select = hooks.use_state(|| Option::<FilePermissionOptionValue>::None);
@@ -474,7 +402,14 @@ pub fn FilePermissionDialog(
     let selected = { pending_select.read().clone() };
     if let Some(value) = selected {
         pending_select.set(None);
-        (props.on_select)(value);
+        // CC `:89-136`: the option goes to its permission handler with the
+        // subscribed context.
+        (props.on_select)(file_permission_option_to_prompt_response(
+            value,
+            &props.path,
+            props.operation_type,
+            &tool_permission_context,
+        ));
     }
     let focused = focused_index.get().min(option_count - 1);
     let select_options = options
@@ -532,36 +467,6 @@ pub fn FilePermissionDialog(
     }
 }
 
-/// Maps to: CC `permissionOptions.tsx:153-154` —
-/// `basename(getDirectoryForPath(filePath)) || 'this directory'`, with
-/// `getDirectoryForPath` from `utils/path.ts`.
-fn directory_name_for_path(file_path: &str) -> String {
-    Path::new(&crate::utils::path::get_directory_for_path(file_path))
-        .file_name()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
-        .unwrap_or("this directory")
-        .to_string()
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
-fn is_descendant_of(path: &Path, parent: &Path) -> bool {
-    path.starts_with(parent) && path != parent
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,96 +485,22 @@ mod tests {
     fn render_dialog(path: String, operation_type: FileOperationType) -> String {
         element! {
             ContextProvider(value: Context::owned(*theme::current())) {
-                FilePermissionDialog(
-                    title: "Edit file".to_string(),
-                    subtitle: Some(file_permission_relative_to_cwd(&path)),
-                    question: Some(format!("Do you want to edit {}?", file_permission_basename(&path))),
-                    content: Some(format!("Edit({path})")),
-                    path: path,
-                    operation_type: operation_type,
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        FilePermissionDialog(
+                            title: "Edit file".to_string(),
+                            subtitle: Some(file_permission_relative_to_cwd(&path)),
+                            question: Some(format!("Do you want to edit {}?", file_permission_basename(&path))),
+                            content: Some(format!("Edit({path})")),
+                            path: path.clone(),
+                            operation_type: operation_type,
+                        )
+                    }.into_any()),
                 )
             }
         }
         .render(Some(120))
         .to_string()
-    }
-
-    #[test]
-    fn file_permission_options_match_official_read_write_and_claude_folder_labels() {
-        // Fixtures are paths inside the pinned project.
-        let project = TempProjectDir::with_files(&[
-            ("src/main.rs", ""),
-            (".claude/settings.json", "{}"),
-        ]);
-        let inside = project.path().join("src/main.rs");
-        let options =
-            get_file_permission_options(&inside.display().to_string(), FileOperationType::Write);
-        assert_eq!(options[0].label, "Yes");
-        assert_eq!(
-            options[1].label,
-            "Yes, allow all edits during this session (shift+tab)"
-        );
-        assert_eq!(options[2].label, "No");
-
-        let read_options =
-            get_file_permission_options(&inside.display().to_string(), FileOperationType::Read);
-        assert_eq!(read_options[1].label, "Yes, during this session");
-
-        let claude_path = crate::bootstrap::state::get_original_cwd()
-            .join(".claude")
-            .join("settings.json");
-        let claude_options = get_file_permission_options(
-            &claude_path.display().to_string(),
-            FileOperationType::Write,
-        );
-        assert_eq!(
-            claude_options[1].label,
-            "Yes, and allow Claude to edit its own settings for this session"
-        );
-    }
-
-    #[test]
-    fn file_permission_options_label_outside_directory_like_official() {
-        let path = std::env::temp_dir()
-            .join("cometix-file-perm")
-            .join("example.txt");
-        let options =
-            get_file_permission_options(&path.display().to_string(), FileOperationType::Read);
-        assert!(
-            options[1]
-                .label
-                .contains("Yes, allow reading from cometix-file-perm/ during this session"),
-            "label={}",
-            options[1].label
-        );
-    }
-
-    #[test]
-    fn file_permission_options_honor_additional_working_directories_context() {
-        let outside = std::env::temp_dir()
-            .join("cometix-file-perm-context")
-            .join("example.txt");
-        let mut context = ToolPermissionContext::default();
-        context.additional_working_directories.insert(
-            std::env::temp_dir()
-                .join("cometix-file-perm-context")
-                .display()
-                .to_string(),
-            crate::types::permissions::AdditionalWorkingDirectory {
-                path: std::env::temp_dir()
-                    .join("cometix-file-perm-context")
-                    .display()
-                    .to_string(),
-                source: crate::types::permissions::PermissionRuleSource::Session,
-            },
-        );
-
-        let options = get_file_permission_options_with_context(
-            &outside.display().to_string(),
-            FileOperationType::Read,
-            &context,
-        );
-        assert_eq!(options[1].label, "Yes, during this session");
     }
 
     #[test]
@@ -834,28 +665,6 @@ mod tests {
         );
     }
 
-    /// CC `isInClaudeFolder` (`permissionOptions.tsx:18-35`) expands the file
-    /// path against `getCwd()` (`:19` `expandPath(filePath)`) and compares it
-    /// with the `.claude` folder under the original cwd (`:20`). After a
-    /// main-thread `cd .claude` (`Shell.ts:447-464` `setCwd`) a relative
-    /// `commands/x.md` is that folder's file; the process cwd is neither
-    /// directory here.
-    #[cfg(unix)]
-    #[test]
-    fn is_in_claude_folder_matches_official_get_cwd_expansion() {
-        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
-        let _project = PinnedProjectDir::at("/projects/original");
-        crate::bootstrap::state::set_cwd_state("/projects/original/.claude");
-
-        assert_eq!(
-            (
-                is_in_claude_folder("commands/x.md"),
-                is_in_claude_folder("../src/main.rs"),
-            ),
-            (true, false)
-        );
-    }
-
     /// CC titles the file permission requests with `relative(getCwd(),
     /// file_path)` (`FileEditPermissionRequest.tsx:58`,
     /// `FileWritePermissionRequest.tsx:81`); after a main-thread `cd sub`
@@ -907,12 +716,23 @@ mod tests {
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
             )) {
                 ContextProvider(value: Context::owned(*theme::current())) {
-                    FilePermissionDialog(
-                    title: "Edit file".to_string(),
-                    path: path.display().to_string(),
-                    operation_type: FileOperationType::Write,
-                    on_select: move |value| selected_clone.lock().unwrap().push(value),
-                    on_cancel: move |_| *cancelled_clone.lock().unwrap() += 1,
+                    crate::state::app_state::AppStateProvider(
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let selected = Arc::clone(&selected_clone);
+                            let cancelled = Arc::clone(&cancelled_clone);
+                            element! {
+                                FilePermissionDialog(
+                                    title: "Edit file".to_string(),
+                                    path: path.display().to_string(),
+                                    operation_type: FileOperationType::Write,
+                                    on_select: move |response: PermissionPromptResponse| {
+                                        selected.lock().unwrap().push(response.choice)
+                                    },
+                                    on_cancel: move |_| *cancelled.lock().unwrap() += 1,
+                                )
+                            }
+                            .into_any()
+                        }),
                     )
                 }
             }
@@ -925,8 +745,140 @@ mod tests {
         .await;
         assert_eq!(
             selected.lock().unwrap().as_slice(),
-            &[FilePermissionOptionValue::No]
+            &[PermissionPromptChoice::Deny]
         );
         assert_eq!(*cancelled.lock().unwrap(), 0);
+    }
+
+    /// CC `useFilePermissionDialog.ts:63`, `:85`: the options follow the
+    /// context as it changes — an additional working directory added while
+    /// the dialog is up turns the outside-directory session label into the
+    /// in-directory one.
+    #[tokio::test]
+    async fn file_permission_dialog_follows_permission_context_changes() {
+        use futures::StreamExt;
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _project = TempProjectDir::with_files(&[]);
+        let dir_name = format!("cometix-dialog-follow-{}", uuid::Uuid::new_v4().simple());
+        let outside_dir = std::env::temp_dir().join(&dir_name);
+        let path = outside_dir.join("notes.txt").display().to_string();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(store.clone()),
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        FilePermissionDialog(
+                            title: "Create file".to_string(),
+                            path: path.clone(),
+                            operation_type: FileOperationType::Write,
+                        )
+                    }.into_any()),
+                )
+            }
+        };
+        let mut frames = Box::pin(app.mock_terminal_render_loop(
+            MockTerminalConfig::with_events(futures::stream::pending()).with_size(140, 30),
+        ));
+        let outside_label = format!("Yes, allow all edits in {dir_name}/ during this session");
+        eprintln!("waiting for: the outside-directory label");
+        loop {
+            let text = frames.next().await.expect("frame").to_string();
+            if text.contains(&outside_label) {
+                break;
+            }
+        }
+
+        store.replace_with(|state| {
+            Arc::make_mut(&mut state.tool_permission_context)
+                .additional_working_directories
+                .insert(
+                    outside_dir.display().to_string(),
+                    crate::types::permissions::AdditionalWorkingDirectory {
+                        path: outside_dir.display().to_string(),
+                        source: crate::types::permissions::PermissionRuleSource::Session,
+                    },
+                );
+        });
+        eprintln!("waiting for: the in-directory label");
+        loop {
+            let text = frames.next().await.expect("frame").to_string();
+            if text.contains("Yes, allow all edits during this session") {
+                assert!(!text.contains(&outside_label), "canvas=\n{text}");
+                break;
+            }
+        }
+    }
+
+    /// CC `useFilePermissionDialog.ts:63`, `:74-86`, `:89-136`: the dialog's
+    /// options and its answer come from AppState's permission context. An
+    /// additional working directory takes a file outside the cwd in (the
+    /// session label names no directory), and in accept-edits mode the
+    /// session answer — shift+tab, `confirm:cycleMode` — carries no updates.
+    #[tokio::test]
+    async fn file_permission_dialog_reads_the_permission_context_from_app_state() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _project = TempProjectDir::with_files(&[]);
+        let outside_dir = std::env::temp_dir().join(format!(
+            "cometix-dialog-context-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = outside_dir.join("notes.txt").display().to_string();
+        let mut initial = crate::state::app_state_store::AppState::default();
+        {
+            let context = Arc::make_mut(&mut initial.tool_permission_context);
+            context.mode = PermissionMode::AcceptEdits;
+            context.additional_working_directories.insert(
+                outside_dir.display().to_string(),
+                crate::types::permissions::AdditionalWorkingDirectory {
+                    path: outside_dir.display().to_string(),
+                    source: crate::types::permissions::PermissionRuleSource::Session,
+                },
+            );
+        }
+        let store = crate::state::store::AppStore::new(initial, None);
+        let selected = Arc::new(Mutex::new(Vec::new()));
+        let selected_clone = selected.clone();
+        let app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(store),
+                        children: crate::state::app_state::ProviderChildren::new(move || {
+                            let selected = Arc::clone(&selected_clone);
+                            element! {
+                                FilePermissionDialog(
+                                    title: "Create file".to_string(),
+                                    path: path.clone(),
+                                    operation_type: FileOperationType::Write,
+                                    on_select: move |response: PermissionPromptResponse| {
+                                        selected.lock().unwrap().push(response)
+                                    },
+                                )
+                            }
+                            .into_any()
+                        }),
+                    )
+                }
+            }
+        };
+        let played = play_keys_async(
+            app.into_any(),
+            (120, 30),
+            KeyBatch::each(vec![key(KeyCode::BackTab)]),
+        )
+        .await;
+        let text = played.frames.last().expect("a frame").to_string();
+        assert!(
+            text.contains("Yes, allow all edits during this session (shift+tab)"),
+            "canvas=\n{text}"
+        );
+        let selected = selected.lock().unwrap();
+        assert_eq!(selected.len(), 1, "{selected:?}");
+        assert_eq!(selected[0].choice, PermissionPromptChoice::AlwaysAllow);
+        assert!(selected[0].permission_updates.is_empty(), "{selected:?}");
+        assert!(selected[0].permission_updates_explicit);
     }
 }

@@ -228,15 +228,17 @@ fn runtime_decision_parts(
     }
 }
 
+/// CC `:267-296`, the `unreachableRules` memo.
 fn matching_unreachable_rules(
-    context: Option<&crate::tool::ToolPermissionContext>,
+    context: &crate::tool::ToolPermissionContext,
     suggestions: &[PermissionUpdate],
     tool_name: Option<&str>,
-    sandbox_auto_allow_enabled: bool,
 ) -> Vec<UnreachableRule> {
-    let Some(context) = context else {
-        return Vec::new();
-    };
+    let sandbox_auto_allow_enabled =
+        crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled()
+            && crate::utils::sandbox::sandbox_adapter::is_auto_allow_bash_if_sandboxed_enabled(
+                &crate::utils::settings::get_initial_settings(),
+            );
     let all = detect_unreachable_rules(
         context,
         DetectUnreachableRulesOptions {
@@ -269,16 +271,18 @@ pub struct PermissionDecisionDebugInfoProps {
     /// Compatibility seam for older UI-only decisions.
     pub permission_result: Option<PromptDecision>,
     pub tool_name: Option<String>,
-    pub permission_context: Option<crate::tool::ToolPermissionContext>,
-    pub sandbox_auto_allow_enabled: bool,
 }
 
 /// Maps to: CC `PermissionDecisionDebugInfo(...)` render path.
 #[component]
 pub fn PermissionDecisionDebugInfo(
     props: &PermissionDecisionDebugInfoProps,
-    hooks: Hooks,
+    mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
+    // CC `:262`.
+    let tool_permission_context = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        std::sync::Arc::clone(&state.tool_permission_context)
+    });
     let theme = hooks.use_context::<Theme>();
     if let Some(runtime_result) = props.runtime_permission_result.as_ref() {
         let (behavior, message, reason, suggestions) = runtime_decision_parts(runtime_result);
@@ -305,10 +309,9 @@ pub fn PermissionDecisionDebugInfo(
             "Suggestion "
         };
         let unreachable = matching_unreachable_rules(
-            props.permission_context.as_ref(),
+            &tool_permission_context,
             suggestions,
             props.tool_name.as_deref(),
-            props.sandbox_auto_allow_enabled,
         );
         let width = 10u32;
         return element! {
@@ -509,6 +512,32 @@ mod tests {
     use crate::utils::theme;
     use indexmap::IndexMap;
 
+    /// Draws the debug info over `store`, whose permission context it reads
+    /// (CC `:262`).
+    fn render_in(
+        store: crate::state::store::AppStore,
+        props: PermissionDecisionDebugInfoProps,
+        width: usize,
+    ) -> String {
+        element! {
+            ContextProvider(value: Context::owned(*theme::current())) {
+                ContextProvider(value: Context::owned(store)) {
+                    PermissionDecisionDebugInfo(
+                        runtime_permission_result: props.runtime_permission_result,
+                        permission_result: props.permission_result,
+                        tool_name: props.tool_name,
+                    )
+                }
+            }
+        }
+        .render(Some(width))
+        .to_string()
+    }
+
+    fn default_store() -> crate::state::store::AppStore {
+        crate::state::store::AppStore::new(Default::default(), None)
+    }
+
     fn decision_with_suggestions() -> PromptDecision {
         PromptDecision {
             behavior: PermissionBehavior::Ask,
@@ -549,13 +578,14 @@ mod tests {
 
     #[test]
     fn permission_debug_info_renders_behavior_message_and_suggestions() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PermissionDecisionDebugInfo(permission_result: Some(decision_with_suggestions()))
-            }
-        }
-        .render(Some(100))
-        .to_string();
+        let text = render_in(
+            default_store(),
+            PermissionDecisionDebugInfoProps {
+                permission_result: Some(decision_with_suggestions()),
+                ..Default::default()
+            },
+            100,
+        );
 
         assert!(text.contains("Behavior"), "canvas=\n{text}");
         assert!(text.contains("ask"), "canvas=\n{text}");
@@ -617,13 +647,14 @@ mod tests {
             pending_classifier_check: None,
             content_blocks: Vec::new(),
         };
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PermissionDecisionDebugInfo(runtime_permission_result: Some(result))
-            }
-        }
-        .render(Some(120))
-        .to_string();
+        let text = render_in(
+            default_store(),
+            PermissionDecisionDebugInfoProps {
+                runtime_permission_result: Some(result),
+                ..Default::default()
+            },
+            120,
+        );
 
         assert!(text.contains("Behavior ask"), "canvas=\n{text}");
         assert!(text.contains("Message compound command"), "canvas=\n{text}");
@@ -634,5 +665,56 @@ mod tests {
             "canvas=\n{text}"
         );
         assert!(text.contains("Rules"), "canvas=\n{text}");
+    }
+
+    /// CC `:262-296`: the unreachable rules come from AppState's permission
+    /// context — an allow rule a tool-wide deny shadows is listed for that
+    /// tool, and with the context empty there is no such section.
+    #[test]
+    fn permission_debug_info_lists_the_context_s_unreachable_rules() {
+        let result = || RuntimeDecision::Ask {
+            message: "needs approval".to_string(),
+            updated_input: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            blocked_path: None,
+            metadata: None,
+            is_bash_security_check_for_misparsing: false,
+            pending_classifier_check: None,
+            content_blocks: Vec::new(),
+        };
+        let props = || PermissionDecisionDebugInfoProps {
+            runtime_permission_result: Some(result()),
+            tool_name: Some("Write".to_string()),
+            ..Default::default()
+        };
+        let mut state = crate::state::app_state_store::AppState::default();
+        {
+            let context = std::sync::Arc::make_mut(&mut state.tool_permission_context);
+            context.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::LocalSettings,
+                vec![PermissionRuleValue::new(
+                    "Write",
+                    Some("src/main.rs".to_string()),
+                )],
+            );
+            context.always_deny_rules.insert(
+                crate::types::permissions::PermissionRuleSource::UserSettings,
+                vec![PermissionRuleValue::new("Write", None)],
+            );
+        }
+
+        let text = render_in(
+            crate::state::store::AppStore::new(state, None),
+            props(),
+            120,
+        );
+        assert!(
+            text.contains("⚠ Unreachable Rules (1)") && text.contains("Write(src/main.rs)"),
+            "canvas=\n{text}"
+        );
+
+        let text = render_in(default_store(), props(), 120);
+        assert!(!text.contains("Unreachable Rules"), "canvas=\n{text}");
     }
 }
