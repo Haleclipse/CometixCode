@@ -3,13 +3,22 @@
 //!
 //! Computer-use approval UI and response shaping. The TCC panel mirrors the
 //! official `execFileNoThrow('open', ...)` behavior with a no-throw spawn.
+//! Both panels are a `Dialog` around the shared `<Select onCancel>`, as CC's
+//! are, the Select's state in a carrier inside the Dialog (PORTING L1) so its
+//! keys come before the Dialog's `confirm:no`, as the child's do in CC. CC
+//! renders this from the computer-use runtime
+//! (`utils/computerUse/wrapper.tsx:385`), which is not ported, so nothing
+//! mounts it yet; a mount will want a key per request, as CC remounts it.
 
-use crate::components::custom_select::{Select, SelectLayout, SelectOptionData};
+use crate::components::custom_select::{
+    Select, SelectInputOptionMeta, SelectOptionData, UseSelectInputOptions, UseSelectStateProps,
+    use_select_input, use_select_state,
+};
 use crate::components::design_system::dialog::Dialog;
 use crate::constants::figures::MAIN_SYMBOLS;
 use crate::utils::theme::Theme;
 use iocraft::prelude::*;
-use std::{collections::BTreeSet, process::Command};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CuGrantFlags {
@@ -276,15 +285,19 @@ pub fn computer_use_tcc_open_url(option: TccOption) -> Option<&'static str> {
     }
 }
 
-/// Maps to: CC `ComputerUseTccPanel.onChange` `execFileNoThrow('open', ...)`.
+/// Maps to: CC `ComputerUseTccPanel.onChange` `void execFileNoThrow('open',
+/// [url], { useCwd: false })` (`:79-96`): the shared runner starts it at once
+/// (piped output, the ten-minute timeout, reaped), and the dropped future is
+/// CC's `void`.
 fn open_computer_use_tcc_settings_no_throw(option: TccOption) {
     let Some(url) = computer_use_tcc_open_url(option) else {
         return;
     };
-    let mut command = Command::new("open");
-    // CC inherits process.env (execFileNoThrow); the carrier is its counterpart.
-    crate::utils::subprocess_env::apply_process_env_std(&mut command);
-    let _ = command.arg(url).spawn();
+    let _ = crate::utils::exec_file_no_throw::exec_file_no_throw_with_cwd_options(
+        "open",
+        &[url],
+        crate::utils::exec_file_no_throw::ExecFileWithCwdOptions::default(),
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,54 +362,136 @@ fn ComputerUseTccPanel(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let tcc_state = props.tcc_state;
-    let on_done = props.on_done.clone();
-    let on_done_cancel = props.on_done.clone();
+    // `onDone` (deny-all) from the Dialog's `onCancel` (`:106`), the Select's
+    // (`:127`) and "Try again": the handlers fill this slot, and the next
+    // render answers, once per mount.
+    let done = hooks.use_state(|| None::<()>);
+    let mut reported = hooks.use_state(|| false);
+    if done.get().is_some() && !reported.get() {
+        reported.set(true);
+        (props.on_done)(deny_all_computer_use_response());
+    }
     let options = computer_use_tcc_options(tcc_state);
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_done = hooks.use_state(|| false);
 
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_done = pending_done;
-        let options = options.clone();
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
+    element! {
+        Dialog(
+            title: "Computer Use needs macOS permissions".to_string(),
+            on_cancel: move |_| answer_once(done, ()),
+        ) {
+            View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32, padding_top: 1u32, padding_bottom: 1u32, gap: 1u32) {
+                View(flex_direction: FlexDirection::Column) {
+                    Text(content: format!("Accessibility: {} {}", if tcc_state.accessibility { MAIN_SYMBOLS.tick } else { MAIN_SYMBOLS.cross }, if tcc_state.accessibility { "granted" } else { "not granted" }), wrap: TextWrap::Wrap)
+                    Text(content: format!("Screen Recording: {} {}", if tcc_state.screen_recording { MAIN_SYMBOLS.tick } else { MAIN_SYMBOLS.cross }, if tcc_state.screen_recording { "granted" } else { "not granted" }), wrap: TextWrap::Wrap)
                 }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index
-                        .set((focused_index.get() + 1).min(options.len().saturating_sub(1)));
-                }
-                KeyCode::Enter => {
-                    if let Some(option) = options.get(focused_index.get()).copied() {
-                        match option {
-                            TccOption::Retry => pending_done.set(true),
-                            TccOption::OpenAccessibility | TccOption::OpenScreenRecording => {
-                                open_computer_use_tcc_settings_no_throw(option);
-                            }
+                Text(
+                    content: "Grant the missing permissions in System Settings, then select \"Try again\". macOS may require you to restart Claude Code after granting Screen Recording.".to_string(),
+                    color: theme.inactive,
+                    wrap: TextWrap::Wrap,
+                )
+                ComputerUseTccSelect(
+                    options: options,
+                    // CC `:77-103` `onChange`: the settings options open
+                    // System Settings and keep the panel; "Try again"
+                    // resolves deny-all.
+                    on_change: move |option: TccOption| match option {
+                        TccOption::Retry => answer_once(done, ()),
+                        TccOption::OpenAccessibility | TccOption::OpenScreenRecording => {
+                            open_computer_use_tcc_settings_no_throw(option);
                         }
-                    }
-                }
-                KeyCode::Esc => pending_done.set(true),
-                _ => {}
+                    },
+                    on_cancel: move |_| answer_once(done, ()),
+                )
             }
         }
-    });
+    }
+}
 
-    if pending_done.get() {
-        pending_done.set(false);
-        (on_done)(deny_all_computer_use_response());
+/// Fills the answer slot unless an earlier answer already did.
+fn answer_once<T: Copy + Send + Sync + Unpin + 'static>(mut slot: State<Option<T>>, value: T) {
+    if slot.get().is_none() {
+        slot.set(Some(value));
+    }
+}
+
+#[derive(Default, Props)]
+struct ComputerUseTccSelectProps<'a> {
+    options: Vec<TccOption>,
+    /// CC `onChange(value)`.
+    on_change: HandlerMut<'a, TccOption>,
+    /// CC `onCancel`.
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// L1 (inline Select state carrier, PORTING.md): CC writes this Select inline
+/// in the Dialog (`:127`); the port's Select only renders, and its state lives
+/// here in its place, so its keys are read before the Dialog's `confirm:no`.
+/// An accept and a cancel in one poll report the accept first.
+#[component]
+fn ComputerUseTccSelect<'a>(
+    props: &mut ComputerUseTccSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    let select_options = tcc_select_options(&props.options);
+    // CC `:127` `<Select options onChange onCancel>`: numbered, the default
+    // five-row viewport.
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    // Both are taken every render, so neither is left to fire later.
+    let accepted = events.take_accepted().and_then(|value| {
+        props
+            .options
+            .iter()
+            .copied()
+            .find(|option| option.as_str() == value)
+    });
+    let cancelled = events.take_cancelled();
+    if let Some(option) = accepted {
+        (props.on_change)(option);
+    }
+    if cancelled {
+        (props.on_cancel)(());
     }
 
-    let focused = focused_index.get().min(options.len().saturating_sub(1));
-    let select_options = options
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: select_options,
+            focused_index: navigation.focused_index().unwrap_or(0),
+            visible_from_index: navigation.visible_from_index,
+            visible_option_count: navigation.visible_option_count,
+            selected_value: state.committed_value(),
+        )
+    }
+}
+
+/// Maps to: CC `ComputerUseTccPanel`'s options memo (`:59-74`).
+fn tcc_select_options(options: &[TccOption]) -> Vec<SelectOptionData> {
+    options
         .iter()
         .map(|option| SelectOptionData {
             label: match option {
@@ -412,38 +507,20 @@ fn ComputerUseTccPanel(
             disabled: false,
             input: None,
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
 
-    element! {
-        Dialog(
-            title: "Computer Use needs macOS permissions".to_string(),
-            on_cancel: move |_| {
-                (on_done_cancel)(deny_all_computer_use_response());
-            },
-        ) {
-            View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32, padding_top: 1u32, padding_bottom: 1u32) {
-                View(flex_direction: FlexDirection::Column) {
-                    Text(content: format!("Accessibility: {} {}", if tcc_state.accessibility { MAIN_SYMBOLS.tick } else { MAIN_SYMBOLS.cross }, if tcc_state.accessibility { "granted" } else { "not granted" }), wrap: TextWrap::NoWrap)
-                    Text(content: format!("Screen Recording: {} {}", if tcc_state.screen_recording { MAIN_SYMBOLS.tick } else { MAIN_SYMBOLS.cross }, if tcc_state.screen_recording { "granted" } else { "not granted" }), wrap: TextWrap::NoWrap)
-                }
-                Text(
-                    content: "Grant the missing permissions in System Settings, then select \"Try again\". macOS may require you to restart Claude Code after granting Screen Recording.".to_string(),
-                    color: theme.inactive,
-                    wrap: TextWrap::Wrap,
-                )
-                Select(
-                    options: select_options,
-                    focused_index: focused,
-                    selected_value: None,
-                    visible_option_count: options.len(),
-                    visible_from_index: 0usize,
-                    layout: SelectLayout::Expanded,
-                    hide_indexes: true,
-                    is_disabled: false,
-                )
-            }
-        }
-    }
+/// Maps to: CC `:181-185`, the deny option's label with "(esc)" bold.
+fn app_list_option_labels() -> BTreeMap<String, Vec<StyledSegment>> {
+    let mut esc = StyledSegment::new("(esc)");
+    esc.styles.bold = Some(true);
+    BTreeMap::from([(
+        AppListOption::Deny.as_str().to_string(),
+        vec![
+            StyledSegment::new("Deny, and tell Claude what to do differently "),
+            esc,
+        ],
+    )])
 }
 
 #[derive(Default, Props)]
@@ -460,82 +537,38 @@ fn ComputerUseAppListPanel(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let request = props.request.clone();
-    let on_done = props.on_done.clone();
-    let on_done_cancel = props.on_done.clone();
     let checked = hooks.use_const({
         let request = request.clone();
         move || default_checked_bundle_ids(&request)
     });
-    let focused_index = hooks.use_state(|| 0usize);
-    let mut pending_allow = hooks.use_state(|| Option::<bool>::None);
-    let options = [AppListOption::AllowAll, AppListOption::Deny];
-
-    hooks.use_terminal_events({
-        let mut focused_index = focused_index;
-        let mut pending_allow = pending_allow;
-        move |event| {
-            let TerminalEvent::Key(KeyEvent { code, kind, .. }) = event else {
-                return;
-            };
-            if kind == KeyEventKind::Release {
-                return;
-            }
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    focused_index.set(focused_index.get().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                    focused_index.set((focused_index.get() + 1).min(1));
-                }
-                KeyCode::Enter => pending_allow.set(Some(focused_index.get() == 0)),
-                KeyCode::Esc => pending_allow.set(Some(false)),
-                _ => {}
-            }
-        }
-    });
-
-    let pending = { pending_allow.read().clone() };
-    if let Some(allow) = pending {
-        pending_allow.set(None);
+    // `respond(allow)` (`:192-223`) from `onChange={v => respond(v ===
+    // 'allow_all')}` and the Select's and the Dialog's `onCancel={() =>
+    // respond(false)}` (`:228`, `:296`): the handlers fill this slot, and the
+    // next render answers, once per mount.
+    let answer = hooks.use_state(|| None::<bool>);
+    let mut reported = hooks.use_state(|| false);
+    if let Some(allow) = answer.get()
+        && !reported.get()
+    {
+        reported.set(true);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        (on_done)(computer_use_approval_response(
+        (props.on_done)(computer_use_approval_response(
             &request, &checked, allow, now_ms,
         ));
     }
-
-    let focused = focused_index.get().min(1);
-    let select_options = options
-        .iter()
-        .map(|option| SelectOptionData {
-            label: match option {
-                AppListOption::AllowAll => format!(
-                    "Allow for this session ({} {})",
-                    checked.len(),
-                    plural(checked.len(), "app")
-                ),
-                AppListOption::Deny => {
-                    "Deny, and tell Claude what to do differently (esc)".to_string()
-                }
-            },
-            description: None,
-            dim_description: true,
-            value: option.as_str().to_string(),
-            disabled: false,
-            input: None,
-        })
-        .collect::<Vec<_>>();
     let requested_flag_keys = requested_flag_keys(request.requested_flags);
+    let checked_count = checked.len();
 
     element! {
         Dialog(
             title: "Computer Use wants to control these apps".to_string(),
-            on_cancel: move |_| {
-                (on_done_cancel)(deny_all_computer_use_response());
-            },
+            on_cancel: move |_| answer_once(answer, false),
         ) {
-            View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32, padding_top: 1u32, padding_bottom: 1u32) {
-                #(request.reason.as_ref().filter(|reason| !reason.trim().is_empty()).map(|reason| element! {
-                    Text(content: reason.clone(), dim: true, wrap: TextWrap::Wrap)
+            View(flex_direction: FlexDirection::Column, padding_left: 1u32, padding_right: 1u32, padding_top: 1u32, padding_bottom: 1u32, gap: 1u32) {
+                // CC `:231` `request.reason ? <Text dimColor>…`: JS truthiness;
+                // `dimColor` is the theme's inactive color.
+                #(request.reason.as_ref().filter(|reason| !reason.is_empty()).map(|reason| element! {
+                    Text(content: reason.clone(), color: theme.inactive, wrap: TextWrap::Wrap)
                 }))
                 View(flex_direction: FlexDirection::Column) {
                     #(request.apps.iter().map(|app| {
@@ -543,14 +576,14 @@ fn ComputerUseAppListPanel(
                             None => element! {
                                 Text(
                                     content: format!("  {} {} (not installed)", MAIN_SYMBOLS.circle, app.requested_name),
-                                    dim: true,
+                                    color: theme.inactive,
                                     wrap: TextWrap::Wrap,
                                 )
                             }.into_any(),
                             Some(resolved) if app.already_granted => element! {
                                 Text(
                                     content: format!("  {} {} (already granted)", MAIN_SYMBOLS.tick, resolved.display_name),
-                                    dim: true,
+                                    color: theme.inactive,
                                     wrap: TextWrap::Wrap,
                                 )
                             }.into_any(),
@@ -581,9 +614,9 @@ fn ComputerUseAppListPanel(
                 } else {
                     Some(element! {
                         View(flex_direction: FlexDirection::Column) {
-                            Text(content: "Also requested:".to_string(), dim: true, wrap: TextWrap::NoWrap)
+                            Text(content: "Also requested:".to_string(), color: theme.inactive, wrap: TextWrap::Wrap)
                             #(requested_flag_keys.iter().map(|flag| element! {
-                                Text(content: format!("  · {flag}"), dim: true, wrap: TextWrap::NoWrap)
+                                Text(content: format!("  · {flag}"), color: theme.inactive, wrap: TextWrap::Wrap)
                             }))
                         }
                     })
@@ -603,24 +636,112 @@ fn ComputerUseAppListPanel(
                         )
                     })
                 })
-                Select(
-                    options: select_options,
-                    focused_index: focused,
-                    selected_value: None,
-                    visible_option_count: options.len(),
-                    visible_from_index: 0usize,
-                    layout: SelectLayout::Expanded,
-                    hide_indexes: true,
-                    is_disabled: false,
+                ComputerUseAppListSelect(
+                    checked_count: checked_count,
+                    on_change: move |allow: bool| answer_once(answer, allow),
+                    on_cancel: move |_| answer_once(answer, false),
                 )
             }
         }
     }
 }
 
+#[derive(Default, Props)]
+struct ComputerUseAppListSelectProps<'a> {
+    /// The apps "Allow for this session" counts.
+    checked_count: usize,
+    /// CC `onChange={v => respond(v === 'allow_all')}`, as the allow.
+    on_change: HandlerMut<'a, bool>,
+    /// CC `onCancel`.
+    on_cancel: HandlerMut<'a, ()>,
+}
+
+/// L1 (inline Select state carrier, PORTING.md): CC writes this Select inline
+/// in the Dialog (`:293-297`); the port's Select only renders, and its state
+/// lives here in its place, so its keys are read before the Dialog's
+/// `confirm:no`. An accept and a cancel in one poll report the accept first.
+#[component]
+fn ComputerUseAppListSelect<'a>(
+    props: &mut ComputerUseAppListSelectProps<'a>,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    // CC `:174-190`.
+    let select_options = [AppListOption::AllowAll, AppListOption::Deny]
+        .iter()
+        .map(|option| SelectOptionData {
+            label: match option {
+                AppListOption::AllowAll => format!(
+                    "Allow for this session ({} {})",
+                    props.checked_count,
+                    plural(props.checked_count, "app")
+                ),
+                AppListOption::Deny => {
+                    "Deny, and tell Claude what to do differently (esc)".to_string()
+                }
+            },
+            description: None,
+            dim_description: true,
+            value: option.as_str().to_string(),
+            disabled: false,
+            input: None,
+        })
+        .collect::<Vec<_>>();
+    // CC `:293-297` `<Select options onChange onCancel>`: numbered, the
+    // default five-row viewport.
+    let state = use_select_state(
+        &mut hooks,
+        UseSelectStateProps {
+            visible_option_count: Some(5),
+            values: select_options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect(),
+            default_value: None,
+            focus_value: None,
+        },
+    );
+    let events = use_select_input(
+        &mut hooks,
+        state,
+        UseSelectInputOptions {
+            has_on_cancel: true,
+            option_metas: select_options
+                .iter()
+                .map(|option| SelectInputOptionMeta {
+                    value: option.value.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    // Both are taken every render, so neither is left to fire later.
+    let accepted = events.take_accepted();
+    let cancelled = events.take_cancelled();
+    if let Some(value) = accepted {
+        (props.on_change)(value == AppListOption::AllowAll.as_str());
+    }
+    if cancelled {
+        (props.on_cancel)(());
+    }
+
+    let navigation = state.navigation.snapshot();
+    element! {
+        Select(
+            options: select_options,
+            option_labels: app_list_option_labels(),
+            focused_index: navigation.focused_index().unwrap_or(0),
+            visible_from_index: navigation.visible_from_index,
+            visible_option_count: navigation.visible_option_count,
+            selected_value: state.committed_value(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
 
     fn app_request() -> CuPermissionRequest {
@@ -710,11 +831,17 @@ mod tests {
         assert_eq!(computer_use_tcc_open_url(TccOption::Retry), None);
     }
 
+    fn store() -> crate::state::store::AppStore {
+        crate::state::store::AppStore::new(Default::default(), None)
+    }
+
     #[test]
     fn computer_use_approval_renders_official_app_list_copy() {
         let text = element! {
+            ContextProvider(value: Context::owned(store())) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ComputerUseApproval(request: Some(app_request()))
+            }
             }
         }
         .render(Some(120))
@@ -752,8 +879,10 @@ mod tests {
             ..CuPermissionRequest::default()
         };
         let text = element! {
+            ContextProvider(value: Context::owned(store())) {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ComputerUseApproval(request: Some(request))
+            }
             }
         }
         .render(Some(120))
@@ -770,5 +899,249 @@ mod tests {
             "canvas=\n{text}"
         );
         assert!(text.contains("Try again"), "canvas=\n{text}");
+    }
+
+    /// CC `:181-185`: the deny option's "(esc)" is bold, the rest plain.
+    #[test]
+    fn the_deny_option_bolds_esc() {
+        let labels = app_list_option_labels();
+        let spans = labels
+            .get("deny")
+            .expect("the deny label")
+            .iter()
+            .map(|segment| (segment.text.clone(), segment.styles.bold == Some(true)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            spans,
+            vec![
+                (
+                    "Deny, and tell Claude what to do differently ".to_string(),
+                    false
+                ),
+                ("(esc)".to_string(), true),
+            ]
+        );
+    }
+
+    fn key(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    #[derive(Default, Props)]
+    struct ComputerUseHarnessProps {
+        request: Option<CuPermissionRequest>,
+        /// Unbinds Esc in the Select context.
+        unbind_select_escape: bool,
+    }
+
+    /// Shows every answer `on_done` received (`granted=[…] denied=[…]`) and
+    /// the store's overlays, so a test can wait for the frame that carries
+    /// them.
+    #[component]
+    fn ComputerUseHarness(
+        props: &ComputerUseHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(store);
+        let unbind_select_escape = props.unbind_select_escape;
+        let runtime = hooks.use_const(|| {
+            let mut bindings = crate::keybindings::default_bindings::default_bindings();
+            if unbind_select_escape {
+                bindings.push(crate::keybindings::types::ParsedBinding {
+                    chord: crate::keybindings::parser::parse_chord("escape"),
+                    action: None,
+                    context: crate::keybindings::types::ContextName::Select,
+                });
+            }
+            crate::keybindings::keybinding_context::KeybindingRuntime::new(bindings)
+        });
+        let calls = hooks.use_state(Vec::<String>::new);
+        let overlays = {
+            let mut overlays = store
+                .get()
+                .active_overlays
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            overlays.sort();
+            overlays.join(",")
+        };
+        let shown = format!("overlays=[{overlays}] calls=[{}]", calls.read().join(","));
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        View(flex_direction: FlexDirection::Column) {
+                            ComputerUseApproval(
+                                request: props.request.clone(),
+                                on_done: move |response: CuPermissionResponse| {
+                                    let shown = format!(
+                                        "granted={:?} denied={:?}",
+                                        response.granted.iter().map(|grant| grant.bundle_id.clone()).collect::<Vec<_>>(),
+                                        response.denied.iter().map(|denial| denial.bundle_id.clone()).collect::<Vec<_>>(),
+                                    );
+                                    let mut calls = calls;
+                                    calls.write().push(shown);
+                                },
+                            )
+                            Text(content: shown)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The harness's last frame once `batches` have been played.
+    fn answer(request: CuPermissionRequest, batches: Vec<KeyBatch>) -> String {
+        answer_with(request, false, batches)
+    }
+
+    fn answer_with(
+        request: CuPermissionRequest,
+        unbind_select_escape: bool,
+        batches: Vec<KeyBatch>,
+    ) -> String {
+        let played = play_keys(
+            element!(ComputerUseHarness(request: Some(request), unbind_select_escape)).into_any(),
+            (120, 40),
+            batches,
+        );
+        played.frames.last().expect("a frame").to_string()
+    }
+
+    /// The overlay is up: the panel is ready for keys.
+    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
+        KeyBatch::after("overlays=[select]", keys)
+    }
+
+    const DENY_ALL: &str = "granted=[] denied=[]";
+
+    /// CC `:226-299`: the app list's shared Select — numbered, under the
+    /// `select` overlay. 1 allows for the session (the resolved app granted,
+    /// the missing one denied as not installed); Up wraps to Deny, which
+    /// denies all; Esc (the Select's cancel) denies all.
+    #[test]
+    fn the_app_list_answers_through_the_shared_select() {
+        let first = answer(app_request(), vec![ready(Vec::new())]);
+        assert!(
+            first.contains("❯ 1. Allow for this session (1 app)")
+                && first.contains("2. Deny, and tell Claude what to do differently (esc)"),
+            "frame=\n{first}"
+        );
+        assert!(
+            first.contains("overlays=[select] calls=[]"),
+            "frame=\n{first}"
+        );
+        let allow = answer(app_request(), vec![ready(vec![key(KeyCode::Char('1'))])]);
+        assert!(
+            allow.contains("calls=[granted=[\"com.apple.Terminal\"] denied=[\"MissingApp\"]]"),
+            "frame=\n{allow}"
+        );
+        let deny = answer(
+            app_request(),
+            vec![
+                ready(vec![key(KeyCode::Up)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            deny.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{deny}"
+        );
+        let esc = answer(app_request(), vec![ready(vec![key(KeyCode::Esc)])]);
+        assert!(
+            esc.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{esc}"
+        );
+    }
+
+    /// CC `:106-127`: the TCC panel's shared Select. With both permissions
+    /// missing its options are numbered 1-3; "Try again" (3) and Esc each
+    /// resolve deny-all once. (The settings options run `open`, which no
+    /// test runs.)
+    #[test]
+    fn the_tcc_panel_answers_through_the_shared_select() {
+        let tcc = || CuPermissionRequest {
+            tcc_state: Some(CuTccState {
+                accessibility: false,
+                screen_recording: false,
+            }),
+            ..CuPermissionRequest::default()
+        };
+        let first = answer(tcc(), vec![ready(Vec::new())]);
+        for line in [
+            "❯ 1. Open System Settings → Accessibility",
+            "2. Open System Settings → Screen Recording",
+            "3. Try again",
+        ] {
+            assert!(first.contains(line), "{line}\nframe=\n{first}");
+        }
+        let retry = answer(tcc(), vec![ready(vec![key(KeyCode::Char('3'))])]);
+        assert!(
+            retry.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{retry}"
+        );
+        let esc = answer(tcc(), vec![ready(vec![key(KeyCode::Esc)])]);
+        assert!(
+            esc.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{esc}"
+        );
+        // The Dialog's `onCancel={onDone}` (`:106`), through `confirm:no`.
+        let n = answer(tcc(), vec![ready(vec![key(KeyCode::Char('n'))])]);
+        assert!(n.contains(&format!("calls=[{DENY_ALL}]")), "frame=\n{n}");
+    }
+
+    /// CC: the Select is the Dialog's child, so its listener registers first
+    /// (`use-input.ts:83-84`); with Esc unbound in the Select context, that
+    /// unbound match stops Esc (`useKeybinding.ts:182-186`) before the
+    /// Dialog's `confirm:no`, and nothing answers. `n` still reaches the
+    /// Dialog, which denies all; so does 2, the Deny option.
+    #[test]
+    fn the_app_list_select_sees_keys_before_the_dialog() {
+        let esc = answer_with(app_request(), true, vec![ready(vec![key(KeyCode::Esc)])]);
+        assert!(esc.contains("calls=[]"), "frame=\n{esc}");
+        let n = answer_with(
+            app_request(),
+            true,
+            vec![ready(vec![key(KeyCode::Char('n'))])],
+        );
+        assert!(n.contains(&format!("calls=[{DENY_ALL}]")), "frame=\n{n}");
+        let two = answer(app_request(), vec![ready(vec![key(KeyCode::Char('2'))])]);
+        assert!(
+            two.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{two}"
+        );
+    }
+
+    /// One answer per mount: Esc and `n` in one read deny once, and a later
+    /// Enter adds nothing; an Enter on Allow and an Esc in one read allow,
+    /// the Enter answering first as in CC. Esc then Enter in one read also
+    /// allow: the carrier reports the accept first, where CC's Esc, first to
+    /// arrive, denies (PORTING's same-frame keys row).
+    #[test]
+    fn the_app_list_answers_once_for_keys_in_one_read() {
+        let twice = answer(
+            app_request(),
+            vec![
+                ready(vec![key(KeyCode::Esc), key(KeyCode::Char('n'))]),
+                KeyBatch::new(vec![key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            twice.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{twice}"
+        );
+        for keys in [
+            vec![key(KeyCode::Enter), key(KeyCode::Esc)],
+            vec![key(KeyCode::Esc), key(KeyCode::Enter)],
+        ] {
+            let together = answer(app_request(), vec![ready(keys)]);
+            assert!(
+                together
+                    .contains("calls=[granted=[\"com.apple.Terminal\"] denied=[\"MissingApp\"]]"),
+                "frame=\n{together}"
+            );
+        }
     }
 }
