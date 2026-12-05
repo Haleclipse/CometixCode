@@ -1,14 +1,17 @@
 //! Maps to: CC
 //! `components/permissions/BashPermissionRequest/BashPermissionRequest.tsx`.
 //!
-//! This module ports the Bash-specific permission dialog boundary: command
-//! rendering, sandbox/classifier subtitle copy, Bash option construction, and
-//! footer hints. The official sed-edit branch is handled by
-//! `SedEditPermissionRequest` at the permission dispatch boundary so approved
-//! input can carry `_simulatedSedEdit`. Expensive runtime decisions (classifier
-//! RPCs, destructive command analysis, permission-explainer side queries, shell
-//! feedback persistence) stay outside this component and are supplied as
-//! explicit snapshots until their official slices are ported.
+//! The outer [`BashPermissionRequest`] hands a sed in-place edit to
+//! `SedEditPermissionRequest` and every other command to
+//! [`BashPermissionRequestInner`] (CC `:80-127`). The inner dialog derives
+//! what CC's does from the row — the destructive warning and sandbox flags
+//! (`:286-299`), the editable prefix (`:211-243`), the suggestions, the debug
+//! view's permission result — and answers the row itself (`onSelect`,
+//! `:363-487`). The prefix's async refinement (`:244-266`) is not ported: it
+//! needs tree-sitter, gated to internal builds, so external builds keep the
+//! initial value as here. The classifier status, the debug-option toggle and
+//! the input modes are still props: their sources (`toolUseConfirm.classifier*`
+//! and the like) are not ported.
 
 pub mod bash_tool_use_options;
 
@@ -59,31 +62,37 @@ pub enum BashClassifierStatus {
     RequiresManualApproval,
 }
 
+/// Maps to: CC `PermissionRequestProps` as `BashPermissionRequest` reads them.
 #[derive(Default, Props)]
-pub struct BashPermissionRequestProps<'a> {
+pub struct BashPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
-    pub suggestions: Vec<PermissionUpdate>,
-    pub runtime_permission_result:
-        Option<crate::utils::permissions::permission_result::PermissionDecision>,
+    /// CC `toolUseContext.messages`, for the permission explainer.
+    pub messages: Arc<Vec<Message>>,
+    /// The row's answer: CC `toolUseConfirm.onAllow(...)` / `.onReject(...)`.
+    pub on_select: Handler<PermissionPromptResponse>,
+    /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
+    pub on_reject: Handler<()>,
+}
+
+/// Maps to: CC `BashPermissionRequestInner`'s props (`:130-142`), plus the
+/// seams for what the port does not derive yet.
+#[derive(Default, Props)]
+pub struct BashPermissionRequestInnerProps {
+    pub request: Option<PermissionRequestData>,
+    pub worker_badge: Option<WorkerBadgeProps>,
     pub debug_option_enabled: bool,
-    pub sandboxing_enabled: bool,
-    pub is_sandboxed: bool,
     pub classifier_status: BashClassifierStatus,
-    pub destructive_warning: Option<String>,
     pub explainer_visible: bool,
-    pub explainer_enabled: bool,
     pub explainer_load_state: PermissionExplanationLoadState,
     pub messages: Arc<Vec<Message>>,
-    pub editable_prefix: Option<String>,
-    pub editable_prefix_input_enabled: bool,
     pub classifier_review_options_enabled: bool,
     pub classifier_description: Option<String>,
     pub initial_classifier_description_empty: bool,
     pub yes_input_mode: bool,
     pub no_input_mode: bool,
     pub current_cwd: Option<String>,
-    pub on_select: HandlerMut<'a, BashPermissionSelection>,
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -156,6 +165,77 @@ pub fn bash_description_from_request(request: &PermissionRequestData) -> Option<
         .and_then(serde_json::Value::as_str)
         .filter(|description| !description.trim().is_empty())
         .map(str::to_string)
+}
+
+/// Maps to: CC `BashPermissionRequest.tsx:286-299`, derived from the input
+/// alone: the destructive-command warning (behind
+/// `tengu_destructive_command_warning`), `SandboxManager.isSandboxingEnabled()`
+/// and `shouldUseSandbox(input)`.
+pub fn bash_command_facts(
+    command: &str,
+    input: &serde_json::Value,
+) -> (Option<String>, bool, bool) {
+    let destructive_warning = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::DestructiveCommandWarning,
+    )
+    .then(|| {
+        crate::tools::bash_tool::destructive_command_warning::get_destructive_command_warning(
+            command,
+        )
+        .map(str::to_string)
+    })
+    .flatten();
+    let sandboxing_enabled = crate::utils::sandbox::sandbox_adapter::is_sandboxing_enabled();
+    let is_sandboxed = sandboxing_enabled
+        && crate::tools::bash_tool::should_use_sandbox::should_use_sandbox(
+            &crate::tools::bash_tool::should_use_sandbox::SandboxInput {
+                command: Some(command.to_string()),
+                dangerously_disable_sandbox: input
+                    .get("dangerouslyDisableSandbox")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            },
+        );
+    (destructive_warning, sandboxing_enabled, is_sandboxed)
+}
+
+/// Maps to: CC `BashPermissionRequest.tsx:211-243`, the editable prefix's
+/// lazy initializer. A compound command (`decisionReason.type ===
+/// 'subcommandResults'`, read off the row's reason as CC does — an auto-mode
+/// fallback that replaces the reason makes it a plain command) takes the
+/// backend's one Bash rule (`extractRules`), or none when there are several
+/// or none; any other command `getSimpleCommandPrefix`, then
+/// `getFirstWordPrefix`, with `:*`, else the whole command.
+pub fn bash_initial_editable_prefix(
+    request: &PermissionRequestData,
+    command: &str,
+) -> Option<String> {
+    let is_compound = matches!(
+        request.decision_reason,
+        Some(
+            crate::utils::permissions::permission_result::PermissionDecisionReason::SubcommandResults { .. }
+        )
+    );
+    if is_compound {
+        let bash_rules =
+            crate::utils::permissions::permission_update::extract_rules(&request.suggestions)
+                .into_iter()
+                .filter(|rule| {
+                    rule.tool_name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
+                        && rule
+                            .rule_content
+                            .as_ref()
+                            .is_some_and(|value| !value.is_empty())
+                })
+                .collect::<Vec<_>>();
+        return (bash_rules.len() == 1)
+            .then(|| bash_rules[0].rule_content.clone())
+            .flatten();
+    }
+    crate::tools::bash_tool::bash_permissions::get_simple_command_prefix(command)
+        .or_else(|| crate::tools::bash_tool::bash_permissions::get_first_word_prefix(command))
+        .map(|prefix| format!("{prefix}:*"))
+        .or_else(|| Some(command.to_string()))
 }
 
 /// Maps to: CC Bash dialog title selection when sandboxing is enabled but this
@@ -233,7 +313,7 @@ pub fn bash_tool_use_selection_to_prompt_response(
                 selection
                     .editable_prefix
                     .as_deref()
-                    .map(str::trim)
+                    .map(JsTrim::js_trim)
                     .filter(|prefix| !prefix.is_empty())
                     .map(|prefix| {
                         vec![PermissionUpdate::AddRules {
@@ -253,7 +333,7 @@ pub fn bash_tool_use_selection_to_prompt_response(
                 selection
                     .classifier_description
                     .as_deref()
-                    .map(str::trim)
+                    .map(JsTrim::js_trim)
                     .filter(|description| !description.is_empty())
                     .map(|description| {
                         vec![PermissionUpdate::AddRules {
@@ -293,7 +373,7 @@ pub fn bash_tool_use_option_to_prompt_response(
 
 /// The directory the "don't ask again … commands in <dir>" label names: CC
 /// `shellPermissionHelpers.tsx:170` reads `getOriginalCwd()`.
-fn current_cwd(props: &BashPermissionRequestProps<'_>) -> String {
+fn current_cwd(props: &BashPermissionRequestInnerProps) -> String {
     props.current_cwd.clone().unwrap_or_else(|| {
         crate::bootstrap::state::get_original_cwd()
             .display()
@@ -302,7 +382,8 @@ fn current_cwd(props: &BashPermissionRequestProps<'_>) -> String {
 }
 
 fn build_options(
-    props: &BashPermissionRequestProps<'_>,
+    props: &BashPermissionRequestInnerProps,
+    suggestions: Vec<PermissionUpdate>,
     yes_input_mode: bool,
     no_input_mode: bool,
     editable_prefix: Option<String>,
@@ -310,7 +391,7 @@ fn build_options(
     existing_allow_descriptions: Vec<String>,
 ) -> Vec<BashPermissionOption> {
     bash_tool_use_options(BashToolUseOptionsInput {
-        suggestions: props.suggestions.clone(),
+        suggestions,
         classifier_review_options_enabled: props.classifier_review_options_enabled,
         classifier_description,
         initial_classifier_description_empty: props.initial_classifier_description_empty,
@@ -318,7 +399,6 @@ fn build_options(
         yes_input_mode,
         no_input_mode,
         editable_prefix,
-        editable_prefix_input_enabled: props.editable_prefix_input_enabled,
         current_cwd: current_cwd(props),
         ..BashToolUseOptionsInput::default()
     })
@@ -333,10 +413,43 @@ fn sync_feedback_text(
     state.reject_feedback = reject_feedback.to_string();
 }
 
-/// Maps to: CC `BashPermissionRequest` non-sed command path.
+/// Maps to: CC `BashPermissionRequest` (`:80-127`): a sed in-place edit goes
+/// to `SedEditPermissionRequest` (shown as a file edit, its approval carrying
+/// `_simulatedSedEdit`), any other command to the inner dialog.
 #[component]
-pub fn BashPermissionRequest<'a>(
-    props: &mut BashPermissionRequestProps<'a>,
+pub fn BashPermissionRequest(props: &BashPermissionRequestProps) -> impl Into<AnyElement<'static>> {
+    let request = props.request.clone().unwrap_or_else(default_request);
+    let command = bash_command_from_request(&request);
+    if let Some(sed_info) =
+        crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command(&command)
+    {
+        return element! {
+            super::sed_edit_permission_request::SedEditPermissionRequest(
+                request: Some(request),
+                sed_info: Some(sed_info),
+                worker_badge: props.worker_badge.clone(),
+                on_reject: props.on_reject.clone(),
+                on_select: props.on_select.clone(),
+            )
+        }
+        .into_any();
+    }
+    element! {
+        BashPermissionRequestInner(
+            request: Some(request),
+            worker_badge: props.worker_badge.clone(),
+            messages: Arc::clone(&props.messages),
+            on_reject: props.on_reject.clone(),
+            on_select: props.on_select.clone(),
+        )
+    }
+    .into_any()
+}
+
+/// Maps to: CC `BashPermissionRequestInner` (`:130-…`), the non-sed path.
+#[component]
+pub fn BashPermissionRequestInner(
+    props: &mut BashPermissionRequestInnerProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
@@ -362,9 +475,15 @@ pub fn BashPermissionRequest<'a>(
     let request = props.request.clone().unwrap_or_else(default_request);
     // CC `BashPermissionRequest.tsx:306`.
     super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
+    // CC `usePermissionExplainerUI` reads `isPermissionExplainerEnabled()`
+    // (`PermissionExplanation.tsx:101`), a config-only gate.
+    let explainer_enabled =
+        crate::utils::permissions::permission_explainer::is_permission_explainer_enabled(
+            &crate::utils::config::load_global_config(),
+        );
     let explanation = use_permission_explanation(
         &mut hooks,
-        props.explainer_enabled,
+        explainer_enabled,
         props.explainer_visible,
         props.explainer_load_state.clone(),
         request.tool_name.clone(),
@@ -376,7 +495,14 @@ pub fn BashPermissionRequest<'a>(
     props.explainer_load_state = explanation.load_state();
     let command = bash_command_from_request(&request);
     let input_description = bash_description_from_request(&request);
-    let title = bash_permission_title(props.sandboxing_enabled, props.is_sandboxed).to_string();
+    // CC `:286-299` `useMemo(…, [command, toolUseConfirm.input])`.
+    let (destructive_warning, sandboxing_enabled, is_sandboxed) = hooks.use_memo(
+        || bash_command_facts(&command, &request.input),
+        (command.clone(), request.input.to_string()),
+    );
+    // CC `:316-319`: the permission result's suggestions.
+    let suggestions = request.suggestions.clone();
+    let title = bash_permission_title(sandboxing_enabled, is_sandboxed).to_string();
     let subtitle = bash_classifier_subtitle(&props.classifier_status);
     let classifier_auto_approved = matches!(
         props.classifier_status,
@@ -388,24 +514,23 @@ pub fn BashPermissionRequest<'a>(
     let mut feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
     let accept_feedback = hooks.use_state(String::new);
     let reject_feedback = hooks.use_state(String::new);
+    // CC `:211-243`: the lazy initializer, then the user's edits.
     let editable_prefix_value =
-        hooks.use_state(|| props.editable_prefix.clone().unwrap_or_default());
+        hooks.use_state(|| bash_initial_editable_prefix(&request, &command));
     let classifier_description_value =
         hooks.use_state(|| props.classifier_description.clone().unwrap_or_default());
 
     let feedback_snapshot = feedback_state.read().clone();
     let yes_input_mode = props.yes_input_mode || feedback_snapshot.yes_input_mode;
     let no_input_mode = props.no_input_mode || feedback_snapshot.no_input_mode;
-    let editable_prefix_for_options = props
-        .editable_prefix
-        .as_ref()
-        .map(|_| editable_prefix_value.read().clone());
+    let editable_prefix_for_options = editable_prefix_value.read().clone();
     let classifier_description_for_options = props
         .classifier_description
         .as_ref()
         .map(|_| classifier_description_value.read().clone());
     let mut options = build_options(
         props,
+        suggestions.clone(),
         yes_input_mode,
         no_input_mode,
         editable_prefix_for_options,
@@ -517,10 +642,7 @@ pub fn BashPermissionRequest<'a>(
         let mut selection = BashPermissionSelection::new(value);
         selection.accept_feedback = trimmed_option(Some(&accept_feedback.read()));
         selection.reject_feedback = trimmed_option(Some(&reject_feedback.read()));
-        selection.editable_prefix = props
-            .editable_prefix
-            .as_ref()
-            .map(|_| editable_prefix_value.read().clone());
+        selection.editable_prefix = editable_prefix_value.read().clone();
         selection.classifier_description = props
             .classifier_description
             .as_ref()
@@ -545,7 +667,11 @@ pub fn BashPermissionRequest<'a>(
         if value == BashToolUseOptionValue::No {
             (props.on_reject)(());
         }
-        (props.on_select)(selection);
+        (props.on_select)(bash_tool_use_selection_to_prompt_response(
+            &selection,
+            &request,
+            &suggestions,
+        ));
     } else if cancelled {
         // CC `onCancel={() => handleReject()}`: no feedback, whatever was
         // typed, and an escape.
@@ -553,7 +679,11 @@ pub fn BashPermissionRequest<'a>(
             count_shell_permission_escape(store);
         }
         (props.on_reject)(());
-        (props.on_select)(BashPermissionSelection::new(BashToolUseOptionValue::No));
+        (props.on_select)(bash_tool_use_selection_to_prompt_response(
+            &BashPermissionSelection::new(BashToolUseOptionValue::No),
+            &request,
+            &suggestions,
+        ));
     }
 
     let navigation = state.navigation.snapshot();
@@ -588,7 +718,7 @@ pub fn BashPermissionRequest<'a>(
         footer_parts.push("Tab to amend".to_string());
     }
     if let Some(explainer_hint) =
-        permission_explainer_footer_hint(props.explainer_enabled, props.explainer_visible)
+        permission_explainer_footer_hint(explainer_enabled, props.explainer_visible)
     {
         footer_parts.push(explainer_hint);
     }
@@ -612,7 +742,8 @@ pub fn BashPermissionRequest<'a>(
                     )
                 }
                 PermissionDecisionDebugInfo(
-                    runtime_permission_result: props.runtime_permission_result.clone(),
+                    // CC `:536` `permissionResult={toolUseConfirm.permissionResult}`.
+                    runtime_permission_result: request.permission_result.clone(),
                     tool_name: Some("Bash".to_string()),
                 )
                 #(props.debug_option_enabled.then(|| element! {
@@ -650,7 +781,7 @@ pub fn BashPermissionRequest<'a>(
                     tool_type: PermissionRuleToolType::Command,
                     permission_mode: request.mode,
                 )
-                #(props.destructive_warning.as_ref().filter(|warning| !warning.trim().is_empty()).map(|warning| element! {
+                #(destructive_warning.as_ref().filter(|warning| !warning.trim().is_empty()).map(|warning| element! {
                     View(margin_bottom: 1u32) {
                         Text(content: warning.clone(), color: theme.warning, dim: classifier_auto_approved, wrap: TextWrap::Wrap)
                     }
@@ -672,7 +803,7 @@ pub fn BashPermissionRequest<'a>(
                             "yes" => accept_feedback.set(text),
                             "no" => reject_feedback.set(text),
                             "yes-classifier-reviewed" => classifier_description_value.set(text),
-                            _ => editable_prefix_value.set(text),
+                            _ => editable_prefix_value.set(Some(text)),
                         }
                     }),
                     on_input_submit: Handler::from(move |(key, _text): (String, String)| {
@@ -742,7 +873,33 @@ mod tests {
         }
     }
 
-    fn render_bash(props: BashPermissionRequestProps<'static>) -> String {
+    /// A compound command (`decisionReason.type === 'subcommandResults'`)
+    /// whose backend suggestions are one rule per Bash `rules` entry: with
+    /// two or more there is no editable prefix, so the "don't ask again"
+    /// option is the suggestions' label (CC `:211-243`).
+    fn compound_bash_request(
+        command: &str,
+        description: &str,
+        rules: &[&str],
+    ) -> PermissionRequestData {
+        let mut request = bash_request(command, description);
+        request.decision_reason = Some(
+            crate::utils::permissions::permission_result::PermissionDecisionReason::SubcommandResults {
+                reasons: Default::default(),
+            },
+        );
+        request.suggestions = vec![PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::LocalSettings,
+            behavior: PermissionBehavior::Allow,
+            rules: rules
+                .iter()
+                .map(|rule| PermissionRuleValue::new("Bash", Some(rule.to_string())))
+                .collect(),
+        }];
+        request
+    }
+
+    fn render_bash(props: BashPermissionRequestInnerProps) -> String {
         render_bash_in(
             crate::state::store::AppStore::new(Default::default(), None),
             props,
@@ -754,26 +911,18 @@ mod tests {
     /// `PermissionDecisionDebugInfo.tsx:262`).
     fn render_bash_in(
         store: crate::state::store::AppStore,
-        props: BashPermissionRequestProps<'static>,
+        props: BashPermissionRequestInnerProps,
     ) -> String {
         element! {
             ContextProvider(value: Context::owned(*theme::current())) {
                 ContextProvider(value: Context::owned(store)) {
-                    BashPermissionRequest(
+                    BashPermissionRequestInner(
                         request: props.request,
                         worker_badge: props.worker_badge,
-                        suggestions: props.suggestions,
-                        runtime_permission_result: props.runtime_permission_result,
                         debug_option_enabled: props.debug_option_enabled,
-                        sandboxing_enabled: props.sandboxing_enabled,
-                        is_sandboxed: props.is_sandboxed,
                         classifier_status: props.classifier_status,
-                        destructive_warning: props.destructive_warning,
                         explainer_visible: props.explainer_visible,
-                        explainer_enabled: props.explainer_enabled,
                         explainer_load_state: props.explainer_load_state,
-                        editable_prefix: props.editable_prefix,
-                        editable_prefix_input_enabled: props.editable_prefix_input_enabled,
                         classifier_review_options_enabled: props.classifier_review_options_enabled,
                         classifier_description: props.classifier_description,
                         initial_classifier_description_empty: props.initial_classifier_description_empty,
@@ -835,54 +984,47 @@ mod tests {
         let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
         let _project = crate::utils::test_env::PinnedProjectDir::at("/projects/original");
         crate::bootstrap::state::set_cwd_state("/projects/original/sub");
-        let text = render_bash(BashPermissionRequestProps {
-            request: Some(bash_request("cargo test --all", "Run the test suite")),
-            suggestions: vec![PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::LocalSettings,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new(
-                    "Bash",
-                    Some("cargo:*".to_string()),
-                )],
-            }],
-            ..BashPermissionRequestProps::default()
+        let text = render_bash(BashPermissionRequestInnerProps {
+            request: Some(compound_bash_request(
+                "cargo test && npm test",
+                "Run the test suites",
+                &["cargo:*", "npm:*"],
+            )),
+            ..BashPermissionRequestInnerProps::default()
         });
 
         assert!(
-            text.contains("Yes, and don't ask again for cargo commands in /projects/original")
-                && !text.contains("commands in /projects/original/sub"),
+            text.contains(
+                "Yes, and don't ask again for cargo and npm commands in /projects/original"
+            ) && !text.contains("commands in /projects/original/sub"),
             "canvas=\n{text}"
         );
     }
 
     #[test]
     fn bash_permission_request_renders_official_dialog_copy_options_and_footer() {
-        let text = render_bash(BashPermissionRequestProps {
-            request: Some(bash_request("cargo test --all", "Run the test suite")),
+        let text = render_bash(BashPermissionRequestInnerProps {
+            request: Some(compound_bash_request(
+                "cargo test && npm test",
+                "Run the test suites",
+                &["cargo:*", "npm:*"],
+            )),
             worker_badge: Some(WorkerBadgeProps {
                 name: "builder".to_string(),
                 color: None,
             }),
             current_cwd: Some("/repo".to_string()),
-            suggestions: vec![PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::LocalSettings,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new(
-                    "Bash",
-                    Some("cargo:*".to_string()),
-                )],
-            }],
-            ..BashPermissionRequestProps::default()
+            ..BashPermissionRequestInnerProps::default()
         });
 
         assert!(text.contains("Bash command"), "canvas=\n{text}");
         assert!(text.contains("· @builder"), "canvas=\n{text}");
-        assert!(text.contains("cargo test --all"), "canvas=\n{text}");
-        assert!(text.contains("Run the test suite"), "canvas=\n{text}");
+        assert!(text.contains("cargo test && npm test"), "canvas=\n{text}");
+        assert!(text.contains("Run the test suites"), "canvas=\n{text}");
         assert!(text.contains("Do you want to proceed?"), "canvas=\n{text}");
         assert!(text.contains("Yes"), "canvas=\n{text}");
         assert!(
-            text.contains("Yes, and don't ask again for cargo commands in /repo"),
+            text.contains("Yes, and don't ask again for cargo and npm commands in /repo"),
             "canvas=\n{text}"
         );
         assert!(text.contains("No"), "canvas=\n{text}");
@@ -898,17 +1040,18 @@ mod tests {
 
     #[test]
     fn bash_permission_request_renders_explainer_content_and_footer_hint() {
-        let text = render_bash(BashPermissionRequestProps {
+        // The explainer is on: the config leaves `permissionExplainerEnabled`
+        // unset.
+        let text = render_bash(BashPermissionRequestInnerProps {
             request: Some(bash_request("git status", "Check repo state")),
             explainer_visible: true,
-            explainer_enabled: true,
             explainer_load_state: PermissionExplanationLoadState::Ready(PermissionExplanation {
                 risk_level: RiskLevel::Low,
                 explanation: "Shows changed files.".to_string(),
                 reasoning: "I need to inspect the repository status.".to_string(),
                 risk: "No files are modified".to_string(),
             }),
-            ..BashPermissionRequestProps::default()
+            ..BashPermissionRequestInnerProps::default()
         });
 
         assert!(text.contains("git status"), "canvas=\n{text}");
@@ -928,26 +1071,73 @@ mod tests {
         assert!(text.contains("ctrl+e to hide"), "canvas=\n{text}");
     }
 
+    /// The classifier subtitle, and no destructive warning: CC reads it behind
+    /// `tengu_destructive_command_warning`, whose default is off (`:287-292`).
     #[test]
-    fn bash_permission_request_renders_unsandboxed_warning_classifier_and_destructive_copy() {
-        let text = render_bash(BashPermissionRequestProps {
+    fn bash_permission_request_renders_classifier_copy_and_no_destructive_warning_by_default() {
+        let text = render_bash(BashPermissionRequestInnerProps {
             request: Some(bash_request("rm -rf target", "Remove build output")),
-            sandboxing_enabled: true,
-            is_sandboxed: false,
             classifier_status: BashClassifierStatus::RequiresManualApproval,
-            destructive_warning: Some("This command may be destructive".to_string()),
-            ..BashPermissionRequestProps::default()
+            ..BashPermissionRequestInnerProps::default()
         });
 
-        assert!(
-            text.contains("Bash command (unsandboxed)"),
-            "canvas=\n{text}"
-        );
         assert!(text.contains("Requires manual approval"), "canvas=\n{text}");
+        let warning =
+            crate::tools::bash_tool::destructive_command_warning::get_destructive_command_warning(
+                "rm -rf target",
+            )
+            .expect("the command has a warning to show");
+        assert!(!text.contains(warning), "canvas=\n{text}");
+    }
+
+    /// CC `:294-296`: `sandboxingEnabled` is `SandboxManager.isSandboxingEnabled()`
+    /// — the setting and a supported platform with its dependencies, in the
+    /// enabled-platforms list — not the setting alone. With the setting on and
+    /// an empty `enabledPlatforms`, sandboxing is off and an unsandboxed
+    /// command's title is plain; where the host can sandbox, the same command
+    /// with this platform listed is "(unsandboxed)".
+    #[test]
+    fn the_bash_title_reads_whether_sandboxing_is_enabled() {
+        let (home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let managed = home.config_dir().join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        let mut request = bash_request("cargo test", "Run tests");
+        request.input = serde_json::json!({
+            "command": "cargo test",
+            "dangerouslyDisableSandbox": true,
+        });
+        let title_with = |sandbox: serde_json::Value| {
+            std::fs::write(
+                managed.join("managed-settings.json"),
+                serde_json::json!({ "sandbox": sandbox }).to_string(),
+            )
+            .unwrap();
+            crate::utils::settings::settings_cache::reset_settings_cache();
+            let text = render_bash(BashPermissionRequestInnerProps {
+                request: Some(request.clone()),
+                ..BashPermissionRequestInnerProps::default()
+            });
+            text.lines()
+                .find(|line| line.contains("Bash command"))
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        let off = title_with(serde_json::json!({ "enabled": true, "enabledPlatforms": [] }));
         assert!(
-            text.contains("This command may be destructive"),
-            "canvas=\n{text}"
+            off.contains("Bash command") && !off.contains("(unsandboxed)"),
+            "{off}"
         );
+        let platform = crate::utils::platform::get_platform().as_str();
+        let on = title_with(serde_json::json!({ "enabled": true, "enabledPlatforms": [platform] }));
+        if crate::utils::sandbox::sandbox_adapter::is_supported_platform()
+            && crate::utils::sandbox::sandbox_adapter::check_dependencies_readonly()
+                .errors
+                .is_empty()
+        {
+            assert!(on.contains("Bash command (unsandboxed)"), "{on}");
+        }
     }
 
     /// Maps to: CC `BashPermissionRequest.tsx:547-565` — `<PermissionRuleExplanation
@@ -969,10 +1159,9 @@ mod tests {
             },
         );
 
-        let with_reason = render_bash(BashPermissionRequestProps {
+        let with_reason = render_bash(BashPermissionRequestInnerProps {
             request: Some(request),
-            destructive_warning: Some("This command may be destructive".to_string()),
-            ..BashPermissionRequestProps::default()
+            ..BashPermissionRequestInnerProps::default()
         });
 
         assert!(
@@ -988,21 +1177,22 @@ mod tests {
             with_reason.contains("/permissions to update rules"),
             "canvas=\n{with_reason}"
         );
-        // CC :548-551 sits ABOVE the :552-565 destructiveWarning block.
+        // CC :548-551 opens the column Box, above the :552-565
+        // destructiveWarning block and the question.
         let explanation_at = with_reason
             .find("Permission rule Bash(npm publish:*)")
             .expect("explanation rendered");
-        let warning_at = with_reason
-            .find("This command may be destructive")
-            .expect("destructive warning rendered");
+        let question_at = with_reason
+            .find("Do you want to proceed?")
+            .expect("question rendered");
         assert!(
-            explanation_at < warning_at,
-            "explanation must precede the destructive warning; canvas=\n{with_reason}"
+            explanation_at < question_at,
+            "explanation must precede the question; canvas=\n{with_reason}"
         );
 
-        let without_reason = render_bash(BashPermissionRequestProps {
+        let without_reason = render_bash(BashPermissionRequestInnerProps {
             request: Some(bash_request("npm publish", "Publish the package")),
-            ..BashPermissionRequestProps::default()
+            ..BashPermissionRequestInnerProps::default()
         });
         assert!(
             !without_reason.contains("Permission rule"),
@@ -1039,6 +1229,26 @@ mod tests {
         );
         assert!(prefix_response.permission_updates.is_empty());
         assert!(prefix_response.permission_updates_explicit);
+
+        // CC `(editablePrefix ?? '').trim()` (`:390`): JS `trim()`, which also
+        // strips U+FEFF.
+        let bom_response = bash_tool_use_option_to_prompt_response(
+            BashToolUseOptionValue::YesPrefixEdited,
+            &request,
+            &[],
+            Some("\u{feff}cargo test:* "),
+        );
+        assert_eq!(
+            bom_response.permission_updates,
+            vec![PermissionUpdate::AddRules {
+                destination: PermissionUpdateDestination::LocalSettings,
+                behavior: PermissionBehavior::Allow,
+                rules: vec![PermissionRuleValue::new(
+                    "Bash",
+                    Some("cargo test:*".to_string())
+                )],
+            }]
+        );
 
         let mut accept_selection = BashPermissionSelection::new(BashToolUseOptionValue::Yes);
         accept_selection.accept_feedback = Some("  continue with tests  ".to_string());
@@ -1077,8 +1287,8 @@ mod tests {
                     )) {
                         BashPermissionRequest(
                             request: Some(bash_request("cargo test", "Run tests")),
-                            on_select: move |value| {
-                                selected_for_handler.lock().expect("selected mutex").push(value);
+                            on_select: move |response: PermissionPromptResponse| {
+                                selected_for_handler.lock().expect("selected mutex").push(response.choice);
                             },
                         )
                     }
@@ -1099,13 +1309,8 @@ mod tests {
         // Enter dispatches it, Esc dispatches it again; the dialog stays
         // mounted here, where a parent would close it on the first.
         assert_eq!(
-            selected
-                .lock()
-                .expect("selected mutex")
-                .iter()
-                .map(|selection| selection.value)
-                .collect::<Vec<_>>(),
-            vec![BashToolUseOptionValue::No, BashToolUseOptionValue::No]
+            *selected.lock().expect("selected mutex"),
+            vec![PermissionPromptChoice::Deny, PermissionPromptChoice::Deny]
         );
     }
 
@@ -1131,20 +1336,35 @@ mod tests {
         element! { Text(content: format!("overlays=[{overlays}]")) }
     }
 
-    #[derive(Default, Props)]
-    struct BashSelectHarnessProps {
-        /// The dispatcher's editable prefix for a simple command
-        /// (`permission_request.rs`), which makes option 2 an input.
-        editable_prefix: Option<String>,
+    /// The rules an answer adds, as `<destination>:<tool>(<content>)`.
+    fn added_rules(response: &PermissionPromptResponse) -> Vec<String> {
+        response
+            .permission_updates
+            .iter()
+            .flat_map(|update| match update {
+                PermissionUpdate::AddRules {
+                    destination, rules, ..
+                } => rules
+                    .iter()
+                    .map(|rule| {
+                        format!(
+                            "{destination:?}:{}({})",
+                            rule.tool_name,
+                            rule.rule_content.clone().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                other => vec![format!("{other:?}")],
+            })
+            .collect()
     }
 
-    /// Shows what `on_select` received, the store's escape count and its
-    /// overlays, so a test can wait for the frame that carries them.
+    /// Shows the answer `on_select` received, the store's escape count and
+    /// its overlays, so a test can wait for the frame that carries them. The
+    /// simple command takes the derived editable prefix `cargo test:*`
+    /// (`getSimpleCommandPrefix`), so option 2 is its input.
     #[component]
-    fn BashSelectHarness(
-        props: &BashSelectHarnessProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
+    fn BashSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let store = hooks.use_const(|| {
             crate::state::store::AppStore::new(
                 crate::state::app_state_store::AppState::default(),
@@ -1154,30 +1374,30 @@ mod tests {
         let runtime = hooks.use_const(
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
         );
-        let mut result = hooks.use_state(|| None::<BashPermissionSelection>);
-        let shown = result.read().as_ref().map(|selection| {
+        let result = hooks.use_state(|| None::<PermissionPromptResponse>);
+        let shown = result.read().as_ref().map(|response| {
             format!(
-                "selected={} accept={:?} reject={:?} prefix={:?} escapes={}",
-                selection.value.as_str(),
-                selection.accept_feedback,
-                selection.reject_feedback,
-                selection.editable_prefix,
+                "selected={:?} feedback={:?} rules={:?} escapes={}",
+                response.choice,
+                response.feedback,
+                added_rules(response),
                 store.get().attribution.escape_count,
             )
         });
-        let editable_prefix = props.editable_prefix.clone();
+        let mut request = bash_request("cargo test --all", "Run the test suite");
+        request.suggestions = cargo_suggestions();
         element! {
             ContextProvider(value: Context::owned(store.clone())) {
                 ContextProvider(value: Context::owned(runtime.clone())) {
                     ContextProvider(value: Context::owned(*theme::current())) {
                         View(flex_direction: FlexDirection::Column) {
-                            BashPermissionRequest(
-                                request: Some(bash_request("cargo test --all", "Run the test suite")),
-                                suggestions: cargo_suggestions(),
-                                editable_prefix_input_enabled: editable_prefix.is_some(),
-                                editable_prefix: editable_prefix,
+                            BashPermissionRequestInner(
+                                request: Some(request),
                                 current_cwd: Some("/repo".to_string()),
-                                on_select: move |selection| result.set(Some(selection)),
+                                on_select: move |response: PermissionPromptResponse| {
+                                    let mut result = result;
+                                    result.set(Some(response));
+                                },
                             )
                             OverlayProbe
                             #(shown.map(|text| element! { Text(content: text) }))
@@ -1191,17 +1411,9 @@ mod tests {
     /// Sends each key once the previous step's frame has shown what it
     /// waits for, and returns the last frame. Every step is a visible change.
     fn drive_bash(steps: Vec<(TerminalEvent, &'static str)>) -> String {
-        drive_bash_with(None, steps)
-    }
-
-    fn drive_bash_with(
-        editable_prefix: Option<&str>,
-        steps: Vec<(TerminalEvent, &'static str)>,
-    ) -> String {
-        let editable_prefix = editable_prefix.map(str::to_string);
         let (keys, events) = futures::channel::mpsc::unbounded();
         futures::executor::block_on(async move {
-            let mut app = element!(BashSelectHarness(editable_prefix: editable_prefix));
+            let mut app = element!(BashSelectHarness);
             let mut frames = Box::pin(app.mock_terminal_render_loop(
                 MockTerminalConfig::with_events(events).with_size(120, 30),
             ));
@@ -1232,20 +1444,70 @@ mod tests {
             .collect()
     }
 
+    /// CC `:222-243`: a compound command with one backend Bash rule seeds the
+    /// editable prefix with it (rules of other tools and empty contents do
+    /// not count); two leave it unset; a command whose reason is no longer
+    /// `subcommandResults` (an auto-mode fallback replaced it, `permissions.ts`
+    /// `{...result, decisionReason}`) is a plain command, whatever the row's
+    /// cached compound flag says.
+    #[test]
+    fn the_editable_prefix_starts_from_the_rows_reason() {
+        let one = compound_bash_request("cd src && npm test", "Test", &["npm test:*"]);
+        let text = render_bash(BashPermissionRequestInnerProps {
+            request: Some(one.clone()),
+            ..BashPermissionRequestInnerProps::default()
+        });
+        assert!(
+            text.contains("Yes, and don’t ask again for: npm test:*"),
+            "canvas=\n{text}"
+        );
+        let mut with_others = one;
+        with_others.suggestions.push(PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::LocalSettings,
+            behavior: PermissionBehavior::Allow,
+            rules: vec![
+                PermissionRuleValue::new("Read", Some("/repo/**".to_string())),
+                PermissionRuleValue::new("Bash", Some(String::new())),
+            ],
+        });
+        assert_eq!(
+            bash_initial_editable_prefix(&with_others, "cd src && npm test").as_deref(),
+            Some("npm test:*")
+        );
+
+        let command = "cargo test && npm test";
+        let two = compound_bash_request(command, "Test", &["cargo:*", "npm:*"]);
+        assert_eq!(bash_initial_editable_prefix(&two, command), None);
+
+        let mut replaced = two;
+        replaced.is_compound_command = true;
+        replaced.decision_reason = Some(
+            crate::utils::permissions::permission_result::PermissionDecisionReason::Other {
+                reason: "Auto mode classifier transcript exceeded context window — falling back to manual approval".to_string(),
+            },
+        );
+        let plain = bash_initial_editable_prefix(&bash_request(command, "Test"), command);
+        assert!(plain.is_some());
+        assert_eq!(bash_initial_editable_prefix(&replaced, command), plain);
+    }
+
     /// CC `BashPermissionRequest.tsx:574`: the options are the shared
     /// Select's, numbered (`hideIndexes` defaults to false; UI-025).
     #[test]
     fn bash_permission_options_are_numbered_like_the_shared_select() {
-        let text = render_bash(BashPermissionRequestProps {
-            request: Some(bash_request("cargo test --all", "Run the test suite")),
+        let text = render_bash(BashPermissionRequestInnerProps {
+            request: Some(compound_bash_request(
+                "cargo test && npm test",
+                "Run the test suites",
+                &["cargo:*", "npm:*"],
+            )),
             current_cwd: Some("/repo".to_string()),
-            suggestions: cargo_suggestions(),
-            ..BashPermissionRequestProps::default()
+            ..BashPermissionRequestInnerProps::default()
         });
         let rows = text.lines().map(str::trim_end).collect::<Vec<_>>();
         assert!(rows.contains(&" ❯ 1. Yes"), "canvas=\n{text}");
         assert!(
-            rows.contains(&"   2. Yes, and don't ask again for cargo commands in /repo"),
+            rows.contains(&"   2. Yes, and don't ask again for cargo and npm commands in /repo"),
             "canvas=\n{text}"
         );
         assert!(rows.contains(&"   3. No"), "canvas=\n{text}");
@@ -1257,7 +1519,7 @@ mod tests {
     fn a_digit_picks_its_option() {
         let last = drive_bash(vec![(key(KeyCode::Char('3')), "selected=")]);
         assert!(
-            last.contains("selected=no accept=None reject=None prefix=None escapes=1"),
+            last.contains("selected=Deny feedback=None rules=[] escapes=1"),
             "frame=\n{last}"
         );
     }
@@ -1271,7 +1533,7 @@ mod tests {
         steps.push((key(KeyCode::Enter), "selected="));
         let last = drive_bash(steps);
         assert!(
-            last.contains("selected=yes accept=Some(\"ok\") reject=None prefix=None escapes=0"),
+            last.contains("selected=AllowOnce feedback=Some(\"ok\") rules=[] escapes=0"),
             "frame=\n{last}"
         );
     }
@@ -1288,9 +1550,7 @@ mod tests {
         steps.push((key(KeyCode::Enter), "selected="));
         let last = drive_bash(steps);
         assert!(
-            last.contains(
-                "selected=no accept=None reject=Some(\"use make\") prefix=None escapes=0"
-            ),
+            last.contains("selected=Deny feedback=Some(\"use make\") rules=[] escapes=0"),
             "frame=\n{last}"
         );
     }
@@ -1301,7 +1561,7 @@ mod tests {
     fn escape_rejects_without_feedback_and_counts() {
         let last = drive_bash(vec![(key(KeyCode::Esc), "selected=")]);
         assert!(
-            last.contains("selected=no accept=None reject=None prefix=None escapes=1"),
+            last.contains("selected=Deny feedback=None rules=[] escapes=1"),
             "frame=\n{last}"
         );
     }
@@ -1319,7 +1579,7 @@ mod tests {
         steps.push((key(KeyCode::Esc), "selected="));
         let last = drive_bash(steps);
         assert!(
-            last.contains("selected=no accept=None reject=None prefix=None escapes=1"),
+            last.contains("selected=Deny feedback=None rules=[] escapes=1"),
             "frame=\n{last}"
         );
     }
@@ -1349,18 +1609,17 @@ mod tests {
         assert!(last.contains("overlays=[select]"), "frame=\n{last}");
     }
 
-    /// The dispatcher's simple-command layout: option 2 is the editable
-    /// prefix input (`bashToolUseOptions.tsx:107-118`). A digit submits it as
-    /// prefilled; an edit before Enter is what is saved.
+    /// A simple command's layout: option 2 is the editable prefix input
+    /// (`bashToolUseOptions.tsx:107-118`), prefilled with the derived
+    /// `cargo test:*` (CC `:211-243`). A digit submits it as prefilled, an
+    /// edit before Enter is what is saved, as a local-settings allow rule
+    /// (`:389-410`).
     #[test]
     fn the_editable_prefix_option_submits_its_value() {
-        let last = drive_bash_with(
-            Some("cargo test:*"),
-            vec![(key(KeyCode::Char('2')), "selected=")],
-        );
+        let last = drive_bash(vec![(key(KeyCode::Char('2')), "selected=")]);
         assert!(
             last.contains(
-                "selected=yes-prefix-edited accept=None reject=None prefix=Some(\"cargo test:*\")"
+                "selected=AlwaysAllow feedback=None rules=[\"LocalSettings:Bash(cargo test:*)\"]"
             ),
             "frame=\n{last}"
         );
@@ -1368,10 +1627,10 @@ mod tests {
         let mut steps = vec![(key(KeyCode::Down), "❯ 2.")];
         steps.extend(typed("x", "cargo test:*x"));
         steps.push((key(KeyCode::Enter), "selected="));
-        let last = drive_bash_with(Some("cargo test:*"), steps);
+        let last = drive_bash(steps);
         assert!(
             last.contains(
-                "selected=yes-prefix-edited accept=None reject=None prefix=Some(\"cargo test:*x\")"
+                "selected=AlwaysAllow feedback=None rules=[\"LocalSettings:Bash(cargo test:*x)\"]"
             ),
             "frame=\n{last}"
         );
@@ -1395,6 +1654,8 @@ mod tests {
             pending_classifier_check: None,
             content_blocks: Vec::new(),
         };
+        let mut request = bash_request("cargo test", "Run tests");
+        request.permission_result = Some(result);
 
         let app = element! {
             ContextProvider(value: Context::owned(*theme::current())) {
@@ -1404,9 +1665,9 @@ mod tests {
                     ContextProvider(value: Context::owned(
                         crate::state::store::AppStore::new(Default::default(), None)
                     )) {
-                        BashPermissionRequest(
-                            request: Some(bash_request("cargo test", "Run tests")),
-                            runtime_permission_result: Some(result),
+                        BashPermissionRequestInner(
+                            // CC `:536`: the row's own permission result.
+                            request: Some(request),
                             debug_option_enabled: true,
                         )
                     }

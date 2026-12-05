@@ -403,7 +403,7 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         flag: FeatureFlag::DestructiveCommandWarning,
         cc_growthbook_name: "tengu_destructive_command_warning",
         enabled: false,
-        note: "Bash permission-dialog warning gate; source default is false.",
+        note: "Bash and PowerShell permission-dialog warning gate; source default is false.",
     },
     FeatureSwitch {
         flag: FeatureFlag::ReadDedupKillswitch,

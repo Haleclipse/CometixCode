@@ -123,7 +123,6 @@ pub struct PowerShellToolUseOptionsInput {
     pub yes_input_mode: bool,
     pub no_input_mode: bool,
     pub editable_prefix: Option<String>,
-    pub editable_prefix_input_enabled: bool,
     pub current_cwd: String,
 }
 
@@ -166,10 +165,7 @@ pub fn powershell_tool_use_options(
     if crate::utils::permissions::permissions_loader::should_show_always_allow_options()
         && !input.suggestions.is_empty()
     {
-        if input.editable_prefix.is_some()
-            && input.editable_prefix_input_enabled
-            && !has_non_powershell_suggestions(&input.suggestions)
-        {
+        if input.editable_prefix.is_some() && !has_non_powershell_suggestions(&input.suggestions) {
             options.push(PowerShellPermissionOption::input(
                 "Yes, and don’t ask again for",
                 PowerShellToolUseOptionValue::YesPrefixEdited,
@@ -264,7 +260,6 @@ mod tests {
                 Some("Get-Process:*".to_string()),
             )])],
             editable_prefix: Some("Get-Process:*".to_string()),
-            editable_prefix_input_enabled: true,
             ..base_input()
         });
 
@@ -306,7 +301,6 @@ mod tests {
                 Some("Get-Process:*".to_string()),
             )])],
             editable_prefix: Some("Get-Process:*".to_string()),
-            editable_prefix_input_enabled: true,
             ..base_input()
         });
         assert_eq!(
@@ -346,7 +340,6 @@ mod tests {
         let options = powershell_tool_use_options(PowerShellToolUseOptionsInput {
             suggestions: vec![add_directories(vec!["C:/repo/logs"])],
             editable_prefix: Some("Get-ChildItem:*".to_string()),
-            editable_prefix_input_enabled: true,
             ..base_input()
         });
 

@@ -1,9 +1,7 @@
 //! Maps to: CC `components/permissions/PermissionRequest.tsx`.
 
 use super::ask_user_question_permission_request::AskUserQuestionPermissionRequest;
-use super::bash_permission_request::{
-    BashPermissionRequest, bash_command_from_request, bash_tool_use_selection_to_prompt_response,
-};
+use super::bash_permission_request::BashPermissionRequest;
 use super::enter_plan_mode_permission_request::EnterPlanModePermissionRequest;
 use super::exit_plan_mode_permission_request::ExitPlanModePermissionRequest;
 use super::fallback_permission_request::FallbackPermissionRequest;
@@ -11,18 +9,13 @@ use super::file_edit_permission_request::FileEditPermissionRequest;
 use super::file_write_permission_request::FileWritePermissionRequest;
 use super::filesystem_permission_request::FilesystemPermissionRequest;
 use super::notebook_edit_permission_request::NotebookEditPermissionRequest;
-use super::powershell_permission_request::{
-    PowerShellPermissionRequest, powershell_tool_use_selection_to_prompt_response,
-};
-use super::sed_edit_permission_request::SedEditPermissionRequest;
+use super::powershell_permission_request::PowerShellPermissionRequest;
 use super::skill_permission_request::SkillPermissionRequest;
 use super::web_fetch_permission_request::WebFetchPermissionRequest;
 use super::worker_badge::WorkerBadgeProps;
-use crate::tools::bash_tool::sed_edit_parser::parse_sed_edit_command;
 use crate::types::message::Message;
 use crate::types::permissions::{
-    PermissionBehavior, PermissionPromptResponse, PermissionRequest as PermissionRequestData,
-    PermissionUpdate, PermissionUpdateDestination,
+    PermissionPromptResponse, PermissionRequest as PermissionRequestData,
 };
 use iocraft::prelude::*;
 use std::sync::Arc;
@@ -86,16 +79,6 @@ pub fn PermissionRequest(
     props: &PermissionRequestProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
-    // Maps to: CC `isPermissionExplainerEnabled()` (permissionExplainer.ts:139-141),
-    // a config-only gate CC reads leaf-local in `usePermissionExplainerUI`
-    // (PermissionExplanation.tsx:101). Re-derived from the live global config on
-    // every render so `/config` flips apply mid-session (no AppState snapshot);
-    // moving the read fully into `use_permission_explanation` (dropping the
-    // prop threading) is a deferred stricter-shape follow-up.
-    let permission_explainer_enabled =
-        crate::utils::permissions::permission_explainer::is_permission_explainer_enabled(
-            &crate::utils::config::load_global_config(),
-        );
     let request = props.request.clone().unwrap_or(PermissionRequestData {
         permission_result: None,
         id: String::new(),
@@ -172,172 +155,32 @@ pub fn PermissionRequest(
         },
     );
 
+    // Every dialog answers the row itself (CC `toolUseConfirm.onAllow` /
+    // `onReject` in each); here that answer goes up, stamped with its row.
     if request.tool_name.eq_ignore_ascii_case("bash") {
-        let on_select_response = on_select_response.clone();
-        let command = bash_command_from_request(&request);
-        // Maps to CC `BashPermissionRequest` top-level sed delegation. Rust
-        // performs the branch at the permission dispatch seam so the official
-        // `_simulatedSedEdit` updated-input payload can be emitted through
-        // `PermissionPromptResponse` before the generic Bash option adapter.
-        if let Some(sed_info) = parse_sed_edit_command(&command) {
-            return element! {
-                SedEditPermissionRequest(
-                    request: Some(request.clone()),
-                    sed_info: Some(sed_info),
-                    worker_badge: props.worker_badge.clone(),
-                    on_reject: props.on_reject.clone(),
-                    on_select: on_select_response.clone(),
-                )
-            }
-            .into_any();
-        }
-
-        let sandbox_settings = crate::utils::settings::get_initial_settings();
-        let sandboxing_enabled =
-            crate::utils::sandbox::sandbox_adapter::get_sandbox_enabled_setting(&sandbox_settings);
-        let is_sandboxed = sandboxing_enabled
-            && crate::tools::bash_tool::should_use_sandbox::should_use_sandbox(
-                &crate::tools::bash_tool::should_use_sandbox::SandboxInput {
-                    command: Some(command.clone()),
-                    dangerously_disable_sandbox: request
-                        .input
-                        .get("dangerouslyDisableSandbox")
-                        .or_else(|| request.input.get("dangerously_disable_sandbox"))
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false),
-                },
-            );
-        let destructive_warning = crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::DestructiveCommandWarning,
-        )
-        .then(|| {
-            crate::tools::bash_tool::destructive_command_warning::get_destructive_command_warning(
-                &command,
-            )
-            .map(str::to_string)
-        })
-        .flatten();
-        let suggestions = request.suggestions.clone();
-        // Maps to BashPermissionRequest's lazy editable-prefix initializer.
-        // Compound commands retain the backend's complete suggestion set;
-        // only a single Bash rule can seed the editable field.
-        let editable_prefix = if request.is_compound_command {
-            let bash_rules = suggestions
-                .iter()
-                .filter_map(|update| match update {
-                    PermissionUpdate::AddRules { rules, .. }
-                    | PermissionUpdate::ReplaceRules { rules, .. } => Some(rules),
-                    _ => None,
-                })
-                .flatten()
-                .filter(|rule| {
-                    rule.tool_name == crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
-                        && rule
-                            .rule_content
-                            .as_ref()
-                            .is_some_and(|value| !value.is_empty())
-                })
-                .collect::<Vec<_>>();
-            (bash_rules.len() == 1)
-                .then(|| bash_rules[0].rule_content.clone())
-                .flatten()
-        } else {
-            crate::tools::bash_tool::bash_permissions::get_simple_command_prefix(&command)
-                .or_else(|| {
-                    crate::tools::bash_tool::bash_permissions::get_first_word_prefix(&command)
-                })
-                .map(|prefix| format!("{prefix}:*"))
-                .or_else(|| Some(command.clone()))
-        };
-        let response_request = request.clone();
-        let response_suggestions = suggestions.clone();
-
         return element! {
             BashPermissionRequest(
                 request: Some(request),
-                suggestions: suggestions,
                 worker_badge: props.worker_badge.clone(),
-                sandboxing_enabled: sandboxing_enabled,
-                is_sandboxed: is_sandboxed,
-                destructive_warning: destructive_warning,
-                editable_prefix: editable_prefix,
-                editable_prefix_input_enabled: true,
-                explainer_enabled: permission_explainer_enabled,
                 messages: Arc::clone(&props.messages),
                 on_reject: props.on_reject.clone(),
-                on_select: move |selection| {
-                    (on_select_response)(bash_tool_use_selection_to_prompt_response(
-                        &selection,
-                        &response_request,
-                        &response_suggestions,
-                    ));
-                },
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
     if request.tool_name.eq_ignore_ascii_case("powershell") {
-        let on_select_response = on_select_response.clone();
-        let suggestions = request
-            .rule
-            .rule_content
-            .as_ref()
-            .filter(|content| !content.trim().is_empty())
-            .map(|_| PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::LocalSettings,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![request.rule.clone()],
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
-        let editable_prefix = request.rule.rule_content.clone();
-        // Maps to: CC `PowerShellPermissionRequest.tsx:65-70` — the same
-        // `tengu_destructive_command_warning` gate the Bash branch uses, but
-        // reading the PowerShell pattern table
-        // (`tools/PowerShellTool/destructiveCommandWarning.ts`), NOT Bash's.
-        // The prop existed on the component and was never supplied, so this
-        // dialog's warning row could not render at all.
-        let destructive_warning = crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::DestructiveCommandWarning,
-        )
-        .then(|| {
-            crate::tools::powershell_tool::destructive_command_warning::get_destructive_command_warning(
-                request
-                    .input
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default(),
-            )
-            .map(str::to_string)
-        })
-        .flatten();
-        let response_request = request.clone();
-        let response_suggestions = suggestions.clone();
-
         return element! {
             PowerShellPermissionRequest(
                 request: Some(request),
-                suggestions: suggestions,
                 worker_badge: props.worker_badge.clone(),
-                destructive_warning: destructive_warning,
-                editable_prefix: editable_prefix,
-                editable_prefix_input_enabled: true,
-                explainer_enabled: permission_explainer_enabled,
                 messages: Arc::clone(&props.messages),
                 on_reject: props.on_reject.clone(),
-                on_select: move |selection| {
-                    (on_select_response)(powershell_tool_use_selection_to_prompt_response(
-                        &selection,
-                        &response_request,
-                        &response_suggestions,
-                    ));
-                },
+                on_select: on_select_response,
             )
         }
         .into_any();
     }
-    // The other dialogs answer the row themselves (CC `toolUseConfirm.onAllow`
-    // / `onReject` in each); here that answer goes up, stamped with its row.
     if request.tool_name == "AskUserQuestion" {
         return element! {
             AskUserQuestionPermissionRequest(
@@ -468,7 +311,10 @@ mod tests {
     use crate::components::messages_list::Messages;
     use crate::components::prompt_input::PromptInput;
     use crate::types::message::RenderableMessage;
-    use crate::types::permissions::{PermissionMode, PermissionPromptChoice, PermissionRuleValue};
+    use crate::types::permissions::{
+        PermissionBehavior, PermissionMode, PermissionPromptChoice, PermissionRuleValue,
+        PermissionUpdate, PermissionUpdateDestination,
+    };
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::StreamExt;
@@ -1335,42 +1181,47 @@ mod tests {
     fn permission_explainer_gate_follows_global_config_mid_session() {
         use crate::utils::config::{GlobalConfig, replace_test_global_config};
 
-        let render = || {
-            element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ContextProvider(value: Context::owned(store())) {
-                        PermissionRequest(
-                            request: Some(bash_request()),
-                            on_cancel: move |_| {},
-                        )
+        // Both shell dialogs read the gate themselves (CC
+        // `usePermissionExplainerUI`, `PermissionExplanation.tsx:101`).
+        for request in [bash_request(), powershell_request()] {
+            let tool = request.tool_name.clone();
+            let render = || {
+                element! {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        ContextProvider(value: Context::owned(store())) {
+                            PermissionRequest(
+                                request: Some(request.clone()),
+                                on_cancel: move |_| {},
+                            )
+                        }
                     }
                 }
-            }
-            .render(Some(125))
-            .to_string()
-        };
+                .render(Some(125))
+                .to_string()
+            };
 
-        // Startup-equivalent config: explainer enabled by default.
-        let previous = replace_test_global_config(Some(GlobalConfig::default()));
-        let enabled_canvas = render();
+            // Startup-equivalent config: explainer enabled by default.
+            let previous = replace_test_global_config(Some(GlobalConfig::default()));
+            let enabled_canvas = render();
 
-        // Mid-session `/config` flip: the gate must re-read the live config
-        // (the old AppState snapshot stayed frozen until restart).
-        replace_test_global_config(Some(GlobalConfig {
-            permission_explainer_enabled: Some(false),
-            ..GlobalConfig::default()
-        }));
-        let disabled_canvas = render();
-        replace_test_global_config(previous);
+            // Mid-session `/config` flip: the gate must re-read the live config
+            // (the old AppState snapshot stayed frozen until restart).
+            replace_test_global_config(Some(GlobalConfig {
+                permission_explainer_enabled: Some(false),
+                ..GlobalConfig::default()
+            }));
+            let disabled_canvas = render();
+            replace_test_global_config(previous);
 
-        assert!(
-            enabled_canvas.contains("ctrl+e to explain"),
-            "default config keeps the explainer gate open; canvas=\n{enabled_canvas}"
-        );
-        assert!(
-            !disabled_canvas.contains("ctrl+e"),
-            "config opt-out must gate the explainer without a restart; canvas=\n{disabled_canvas}"
-        );
+            assert!(
+                enabled_canvas.contains("ctrl+e to explain"),
+                "{tool}: default config keeps the explainer gate open; canvas=\n{enabled_canvas}"
+            );
+            assert!(
+                !disabled_canvas.contains("ctrl+e"),
+                "{tool}: config opt-out must gate the explainer without a restart; canvas=\n{disabled_canvas}"
+            );
+        }
     }
 
     #[test]
@@ -1716,19 +1567,36 @@ mod tests {
     #[test]
     fn permission_request_delegates_powershell_to_official_powershell_permission_dialog() {
         let current_theme = *theme::current();
-        let text = element! {
-            // The dialog writes AppState (`usePermissionRequestLogging`).
-            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
-            ContextProvider(value: Context::owned(current_theme)) {
-                PermissionRequest(
-                    request: Some(powershell_request()),
-                    on_cancel: move |_| {},
-                )
+        let render = |request: PermissionRequestData| {
+            element! {
+                // The dialog writes AppState (`usePermissionRequestLogging`).
+                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    PermissionRequest(
+                        request: Some(request),
+                        on_cancel: move |_| {},
+                    )
+                }
+                }
             }
-            }
-        }
-        .render(Some(125))
-        .to_string();
+            .render(Some(125))
+            .to_string()
+        };
+        // CC `PowerShellPermissionRequest.tsx:124-127`: the options come from
+        // the permission result's suggestions. Without any there is no "don't
+        // ask again" option — the dispatcher used to make one up from the
+        // rule.
+        let bare = render(powershell_request());
+        assert!(bare.contains("PowerShell command"), "canvas=\n{bare}");
+        assert!(!bare.contains("ask again"), "canvas=\n{bare}");
+
+        let mut request = powershell_request();
+        request.suggestions = vec![PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::LocalSettings,
+            behavior: PermissionBehavior::Allow,
+            rules: vec![request.rule.clone()],
+        }];
+        let text = render(request);
 
         assert!(text.contains("PowerShell command"), "canvas=\n{text}");
         assert!(text.contains("Get-ChildItem"), "canvas=\n{text}");

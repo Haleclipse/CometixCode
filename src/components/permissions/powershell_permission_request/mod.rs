@@ -1,10 +1,11 @@
 //! Maps to: CC
 //! `components/permissions/PowerShellPermissionRequest/PowerShellPermissionRequest.tsx`.
 //!
-//! Ports the PowerShell-specific permission dialog boundary: command rendering,
-//! option construction, destructive-warning slot, feedback editing, debug
-//! decision view, and footer hints. Runtime analytics, explainer requests, and
-//! AST prefix refinement remain service-owned snapshots.
+//! The dialog derives what CC's does from the row — the destructive warning,
+//! the editable prefix's initial value, the suggestions — and answers the row
+//! itself (`onSelect`, `:152-242`). The AST refinement of the prefix
+//! (`utils/powershell/staticPrefix.ts`) is not ported, so the prefix stays at
+//! its initial value; the debug-info toggle and the input modes are props.
 
 pub mod powershell_tool_use_options;
 
@@ -41,24 +42,18 @@ use iocraft::prelude::*;
 use std::sync::Arc;
 
 #[derive(Default, Props)]
-pub struct PowerShellPermissionRequestProps<'a> {
+pub struct PowerShellPermissionRequestProps {
     pub request: Option<PermissionRequestData>,
     pub worker_badge: Option<WorkerBadgeProps>,
-    pub suggestions: Vec<PermissionUpdate>,
-    pub runtime_permission_result:
-        Option<crate::utils::permissions::permission_result::PermissionDecision>,
     pub debug_option_enabled: bool,
-    pub destructive_warning: Option<String>,
     pub explainer_visible: bool,
-    pub explainer_enabled: bool,
     pub explainer_load_state: PermissionExplanationLoadState,
     pub messages: Arc<Vec<Message>>,
-    pub editable_prefix: Option<String>,
-    pub editable_prefix_input_enabled: bool,
     pub yes_input_mode: bool,
     pub no_input_mode: bool,
     pub current_cwd: Option<String>,
-    pub on_select: HandlerMut<'a, PowerShellPermissionSelection>,
+    /// The row's answer: CC `toolUseConfirm.onAllow(...)` / `.onReject(...)`.
+    pub on_select: Handler<PermissionPromptResponse>,
     /// CC `onReject`, the REPL's `handleQueuedCommandOnCancel`.
     pub on_reject: Handler<()>,
 }
@@ -175,7 +170,7 @@ pub fn powershell_tool_use_selection_to_prompt_response(
                 selection
                     .editable_prefix
                     .as_deref()
-                    .map(str::trim)
+                    .map(JsTrim::js_trim)
                     .filter(|prefix| !prefix.is_empty())
                     .map(|prefix| {
                         vec![PermissionUpdate::AddRules {
@@ -214,7 +209,7 @@ pub fn powershell_tool_use_option_to_prompt_response(
 
 /// The directory the "don't ask again … commands in <dir>" label names: CC
 /// `shellPermissionHelpers.tsx:170` reads `getOriginalCwd()`.
-fn current_cwd(props: &PowerShellPermissionRequestProps<'_>) -> String {
+fn current_cwd(props: &PowerShellPermissionRequestProps) -> String {
     props.current_cwd.clone().unwrap_or_else(|| {
         crate::bootstrap::state::get_original_cwd()
             .display()
@@ -223,19 +218,42 @@ fn current_cwd(props: &PowerShellPermissionRequestProps<'_>) -> String {
 }
 
 fn build_options(
-    props: &PowerShellPermissionRequestProps<'_>,
+    props: &PowerShellPermissionRequestProps,
+    suggestions: Vec<PermissionUpdate>,
     yes_input_mode: bool,
     no_input_mode: bool,
     editable_prefix: Option<String>,
 ) -> Vec<PowerShellPermissionOption> {
     powershell_tool_use_options(PowerShellToolUseOptionsInput {
-        suggestions: props.suggestions.clone(),
+        suggestions,
         yes_input_mode,
         no_input_mode,
         editable_prefix,
-        editable_prefix_input_enabled: props.editable_prefix_input_enabled,
         current_cwd: current_cwd(props),
     })
+}
+
+/// Maps to: CC `PowerShellPermissionRequest.tsx:65-70`: the
+/// `tengu_destructive_command_warning` gate over the PowerShell pattern table
+/// (`tools/PowerShellTool/destructiveCommandWarning.ts`), not Bash's.
+pub fn powershell_destructive_warning(command: &str) -> Option<String> {
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::DestructiveCommandWarning,
+    )
+    .then(|| {
+        crate::tools::powershell_tool::destructive_command_warning::get_destructive_command_warning(
+            command,
+        )
+        .map(str::to_string)
+    })
+    .flatten()
+}
+
+/// Maps to: CC `PowerShellPermissionRequest.tsx:83-85`: the editable prefix
+/// starts as the command itself, or as nothing for a multiline command (whose
+/// "don't ask again" option `powershellToolUseOptions` then hides).
+pub fn powershell_initial_editable_prefix(command: &str) -> Option<String> {
+    (!command.contains('\n')).then(|| command.to_string())
 }
 
 fn sync_feedback_text(
@@ -249,8 +267,8 @@ fn sync_feedback_text(
 
 /// Maps to: CC `PowerShellPermissionRequest` render path.
 #[component]
-pub fn PowerShellPermissionRequest<'a>(
-    props: &mut PowerShellPermissionRequestProps<'a>,
+pub fn PowerShellPermissionRequest(
+    props: &mut PowerShellPermissionRequestProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
@@ -272,9 +290,15 @@ pub fn PowerShellPermissionRequest<'a>(
     let request = props.request.clone().unwrap_or_else(default_request);
     // CC `PowerShellPermissionRequest.tsx:119`.
     super::hooks::use_permission_request_logging(&mut hooks, &request.tool_use_id);
+    // CC `usePermissionExplainerUI` reads `isPermissionExplainerEnabled()`
+    // (`PermissionExplanation.tsx:101`), a config-only gate.
+    let explainer_enabled =
+        crate::utils::permissions::permission_explainer::is_permission_explainer_enabled(
+            &crate::utils::config::load_global_config(),
+        );
     let explanation = use_permission_explanation(
         &mut hooks,
-        props.explainer_enabled,
+        explainer_enabled,
         props.explainer_visible,
         props.explainer_load_state.clone(),
         request.tool_name.clone(),
@@ -286,24 +310,26 @@ pub fn PowerShellPermissionRequest<'a>(
     props.explainer_load_state = explanation.load_state();
     let command = powershell_command_from_request(&request);
     let input_description = powershell_description_from_request(&request);
+    // CC `:65-70`, read in the render body.
+    let destructive_warning = powershell_destructive_warning(&command);
+    // CC `:124-127`: the permission result's suggestions.
+    let suggestions = request.suggestions.clone();
     let app_store = hooks
         .try_use_context::<crate::state::store::AppStore>()
         .map(|store| store.clone());
     let mut feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
     let accept_feedback = hooks.use_state(String::new);
     let reject_feedback = hooks.use_state(String::new);
-    let editable_prefix_value =
-        hooks.use_state(|| props.editable_prefix.clone().unwrap_or_default());
+    // CC `:83-85`, then the user's edits.
+    let editable_prefix_value = hooks.use_state(|| powershell_initial_editable_prefix(&command));
 
     let feedback_snapshot = feedback_state.read().clone();
     let yes_input_mode = props.yes_input_mode || feedback_snapshot.yes_input_mode;
     let no_input_mode = props.no_input_mode || feedback_snapshot.no_input_mode;
-    let editable_prefix_for_options = props
-        .editable_prefix
-        .as_ref()
-        .map(|_| editable_prefix_value.read().clone());
+    let editable_prefix_for_options = editable_prefix_value.read().clone();
     let options = build_options(
         props,
+        suggestions.clone(),
         yes_input_mode,
         no_input_mode,
         editable_prefix_for_options,
@@ -404,10 +430,7 @@ pub fn PowerShellPermissionRequest<'a>(
         let mut selection = PowerShellPermissionSelection::new(value);
         selection.accept_feedback = trimmed_option(Some(&accept_feedback.read()));
         selection.reject_feedback = trimmed_option(Some(&reject_feedback.read()));
-        selection.editable_prefix = props
-            .editable_prefix
-            .as_ref()
-            .map(|_| editable_prefix_value.read().clone());
+        selection.editable_prefix = editable_prefix_value.read().clone();
         // CC `case 'no': handleReject(rejectFeedback.trim())` — without
         // feedback it counts as an escape (`useShellPermissionFeedback.ts:87-98`).
         if value == PowerShellToolUseOptionValue::No
@@ -428,7 +451,11 @@ pub fn PowerShellPermissionRequest<'a>(
         if value == PowerShellToolUseOptionValue::No {
             (props.on_reject)(());
         }
-        (props.on_select)(selection);
+        (props.on_select)(powershell_tool_use_selection_to_prompt_response(
+            &selection,
+            &request,
+            &suggestions,
+        ));
     } else if cancelled {
         // CC `onCancel={() => handleReject()}`: no, without feedback whatever
         // was typed, and an escape.
@@ -436,8 +463,10 @@ pub fn PowerShellPermissionRequest<'a>(
             count_shell_permission_escape(store);
         }
         (props.on_reject)(());
-        (props.on_select)(PowerShellPermissionSelection::new(
-            PowerShellToolUseOptionValue::No,
+        (props.on_select)(powershell_tool_use_selection_to_prompt_response(
+            &PowerShellPermissionSelection::new(PowerShellToolUseOptionValue::No),
+            &request,
+            &suggestions,
         ));
     }
 
@@ -469,7 +498,7 @@ pub fn PowerShellPermissionRequest<'a>(
         footer_parts.push("Tab to amend".to_string());
     }
     if let Some(explainer_hint) =
-        permission_explainer_footer_hint(props.explainer_enabled, props.explainer_visible)
+        permission_explainer_footer_hint(explainer_enabled, props.explainer_visible)
     {
         footer_parts.push(explainer_hint);
     }
@@ -492,7 +521,8 @@ pub fn PowerShellPermissionRequest<'a>(
                     )
                 }
                 PermissionDecisionDebugInfo(
-                    runtime_permission_result: props.runtime_permission_result.clone(),
+                    // CC `:264` `permissionResult={toolUseConfirm.permissionResult}`.
+                    runtime_permission_result: request.permission_result.clone(),
                     tool_name: Some("PowerShell".to_string()),
                 )
                 #(props.debug_option_enabled.then(|| element! {
@@ -529,7 +559,7 @@ pub fn PowerShellPermissionRequest<'a>(
                     tool_type: PermissionRuleToolType::Command,
                     permission_mode: request.mode,
                 )
-                #(props.destructive_warning.as_ref().filter(|warning| !warning.trim().is_empty()).map(|warning| element! {
+                #(destructive_warning.as_ref().filter(|warning| !warning.trim().is_empty()).map(|warning| element! {
                     View(margin_bottom: 1u32) {
                         Text(content: warning.clone(), color: theme.warning, wrap: TextWrap::Wrap)
                     }
@@ -549,7 +579,7 @@ pub fn PowerShellPermissionRequest<'a>(
                         match key.as_str() {
                             "yes" => accept_feedback.set(text),
                             "no" => reject_feedback.set(text),
-                            _ => editable_prefix_value.set(text),
+                            _ => editable_prefix_value.set(Some(text)),
                         }
                     }),
                     on_input_submit: Handler::from(move |(key, _text): (String, String)| {
@@ -613,7 +643,22 @@ mod tests {
         }
     }
 
-    fn render_powershell(props: PowerShellPermissionRequestProps<'static>) -> String {
+    /// `request` with the suggestion the PowerShell permission check makes
+    /// for an exact command (`powershell_permissions.rs`), a local-settings
+    /// allow rule for `rule`.
+    fn with_suggestion(mut request: PermissionRequestData, rule: &str) -> PermissionRequestData {
+        request.suggestions = vec![PermissionUpdate::AddRules {
+            destination: PermissionUpdateDestination::LocalSettings,
+            behavior: PermissionBehavior::Allow,
+            rules: vec![PermissionRuleValue::new(
+                "PowerShell",
+                Some(rule.to_string()),
+            )],
+        }];
+        request
+    }
+
+    fn render_powershell(props: PowerShellPermissionRequestProps) -> String {
         element! {
             // The dialog writes AppState (`usePermissionRequestLogging`).
             ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
@@ -621,13 +666,8 @@ mod tests {
                 PowerShellPermissionRequest(
                     request: props.request,
                     worker_badge: props.worker_badge,
-                    suggestions: props.suggestions,
-                    destructive_warning: props.destructive_warning,
                     explainer_visible: props.explainer_visible,
-                    explainer_enabled: props.explainer_enabled,
                     explainer_load_state: props.explainer_load_state,
-                    editable_prefix: props.editable_prefix,
-                    editable_prefix_input_enabled: props.editable_prefix_input_enabled,
                     yes_input_mode: props.yes_input_mode,
                     no_input_mode: props.no_input_mode,
                     current_cwd: props.current_cwd,
@@ -639,8 +679,8 @@ mod tests {
         .to_string()
     }
 
-    /// Shows what `on_select` received, and the store's escape count, so a
-    /// test can wait for the frame that carries them.
+    /// Shows the answer `on_select` received, and the store's escape count,
+    /// so a test can wait for the frame that carries them.
     #[component]
     fn PowerShellSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let store = hooks.use_const(|| {
@@ -652,13 +692,12 @@ mod tests {
         let runtime = hooks.use_const(
             crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
         );
-        let mut result = hooks.use_state(|| None::<PowerShellPermissionSelection>);
-        let shown = result.read().as_ref().map(|selection| {
+        let result = hooks.use_state(|| None::<PermissionPromptResponse>);
+        let shown = result.read().as_ref().map(|response| {
             format!(
-                "selected={} accept={:?} reject={:?} escapes={}",
-                selection.value.as_str(),
-                selection.accept_feedback,
-                selection.reject_feedback,
+                "selected={:?} feedback={:?} escapes={}",
+                response.choice,
+                response.feedback,
                 store.get().attribution.escape_count,
             )
         });
@@ -669,7 +708,10 @@ mod tests {
                         View(flex_direction: FlexDirection::Column) {
                             PowerShellPermissionRequest(
                                 request: Some(powershell_request("Get-Process", "List processes")),
-                                on_select: move |selection| result.set(Some(selection)),
+                                on_select: move |response: PermissionPromptResponse| {
+                                    let mut result = result;
+                                    result.set(Some(response));
+                                },
                             )
                             #(shown.map(|text| element! { Text(content: text) }))
                         }
@@ -721,7 +763,7 @@ mod tests {
     fn powershell_permission_keys_follow_the_shared_select() {
         let last = drive_powershell(vec![(key(KeyCode::Char('2')), "selected=")]);
         assert!(
-            last.contains("selected=no accept=None reject=None escapes=1"),
+            last.contains("selected=Deny feedback=None escapes=1"),
             "frame=\n{last}"
         );
 
@@ -732,13 +774,13 @@ mod tests {
             (key(KeyCode::Enter), "selected="),
         ]);
         assert!(
-            last.contains("selected=yes accept=Some(\"ok\") reject=None escapes=0"),
+            last.contains("selected=AllowOnce feedback=Some(\"ok\") escapes=0"),
             "frame=\n{last}"
         );
 
         let last = drive_powershell(vec![(key(KeyCode::Esc), "selected=")]);
         assert!(
-            last.contains("selected=no accept=None reject=None escapes=1"),
+            last.contains("selected=Deny feedback=None escapes=1"),
             "frame=\n{last}"
         );
     }
@@ -767,23 +809,20 @@ mod tests {
         );
     }
 
+    /// A single-line command: the "don't ask again" option is the editable
+    /// prefix input, prefilled with the command (CC `:83-85`).
     #[test]
     fn powershell_permission_request_renders_official_dialog_copy_options_and_footer() {
         let text = render_powershell(PowerShellPermissionRequestProps {
-            request: Some(powershell_request("Get-ChildItem -Recurse", "List files")),
+            request: Some(with_suggestion(
+                powershell_request("Get-ChildItem -Recurse", "List files"),
+                "Get-ChildItem -Recurse",
+            )),
             worker_badge: Some(WorkerBadgeProps {
                 name: "builder".to_string(),
                 color: None,
             }),
             current_cwd: Some("C:/repo".to_string()),
-            suggestions: vec![PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::LocalSettings,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new(
-                    "PowerShell",
-                    Some("Get-ChildItem:*".to_string()),
-                )],
-            }],
             ..PowerShellPermissionRequestProps::default()
         });
 
@@ -794,7 +833,7 @@ mod tests {
         assert!(text.contains("Do you want to proceed?"), "canvas=\n{text}");
         assert!(text.contains("Yes"), "canvas=\n{text}");
         assert!(
-            text.contains("Yes, and don't ask again for Get-ChildItem commands in C:/repo"),
+            text.contains("Yes, and don’t ask again for: Get-ChildItem -Recurse"),
             "canvas=\n{text}"
         );
         assert!(text.contains("No"), "canvas=\n{text}");
@@ -805,6 +844,34 @@ mod tests {
         assert!(
             !text.contains("Enter to confirm · Esc to cancel"),
             "PowerShellPermissionRequest uses PermissionDialog, not generic Dialog guide; canvas=\n{text}"
+        );
+    }
+
+    /// CC `:83-85`: a multiline command starts with no editable prefix, so
+    /// the "don't ask again" option falls back to the suggestions' label
+    /// (`powershellToolUseOptions.tsx:56-92`).
+    #[test]
+    fn a_multiline_powershell_command_has_no_editable_prefix() {
+        let text = render_powershell(PowerShellPermissionRequestProps {
+            request: Some(with_suggestion(
+                powershell_request("Get-ChildItem\nGet-Date", "List files"),
+                "Get-ChildItem:*",
+            )),
+            current_cwd: Some("C:/repo".to_string()),
+            ..PowerShellPermissionRequestProps::default()
+        });
+        assert!(
+            text.contains("Yes, and don't ask again for Get-ChildItem commands in C:/repo"),
+            "canvas=\n{text}"
+        );
+        assert!(!text.contains("don’t ask again for:"), "canvas=\n{text}");
+        assert_eq!(
+            powershell_initial_editable_prefix("Get-ChildItem\nGet-Date"),
+            None
+        );
+        assert_eq!(
+            powershell_initial_editable_prefix("Get-ChildItem").as_deref(),
+            Some("Get-ChildItem")
         );
     }
 
@@ -832,7 +899,6 @@ mod tests {
 
         let with_reason = render_powershell(PowerShellPermissionRequestProps {
             request: Some(request),
-            destructive_warning: Some("This command may be destructive".to_string()),
             ..PowerShellPermissionRequestProps::default()
         });
 
@@ -845,16 +911,17 @@ mod tests {
             with_reason.contains("command."),
             "toolType is \"command\" at CC :278; canvas=\n{with_reason}"
         );
-        // CC :276-279 sits ABOVE the :280-284 destructiveWarning block.
+        // CC :276-279 opens the column Box, above the :280-284
+        // destructiveWarning block and the question.
         let explanation_at = with_reason
             .find("Permission rule PowerShell(Remove-Item:*)")
             .expect("explanation rendered");
-        let warning_at = with_reason
-            .find("This command may be destructive")
-            .expect("destructive warning rendered");
+        let question_at = with_reason
+            .find("Do you want to proceed?")
+            .expect("question rendered");
         assert!(
-            explanation_at < warning_at,
-            "explanation must precede the destructive warning; canvas=\n{with_reason}"
+            explanation_at < question_at,
+            "explanation must precede the question; canvas=\n{with_reason}"
         );
 
         let without_reason = render_powershell(PowerShellPermissionRequestProps {
@@ -873,10 +940,11 @@ mod tests {
 
     #[test]
     fn powershell_permission_request_renders_explainer_content_and_footer_hint() {
+        // The explainer is on: the config leaves `permissionExplainerEnabled`
+        // unset.
         let text = render_powershell(PowerShellPermissionRequestProps {
             request: Some(powershell_request("Get-ChildItem", "List files")),
             explainer_visible: true,
-            explainer_enabled: true,
             explainer_load_state: PermissionExplanationLoadState::Ready(PermissionExplanation {
                 risk_level: RiskLevel::Medium,
                 explanation: "Lists directory entries.".to_string(),
@@ -928,24 +996,46 @@ mod tests {
             reject_response.feedback.as_deref(),
             Some("use Get-Service instead")
         );
+
+        // CC `(editablePrefix ?? '').trim()` (`:170`): JS `trim()`, which also
+        // strips U+FEFF.
+        let mut prefix_selection =
+            PowerShellPermissionSelection::new(PowerShellToolUseOptionValue::YesPrefixEdited);
+        prefix_selection.editable_prefix = Some("\u{feff}Get-Process ".to_string());
+        let prefix_response =
+            powershell_tool_use_selection_to_prompt_response(&prefix_selection, &request, &[]);
+        assert_eq!(
+            prefix_response.permission_updates,
+            vec![PermissionUpdate::AddRules {
+                destination: PermissionUpdateDestination::LocalSettings,
+                behavior: PermissionBehavior::Allow,
+                rules: vec![PermissionRuleValue::new(
+                    "PowerShell",
+                    Some("Get-Process".to_string())
+                )],
+            }]
+        );
     }
 
+    /// No destructive warning: CC reads it behind
+    /// `tengu_destructive_command_warning`, whose default is off (`:65-70`).
     #[test]
-    fn powershell_permission_request_renders_destructive_warning() {
+    fn powershell_permission_request_shows_no_destructive_warning_by_default() {
         let text = render_powershell(PowerShellPermissionRequestProps {
             request: Some(powershell_request(
                 "Remove-Item -Recurse target",
                 "Remove output",
             )),
-            destructive_warning: Some("This command may be destructive".to_string()),
             ..PowerShellPermissionRequestProps::default()
         });
 
         assert!(text.contains("PowerShell command"), "canvas=\n{text}");
-        assert!(
-            text.contains("This command may be destructive"),
-            "canvas=\n{text}"
-        );
+        let warning =
+            crate::tools::powershell_tool::destructive_command_warning::get_destructive_command_warning(
+                "Remove-Item -Recurse target",
+            )
+            .expect("the command has a warning to show");
+        assert!(!text.contains(warning), "canvas=\n{text}");
     }
 
     #[test]
@@ -961,8 +1051,8 @@ mod tests {
                 ContextProvider(value: Context::owned(*theme::current())) {
                     PowerShellPermissionRequest(
                     request: Some(powershell_request("Get-Process", "List processes")),
-                    on_select: move |value| {
-                        selected_for_handler.lock().expect("selected mutex").push(value);
+                    on_select: move |response: PermissionPromptResponse| {
+                        selected_for_handler.lock().expect("selected mutex").push(response.choice);
                     },
                     )
                 }
@@ -983,16 +1073,8 @@ mod tests {
         // Enter dispatches it, Esc dispatches it again; the dialog stays
         // mounted here, where a parent would close it on the first.
         assert_eq!(
-            selected
-                .lock()
-                .expect("selected mutex")
-                .iter()
-                .map(|selection| selection.value)
-                .collect::<Vec<_>>(),
-            vec![
-                PowerShellToolUseOptionValue::No,
-                PowerShellToolUseOptionValue::No
-            ]
+            *selected.lock().expect("selected mutex"),
+            vec![PermissionPromptChoice::Deny, PermissionPromptChoice::Deny]
         );
     }
 }

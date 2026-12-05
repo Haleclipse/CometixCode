@@ -132,7 +132,6 @@ pub struct BashToolUseOptionsInput {
     pub yes_input_mode: bool,
     pub no_input_mode: bool,
     pub editable_prefix: Option<String>,
-    pub editable_prefix_input_enabled: bool,
     pub current_cwd: String,
 }
 
@@ -199,7 +198,6 @@ pub fn bash_tool_use_options(input: BashToolUseOptionsInput) -> Vec<BashPermissi
     // not restricted by allowManagedPermissionRulesOnly.
     if crate::utils::permissions::permissions_loader::should_show_always_allow_options() {
         if input.editable_prefix.is_some()
-            && input.editable_prefix_input_enabled
             && !has_non_bash_suggestions(&input.suggestions)
             && !input.suggestions.is_empty()
         {
@@ -340,7 +338,6 @@ mod tests {
                 Some("npm run:*".to_string()),
             )])],
             editable_prefix: Some("npm run:*".to_string()),
-            editable_prefix_input_enabled: true,
             ..base_input()
         });
 
@@ -379,7 +376,6 @@ mod tests {
                 Some("npm run:*".to_string()),
             )])],
             editable_prefix: Some("npm run:*".to_string()),
-            editable_prefix_input_enabled: true,
             ..base_input()
         });
         assert_eq!(
@@ -416,7 +412,6 @@ mod tests {
         let options = bash_tool_use_options(BashToolUseOptionsInput {
             suggestions: vec![add_directories(vec!["/repo/logs"])],
             editable_prefix: Some("cargo:*".to_string()),
-            editable_prefix_input_enabled: true,
             ..base_input()
         });
 
