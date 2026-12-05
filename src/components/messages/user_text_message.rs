@@ -15,6 +15,7 @@ use super::user_plan_message::UserPlanMessage;
 use super::user_prompt_message::UserPromptMessage;
 use super::user_resource_update_message::UserResourceUpdateMessage;
 use super::user_teammate_message::UserTeammateMessage;
+use crate::components::interrupted_by_user::InterruptedByUser;
 use crate::components::message_response::MessageResponse;
 // Maps to: CC UserTextMessage.tsx — tags come from constants/xml. (CC spells
 // bash-stdout / bash-stderr / local-command-stdout / local-command-stderr /
@@ -27,7 +28,6 @@ use crate::constants::xml::{
     TEAMMATE_MESSAGE_TAG, TICK_TAG,
 };
 use crate::utils::messages::{INTERRUPT_MESSAGE, INTERRUPT_MESSAGE_FOR_TOOL_USE, extract_tag};
-use crate::utils::theme::Theme;
 use iocraft::prelude::*;
 
 const NO_CONTENT_MESSAGE: &str = "(no content)";
@@ -45,11 +45,7 @@ pub struct UserTextMessageProps {
 }
 
 #[component]
-pub fn UserTextMessage(
-    props: &UserTextMessageProps,
-    hooks: Hooks,
-) -> impl Into<AnyElement<'static>> {
-    let theme = hooks.use_context::<Theme>();
+pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'static>> {
     let text = props.content.as_str();
 
     if text.trim() == NO_CONTENT_MESSAGE {
@@ -107,9 +103,12 @@ pub fn UserTextMessage(
         .into_any();
     }
 
+    // CC `UserTextMessage.tsx:82-92`.
     if text == INTERRUPT_MESSAGE || text == INTERRUPT_MESSAGE_FOR_TOOL_USE {
         return element! {
-            MessageResponse(content: "Interrupted by user".to_string(), color: Some(theme.inactive))
+            MessageResponse(height: Some(1)) {
+                InterruptedByUser
+            }
         }
         .into_any();
     }
@@ -278,6 +277,24 @@ mod tests {
         }
         .render(None)
         .to_string()
+    }
+
+    /// CC `UserTextMessage.tsx:82-92` (UI-033): both interrupt markers render
+    /// `InterruptedByUser` under the response gutter.
+    #[test]
+    fn interrupt_markers_render_interrupted_by_user() {
+        for marker in [INTERRUPT_MESSAGE, INTERRUPT_MESSAGE_FOR_TOOL_USE] {
+            let rendered = render_user_text(marker, false);
+            assert!(
+                rendered.contains("⎿")
+                    && rendered.contains("Interrupted · What should Claude do instead?"),
+                "{marker}: {rendered}"
+            );
+            assert!(
+                !rendered.contains("Interrupted by user"),
+                "{marker}: {rendered}"
+            );
+        }
     }
 
     #[test]

@@ -210,7 +210,7 @@ pub fn create_user_interruption_message(tool_use: bool) -> crate::types::message
 pub const NO_CONTENT_MESSAGE: &str = "(no content)";
 pub const NO_RESPONSE_REQUESTED: &str = "No response requested.";
 
-/// Maps to: CC `utils/messages.ts:689-718` `isNotEmptyMessage`. Progress,
+/// Maps to: CC `utils/messages.ts:689-720` `isNotEmptyMessage`. Progress,
 /// attachment and system messages always count; a user or assistant message
 /// with no block does not, one with several does, and a lone text block
 /// counts unless it is blank, `(no content)` or the tool-use interrupt

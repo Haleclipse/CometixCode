@@ -103,7 +103,7 @@ pub(crate) fn last_thinking_block_in_turn(normalized: &[RenderableMessage]) -> O
                 }
                 // CC's `normalizedMessages` drops what `isNotEmptyMessage`
                 // rejects — the tool-use interrupt marker among them — so the
-                // search passes over it.
+                // search passes over it (the rows here are not filtered).
                 if !crate::utils::messages::is_not_empty_message(&Message::User(message.clone())) {
                     continue;
                 }
@@ -225,11 +225,50 @@ fn compact_aware_messages(
     }
 }
 
-/// Maps to official `normalizeMessages(messages).filter(isNotEmptyMessage)`.
-/// Current `RenderableMessage` values are already normalized at the query or
-/// session-loading mapper seam, so this is intentionally identity-preserving.
+/// Maps to: CC `Messages.tsx:437`
+/// `normalizeMessages(messages).filter(isNotEmptyMessage)`. The rows are
+/// already normalized at the query or session-loading mapper seam; this keeps
+/// the ones `isNotEmptyMessage` keeps (`utils/messages.ts:689-720`) —
+/// dropping, among others, the `[Request interrupted by user for tool use]`
+/// marker a rejected permission leaves under its tool, which the tool's own
+/// rejected row already reports. The groups are built later, so none is here.
 pub(crate) fn normalize_messages(messages: &[RenderableMessage]) -> Vec<RenderableMessage> {
-    messages.to_vec()
+    use crate::types::message::Message;
+    use crate::utils::messages::is_not_empty_message;
+    // A user or assistant row holds the message `isNotEmptyMessage` reads:
+    // it is moved into a `Message` for the check and back out, not copied.
+    messages
+        .iter()
+        .cloned()
+        .filter_map(|RenderableMessage { uuid, kind }| {
+            let kind = match kind {
+                RenderableMessageKind::User { message } => {
+                    let message = Message::User(message);
+                    if !is_not_empty_message(&message) {
+                        return None;
+                    }
+                    let Message::User(message) = message else {
+                        return None;
+                    };
+                    RenderableMessageKind::User { message }
+                }
+                RenderableMessageKind::Assistant { message } => {
+                    let message = Message::Assistant(message);
+                    if !is_not_empty_message(&message) {
+                        return None;
+                    }
+                    let Message::Assistant(message) = message else {
+                        return None;
+                    };
+                    RenderableMessageKind::Assistant { message }
+                }
+                // CC `:690-696`: progress, attachment and system messages
+                // always count; the groups are built later.
+                other => other,
+            };
+            Some(RenderableMessage { uuid, kind })
+        })
+        .collect()
 }
 
 /// Maps to the null-rendering/user-message filters in `Messages.tsx`.
@@ -260,8 +299,8 @@ pub(crate) fn filter_non_rendering_messages(
         .into_iter()
         .filter(|message| {
             // Maps to: CC `Messages.tsx:588-590` — progress messages feed the
-            // lookups (built from the unfiltered normalized array) but never
-            // render as rows themselves.
+            // lookups (built from `normalizedMessages`, before this filter)
+            // but never render as rows themselves.
             !matches!(&message.kind, RenderableMessageKind::Progress { .. })
                 && !crate::components::messages::null_rendering_attachments::is_null_rendering_attachment(
                     message,
@@ -1814,8 +1853,10 @@ impl Component for MessagesImpl {
         );
         // CC `Messages.tsx:455-481`, a `useMemo` over `normalizedMessages`,
         // `hidePastThinking` and the visibility; off the transcript screen it
-        // returns before searching. `normalize_messages` is the identity here,
-        // so the search reads the rows Messages was given.
+        // returns before searching. The search reads the rows Messages was
+        // given: it passes over the user rows `normalize_messages` drops, and
+        // the assistant rows it drops hold no thinking block, so the result is
+        // the one CC finds in `normalizedMessages`.
         let last_thinking_block_id = hooks.use_memo(
             || {
                 last_thinking_block_id(
@@ -2306,6 +2347,55 @@ mod tests {
                 "complete retained frame lost row {index}; canvas=\n{rendered}"
             );
         }
+    }
+
+    /// UI-037: a permission rejected with Esc leaves the tool's REJECT result
+    /// and the `[Request interrupted by user for tool use]` marker. CC shows
+    /// one line under the tool — the rejected row (`UserToolRejectMessage` →
+    /// `FallbackToolUseRejectedMessage`) — and drops the marker
+    /// (`Messages.tsx:437`, `utils/messages.ts:715-718`).
+    #[test]
+    fn a_rejected_tool_shows_one_interrupted_line() {
+        // Fullscreen off, as in the external build that was checked live:
+        // `isFullscreenEnvEnabled()` defaults on for internal builds
+        // (`utils/fullscreen.ts:128`), which makes every Bash call collapsible
+        // (`utils/collapseReadSearch.ts:221-226`) and folds this one into a
+        // read/search group.
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _fullscreen = EnvVarGuard::set("CLAUDE_CODE_NO_FLICKER", "0");
+        let current_theme = *theme::current();
+        let rows = Arc::new(vec![
+            tool_use_named("a1", "toolu_rejected", "Bash", "touch x"),
+            tool_result("r1", "toolu_rejected", ToolResultStatus::Rejected),
+            RenderableMessage::user("m1", crate::utils::messages::INTERRUPT_MESSAGE_FOR_TOOL_USE),
+        ]);
+        let tools = Arc::new(crate::tools::get_all_base_tools());
+        let rendered = element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        Messages(
+                            messages: Arc::clone(&rows),
+                            tools: Arc::clone(&tools),
+                            hide_logo: true,
+                            is_loading: false,
+                        )
+                    }.into_any()),
+                )
+            }
+        }
+        .render(Some(80))
+        .to_string();
+
+        assert_eq!(
+            rendered.matches("Interrupted").count(),
+            1,
+            "canvas=\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Interrupted · What should Claude do instead?"),
+            "canvas=\n{rendered}"
+        );
     }
 
     /// CC `Messages.tsx:1105-1107` makes every transcript row static, which
@@ -4138,8 +4228,57 @@ mod tests {
         assert!(!can_animate(false, 0, true));
     }
 
+    /// CC `Messages.tsx:437`, `utils/messages.ts:689-720`: the normalized
+    /// rows keep what `isNotEmptyMessage` keeps. The tool-use interrupt marker
+    /// a rejected permission leaves goes (UI-037), as do a blank text,
+    /// "(no content)" and an empty assistant text; the plain interrupt marker,
+    /// a message of several blocks and system rows stay. u6 is the function's
+    /// own rule (`:706-709`); production rows reach Messages already split one
+    /// block per row at the mapper seam, as CC's `normalizeMessages` splits
+    /// them before the filter. A blank assistant text with its identity
+    /// sibling is still a lone blank block.
     #[test]
-    fn official_pipeline_stages_are_identity_for_current_mock_shape() {
+    fn normalize_messages_keeps_what_is_not_empty_message_keeps() {
+        use crate::types::message::{AssistantContent, AssistantMessageIdentity, UserContent};
+        use crate::utils::messages::{
+            INTERRUPT_MESSAGE, INTERRUPT_MESSAGE_FOR_TOOL_USE, NO_CONTENT_MESSAGE,
+        };
+        let input = vec![
+            RenderableMessage::user("u1", "hello"),
+            RenderableMessage::user("u2", INTERRUPT_MESSAGE_FOR_TOOL_USE),
+            RenderableMessage::user("u3", INTERRUPT_MESSAGE),
+            RenderableMessage::user("u4", "   "),
+            RenderableMessage::user("u5", NO_CONTENT_MESSAGE),
+            RenderableMessage::user_blocks(
+                "u6",
+                vec![
+                    UserContent::Text(INTERRUPT_MESSAGE_FOR_TOOL_USE.to_string()),
+                    UserContent::Text("more".to_string()),
+                ],
+            ),
+            RenderableMessage::assistant_block("a1", AssistantContent::Text(String::new())),
+            RenderableMessage::assistant_block("a2", AssistantContent::Text("reply".to_string())),
+            RenderableMessage::assistant_blocks(
+                "a3",
+                vec![
+                    AssistantContent::Text("  ".to_string()),
+                    AssistantContent::MessageIdentity(AssistantMessageIdentity::new(
+                        Some("req_1".to_string()),
+                        Some("msg_1".to_string()),
+                    )),
+                ],
+            ),
+            RenderableMessage::system("s1", "notice"),
+        ];
+        let kept = normalize_messages(&input)
+            .into_iter()
+            .map(|row| row.uuid)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec!["u1", "u3", "u6", "a2", "s1"]);
+    }
+
+    #[test]
+    fn official_pipeline_stages_keep_plain_non_empty_rows_unchanged() {
         let input = vec![
             RenderableMessage::user("u1", "hello"),
             RenderableMessage::system("s1", "notice"),
