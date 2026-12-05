@@ -207,7 +207,9 @@ pub(crate) fn create_in_process_can_use_tool(
                             request.clone(),
                         )
                         .with_worker_badge(worker_badge)
-                        .with_asking_tool_use_context(context);
+                        .with_asking_tool_use_context(context)
+                        // `:226` `assistantMessage`.
+                        .with_assistant_message_usage(assistant_message.usage.clone());
                         let response = tokio::select! {
                             // `biased` is `decisionMade`: an answer that has
                             // already arrived is a decision made, and a
@@ -2572,7 +2574,7 @@ mod tests {
             content: Vec::new(),
             model: None,
             stop_reason: None,
-            usage: None,
+            usage: Some(teammate_usage()),
         };
         let input = serde_json::json!({ "command": "cargo build" });
         block_on(crate::utils::teammate_context::run_with_teammate_context(
@@ -2581,6 +2583,14 @@ mod tests {
         ))
         .expect("the ask does not abort")
         .expect("an installed canUseTool decides")
+    }
+
+    /// The usage of the teammate's asking assistant message.
+    fn teammate_usage() -> crate::types::message::TokenUsage {
+        crate::types::message::TokenUsage {
+            input_tokens: 77,
+            ..Default::default()
+        }
     }
 
     fn subagent_reject() -> String {
@@ -2643,6 +2653,8 @@ mod tests {
                 .map(|badge| badge.name.as_str()),
             Some("reviewer")
         );
+        // CC `:226` `assistantMessage`: the teammate's own.
+        assert_eq!(queued.assistant_message_usage, Some(teammate_usage()));
         let paused = task_in(&task_id, &store)
             .expect("task registered")
             .total_paused_ms

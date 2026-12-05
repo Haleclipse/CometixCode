@@ -159,7 +159,8 @@ fn push_permission_row(
         // the row records the context of the caller that is parked on the
         // promise, so `recheckPermission` re-evaluates against THAT context.
         ask.app_store,
-    );
+    )
+    .with_assistant_message_usage(ask.assistant_message_usage);
     // Maps to: CC `inProcessRunner.ts:229-232` — the in-process teammate's
     // queue entry carries `workerBadge` so the leader dialog shows who is
     // asking.
@@ -204,6 +205,7 @@ pub(crate) async fn handle_interactive_permission(
     request: PermissionRequest,
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
+    assistant_message: &crate::types::message::AssistantMessage,
     await_automated_checks_before_dialog: bool,
 ) -> crate::types::permissions::PermissionDecision {
     use crate::hooks::use_can_use_tool::{cancel_and_abort_decision, decision_for_dialog_answer};
@@ -227,7 +229,9 @@ pub(crate) async fn handle_interactive_permission(
             // context whose `getAppState` is `agentGetAppState`
             // (`runAgent.ts:416-497`), so the leader's recheck sweep
             // re-evaluates the row against the agent's own view.
-            .with_asking_tool_use_context(context),
+            .with_asking_tool_use_context(context)
+            // `:93` `assistantMessage: ctx.assistantMessage`.
+            .with_assistant_message_usage(assistant_message.usage.clone()),
     ) else {
         return cancel_and_abort_decision(&request.tool_name, context, None, true, Vec::new());
     };
@@ -384,10 +388,11 @@ fn run_permission_request_hooks_detached(
 /// `request` folds CC's `tool` / `input` / `description` / `toolUseID` /
 /// `permissionResult` (see [`crate::types::permissions::PermissionRequest`]);
 /// `permissionPromptStartTimeMs` is stamped at the push
-/// (`interactive_handler.rs#tool_use_confirm_for_request`); CC's
-/// `assistantMessage` is used only for `logPermissionDecision`'s `messageId`
-/// (`PermissionContext.ts:105,120-130`), which this port logs from the query
-/// actor instead.
+/// (`interactive_handler.rs#tool_use_confirm_for_request`); of CC's
+/// `assistantMessage` the row carries the usage, which the plan approval reads
+/// (`ExitPlanModePermissionRequest.tsx:230`) — its other reader,
+/// `logPermissionDecision`'s `messageId` (`PermissionContext.ts:105,120-130`),
+/// this port logs from the query actor instead.
 #[derive(Clone, Debug)]
 pub struct InteractivePermissionAsk {
     pub request: crate::types::permissions::PermissionRequest,
@@ -408,6 +413,10 @@ pub struct InteractivePermissionAsk {
     pub agent_id: Option<String>,
     pub abort_controller: crate::tool::AbortController,
     pub app_store: Option<crate::tool::AppStoreRef>,
+    /// Maps to: CC `interactiveHandler.ts:93` / `inProcessRunner.ts:226`
+    /// `assistantMessage`, as the row's
+    /// [`crate::types::permissions::ToolUseConfirm::assistant_message_usage`].
+    pub assistant_message_usage: Option<crate::types::message::TokenUsage>,
 }
 
 impl InteractivePermissionAsk {
@@ -418,7 +427,16 @@ impl InteractivePermissionAsk {
             agent_id: None,
             abort_controller: crate::tool::AbortController::default(),
             app_store: None,
+            assistant_message_usage: None,
         }
+    }
+
+    pub fn with_assistant_message_usage(
+        mut self,
+        usage: Option<crate::types::message::TokenUsage>,
+    ) -> Self {
+        self.assistant_message_usage = usage;
+        self
     }
 
     pub fn with_asking_tool_use_context(mut self, context: &crate::tool::ToolUseContext) -> Self {

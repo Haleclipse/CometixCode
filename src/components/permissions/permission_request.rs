@@ -72,6 +72,11 @@ pub struct PermissionRequestProps {
     /// dialogs call it on their reject paths, and `app:interrupt` does
     /// (`:206-214`).
     pub on_reject: Handler<()>,
+    /// Maps to: CC `toolUseConfirm.assistantMessage.message.usage`
+    /// (`PermissionRequest.tsx:138`), the row's
+    /// [`crate::types::permissions::ToolUseConfirm::assistant_message_usage`],
+    /// which the plan approval reads (`ExitPlanModePermissionRequest.tsx:230`).
+    pub assistant_message_usage: Option<crate::types::message::TokenUsage>,
 }
 
 #[component]
@@ -223,6 +228,7 @@ pub fn PermissionRequest(
                 worker_badge: props.worker_badge.clone(),
                 on_reject: props.on_reject.clone(),
                 on_select: on_select_response,
+                assistant_message_usage: props.assistant_message_usage.clone(),
             )
         }
         .into_any();
@@ -1784,6 +1790,29 @@ mod tests {
         assert!(exit.contains("Ready to code?"), "canvas=\n{exit}");
         assert!(exit.contains("make the change"), "canvas=\n{exit}");
         assert!(exit.contains("Yes, auto-accept edits"), "canvas=\n{exit}");
+
+        // The row's assistant-message usage reaches the plan approval's
+        // context-used label (`ExitPlanModePermissionRequest.tsx:230`).
+        let mut state = crate::state::app_state_store::AppState::default();
+        Arc::make_mut(&mut state.settings).show_clear_context_on_plan_accept = Some(true);
+        let store = crate::state::store::AppStore::new(state, None);
+        let exit = element! {
+            ContextProvider(value: Context::owned(store)) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    PermissionRequest(
+                        request: Some(exit_plan_request()),
+                        on_cancel: move |_| {},
+                        assistant_message_usage: Some(crate::types::message::TokenUsage::default()),
+                    )
+                }
+            }
+        }
+        .render(Some(125))
+        .to_string();
+        assert!(
+            exit.contains("Yes, clear context (0% used) and auto-accept edits"),
+            "canvas=\n{exit}"
+        );
     }
 
     #[test]

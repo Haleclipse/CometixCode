@@ -27,7 +27,7 @@ pub const PERMISSION_MODES: &[&str] = &[
     "auto",
 ];
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionMode {
     #[default]
@@ -569,6 +569,15 @@ pub struct ToolUseConfirm {
     /// `allow` the asking agent's own context would never have produced.
     #[serde(skip)]
     pub asking_app_store: Option<crate::tool::AppStoreRef>,
+    /// Maps to: CC `ToolUseConfirm.assistantMessage.message.usage`
+    /// (`PermissionRequest.tsx:138`), the usage of the assistant message that
+    /// asked — the part of `assistantMessage` a dialog acts on: the plan
+    /// approval's context-used percentage
+    /// (`ExitPlanModePermissionRequest.tsx:230`, `:1014-1043`). The message's
+    /// id, the rest the dialogs read, only goes to analytics. `None` is CC's
+    /// `usage` undefined, which shows no percentage.
+    #[serde(skip)]
+    pub assistant_message_usage: Option<crate::types::message::TokenUsage>,
     /// Maps to CC `ToolUseConfirm.permissionPromptStartTimeMs`.
     pub permission_prompt_start_time_ms: Option<i64>,
     /// Maps to CC `ToolUseConfirm.classifierCheckInProgress`.
@@ -642,6 +651,7 @@ impl ToolUseConfirm {
         Self {
             request,
             asking_app_store: None,
+            assistant_message_usage: None,
             permission_prompt_start_time_ms: None,
             classifier_check_in_progress: false,
             worker_badge: None,
@@ -662,6 +672,16 @@ impl ToolUseConfirm {
     /// `toolUseContext: <the asker's>` on the pushed `ToolUseConfirm`.
     pub fn with_asking_app_store(mut self, app_store: Option<crate::tool::AppStoreRef>) -> Self {
         self.asking_app_store = app_store;
+        self
+    }
+
+    /// Maps to: CC `interactiveHandler.ts:93` / `inProcessRunner.ts:226`
+    /// `assistantMessage: <the asker's>`.
+    pub fn with_assistant_message_usage(
+        mut self,
+        usage: Option<crate::types::message::TokenUsage>,
+    ) -> Self {
+        self.assistant_message_usage = usage;
         self
     }
 

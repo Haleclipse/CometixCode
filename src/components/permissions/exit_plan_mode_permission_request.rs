@@ -6,13 +6,15 @@
 //! edit the plan and Shift+Tab to approve with auto-accept edits, and the
 //! empty-plan branch. The dialog answers as CC's `handleResponse` does —
 //! writing the plan-exit and auto-mode state itself and handing up the
-//! response `toolUseConfirm.onAllow`/`onReject` would get.
+//! response `toolUseConfirm.onAllow`/`onReject` would get. With
+//! `showClearContextOnPlanAccept`, a clear-context option comes first,
+//! labelled with the context the asking message used; choosing it leaves the
+//! plan in `AppState.initialMessage` for the REPL to start a new conversation
+//! with, and rejects.
 //!
-//! Not here: the clear-context options (`showClearContextOnPlanAccept`, the
-//! context-used percentage and `AppState.initialMessage`), naming the
-//! session from the plan, and resizing rejected images (permission-dialog
-//! series PD-3b); Ultraplan (`feature('ULTRAPLAN')`, off in the build); the
-//! fullscreen sticky footer; the `tengu_plan_exit` and
+//! Not here: naming the session from the plan and resizing rejected images
+//! (permission-dialog series PD-3b-2); Ultraplan (`feature('ULTRAPLAN')`, off
+//! in the build); the fullscreen sticky footer; the `tengu_plan_exit` and
 //! `tengu_plan_external_editor_used` events.
 
 use super::permission_dialog::PermissionDialog;
@@ -42,32 +44,40 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Maps to: CC `ResponseValue` (`:106-114`), the values this port reaches:
-/// the clear-context ones come only from options PD-3b adds, and Ultraplan is
-/// built off.
+/// Maps to: CC `ResponseValue` (`:106-114`) but `'ultraplan'`, which is built
+/// off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseValue {
+    YesBypassPermissions,
+    YesAcceptEdits,
     YesAcceptEditsKeepContext,
     YesDefaultKeepContext,
     YesResumeAutoMode,
+    YesAutoClearContext,
     No,
 }
 
 impl ResponseValue {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::YesBypassPermissions => "yes-bypass-permissions",
+            Self::YesAcceptEdits => "yes-accept-edits",
             Self::YesAcceptEditsKeepContext => "yes-accept-edits-keep-context",
             Self::YesDefaultKeepContext => "yes-default-keep-context",
             Self::YesResumeAutoMode => "yes-resume-auto-mode",
+            Self::YesAutoClearContext => "yes-auto-clear-context",
             Self::No => "no",
         }
     }
 
     fn from_value(value: &str) -> Option<Self> {
         [
+            Self::YesBypassPermissions,
+            Self::YesAcceptEdits,
             Self::YesAcceptEditsKeepContext,
             Self::YesDefaultKeepContext,
             Self::YesResumeAutoMode,
+            Self::YesAutoClearContext,
             Self::No,
         ]
         .into_iter()
@@ -115,15 +125,40 @@ impl PlanApprovalOption {
     }
 }
 
-/// Maps to: CC `buildPlanApprovalOptions` (`:935-1012`) without the
-/// clear-context slot (`showClearContext` false until PD-3b) and Ultraplan
-/// (built off): the keep-context slot by priority auto > bypass > edits, the
-/// manual option, and the "No" input row.
+/// Maps to: CC `buildPlanApprovalOptions` (`:935-1012`) without Ultraplan
+/// (built off): with `showClearContext`, the clear-context slot first, by
+/// priority auto > bypass > edits and labelled with the context used; the
+/// keep-context slot by the same priority, the manual option, and the "No"
+/// input row.
 pub fn build_plan_approval_options(
+    show_clear_context: bool,
+    used_percent: Option<u8>,
     is_auto_mode_available: Option<bool>,
     is_bypass_permissions_mode_available: bool,
 ) -> Vec<PlanApprovalOption> {
     let mut options = Vec::new();
+    let used_label = used_percent.map_or(String::new(), |used| format!(" ({used}% used)"));
+    if show_clear_context {
+        let (label, value) = if feature_enabled(FeatureFlag::TranscriptClassifier)
+            && is_auto_mode_available == Some(true)
+        {
+            (
+                format!("Yes, clear context{used_label} and use auto mode"),
+                ResponseValue::YesAutoClearContext,
+            )
+        } else if is_bypass_permissions_mode_available {
+            (
+                format!("Yes, clear context{used_label} and bypass permissions"),
+                ResponseValue::YesBypassPermissions,
+            )
+        } else {
+            (
+                format!("Yes, clear context{used_label} and auto-accept edits"),
+                ResponseValue::YesAcceptEdits,
+            )
+        };
+        options.push(PlanApprovalOption::select(&label, value));
+    }
     // Slot 2: keep-context with elevated mode (same priority: auto > bypass > edits).
     if feature_enabled(FeatureFlag::TranscriptClassifier) && is_auto_mode_available == Some(true) {
         options.push(PlanApprovalOption::select(
@@ -189,6 +224,33 @@ pub fn build_permission_updates(
         });
     }
     updates
+}
+
+/// Maps to: CC `getContextUsedPercent` (`:1014-1043`): the share of the
+/// runtime model's context window the asking message's input used; `None`
+/// without a usage.
+fn get_context_used_percent(
+    usage: Option<&crate::types::message::TokenUsage>,
+    permission_mode: PermissionMode,
+) -> Option<u8> {
+    let usage = usage?;
+    let runtime_model = crate::utils::model::model::get_runtime_main_loop_model(
+        permission_mode,
+        crate::utils::model::model::get_main_loop_model(),
+        false,
+    );
+    let context_window_size = crate::utils::context::get_context_window_for_model(
+        &runtime_model,
+        &crate::bootstrap::state::get_sdk_betas().unwrap_or_default(),
+    );
+    // CC passes `input_tokens` and the two cache counts (`?? 0`) only.
+    let input_usage = crate::types::message::TokenUsage {
+        input_tokens: usage.input_tokens,
+        cache_creation_input_tokens: usage.cache_creation_input_tokens,
+        cache_read_input_tokens: usage.cache_read_input_tokens,
+        ..Default::default()
+    };
+    crate::utils::context::calculate_context_percentages(Some(&input_usage), context_window_size).0
 }
 
 /// CC `toolUseConfirm.input.allowedPrompts as AllowedPrompt[] | undefined`
@@ -328,7 +390,10 @@ fn handle_response(
 
     // CC `:431-452`.
     if transcript_classifier {
-        let going_to_auto = value == ResponseValue::YesResumeAutoMode && auto_mode_gate_enabled;
+        let going_to_auto = matches!(
+            value,
+            ResponseValue::YesResumeAutoMode | ResponseValue::YesAutoClearContext
+        ) && auto_mode_gate_enabled;
         let auto_was_used_during_plan =
             crate::utils::permissions::auto_mode_state::is_auto_mode_active();
         if value != ResponseValue::No && !going_to_auto && auto_was_used_during_plan {
@@ -336,9 +401,70 @@ fn handle_response(
         }
     }
 
-    // CC `:457-540`: every value this port reaches but "No" keeps the
-    // context, so the clear-context branch (PD-3b) is not entered; nor is
-    // `autoNameSessionFromPlan` (`:465-467`, PD-3b) called.
+    // CC `:457-463`.
+    let is_resume_auto_option = transcript_classifier && value == ResponseValue::YesResumeAutoMode;
+    let is_keep_context_option = matches!(
+        value,
+        ResponseValue::YesAcceptEditsKeepContext | ResponseValue::YesDefaultKeepContext
+    ) || is_resume_auto_option;
+    // CC `:465-467` names the session from the plan here
+    // (`autoNameSessionFromPlan`), not ported.
+
+    // CC `:469-540`: a clear-context option leaves the plan for the REPL to
+    // start a new conversation with (`AppState.initialMessage`) and rejects.
+    if value != ResponseValue::No && !is_keep_context_option {
+        let mode = match value {
+            ResponseValue::YesBypassPermissions => PermissionMode::BypassPermissions,
+            ResponseValue::YesAcceptEdits => PermissionMode::AcceptEdits,
+            // "REPL's processInitialMessage handles stripDangerousPermissions
+            // + mode, but does NOT set autoModeActive. Gate-off falls through
+            // to 'default'."
+            ResponseValue::YesAutoClearContext
+                if transcript_classifier && auto_mode_gate_enabled =>
+            {
+                crate::utils::permissions::auto_mode_state::set_auto_mode_active(true);
+                PermissionMode::Auto
+            }
+            _ => PermissionMode::Default,
+        };
+        // CC `:499-504`: the verification instruction is empty in this build
+        // (`CLAUDE_CODE_VERIFY_PLAN` is compiled to `undefined`).
+        // Captured before the REPL regenerates the session id.
+        let transcript_hint = format!(
+            "\n\nIf you need specific details from before exiting plan mode (like exact code snippets, error messages, or content you generated), read the full transcript at: {}",
+            crate::utils::session_storage::get_transcript_path(None).display()
+        );
+        let team_hint = if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+            format!(
+                "\n\nIf this plan can be broken down into multiple independent tasks, consider using the {} tool to create a team and parallelize the work.",
+                crate::tools::team_create_tool::prompt::TEAM_CREATE_TOOL_NAME
+            )
+        } else {
+            String::new()
+        };
+        let feedback_suffix = accept_feedback.as_ref().map_or(String::new(), |feedback| {
+            format!("\n\nUser feedback on this plan: {feedback}")
+        });
+        let mut message = crate::utils::messages::create_user_message(format!(
+            "Implement the following plan:\n\n{}{transcript_hint}{team_hint}{feedback_suffix}",
+            cx.current_plan
+        ));
+        message.plan_content = Some(cx.current_plan.to_string());
+        let allowed_prompts = cx.allowed_prompts.map(<[AllowedPrompt]>::to_vec);
+        cx.store.replace_with(|state| {
+            state.initial_message = Some(crate::state::app_state_store::InitialMessage {
+                message,
+                clear_context: Some(true),
+                mode: Some(mode),
+                allowed_prompts,
+            });
+        });
+        crate::bootstrap::state::set_has_exited_plan_mode(true);
+        // `onDone(); onReject(); toolUseConfirm.onReject()`: the reject
+        // unblocks the query loop.
+        return Some(handle_cancel());
+    }
+
     let answer = |updates: Vec<PermissionUpdate>| {
         let response = PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce)
             .with_permission_updates(updates);
@@ -384,7 +510,12 @@ fn handle_response(
         ),
         ResponseValue::YesDefaultKeepContext => Some(PermissionMode::Default),
         ResponseValue::YesResumeAutoMode if transcript_classifier => Some(PermissionMode::Default),
-        ResponseValue::YesResumeAutoMode | ResponseValue::No => None,
+        // The clear-context values answered above.
+        ResponseValue::YesBypassPermissions
+        | ResponseValue::YesAcceptEdits
+        | ResponseValue::YesAutoClearContext
+        | ResponseValue::YesResumeAutoMode
+        | ResponseValue::No => None,
     };
     if let Some(mode) = keep_context_mode {
         crate::bootstrap::state::set_has_exited_plan_mode(true);
@@ -463,6 +594,8 @@ pub struct ExitPlanModePermissionRequestProps {
     pub on_reject: Handler<()>,
     /// Deterministic adapter seam for permission image-paste tests.
     pub clipboard_image_override: Option<crate::utils::image_paste::ClipboardImage>,
+    /// CC `toolUseConfirm.assistantMessage.message.usage` (`:230`).
+    pub assistant_message_usage: Option<crate::types::message::TokenUsage>,
 }
 
 /// Maps to: CC `ExitPlanModePermissionRequest` (`:199-932`).
@@ -484,18 +617,35 @@ pub fn ExitPlanModePermissionRequest(
     let pasted_contents = hooks.use_state(BTreeMap::<usize, PastedContent>::new);
     let next_paste_id = hooks.use_state(|| 0usize);
 
-    // CC `:233-253`, without the clear-context inputs (PD-3b).
+    // CC `:219-220`.
+    let show_clear_context = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state.settings.show_clear_context_on_plan_accept
+    })
+    .unwrap_or(false);
+    // CC `:230-253`.
+    let mode = tool_permission_context.mode;
     let is_auto_mode_available = tool_permission_context.is_auto_mode_available;
     let is_bypass_permissions_mode_available =
         tool_permission_context.is_bypass_permissions_mode_available;
+    let usage = props.assistant_message_usage.clone();
     let options = hooks.use_memo(
         || {
             build_plan_approval_options(
+                show_clear_context,
+                show_clear_context
+                    .then(|| get_context_used_percent(usage.as_ref(), mode))
+                    .flatten(),
                 is_auto_mode_available,
                 is_bypass_permissions_mode_available,
             )
         },
-        (is_auto_mode_available, is_bypass_permissions_mode_available),
+        (
+            show_clear_context,
+            props.assistant_message_usage.clone(),
+            mode,
+            is_auto_mode_available,
+            is_bypass_permissions_mode_available,
+        ),
     );
     let pasted_contents_snapshot = pasted_contents.read().clone();
     let image_blocks = permission_image_blocks(&pasted_contents_snapshot);
@@ -749,8 +899,15 @@ pub fn ExitPlanModePermissionRequest(
         } else if cancelled {
             Some(handle_cancel())
         } else if accept_edits {
-            // CC `:381-386`, with `showClearContext` false.
-            handle_response(ResponseValue::YesAcceptEditsKeepContext, &cx)
+            // CC `:381-386`.
+            handle_response(
+                if show_clear_context {
+                    ResponseValue::YesAcceptEdits
+                } else {
+                    ResponseValue::YesAcceptEditsKeepContext
+                },
+                &cx,
+            )
         } else {
             None
         };
@@ -1013,6 +1170,8 @@ mod tests {
         with_editor: bool,
         sink: Option<Arc<Mutex<Vec<PermissionPromptResponse>>>>,
         clipboard_image: Option<crate::utils::image_paste::ClipboardImage>,
+        /// The asking message's usage.
+        usage: Option<crate::types::message::TokenUsage>,
     }
 
     /// A store in plan mode with `context` applied to its permission context.
@@ -1070,6 +1229,7 @@ mod tests {
                 ExitPlanModePermissionRequest(
                     request: Some(exit_request()),
                     clipboard_image_override: props.clipboard_image.clone(),
+                    assistant_message_usage: props.usage.clone(),
                     on_select: move |response: PermissionPromptResponse| {
                         let mut calls = calls;
                         calls.write().push(match &response.feedback {
@@ -1120,6 +1280,7 @@ mod tests {
             with_editor: props.with_editor,
             sink: props.sink,
             clipboard_image: props.clipboard_image,
+            usage: props.usage,
         ))
         .into_any()
     }
@@ -1175,7 +1336,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            labels(build_plan_approval_options(Some(true), true)),
+            labels(build_plan_approval_options(false, None, Some(true), true)),
             vec![
                 (
                     "Yes, and use auto mode".to_string(),
@@ -1189,20 +1350,20 @@ mod tests {
             ]
         );
         assert_eq!(
-            labels(build_plan_approval_options(None, true))[0],
+            labels(build_plan_approval_options(false, None, None, true))[0],
             (
                 "Yes, and bypass permissions".to_string(),
                 ResponseValue::YesAcceptEditsKeepContext
             )
         );
         assert_eq!(
-            labels(build_plan_approval_options(Some(false), false))[0],
+            labels(build_plan_approval_options(false, None, Some(false), false))[0],
             (
                 "Yes, auto-accept edits".to_string(),
                 ResponseValue::YesAcceptEditsKeepContext
             )
         );
-        let no = build_plan_approval_options(None, false).remove(2);
+        let no = build_plan_approval_options(false, None, None, false).remove(2);
         assert_eq!(
             no,
             PlanApprovalOption {
@@ -1212,6 +1373,78 @@ mod tests {
                 description: Some("shift+tab to approve with this feedback".to_string()),
             }
         );
+    }
+
+    /// CC `:951-970`: with `showClearContext` the clear-context option comes
+    /// first, by the same priority, labelled with the context used when there
+    /// is a percentage.
+    #[test]
+    fn build_plan_approval_options_puts_the_clear_context_slot_first() {
+        let first = |options: Vec<PlanApprovalOption>| {
+            let first = options.into_iter().next().unwrap();
+            (first.label, first.value)
+        };
+        assert_eq!(
+            first(build_plan_approval_options(
+                true,
+                Some(42),
+                Some(true),
+                true
+            )),
+            (
+                "Yes, clear context (42% used) and use auto mode".to_string(),
+                ResponseValue::YesAutoClearContext
+            )
+        );
+        assert_eq!(
+            first(build_plan_approval_options(true, Some(0), None, true)),
+            (
+                "Yes, clear context (0% used) and bypass permissions".to_string(),
+                ResponseValue::YesBypassPermissions
+            )
+        );
+        let options = build_plan_approval_options(true, None, None, false);
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option.value)
+                .collect::<Vec<_>>(),
+            vec![
+                ResponseValue::YesAcceptEdits,
+                ResponseValue::YesAcceptEditsKeepContext,
+                ResponseValue::YesDefaultKeepContext,
+                ResponseValue::No,
+            ]
+        );
+        assert_eq!(options[0].label, "Yes, clear context and auto-accept edits");
+    }
+
+    /// CC `:1014-1043`: the input, cache creation and cache read tokens over
+    /// the runtime model's window, rounded; output tokens do not count; no
+    /// usage, no percentage.
+    #[test]
+    fn context_used_percent_counts_the_input_against_the_window() {
+        let _env = crate::utils::test_env::IsolatedModelOptions::locked();
+        let window = crate::utils::context::get_context_window_for_model(
+            &crate::utils::model::model::get_runtime_main_loop_model(
+                PermissionMode::Plan,
+                crate::utils::model::model::get_main_loop_model(),
+                false,
+            ),
+            &[],
+        ) as u64;
+        let usage = crate::types::message::TokenUsage {
+            input_tokens: window / 10,
+            cache_creation_input_tokens: window / 10,
+            cache_read_input_tokens: window / 20,
+            output_tokens: window,
+            ..Default::default()
+        };
+        assert_eq!(
+            get_context_used_percent(Some(&usage), PermissionMode::Plan),
+            Some(25)
+        );
+        assert_eq!(get_context_used_percent(None, PermissionMode::Plan), None);
     }
 
     /// CC `:120-150`: the session mode as its external mode — `auto`
@@ -1689,6 +1922,208 @@ mod tests {
                         .is_some_and(|rules| rules == &vec![python_rule()])
                 })
         );
+    }
+
+    /// A plan-mode store with `showClearContextOnPlanAccept` on.
+    fn clear_context_store(
+        context: impl FnOnce(&mut ToolPermissionContext),
+    ) -> crate::state::store::AppStore {
+        let store = plan_store(context);
+        store.replace_with(|state| {
+            Arc::make_mut(&mut state.settings).show_clear_context_on_plan_accept = Some(true);
+        });
+        store
+    }
+
+    /// The text of the plan message a clear-context approval left.
+    fn initial_message_text(store: &crate::state::store::AppStore) -> String {
+        let initial = store
+            .get()
+            .initial_message
+            .clone()
+            .expect("an initial message");
+        crate::utils::messages::get_content_text(&initial.message.content).unwrap()
+    }
+
+    /// CC `:469-540`, `:219-253`: with the setting on, the clear-context
+    /// option comes first, labelled with the context the asking message used
+    /// (an all-zero usage, a mailbox row's, is 0%). Choosing it leaves the
+    /// plan for the REPL — the implement-the-plan text with the transcript
+    /// hint, the plan, `clearContext`, the mode and the requested prompts —
+    /// sets only `hasExitedPlanMode`, and rejects.
+    #[test]
+    fn exit_plan_mode_clear_context_leaves_the_plan_for_the_repl_and_rejects() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let store = clear_context_store(|_| {});
+        let played = play(
+            ExitPlanHarnessProps {
+                store: Some(store.clone()),
+                usage: Some(crate::types::message::TokenUsage::default()),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        for line in [
+            "❯ 1. Yes, clear context (0% used) and auto-accept edits",
+            "2. Yes, auto-accept edits",
+            "3. Yes, manually approve edits",
+        ] {
+            assert!(
+                played.settled.contains(line),
+                "{line}\nframe=\n{}",
+                played.settled
+            );
+        }
+        assert!(
+            played.last.contains("calls=[Deny]"),
+            "frame=\n{}",
+            played.last
+        );
+        let initial = store.get().initial_message.clone().unwrap();
+        assert_eq!(initial.clear_context, Some(true));
+        assert_eq!(initial.mode, Some(PermissionMode::AcceptEdits));
+        assert_eq!(
+            initial.allowed_prompts,
+            Some(vec![AllowedPrompt {
+                tool: "Bash".to_string(),
+                prompt: "run tests".to_string(),
+            }])
+        );
+        assert_eq!(initial.message.plan_content.as_deref(), Some("Plan body"));
+        // Internal builds have agent swarms on, so the team hint follows.
+        let team_hint = if crate::utils::agent_swarms_enabled::is_agent_swarms_enabled() {
+            TEAM_HINT
+        } else {
+            ""
+        };
+        assert_eq!(
+            initial_message_text(&store),
+            format!(
+                "Implement the following plan:\n\nPlan body\n\nIf you need specific details from before exiting plan mode (like exact code snippets, error messages, or content you generated), read the full transcript at: {}{team_hint}",
+                crate::utils::session_storage::get_transcript_path(None).display()
+            )
+        );
+        assert_eq!(exit_state(), (true, false));
+    }
+
+    /// CC `:510-512`.
+    const TEAM_HINT: &str = "\n\nIf this plan can be broken down into multiple independent tasks, consider using the TeamCreate tool to create a team and parallelize the work.";
+
+    /// CC `:381-386`: with the setting on, Shift+Tab is the clear-context
+    /// auto-accept option, and the typed feedback ends the plan message
+    /// (`:514-516`), after the team hint agent swarms add (`:510-512`); with
+    /// bypass available the option bypasses permissions.
+    #[test]
+    fn exit_plan_mode_clear_context_takes_shift_tab_feedback_and_bypass() {
+        let _home = plan_home(Some("Plan body"));
+        let _teams =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+        assert!(crate::utils::agent_swarms_enabled::is_agent_swarms_enabled());
+        clear_exit_state();
+        let store = clear_context_store(|_| {});
+        let mut keys = vec![ready(vec![key(KeyCode::Up)])];
+        keys.push(KeyBatch::after("❯ 4.", chars("add tests")));
+        keys.push(KeyBatch::after("add tests", vec![key(KeyCode::BackTab)]));
+        let played = play(
+            ExitPlanHarnessProps {
+                store: Some(store.clone()),
+                ..Default::default()
+            },
+            keys,
+        );
+        assert!(
+            played.last.contains("calls=[Deny]"),
+            "frame=\n{}",
+            played.last
+        );
+        assert_eq!(
+            store.get().initial_message.as_ref().unwrap().mode,
+            Some(PermissionMode::AcceptEdits)
+        );
+        assert!(
+            initial_message_text(&store).ends_with(&format!(
+                "{TEAM_HINT}\n\nUser feedback on this plan: add tests"
+            )),
+            "{}",
+            initial_message_text(&store)
+        );
+
+        let bypass = clear_context_store(|context| {
+            context.is_bypass_permissions_mode_available = true;
+        });
+        let played = play(
+            ExitPlanHarnessProps {
+                store: Some(bypass.clone()),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert!(
+            played
+                .settled
+                .contains("1. Yes, clear context and bypass permissions"),
+            "frame=\n{}",
+            played.settled
+        );
+        assert_eq!(
+            bypass.get().initial_message.as_ref().unwrap().mode,
+            Some(PermissionMode::BypassPermissions)
+        );
+    }
+
+    /// CC `:476-485`: "Yes, clear context and use auto mode" turns auto mode
+    /// on and leaves the auto mode for the REPL with the gate open; with the
+    /// gate closed it falls through to default.
+    #[test]
+    fn exit_plan_mode_clear_context_auto_follows_the_gate() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let open = clear_context_store(|context| context.is_auto_mode_available = Some(true));
+        {
+            let _model =
+                crate::utils::test_env::EnvVarGuard::set("ANTHROPIC_MODEL", "claude-sonnet-4-6");
+            assert!(crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled());
+            let played = play(
+                ExitPlanHarnessProps {
+                    store: Some(open.clone()),
+                    ..Default::default()
+                },
+                vec![ready(vec![key(KeyCode::Enter)])],
+            );
+            assert!(
+                played
+                    .settled
+                    .contains("1. Yes, clear context and use auto mode"),
+                "frame=\n{}",
+                played.settled
+            );
+        }
+        assert_eq!(
+            open.get().initial_message.as_ref().unwrap().mode,
+            Some(PermissionMode::Auto)
+        );
+        assert!(crate::utils::permissions::auto_mode_state::is_auto_mode_active());
+
+        clear_exit_state();
+        let closed = clear_context_store(|context| context.is_auto_mode_available = Some(true));
+        let _model = crate::utils::test_env::EnvVarGuard::set(
+            "ANTHROPIC_MODEL",
+            "claude-3-5-haiku-20241022",
+        );
+        assert!(!crate::utils::permissions::permission_setup::is_auto_mode_gate_enabled());
+        play(
+            ExitPlanHarnessProps {
+                store: Some(closed.clone()),
+                ..Default::default()
+            },
+            vec![ready(vec![key(KeyCode::Enter)])],
+        );
+        assert_eq!(
+            closed.get().initial_message.as_ref().unwrap().mode,
+            Some(PermissionMode::Default)
+        );
+        assert!(!crate::utils::permissions::auto_mode_state::is_auto_mode_active());
     }
 
     /// The store of a plan entered from auto mode: auto active, the

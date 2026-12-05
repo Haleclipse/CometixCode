@@ -2276,6 +2276,15 @@ mod tests {
         context: &ToolUseContext,
         request: &PermissionRequest,
     ) -> crate::types::permissions::PermissionDecision {
+        ask_can_use_tool_from(context, request, None)
+    }
+
+    /// [`ask_can_use_tool`] from an assistant message with `usage`.
+    fn ask_can_use_tool_from(
+        context: &ToolUseContext,
+        request: &PermissionRequest,
+        usage: Option<crate::types::message::TokenUsage>,
+    ) -> crate::types::permissions::PermissionDecision {
         let tool = context
             .tools
             .iter()
@@ -2288,7 +2297,7 @@ mod tests {
             content: Vec::new(),
             model: None,
             stop_reason: None,
-            usage: None,
+            usage,
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2304,6 +2313,34 @@ mod tests {
             ))
             .expect("the ask does not abort")
             .expect("an installed canUseTool decides")
+    }
+
+    /// CC `interactiveHandler.ts:93` `assistantMessage: ctx.assistantMessage`:
+    /// the row carries the asking message, whose usage the plan approval
+    /// reads (`ExitPlanModePermissionRequest.tsx:230`).
+    #[test]
+    fn the_queued_row_carries_the_asking_messages_usage() {
+        let (confirm_tx, confirm_rx) = async_channel::unbounded();
+        let mut context = context_with_bash_tool();
+        install_repl_can_use_tool(&mut context, confirm_tx);
+        let usage = crate::types::message::TokenUsage {
+            input_tokens: 1234,
+            cache_read_input_tokens: 56,
+            ..Default::default()
+        };
+        let answered = answer_first_queued_prompt(
+            confirm_rx,
+            PermissionPromptResponse::new(PermissionPromptChoice::AllowOnce),
+        );
+
+        ask_can_use_tool_from(&context, &bash_permission_request(), Some(usage.clone()));
+        drop(context);
+
+        let row = answered
+            .join()
+            .expect("prompt answerer panicked")
+            .expect("a row");
+        assert_eq!(row.assistant_message_usage, Some(usage));
     }
 
     /// The dialog answer — not a second `canUseTool` evaluation — is what

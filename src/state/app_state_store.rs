@@ -232,6 +232,23 @@ pub struct PluginInstallationEntryStatus {
     pub error: Option<String>,
 }
 
+/// Maps to: CC `AppStateStore.ts:402-410` `AppState.initialMessage`: a message
+/// for the REPL to process and query with — from the CLI prompt
+/// (`main.tsx:4147`) or a plan approval that clears the context
+/// (`ExitPlanModePermissionRequest.tsx:518-531`). The REPL's initial-message
+/// effect takes it (`REPL.tsx:4086-4239`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitialMessage {
+    pub message: crate::types::message::UserMessage,
+    /// CC `clearContext?: boolean`.
+    pub clear_context: Option<bool>,
+    /// CC `mode?: PermissionMode`.
+    pub mode: Option<crate::types::permissions::PermissionMode>,
+    /// CC `allowedPrompts?: AllowedPrompt[]`: session-scoped permission rules
+    /// from plan mode.
+    pub allowed_prompts: Option<Vec<crate::tools::exit_plan_mode_tool::AllowedPrompt>>,
+}
+
 /// Maps to: CC `AppStateStore.ts` `AppState` (incremental subset).
 ///
 /// `PartialEq` is KEPT post-B3-flip (Contract A clause-1 amendment): the
@@ -242,6 +259,8 @@ pub struct PluginInstallationEntryStatus {
 pub struct AppState {
     /// Maps to: CC `AppStateStore.ts:401` / `getDefaultAppState:563`.
     pub auth_version: u64,
+    /// Maps to: CC `AppStateStore.ts:402-410` / `getDefaultAppState:564`.
+    pub initial_message: Option<InitialMessage>,
     /// Maps to: CC `AppState.verbose` — persisted to globalConfig on change.
     pub verbose: bool,
     /// Cometix extension (no CC counterpart) — user-authorized L2 (v3 ruling,
@@ -531,11 +550,12 @@ impl Default for AppState {
     /// NOT yet ported (2026-08-02 2nd-addendum audit; MODULE_MAP row is
     /// partial): the teammate plan-mode-required initial mode
     /// (AppStateStore.ts:457-466 + main.tsx:4028-4034) — no caller applies it
-    /// today — and the plugins / sessionHooks / initialMessage fields
-    /// (trivial constants in CC whose subsystems are unported).
+    /// today — and the plugins / sessionHooks fields (trivial constants in CC
+    /// whose subsystems are unported).
     fn default() -> Self {
         Self {
             auth_version: 0,
+            initial_message: None,
             verbose: false,
             expand_thinking: true,
             expand_collapsed_read_search: true,

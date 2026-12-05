@@ -721,6 +721,9 @@ fn handle_permission_requests(
             );
         request.description = description.to_string();
         let entry = ToolUseConfirm::new(request)
+            // `:279` `assistantMessage: createAssistantMessage({ content: '' })`,
+            // whose usage is all zeros (`utils/messages.ts:362-375`).
+            .with_assistant_message_usage(Some(crate::types::message::TokenUsage::default()))
             .with_permission_prompt_start_time_ms(chrono::Utc::now().timestamp_millis())
             .with_worker_badge(PermissionWorkerBadge {
                 name: agent_id.to_string(),
@@ -1613,6 +1616,11 @@ mod tests {
                 target.team_name.as_deref()
             )),
             Some(("reviewer@alpha", "perm-1", Some("alpha")))
+        );
+        // `:279` `createAssistantMessage({ content: '' })`: an all-zero usage.
+        assert_eq!(
+            queued.assistant_message_usage,
+            Some(crate::types::message::TokenUsage::default())
         );
     }
 

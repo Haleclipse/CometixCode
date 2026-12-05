@@ -892,6 +892,103 @@ fn drop_running_queries(
     }
 }
 
+/// Maps to: CC `onQueryImpl`'s session title (`REPL.tsx:3580-3621`): a tab
+/// title from the first non-meta user message among the turn's new
+/// messages, one-shot via the attempted gate — unless titles are disabled,
+/// there is a session title (`sessionTitle`, `:1565-1569`: the custom title
+/// unless `terminalTitleFromRename` is false, as of the render whose
+/// `onQuery` runs — `has_session_title`) or the main thread runs an agent; a
+/// message with no text ends the search. Synthetic breadcrumbs
+/// (slash-command output, /commit-style expansions, local-command headers,
+/// bash-mode) are not the user's topic; wait for real prose. The generation
+/// runs off this task, and reopens the gate when it fails so the next
+/// submission retries.
+fn generate_session_title_from_new_messages(
+    new_messages: &[RenderableMessage],
+    title_disabled: bool,
+    has_session_title: bool,
+    has_agent_title: bool,
+    haiku_title_attempted: &std::sync::atomic::AtomicBool,
+    haiku_title_tx: &async_channel::Sender<(
+        String,
+        crate::utils::process_runtime::AsyncContextSnapshot,
+    )>,
+) {
+    use crate::utils::messages::UserMessageCarrier;
+    if title_disabled
+        || has_session_title
+        || has_agent_title
+        || haiku_title_attempted.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let first_user_text = new_messages
+        .iter()
+        .find_map(|message| match &message.kind {
+            RenderableMessageKind::User { message: user, .. } if !user.is_meta() => Some(user),
+            _ => None,
+        })
+        .and_then(|user| crate::utils::messages::get_content_text(&user.content))
+        .filter(|text| !text.is_empty());
+    let Some(text) = first_user_text else {
+        return;
+    };
+    let synthetic = [
+        crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG,
+        crate::constants::xml::COMMAND_MESSAGE_TAG,
+        crate::constants::xml::COMMAND_NAME_TAG,
+        crate::constants::xml::BASH_INPUT_TAG,
+    ]
+    .iter()
+    .any(|tag| text.starts_with(&format!("<{tag}>")));
+    if !synthetic {
+        haiku_title_attempted.store(true, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        tests::SESSION_TITLE_REQUESTS
+            .lock()
+            .unwrap()
+            .push(text.clone());
+        let _ = haiku_title_tx.try_send((
+            text,
+            crate::utils::process_runtime::AsyncContextSnapshot::capture(),
+        ));
+    }
+}
+
+/// Maps to: CC `clearConversation` (`commands/clear/conversation.ts:49-251`)
+/// called with the REPL's setters — by `/clear` (`clear.ts`) and by the
+/// initial-message effect (`REPL.tsx:4107-4115`) alike. The AppState, caches,
+/// session id and SessionStart hooks are
+/// [`crate::commands::clear::clear_conversation`]; the REPL's own state is
+/// here: the read cache and nested memory paths cleared in place (`:130-132`),
+/// the restored resume stores dropped (the AppState spread at `:170-200`
+/// keeps the directory and rule grants instead of rerunning startup), a new
+/// `conversationId` so the rows remount (`:119-122`), and the conversation
+/// the SessionStart('clear') messages (`setMessages(() => [])`, then
+/// `setMessages(() => hookMessages)` when there are any, `:109`, `:245-250`).
+fn clear_repl_conversation(
+    app_store: &crate::state::store::AppStore,
+    history_state: &mut State<Arc<Vec<HistoryEntry>>>,
+    conversation_id: &mut State<u64>,
+    read_file_state: &iocraft::hooks::Ref<crate::tool::SharedFileStateCache>,
+    loaded_nested_memory_paths: &crate::tool::SharedOrderedTriggerSet,
+    resume_restore_stores: &mut State<ResumeRestoreStores>,
+) {
+    resume_restore_stores.set(ResumeRestoreStores::default());
+    let cache = read_file_state.read().clone();
+    cache.clear();
+    loaded_nested_memory_paths.clear();
+    conversation_id.set(conversation_id.get().wrapping_add(1));
+    let clear_outcome = crate::commands::clear::clear_conversation(app_store);
+    history_state.set(Arc::new(
+        clear_outcome
+            .session_start_messages
+            .into_iter()
+            .map(|message| HistoryEntry::Message(Message::Attachment(message)))
+            .collect(),
+    ));
+}
+
 /// Maps to CC `REPL.tsx:3562-3575`, the head of `onQuery` when it queries:
 /// the IDE integration is prepared for the new prompt from the fresh
 /// clients — the diagnostic tracker's query start, and
@@ -4691,6 +4788,9 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     } else {
         None
     };
+    // CC's `sessionTitle` as this render's queries read it (`onQueryImpl`
+    // closes over it, `:3587-3591`, `:3845`).
+    let has_session_title = session_tab_title.is_some();
     let terminal_tab_title = session_tab_title
         .or_else(|| {
             main_thread_agent_definition
@@ -5620,6 +5720,270 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     generation,
                 );
                 let _ = mock_pump_tx.try_send(());
+            }
+        }
+    });
+    // Maps to: CC `REPL.tsx:4086-4239`, the initial-message effect's
+    // `processInitialMessage`, run off the render as CC's `void` runs it. The
+    // render hands it the pending message once nothing is loading (below,
+    // after `is_loading`), with that render's commands and session-title
+    // gate, as CC's `onQuery` reads its render's (the effect's `onQuery`
+    // dependency, `:4236`); `initialMessageRef` (`:4088`) keeps it from
+    // re-entering until 100 ms after the query started.
+    let initial_message_ref =
+        hooks.use_const(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    #[allow(clippy::type_complexity)]
+    let initial_message_channel = hooks.use_const(|| {
+        Arc::new(async_channel::unbounded::<(
+            crate::state::app_state_store::InitialMessage,
+            Arc<Vec<crate::commands::Command>>,
+            bool,
+        )>())
+    });
+    let initial_message_tx = initial_message_channel.0.clone();
+    hooks.use_future({
+        let initial_message_rx = initial_message_channel.1.clone();
+        let initial_message_ref = Arc::clone(&initial_message_ref);
+        let app_store = app_store.clone();
+        let set_in_progress_tool_use_ids = set_in_progress_tool_use_ids.clone();
+        let query_guard = Arc::clone(&query_guard);
+        let reset_timing_refs = Arc::clone(&reset_timing_refs);
+        let mock_pump_tx = mock_pump_tx.clone();
+        let loaded_nested_memory_paths = loaded_nested_memory_paths.clone();
+        let initial_tools = initial_tools.clone();
+        let system_prompt_overrides = system_prompt_overrides.clone();
+        let can_use_tool = can_use_tool.clone();
+        let thinking_config = thinking_config.clone();
+        let has_interruptible_tool_in_progress = Arc::clone(&has_interruptible_tool_in_progress);
+        let await_pending_hooks = await_pending_hooks.clone();
+        let haiku_title_attempted = Arc::clone(&haiku_title_attempted);
+        let haiku_title_tx = haiku_title_tx.clone();
+        let mut haiku_title = haiku_title;
+        let mut bash_tools_processed_idx = bash_tools_processed_idx;
+        #[cfg(test)]
+        let query_probe = active_query_probe.clone();
+        async move {
+            while let Ok((initial_msg, commands, has_session_title)) =
+                initial_message_rx.recv().await
+            {
+                // `:4100-4127`: clear the context if requested (plan mode
+                // exit), keeping the plan slug so the new session's
+                // `getPlan()` finds the same plan file.
+                if initial_msg.clear_context == Some(true) {
+                    // `initialMsg.message.planContent ? getPlanSlug() :
+                    // undefined`: JS truthiness.
+                    let old_plan_slug = initial_msg
+                        .message
+                        .plan_content
+                        .as_deref()
+                        .is_some_and(|plan| !plan.is_empty())
+                        .then(|| crate::utils::plans::get_plan_slug(None));
+                    clear_repl_conversation(
+                        &app_store,
+                        &mut history_state,
+                        &mut conversation_id,
+                        &read_file_state,
+                        &loaded_nested_memory_paths,
+                        &mut resume_restore_stores,
+                    );
+                    haiku_title_attempted.store(false, std::sync::atomic::Ordering::SeqCst);
+                    haiku_title.set(None);
+                    bash_tools.write().clear();
+                    bash_tools_processed_idx.set(0);
+                    if let Some(old_plan_slug) = old_plan_slug {
+                        crate::utils::plans::set_plan_slug(
+                            crate::bootstrap::state::get_session_id(),
+                            old_plan_slug,
+                        );
+                    }
+                }
+
+                // `:4130-4169`: atomically clear the initial message and set
+                // the mode and the plan's rules. For auto, which
+                // `buildPermissionUpdates` maps to default, the mode is set
+                // and the dangerous rules stripped. The plan is stored for
+                // verification only in internal builds with a flag compiled
+                // out of this one.
+                let mode = initial_msg.mode;
+                let allowed_prompts = initial_msg.allowed_prompts.clone();
+                app_store.replace_with(|state| {
+                    let mut context = match mode {
+                        Some(mode) => crate::utils::permissions::permission_update::apply_permission_updates(
+                            &state.tool_permission_context,
+                            &crate::components::permissions::exit_plan_mode_permission_request::build_permission_updates(
+                                mode,
+                                allowed_prompts.as_deref(),
+                            ),
+                        ),
+                        None => (*state.tool_permission_context).clone(),
+                    };
+                    if crate::utils::feature_flags::feature_enabled(
+                        crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
+                    ) && mode == Some(crate::types::permissions::PermissionMode::Auto)
+                    {
+                        context.mode = crate::types::permissions::PermissionMode::Auto;
+                        context.pre_plan_mode = None;
+                        context = crate::utils::permissions::permission_setup::strip_dangerous_permissions_for_auto_mode(
+                            &context,
+                        );
+                    }
+                    state.initial_message = None;
+                    state.set_tool_permission_context(context);
+                });
+
+                // `:4171-4182`: a file history snapshot for code rewind.
+                // CC fires it and moves on; as on a submit
+                // (`make_file_history_snapshots`), this awaits it.
+                if crate::utils::env_utils::is_cometix_write_enabled()
+                    && crate::utils::file_history::file_history_enabled()
+                {
+                    crate::utils::file_history::file_history_make_snapshot(
+                        &crate::tool::UpdateFileHistoryState::from_set_app_state(app_store.clone()),
+                        &initial_msg.message.uuid,
+                    )
+                    .await;
+                }
+
+                // `:4184-4187`: the SessionStart hook context is in before
+                // the first API call.
+                await_pending_hooks.call().await;
+
+                // `:4189-4218`: string content without `planContent` goes
+                // through `onSubmit` for the UserPromptSubmit hooks; its one
+                // producer, the CLI prompt (`main.tsx:4147`), is not carried
+                // by this port's interactive launch (`main.rs`), so the
+                // message here is a plan, which goes straight to the model —
+                // `onQuery([message], …, true, [], mainLoopModel)`.
+                let new_messages = vec![Message::User(initial_msg.message)];
+                let rows = new_messages
+                    .iter()
+                    .cloned()
+                    .flat_map(rows_from_message)
+                    .collect::<Vec<_>>();
+                if let Some(generation) = try_start_query(&query_guard, &*reset_timing_refs, &rows)
+                {
+                    let main_thread_agent = main_thread_agent_definition.read().clone();
+                    // `onQueryImpl` (`:3580-3621`).
+                    generate_session_title_from_new_messages(
+                        &rows,
+                        terminal_title_disabled,
+                        has_session_title,
+                        main_thread_agent.is_some(),
+                        &haiku_title_attempted,
+                        &haiku_title_tx,
+                    );
+                    append_history_messages(&mut history_state, new_messages);
+                    // `:3624-3653`: no allowed tools of its own.
+                    let command_permission_context =
+                        apply_repl_command_allowed_tools(&app_store, &[]);
+                    let entries_snapshot = Arc::clone(&*history_state.read());
+                    // `:3674-3679` `getToolUseContext(…)`, built fresh.
+                    let context = build_repl_process_user_input_context(
+                        (*app_store.get().tool_permission_context).clone(),
+                        &app_store,
+                        history_model_messages(&entries_snapshot),
+                        read_file_state.read().clone(),
+                        loaded_nested_memory_paths.clone(),
+                        content_replacement_state.read().clone(),
+                        &initial_tools,
+                        commands,
+                        debug,
+                        &system_prompt_overrides,
+                        main_thread_agent.as_deref(),
+                        &can_use_tool,
+                        &thinking_config,
+                        repl_response_length_sink(response_length_ref),
+                        repl_stream_mode_sink(stream_mode),
+                        repl_on_compact_progress(
+                            spinner_message,
+                            spinner_color,
+                            spinner_shimmer_color,
+                        ),
+                        repl_set_local_ui(active_local_command_ui),
+                    );
+                    // The messages, the prompts and the contexts are the
+                    // turn's, written by `apply_repl_query_turn_context` below.
+                    let mut params = crate::query::QueryParams {
+                        turn_id: Uuid::new_v4().to_string(),
+                        input: String::new(),
+                        messages: Vec::new(),
+                        model_messages: Vec::new(),
+                        system_prompt: Default::default(),
+                        user_context: Default::default(),
+                        system_context: Default::default(),
+                        query_source: crate::constants::query_source::QuerySource::Prompt,
+                        token_budget: None,
+                        task_budget: None,
+                        max_turns: None,
+                        fallback_model: None,
+                        max_output_tokens_override: None,
+                        skip_cache_write: false,
+                        tool_use_context: context,
+                    };
+                    // `:3700-3725`: both kill switches settle before the query.
+                    let gate_snapshot = app_store.get();
+                    tokio::join!(
+                        crate::utils::permissions::bypass_permissions_killswitch::check_and_disable_bypass_permissions_if_needed(
+                            &command_permission_context,
+                            &app_store,
+                        ),
+                        crate::utils::permissions::bypass_permissions_killswitch::check_and_disable_auto_mode_if_needed(
+                            &command_permission_context,
+                            &app_store,
+                            Some(gate_snapshot.fast_mode),
+                        ),
+                    );
+                    apply_repl_query_turn_context(
+                        &mut params,
+                        &app_store,
+                        &entries_snapshot,
+                        content_replacement_state.read().clone(),
+                        main_thread_agent.as_deref(),
+                        &initial_tools,
+                        // `mainLoopModel`: the session's model, no effort of
+                        // its own.
+                        None,
+                        None,
+                        &system_prompt_overrides,
+                        &can_use_tool,
+                        &has_interruptible_tool_in_progress,
+                        &set_in_progress_tool_use_ids,
+                        &thinking_config,
+                        // The builder above applied the builder-owned fields.
+                        None,
+                        repl_response_length_sink(response_length_ref),
+                        repl_stream_mode_sink(stream_mode),
+                        repl_on_compact_progress(
+                            spinner_message,
+                            spinner_color,
+                            spinner_shimmer_color,
+                        ),
+                        repl_set_local_ui(active_local_command_ui),
+                    );
+                    stream_mode.set(SpinnerMode::Responding);
+                    response_length_ref.set(0);
+                    #[cfg(test)]
+                    let query_handle = if let Some(probe) = query_probe.as_ref() {
+                        probe.started_queries.lock().unwrap().push(params);
+                        probe.next_handle()
+                    } else {
+                        spawn_query(params, production_deps())
+                    };
+                    #[cfg(not(test))]
+                    let query_handle = spawn_query(params, production_deps());
+                    run_query(
+                        &mut active_query,
+                        &mut running_queries,
+                        query_handle,
+                        generation,
+                    );
+                    let _ = mock_pump_tx.try_send(());
+                }
+
+                // `:4220-4227`: "Reset ref after a delay to allow new initial
+                // messages".
+                futures_timer::Delay::new(Duration::from_millis(100)).await;
+                initial_message_ref.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
     });
@@ -7684,6 +8048,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         let loaded_nested_memory_paths_for_submit = loaded_nested_memory_paths.clone();
         let main_thread_agent_definition_for_submit = main_thread_agent_definition;
         let terminal_title_disabled_for_submit = terminal_title_disabled;
+        let has_session_title_for_submit = has_session_title;
         let haiku_title_attempted_for_submit_outer = Arc::clone(&haiku_title_attempted);
         let haiku_title_tx_for_submit_outer = haiku_title_tx.clone();
         let mut active_compact_abort_for_submit = active_compact_abort;
@@ -8138,33 +8503,23 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &query_guard_for_submit,
                     );
                     permission_queue.set(Vec::new());
-                    // CC clear/conversation.ts:170-200 spreads prev AppState:
-                    // retain directory/rule grants rather than rerunning startup.
-                    resume_restore_stores.set(ResumeRestoreStores::default());
-                    // CC `clear/conversation.ts:130-132`: cleared in place.
-                    let cache = read_file_state.read().clone();
-                    cache.clear();
-                    loaded_nested_memory_paths_for_submit.clear();
-                    // Maps to CC `clearConversation` (AppState + caches + session regen + hooks).
-                    let clear_outcome = crate::commands::clear::clear_conversation(&app_store_for_submit);
-                    // CC: `clearConversation` ends with `if (hookMessages.length
-                    // > 0) setMessages(() => hookMessages)` while the command
-                    // runs (`conversation.ts:245-250`), and the command's own
-                    // messages are appended after it returns
-                    // (`handlePromptSubmit.ts:555-565` → `REPL.tsx:3901`,
-                    // `setMessages(old => [...old, ...newMessages])`) — so the
-                    // new conversation is the SessionStart('clear') messages,
-                    // then the command rows. The transcript chain follows that
-                    // order, which keeps the hook rows on it. The caveat and
-                    // the stdout row are built once `call` returns (`:924-934`,
-                    // `:672-681`), after the hooks.
-                    history_state.set(Arc::new(
-                        clear_outcome
-                            .session_start_messages
-                            .into_iter()
-                            .map(|message| HistoryEntry::Message(Message::Attachment(message)))
-                            .collect(),
-                    ));
+                    // The command's own messages are appended after
+                    // `clearConversation` returns (`handlePromptSubmit.ts:
+                    // 555-565` → `REPL.tsx:3901`, `setMessages(old => [...old,
+                    // ...newMessages])`) — so the new conversation is the
+                    // SessionStart('clear') messages, then the command rows.
+                    // The transcript chain follows that order, which keeps the
+                    // hook rows on it. The caveat and the stdout row are built
+                    // once `call` returns (`:924-934`, `:672-681`), after the
+                    // hooks.
+                    clear_repl_conversation(
+                        &app_store_for_submit,
+                        &mut history_state,
+                        &mut conversation_id,
+                        &read_file_state,
+                        &loaded_nested_memory_paths_for_submit,
+                        &mut resume_restore_stores,
+                    );
                     // CC's clear leaves `contentReplacementStateRef` as it is
                     // (`clear/conversation.ts` does not touch it).
                     let rows = crate::utils::process_user_input::process_slash_command::local_text_command_result(
@@ -8562,57 +8917,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         // A query that started meanwhile is not interrupted:
                         // `onQuery` only refuses to start beside it.
                         //
-                        // `onQueryImpl` (`REPL.tsx:3585-3621`) extracts a tab
-                        // title from the first non-meta user message's text,
-                        // one-shot via the attempted gate; a message with no
-                        // text ends the search. Synthetic breadcrumbs
-                        // (slash-command output, /commit-style expansions,
-                        // local-command headers, bash-mode) are not the user's
-                        // topic; wait for real prose. On failure the gate
-                        // reopens so the next submission retries. CC reads the
-                        // new messages after `setMessages`; the title is
-                        // generated off this task, so reading them before the
-                        // append below changes nothing.
-                        if !terminal_title_disabled_for_submit
-                            && crate::utils::session_storage::get_current_session_metadata()
-                                .custom_title
-                                .is_none()
-                            && main_thread_agent_for_command.is_none()
-                            && !haiku_title_attempted_for_submit.load(std::sync::atomic::Ordering::SeqCst)
-                        {
-                            use crate::utils::messages::UserMessageCarrier;
-                            let first_user_text = result
-                                .messages
-                                .iter()
-                                .find_map(|message| match &message.kind {
-                                    RenderableMessageKind::User { message: user, .. }
-                                        if !user.is_meta() =>
-                                    {
-                                        Some(user)
-                                    }
-                                    _ => None,
-                                })
-                                .and_then(|user| crate::utils::messages::get_content_text(&user.content))
-                                .filter(|text| !text.is_empty());
-                            if let Some(text) = first_user_text {
-                                let synthetic = [
-                                    crate::constants::xml::LOCAL_COMMAND_STDOUT_TAG,
-                                    crate::constants::xml::COMMAND_MESSAGE_TAG,
-                                    crate::constants::xml::COMMAND_NAME_TAG,
-                                    crate::constants::xml::BASH_INPUT_TAG,
-                                ]
-                                .iter()
-                                .any(|tag| text.starts_with(&format!("<{tag}>")));
-                                if !synthetic {
-                                    haiku_title_attempted_for_submit
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    let _ = haiku_title_tx_for_submit.try_send((
-                                        text,
-                                        crate::utils::process_runtime::AsyncContextSnapshot::capture(),
-                                    ));
-                                }
-                            }
-                        }
+                        // CC reads the new messages after `setMessages`; the
+                        // title is generated off this task, so reading them
+                        // before the append below changes nothing.
+                        generate_session_title_from_new_messages(
+                            &result.messages,
+                            terminal_title_disabled_for_submit,
+                            has_session_title_for_submit,
+                            main_thread_agent_for_command.is_some(),
+                            &haiku_title_attempted_for_submit,
+                            &haiku_title_tx_for_submit,
+                        );
                         let allowed_tools = result.allowed_tools.clone();
                         let submitted_model = result.model.clone();
                         let submitted_effort = result.effort.clone();
@@ -9784,6 +10099,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             query_guard: Arc::clone(&query_guard),
             conversation_id: conversation_id.get(),
             bash_tools: bash_tools.read().iter().cloned().collect(),
+            initial_message_pending: app_store.get().initial_message.is_some(),
         });
     }
     // Maps to: CC `REPL.tsx:5100-5101` "Register cost summary tracker":
@@ -9935,6 +10251,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // (`handlePromptSubmit.ts:437`); the processing input itself only feeds
     // `showSpinner` (`REPL.tsx:2245-2263`).
     let is_loading = query_is_loading;
+    // Maps to: CC `REPL.tsx:978` `useAppState(s => s.initialMessage)` and the
+    // effect's guard (`:4089-4094`): a pending message is processed once
+    // nothing is loading — after the plan approval's reject has ended its
+    // turn — and once only.
+    let initial_message =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.initial_message.clone());
+    if let Some(pending) = initial_message
+        && !is_loading
+        && !initial_message_ref.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        initial_message_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = initial_message_tx.try_send((pending, commands.clone(), has_session_title));
+    }
     let spinner_app_snapshot = app_store.get();
     // CC `REPL.tsx:988` `useAppState(s => s.tasks)` with `hasRunningTeammates`
     // derived from it (`:2132-2135`). That derivation is this REPL's only
@@ -10492,6 +10821,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
 
     if let Some(confirm) = focused_tool_permission {
         let worker_badge = confirm.worker_badge.map(permission_worker_badge_to_ui);
+        let assistant_message_usage = confirm.assistant_message_usage;
         let request = confirm.request;
         // Maps to: CC `screens/REPL.tsx:6034-6035` permission overlay remount key.
         let permission_request_key = request.tool_use_id.clone();
@@ -10513,6 +10843,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     on_cancel: on_permission_cancel,
                     // CC `REPL.tsx:6037` `onReject={handleQueuedCommandOnCancel}`.
                     on_reject: handle_queued_command_on_cancel.clone(),
+                    assistant_message_usage: assistant_message_usage,
                 )
             }
             .into_any(),
@@ -11799,6 +12130,10 @@ mod tests {
     pub(super) static STARTED_QUERY_WORKLOADS: std::sync::LazyLock<Mutex<Vec<Option<String>>>> =
         std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
+    /// The texts the REPL asked a Haiku session title for.
+    pub(super) static SESSION_TITLE_REQUESTS: std::sync::LazyLock<Mutex<Vec<String>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
     #[derive(Clone)]
     pub(super) struct ReplActiveQueryProbe {
         pub(super) handle: QueryHandle,
@@ -11850,6 +12185,8 @@ mod tests {
         pub(super) conversation_id: u64,
         /// CC `bashTools`: the CLI names collected for the spinner tips.
         pub(super) bash_tools: Vec<String>,
+        /// CC `initialMessage !== null` as this render saw it.
+        pub(super) initial_message_pending: bool,
     }
 
     fn append_resume_hook_marker_command(path: &std::path::Path, marker: &str) -> String {
@@ -15025,6 +15362,13 @@ mod tests {
             .unwrap()
             .model_messages
             .clone();
+        let conversation_id = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .conversation_id;
         let written = crate::utils::json::parse_jsonl(
             &std::fs::read(
                 crate::utils::session_storage::get_transcript_path_for_session(&cleared_session_id),
@@ -15037,6 +15381,9 @@ mod tests {
         crate::bootstrap::state::switch_session(previous_session_id.clone(), previous_project_dir);
 
         assert_ne!(cleared_session_id, previous_session_id);
+        // `conversation.ts:119-122` `setConversationId(randomUUID())`: the
+        // rows remount.
+        assert_eq!(conversation_id, 1);
         assert!(
             model_messages.iter().any(|message| matches!(
                 message,
@@ -15096,6 +15443,345 @@ mod tests {
             .expect("the stdout row");
         assert!(time(caveat) >= latest_hook, "{written:?}");
         assert!(time(stdout) >= latest_hook, "{written:?}");
+    }
+
+    /// The plan message a clear-context plan approval leaves
+    /// (`ExitPlanModePermissionRequest.tsx:518-531`).
+    fn plan_initial_message(
+        mode: crate::types::permissions::PermissionMode,
+    ) -> crate::state::app_state_store::InitialMessage {
+        let mut message = crate::utils::messages::create_user_message(
+            "Implement the following plan:\n\nStep one of the plan".to_string(),
+        );
+        message.plan_content = Some("Step one of the plan".to_string());
+        crate::state::app_state_store::InitialMessage {
+            message,
+            clear_context: Some(true),
+            mode: Some(mode),
+            allowed_prompts: None,
+        }
+    }
+
+    /// The user messages a started query sends, as `(text, planContent)`.
+    fn query_user_messages(params: &crate::query::QueryParams) -> Vec<(String, Option<String>)> {
+        params
+            .model_messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User(user) => Some((
+                    crate::utils::messages::get_content_text(&user.content).unwrap_or_default(),
+                    user.plan_content.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the REPL did with a pending initial message, run to the first
+    /// query it started.
+    struct InitialMessageRun {
+        previous_session_id: String,
+        new_session_id: String,
+        carried_slug: String,
+        queries: usize,
+        sent: Vec<(String, Option<String>)>,
+        state: Arc<crate::state::app_state_store::AppState>,
+        conversation_id: u64,
+        title_requests: Vec<String>,
+    }
+
+    /// Mounts the REPL on a resumed conversation — so the Haiku title gate
+    /// starts closed (`REPL.tsx:1573`) — with `state`, whose initial message
+    /// is pending, and the plan slug "carried-plan-slug"; `session_title` is
+    /// the session's custom title.
+    fn run_initial_message(
+        mut state: crate::state::app_state_store::AppState,
+        session_title: Option<&str>,
+    ) -> InitialMessageRun {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("cometix-initial-message-{}", uuid::Uuid::new_v4()));
+        let _env = install_keybindings_test_env(root.clone());
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::utils::plans::set_plan_slug(previous_session_id.clone(), "carried-plan-slug");
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            session_title,
+            None,
+            None,
+            None,
+        );
+        Arc::make_mut(&mut state.tool_permission_context).mode =
+            crate::types::permissions::PermissionMode::Plan;
+        let store = crate::state::store::AppStore::new(state, None);
+        let (probe, _query_channels) = held_query_probe("plan");
+        let old_turn = Message::User(crate::utils::messages::create_user_message(
+            "the old turn".to_string(),
+        ));
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl(
+                            app_store: Some(store.clone()),
+                            initial_messages: Some(Arc::new(vec![old_turn])),
+                        )
+                    }
+                }
+            }
+        }
+        .into_any();
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (_keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(120, 40),
+                ));
+                while frames.next().await.is_some() {
+                    if !probe.started_queries.lock().unwrap().is_empty() {
+                        break;
+                    }
+                }
+            });
+        let new_session_id = crate::bootstrap::state::get_session_id();
+        let carried_slug = crate::utils::plans::get_plan_slug(None);
+        let started = probe.started_queries.lock().unwrap();
+        let run = InitialMessageRun {
+            previous_session_id: previous_session_id.clone(),
+            new_session_id,
+            carried_slug,
+            queries: started.len(),
+            sent: query_user_messages(&started[0]),
+            state: store.get(),
+            conversation_id: probe
+                .snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .conversation_id,
+            title_requests: SESSION_TITLE_REQUESTS.lock().unwrap().clone(),
+        };
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        run
+    }
+
+    const PLAN_MESSAGE_TEXT: &str = "Implement the following plan:\n\nStep one of the plan";
+
+    /// CC `REPL.tsx:4086-4239`: a pending initial message that clears the
+    /// context starts a new conversation — a new session that keeps the plan
+    /// slug, the Haiku title gate reopened (`:4100-4127`), the old
+    /// conversation gone — then sets the mode, clears the message
+    /// (`:4130-4169`), and queries with the plan message alone
+    /// (`:4204-4218`), which, with no session title, asks for a tab title
+    /// (`onQueryImpl`, `:3580-3621`).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_clear_context_initial_message_starts_a_new_conversation_with_the_plan() {
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.initial_message = Some(plan_initial_message(
+            crate::types::permissions::PermissionMode::AcceptEdits,
+        ));
+        let run = run_initial_message(state, None);
+
+        assert_ne!(run.new_session_id, run.previous_session_id);
+        assert_eq!(run.conversation_id, 1);
+        assert_eq!(run.carried_slug, "carried-plan-slug");
+        assert_eq!(run.queries, 1);
+        assert_eq!(
+            run.sent,
+            vec![(
+                PLAN_MESSAGE_TEXT.to_string(),
+                Some("Step one of the plan".to_string())
+            )]
+        );
+        assert!(run.state.initial_message.is_none());
+        assert_eq!(
+            run.state.tool_permission_context.mode,
+            crate::types::permissions::PermissionMode::AcceptEdits
+        );
+        assert_eq!(run.title_requests, vec![PLAN_MESSAGE_TEXT.to_string()]);
+    }
+
+    /// CC `REPL.tsx:1565-1569`, `:3587-3591`: the session-title gate is the
+    /// `sessionTitle` of the render whose `onQuery` the effect runs — the old
+    /// session's, though the clear has replaced it — so a plan approved in a
+    /// session with a title asks for no tab title, and the gate stays open for
+    /// the next submission.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_plan_message_asks_no_tab_title_when_the_session_had_one() {
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.initial_message = Some(plan_initial_message(
+            crate::types::permissions::PermissionMode::AcceptEdits,
+        ));
+        let run = run_initial_message(state, Some("Named session"));
+
+        assert_eq!(run.queries, 1);
+        assert_eq!(run.title_requests, Vec::<String>::new());
+    }
+
+    /// CC `REPL.tsx:4146-4153`: for auto, which `buildPermissionUpdates` maps
+    /// to default, the mode is set to auto, `prePlanMode` cleared and the
+    /// dangerous rules stripped.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_auto_initial_message_sets_auto_mode_and_strips_dangerous_rules() {
+        let python = crate::types::permissions::PermissionRuleValue::new(
+            "Bash",
+            Some("python:*".to_string()),
+        );
+        let mut state = crate::state::app_state_store::AppState::default();
+        {
+            let context = Arc::make_mut(&mut state.tool_permission_context);
+            context.pre_plan_mode = Some(crate::types::permissions::PermissionMode::Default);
+            context.always_allow_rules.insert(
+                crate::types::permissions::PermissionRuleSource::LocalSettings,
+                vec![python.clone()],
+            );
+        }
+        state.initial_message = Some(plan_initial_message(
+            crate::types::permissions::PermissionMode::Auto,
+        ));
+        let run = run_initial_message(state, None);
+
+        let context = &run.state.tool_permission_context;
+        assert_eq!(
+            context.mode,
+            crate::types::permissions::PermissionMode::Auto
+        );
+        assert_eq!(context.pre_plan_mode, None);
+        assert!(
+            context
+                .always_allow_rules
+                .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+                .is_none_or(|rules| !rules.contains(&python)),
+            "{context:?}"
+        );
+        assert!(
+            context
+                .stripped_dangerous_rules
+                .as_ref()
+                .and_then(|stripped| {
+                    stripped.get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
+                })
+                .is_some_and(|rules| rules.contains(&python)),
+            "{context:?}"
+        );
+    }
+
+    /// CC `REPL.tsx:4089-4091`: the effect waits for the turn to end — the
+    /// plan approval's reject ends it — so a message left during a turn
+    /// starts its own query after that one, carrying the plan; processed
+    /// during the turn, `onQuery` would refuse it and queue its text as a
+    /// plain prompt (`:3874-3894`).
+    #[cfg(not(windows))]
+    #[test]
+    fn an_initial_message_waits_for_the_running_turn_to_end() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-initial-message-wait-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _env = install_keybindings_test_env(root.clone());
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let store = crate::state::store::AppStore::new(
+            crate::state::app_state_store::AppState::default(),
+            None,
+        );
+        let (probe, (query_events, _query_commands)) = held_query_probe("first");
+        let (second_events, second_event_rx) = async_channel::unbounded();
+        let (second_commands, _second_command_rx) = async_channel::unbounded();
+        probe.later_handles.lock().unwrap().extend([
+            probe.handle.clone(),
+            QueryHandle {
+                id: "second".to_string(),
+                events: Arc::new(second_event_rx),
+                commands: Arc::new(second_commands),
+                abort_controller: crate::tool::AbortController::default(),
+                resume: None,
+            },
+        ]);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        IsolatedRepl(app_store: Some(store.clone()))
+                    }
+                }
+            }
+        }
+        .into_any();
+        let mut query_events = Some(query_events);
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (keys, events) = async_channel::unbounded();
+                let mut frames = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(events).with_size(120, 40),
+                ));
+                let mut stage = 0;
+                while frames.next().await.is_some() {
+                    let started = probe.started_queries.lock().unwrap().len();
+                    match stage {
+                        0 => {
+                            for event in text_input_events("first prompt") {
+                                keys.try_send(event).unwrap();
+                            }
+                            keys.try_send(key(KeyCode::Enter)).unwrap();
+                            stage = 1;
+                        }
+                        // The first turn is running: the plan approval
+                        // leaves its message.
+                        1 if started == 1 => {
+                            store.replace_with(|state| {
+                                state.initial_message = Some(plan_initial_message(
+                                    crate::types::permissions::PermissionMode::Default,
+                                ));
+                            });
+                            stage = 2;
+                        }
+                        // The REPL has rendered with the message pending
+                        // during the turn; the turn ends.
+                        2 if probe
+                            .snapshot
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|snapshot| {
+                                snapshot.query_active && snapshot.initial_message_pending
+                            }) =>
+                        {
+                            query_events.take();
+                            stage = 3;
+                        }
+                        3 if started == 2 => break,
+                        _ => {}
+                    }
+                }
+            });
+        drop(second_events);
+        let started = probe.started_queries.lock().unwrap();
+        let sent = query_user_messages(&started[1]);
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+
+        assert_eq!(
+            sent,
+            vec![(
+                "Implement the following plan:\n\nStep one of the plan".to_string(),
+                Some("Step one of the plan".to_string())
+            )]
+        );
     }
 
     /// CC's order after `/clear` (`conversation.ts:245-250`, then

@@ -1055,6 +1055,7 @@ pub fn use_can_use_tool(
                     request,
                     input,
                     context,
+                    assistant_message,
                     &set_tool_use_confirm_queue,
                     &set_tool_permission_context,
                 )
@@ -1076,6 +1077,7 @@ async fn ask_through_the_repl_dialog(
     mut request: crate::types::permissions::PermissionRequest,
     input: &serde_json::Value,
     context: &crate::tool::ToolUseContext,
+    assistant_message: &AssistantMessage,
     set_tool_use_confirm_queue: &crate::utils::swarm::leader_permission_bridge::SetToolUseConfirmQueueFn,
     set_tool_permission_context: &crate::utils::swarm::leader_permission_bridge::SetToolPermissionContextFn,
 ) -> PermissionDecision {
@@ -1130,6 +1132,7 @@ async fn ask_through_the_repl_dialog(
         request,
         input,
         context,
+        assistant_message,
         await_automated_checks_before_dialog,
     )
     .await
