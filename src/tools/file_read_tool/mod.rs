@@ -2318,7 +2318,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Over the estimate, CC asks the API for the exact count
         // (`countTokensWithAPI`); its failure falls back to the estimate.
-        let api = crate::utils::test_env::FailingApi::start();
+        let api = crate::utils::test_env::LocalApi::failing();
         let dir = std::env::temp_dir().join(format!(
             "cometix-read-max-token-{}",
             uuid::Uuid::new_v4().simple()

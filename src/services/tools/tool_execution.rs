@@ -12365,7 +12365,7 @@ rl.on('line', line => {
         let _foundry = EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY");
         // Over the estimate, CC asks the API for the exact count
         // (`countTokensWithAPI`); its failure falls back to the estimate.
-        let api = crate::utils::test_env::FailingApi::start();
+        let api = crate::utils::test_env::LocalApi::failing();
         let path = std::env::temp_dir().join(format!(
             "cometix-read-listener-token-{}.txt",
             uuid::Uuid::new_v4()

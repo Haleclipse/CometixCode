@@ -3466,7 +3466,7 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         // Over the estimate, CC asks the API for the exact count
         // (`countTokensWithAPI`); its failure falls back to the estimate.
-        let api = crate::utils::test_env::FailingApi::start();
+        let api = crate::utils::test_env::LocalApi::failing();
         let _cwd = main_thread_cd(&root);
         let mut context = ToolUseContext::default();
 

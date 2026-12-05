@@ -562,20 +562,16 @@ impl Drop for IsolatedModelOptions {
     }
 }
 
-/// A local Anthropic API that answers every request with a 403
-/// `permission_error`, reached through `ANTHROPIC_BASE_URL` while the guard
-/// lives — for tests whose subject is what happens when an API request fails
-/// (CC `countTokensWithAPI` falling back to the estimate). The recipes fence
-/// the network off (justfile `unhost`), so without it such a test fails the
-/// request on the fence instead, a connection error that the client retries.
-/// A side request a test is not about is better not sent at all: the REPL
-/// tests turn the session title off with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`.
+/// A local Anthropic API that answers every request with the same reply,
+/// reached through `ANTHROPIC_BASE_URL` while the guard lives. The recipes
+/// fence the network off (justfile `unhost`), so without it a request fails
+/// on the fence, a connection error that the client retries. A side request a
+/// test is not about is better not sent at all: the REPL tests turn the
+/// session title off with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`.
 ///
-/// A 403 is retried neither by the SDK nor by `withRetry`, except under
-/// `CLAUDE_CODE_REMOTE` (`withRetry.ts:712-717`), and unlike a 401 it starts no
-/// OAuth token refresh. Requests carry a `content-length` body; chunked
-/// bodies are not read. Hold [`TEST_ENV_LOCK`] while it lives.
-pub struct FailingApi {
+/// Requests carry a `content-length` body; chunked bodies are not read. Hold
+/// [`TEST_ENV_LOCK`] while it lives.
+pub struct LocalApi {
     address: std::net::SocketAddr,
     requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -583,9 +579,42 @@ pub struct FailingApi {
     _base_url: EnvVarGuard,
 }
 
-impl FailingApi {
-    pub fn start() -> Self {
+impl LocalApi {
+    /// Every request fails with a 403 `permission_error` — for tests whose
+    /// subject is what happens when an API request fails (CC
+    /// `countTokensWithAPI` falling back to the estimate). A 403 is retried
+    /// neither by the SDK nor by `withRetry`, except under
+    /// `CLAUDE_CODE_REMOTE` (`withRetry.ts:712-717`), and unlike a 401 it
+    /// starts no OAuth token refresh.
+    pub fn failing() -> Self {
+        Self::replying(
+            "403 Forbidden",
+            r#"{"type":"error","error":{"type":"permission_error","message":"test API: every request fails"}}"#,
+        )
+    }
+
+    /// A Messages API reply whose one text block is `text`.
+    pub fn answering_with_text(text: &str) -> Self {
+        Self::replying(
+            "200 OK",
+            serde_json::json!({
+                "id": "msg_local_api",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [{ "type": "text", "text": text }],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": { "input_tokens": 1, "output_tokens": 1 },
+            })
+            .to_string(),
+        )
+    }
+
+    /// Every request answered with `status` (`"200 OK"`) and the JSON `body`.
+    pub fn replying(status: &'static str, body: impl Into<String>) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
+        let body: std::sync::Arc<str> = body.into().into();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -600,7 +629,8 @@ impl FailingApi {
                     }
                     let Ok(stream) = stream else { continue };
                     let requests = std::sync::Arc::clone(&requests);
-                    std::thread::spawn(move || Self::answer(stream, &requests));
+                    let body = std::sync::Arc::clone(&body);
+                    std::thread::spawn(move || Self::answer(stream, &requests, status, &body));
                 }
             })
         };
@@ -624,7 +654,12 @@ impl FailingApi {
 
     /// Reads one request whole (headers, then a `content-length` body) and
     /// answers it, closing the connection.
-    fn answer(mut stream: std::net::TcpStream, requests: &std::sync::Mutex<Vec<String>>) {
+    fn answer(
+        mut stream: std::net::TcpStream,
+        requests: &std::sync::Mutex<Vec<String>>,
+        status: &str,
+        body: &str,
+    ) {
         use std::io::{Read as _, Write as _};
         let mut request = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -655,16 +690,15 @@ impl FailingApi {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request_line);
-        let body = r#"{"type":"error","error":{"type":"permission_error","message":"test API: every request fails"}}"#;
         let _ = write!(
             stream,
-            "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
     }
 }
 
-impl Drop for FailingApi {
+impl Drop for LocalApi {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         // Wakes the accept loop so it sees the stop.

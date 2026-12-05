@@ -10,11 +10,13 @@
 //! `showClearContextOnPlanAccept`, a clear-context option comes first,
 //! labelled with the context the asking message used; choosing it leaves the
 //! plan in `AppState.initialMessage` for the REPL to start a new conversation
-//! with, and rejects.
+//! with, and rejects. An approval in the plan view names the session from the
+//! plan (`autoNameSessionFromPlan`) — an unnamed one when the context is
+//! kept, whatever its title when it is cleared; the empty plan's Yes names
+//! nothing. A rejection's pasted images are resized as the API needs.
 //!
-//! Not here: naming the session from the plan and resizing rejected images
-//! (permission-dialog series PD-3b-2); Ultraplan (`feature('ULTRAPLAN')`, off
-//! in the build); the fullscreen sticky footer; the `tengu_plan_exit` and
+//! Not here: Ultraplan (`feature('ULTRAPLAN')`, off in the build); the
+//! fullscreen sticky footer; the `tengu_plan_exit` and
 //! `tengu_plan_external_editor_used` events.
 
 use super::permission_dialog::PermissionDialog;
@@ -253,6 +255,116 @@ fn get_context_used_percent(
     crate::utils::context::calculate_context_percentages(Some(&input_usage), context_window_size).0
 }
 
+/// Maps to: CC `autoNameSessionFromPlan` (`:152-197`): "Auto-name the session
+/// from the plan content when the user accepts a plan, if they haven't already
+/// named it via /rename or --name. Fire-and-forget." Not with session
+/// persistence off or `cleanupPeriodDays` 0; not when the session has a title,
+/// unless the context is being cleared — "the current session is about to be
+/// abandoned — its title … is irrelevant". The name comes from the plan's first
+/// 1000 UTF-16 units — `generateSessionName` takes a conversation's last 1000,
+/// but "plans front-load the goal" — a pair split at the boundary dropped
+/// whole, as `session_title::tail_utf16` drops one, where JS keeps a lone
+/// surrogate.
+pub fn auto_name_session_from_plan(
+    plan: &str,
+    store: &crate::state::store::AppStore,
+    is_clear_context: bool,
+) {
+    if crate::bootstrap::state::is_session_persistence_disabled()
+        || crate::utils::settings::get_initial_settings().cleanup_period_days == Some(0)
+    {
+        return;
+    }
+    if !is_clear_context && has_current_session_title() {
+        return;
+    }
+    let head = &plan[..crate::utils::cursor::utf16_offset_to_byte(plan, 1000)];
+    #[cfg(test)]
+    tests::AUTO_NAME_REQUESTS
+        .lock()
+        .unwrap()
+        .push((head.to_string(), is_clear_context));
+    let message = crate::types::message::Message::User(
+        crate::utils::messages::create_user_message(head.to_string()),
+    );
+    // An answer is an input callback, on no agent's chain, so no async
+    // context goes with it (PORTING A5).
+    match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+        Some(runtime) => {
+            runtime.spawn(name_session_from_plan(message, store.clone()));
+        }
+        None => crate::utils::log::log_error(crate::utils::log::LogError::new(
+            "Process runtime unavailable for naming the session from the plan",
+        )),
+    }
+}
+
+/// CC `getCurrentSessionTitle(getSessionId())`, read by JS truthiness.
+fn has_current_session_title() -> bool {
+    use crate::utils::process_env::JsTruthy;
+    crate::utils::session_storage::get_current_session_title(
+        &crate::bootstrap::state::get_session_id(),
+    )
+    .truthy()
+    .is_some()
+}
+
+/// The rest of CC's `autoNameSessionFromPlan` (`:172-196`): the generated
+/// name, unless the session has a title by then, saved as the title and the
+/// agent name of the session current at that moment — after a clear-context
+/// approval the new one, which CC intends ("Do not 'fix' by capturing
+/// sessionId once") — and shown on the prompt border
+/// (`standaloneAgentContext.name`, unchanged when it already is the name). A
+/// failed save is logged (`.catch(logError)`); `saveCustomTitle`'s and
+/// `saveAgentName`'s `'auto'` source only goes to analytics.
+async fn name_session_from_plan(
+    message: crate::types::message::Message,
+    store: crate::state::store::AppStore,
+) {
+    let name = crate::commands::rename::generate_session_name::generate_session_name(
+        &[message],
+        &crate::tool::AbortController::default(),
+    )
+    .await;
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return;
+    };
+    if has_current_session_title() {
+        return;
+    }
+    let session_id = crate::bootstrap::state::get_session_id();
+    let full_path = crate::utils::session_storage::get_transcript_path(None);
+    let saved =
+        crate::utils::session_storage::save_custom_title(&session_id, &name, Some(&full_path))
+            .and_then(|()| {
+                crate::utils::session_storage::save_agent_name(&session_id, &name, Some(&full_path))
+            });
+    if let Err(error) = saved {
+        crate::utils::log::log_error(crate::utils::log::LogError::new(error.to_string()));
+        return;
+    }
+    store.set_state(|prev| {
+        if prev
+            .standalone_agent_context
+            .as_ref()
+            .is_some_and(|context| context.name == name)
+        {
+            return crate::state::store::UpdateDecision::Same(());
+        }
+        let mut next = (**prev).clone();
+        let color = next
+            .standalone_agent_context
+            .as_ref()
+            .and_then(|context| context.color.clone());
+        next.standalone_agent_context =
+            Some(crate::utils::session_restore::RestoredStandaloneAgentContext { name, color });
+        crate::state::store::UpdateDecision::Replace {
+            next: Arc::new(next),
+            result: (),
+        }
+    });
+}
+
 /// CC `toolUseConfirm.input.allowedPrompts as AllowedPrompt[] | undefined`
 /// (`:300-302`): the input's entries as given.
 fn allowed_prompts_from_request(request: &PermissionRequestData) -> Option<Vec<AllowedPrompt>> {
@@ -295,8 +407,48 @@ fn default_request() -> PermissionRequestData {
     }
 }
 
-/// The pasted images as the reject's content blocks (CC `:653-671`, without
-/// `maybeResizeAndDownsampleImageBlock` — PD-3b).
+/// Maps to: CC `:651-669`: each of the reject's image blocks through
+/// `maybeResizeAndDownsampleImageBlock`. A failed resize fails the answer.
+fn resize_image_blocks(
+    blocks: &[PermissionContentBlock],
+) -> Result<Vec<PermissionContentBlock>, crate::utils::image_resizer::ImageResizeError> {
+    blocks
+        .iter()
+        .map(|block| {
+            let PermissionContentBlock::Image { source } = block else {
+                return Ok(block.clone());
+            };
+            let (resized, _dimensions) =
+                crate::utils::image_resizer::maybe_resize_and_downsample_image_block(
+                    serde_json::json!({
+                        "type": "image",
+                        "source": {
+                            "type": source.kind,
+                            "media_type": source.media_type,
+                            "data": source.data,
+                        },
+                    }),
+                )?;
+            let field = |pointer: &str| {
+                resized
+                    .pointer(pointer)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            Ok(PermissionContentBlock::Image {
+                source: crate::types::permissions::PermissionMediaSource {
+                    kind: field("/source/type"),
+                    media_type: field("/source/media_type"),
+                    data: field("/source/data"),
+                },
+            })
+        })
+        .collect()
+}
+
+/// The pasted images as image blocks (CC `:653-664`), as they were pasted;
+/// the reject resizes them ([`resize_image_blocks`]).
 fn permission_image_blocks(
     pasted_contents: &BTreeMap<usize, PastedContent>,
 ) -> Vec<PermissionContentBlock> {
@@ -407,8 +559,10 @@ fn handle_response(
         value,
         ResponseValue::YesAcceptEditsKeepContext | ResponseValue::YesDefaultKeepContext
     ) || is_resume_auto_option;
-    // CC `:465-467` names the session from the plan here
-    // (`autoNameSessionFromPlan`), not ported.
+    // CC `:465-467`.
+    if value != ResponseValue::No {
+        auto_name_session_from_plan(cx.current_plan, cx.store, !is_keep_context_option);
+    }
 
     // CC `:469-540`: a clear-context option leaves the plan for the REPL to
     // start a new conversation with (`AppState.initialMessage`) and rejects.
@@ -529,6 +683,15 @@ fn handle_response(
             // No feedback yet - user is still on the input field
             return None;
         }
+        // A failed resize rejects `handleResponse`'s promise, which nothing
+        // awaits (`onChange={handleResponse}`, `:899`): the dialog stays. CC
+        // reports the unhandled rejection to its diagnostics log only
+        // (`gracefulShutdown.ts:313-332`), which is not ported
+        // (`utils/graceful_shutdown.rs`); no `logError`, unlike
+        // AskUserQuestion's `.catch(logError)`.
+        let Ok(image_blocks) = resize_image_blocks(&cx.image_blocks) else {
+            return None;
+        };
         let feedback = if trimmed_feedback.is_empty() {
             "(See attached image)".to_string()
         } else {
@@ -537,7 +700,7 @@ fn handle_response(
         return Some(
             PermissionPromptResponse::new(PermissionPromptChoice::Deny)
                 .with_feedback(feedback)
-                .with_content_blocks(cx.image_blocks.clone()),
+                .with_content_blocks(image_blocks),
         );
     }
     None
@@ -1104,6 +1267,15 @@ mod tests {
     use crate::utils::theme;
     use std::sync::Mutex;
 
+    /// The plans `auto_name_session_from_plan` asked a name for (the head it
+    /// sends) and whether the context was being cleared.
+    pub(super) static AUTO_NAME_REQUESTS: std::sync::LazyLock<Mutex<Vec<(String, bool)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+    fn auto_name_requests() -> Vec<(String, bool)> {
+        std::mem::take(&mut *AUTO_NAME_REQUESTS.lock().unwrap())
+    }
+
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
@@ -1537,6 +1709,9 @@ mod tests {
         assert_eq!(answer.updated_input, Some(serde_json::json!({})));
         assert!(crate::bootstrap::state::has_exited_plan_mode_in_session());
         assert!(crate::bootstrap::state::needs_plan_mode_exit_attachment());
+        // CC `:465-467`: a keep-context approval names the session, the
+        // context kept.
+        assert_eq!(auto_name_requests(), vec![("Plan body".to_string(), false)]);
 
         let manual_sink = Arc::new(Mutex::new(Vec::new()));
         play(
@@ -1609,6 +1784,8 @@ mod tests {
         );
         assert!(esc.last.contains("calls=[Deny]"), "frame=\n{}", esc.last);
         assert_eq!(exit_state(), (false, false), "a reject stays in plan mode");
+        // CC `:465`: "no" names nothing.
+        assert_eq!(auto_name_requests(), Vec::new());
     }
 
     /// CC `:380-386`, `:390-392`: Shift+Tab approves with auto-accept edits,
@@ -2005,6 +2182,8 @@ mod tests {
             )
         );
         assert_eq!(exit_state(), (true, false));
+        // CC `:465-467`: the session is named with the context being cleared.
+        assert_eq!(auto_name_requests(), vec![("Plan body".to_string(), true)]);
     }
 
     /// CC `:510-512`.
@@ -2183,7 +2362,10 @@ mod tests {
     }
 
     /// CC `:653-678`: a pasted image goes with the reject, as
-    /// "(See attached image)" when nothing was typed.
+    /// "(See attached image)" when nothing was typed. These bytes are no
+    /// image the resizer can decode, so its fallback passes them through
+    /// with the type their bytes show — png when they show none
+    /// (`detectImageFormatFromBuffer`).
     #[test]
     fn exit_plan_mode_rejects_with_a_pasted_image() {
         let _home = plan_home(Some("Plan body"));
@@ -2220,7 +2402,309 @@ mod tests {
         assert!(matches!(
             answer.content_blocks.as_slice(),
             [PermissionContentBlock::Image { source }]
-                if source.media_type == "image/jpeg" && source.data == "BBBB"
+                if source.media_type == "image/png" && source.data == "BBBB"
         ));
+    }
+
+    /// Pastes `image` into the "No" row and submits it.
+    fn reject_with_pasted_image(
+        image: crate::utils::image_paste::ClipboardImage,
+    ) -> (Played, Vec<PermissionPromptResponse>) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let played = play(
+            ExitPlanHarnessProps {
+                sink: Some(Arc::clone(&sink)),
+                clipboard_image: Some(image),
+                ..Default::default()
+            },
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after(
+                    "❯ 3.",
+                    vec![modified_key(KeyCode::Char('v'), KeyModifiers::CONTROL)],
+                ),
+                KeyBatch::after("[Image #0]", vec![key(KeyCode::Enter)]),
+            ],
+        );
+        let answers = std::mem::take(&mut *sink.lock().unwrap());
+        (played, answers)
+    }
+
+    /// CC `:651-669`: a rejected image goes through
+    /// `maybeResizeAndDownsampleImageBlock` — one wider than the API takes
+    /// comes back within it.
+    #[test]
+    fn exit_plan_mode_resizes_a_rejected_image() {
+        let _home = plan_home(Some("Plan body"));
+        let width = crate::constants::api_limits::IMAGE_MAX_WIDTH + 500;
+        let (played, answers) =
+            reject_with_pasted_image(crate::utils::image_paste::ClipboardImage {
+                base64: crate::utils::image_resizer::png_base64(width, 10),
+                media_type: "image/png".to_string(),
+                dimensions: None,
+            });
+        assert!(
+            played.last.contains("calls=[Deny:(See attached image)]"),
+            "frame=\n{}",
+            played.last
+        );
+        let [PermissionContentBlock::Image { source }] = answers[0].content_blocks.as_slice()
+        else {
+            panic!("{:?}", answers[0].content_blocks);
+        };
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &source.data)
+                .unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert!(
+            image.width() <= crate::constants::api_limits::IMAGE_MAX_WIDTH,
+            "{}x{}",
+            image.width(),
+            image.height()
+        );
+    }
+
+    /// CC: a failed resize rejects `handleResponse`'s promise, which nothing
+    /// awaits (`:899`), so nothing answers and the dialog stays.
+    #[test]
+    fn exit_plan_mode_keeps_the_dialog_when_a_rejected_image_fails_to_resize() {
+        let _home = plan_home(Some("Plan body"));
+        let (played, answers) =
+            reject_with_pasted_image(crate::utils::image_paste::ClipboardImage {
+                base64: String::new(),
+                media_type: "image/png".to_string(),
+                dimensions: None,
+            });
+        assert!(answers.is_empty(), "{answers:?}");
+        assert!(
+            played.last.contains("Ready to code?") && played.last.contains("calls=[]"),
+            "frame=\n{}",
+            played.last
+        );
+    }
+
+    /// CC `:174-177`: the plan's first 1000 UTF-16 units are sent — a pair
+    /// split at the boundary dropped whole.
+    #[test]
+    fn auto_name_session_from_plan_sends_the_plans_first_1000_units() {
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            None, None, None, None,
+        );
+        auto_name_session_from_plan("Plan body", &store, false);
+        assert_eq!(auto_name_requests(), vec![("Plan body".to_string(), false)]);
+        auto_name_session_from_plan(&"é".repeat(1200), &store, true);
+        assert_eq!(auto_name_requests(), vec![("é".repeat(1000), true)]);
+        auto_name_session_from_plan(&format!("{}😀tail", "é".repeat(999)), &store, false);
+        assert_eq!(auto_name_requests(), vec![("é".repeat(999), false)]);
+    }
+
+    /// CC `:168-171`: a titled session is named only when its context is
+    /// being cleared.
+    #[test]
+    fn auto_name_session_from_plan_names_a_titled_session_only_when_clearing() {
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            Some("Named"),
+            None,
+            None,
+            None,
+        );
+        auto_name_session_from_plan("Plan body", &store, false);
+        let kept = auto_name_requests();
+        auto_name_session_from_plan("Plan body", &store, true);
+        let cleared = auto_name_requests();
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            None, None, None, None,
+        );
+        assert_eq!(kept, Vec::new());
+        assert_eq!(cleared, vec![("Plan body".to_string(), true)]);
+    }
+
+    /// CC `:171` `if (!isClearContext && getCurrentSessionTitle(…))`: an
+    /// empty title is falsy, no title.
+    #[test]
+    fn auto_name_session_from_plan_takes_an_empty_title_for_none() {
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            Some(""),
+            None,
+            None,
+            None,
+        );
+        auto_name_session_from_plan("Plan body", &store, false);
+        let requests = auto_name_requests();
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            None, None, None, None,
+        );
+        assert_eq!(requests, vec![("Plan body".to_string(), false)]);
+    }
+
+    /// CC `:162-167`: nothing with session persistence off.
+    #[test]
+    fn auto_name_session_from_plan_skips_with_persistence_off() {
+        let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        crate::bootstrap::state::set_session_persistence_disabled(true);
+        auto_name_session_from_plan("Plan body", &store, true);
+        crate::bootstrap::state::set_session_persistence_disabled(false);
+        assert_eq!(auto_name_requests(), Vec::new());
+    }
+
+    /// CC `:162-164`: nothing with `cleanupPeriodDays` 0.
+    #[test]
+    fn auto_name_session_from_plan_skips_with_cleanup_period_zero() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _home = crate::utils::test_env::IsolatedModelOptions::new(
+            serde_json::json!({ "cleanupPeriodDays": 0 }),
+        );
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        auto_name_session_from_plan("Plan body", &store, true);
+        assert_eq!(auto_name_requests(), Vec::new());
+    }
+
+    /// What naming the session from a plan left.
+    struct PlanNaming {
+        title: Option<String>,
+        agent_name: Option<String>,
+        transcript: String,
+        border: Option<crate::utils::session_restore::RestoredStandaloneAgentContext>,
+        requests: Vec<String>,
+    }
+
+    /// Runs `name_session_from_plan` against a local API answering `reply`,
+    /// in a fresh session titled `title`, the prompt border showing "old" in
+    /// blue.
+    fn name_from_plan(title: Option<&str>, reply: &str) -> PlanNaming {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        // The transcript is written only with session writes on.
+        let _writes = crate::utils::test_env::EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        // The name arrives through the non-streaming fallback (below), which
+        // this variable turns off (`claude.ts:2470-2474`).
+        let _fallback =
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK");
+        let api = crate::utils::test_env::LocalApi::answering_with_text(reply);
+        let previous = (
+            crate::bootstrap::state::get_session_id(),
+            crate::bootstrap::state::get_session_project_dir(),
+        );
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let project = std::env::temp_dir().join(format!("cometix-plan-name-{session_id}"));
+        std::fs::create_dir_all(&project).unwrap();
+        crate::bootstrap::state::switch_session(session_id, Some(project.clone()));
+        crate::utils::session_storage::set_current_session_metadata_for_test(
+            title, None, None, None,
+        );
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.standalone_agent_context = Some(
+            crate::utils::session_restore::RestoredStandaloneAgentContext {
+                name: "old".to_string(),
+                color: Some("blue".to_string()),
+            },
+        );
+        let store = crate::state::store::AppStore::new(state, None);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(name_session_from_plan(
+                crate::types::message::Message::User(crate::utils::messages::create_user_message(
+                    "Plan body".to_string(),
+                )),
+                store.clone(),
+            ));
+        let metadata = crate::utils::session_storage::get_current_session_metadata();
+        let naming = PlanNaming {
+            title: metadata.custom_title,
+            agent_name: metadata.agent_name,
+            transcript: std::fs::read_to_string(
+                crate::utils::session_storage::get_transcript_path(None),
+            )
+            .unwrap_or_default(),
+            border: store.get().standalone_agent_context.clone(),
+            requests: api.requests(),
+        };
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous.0, previous.1);
+        let _ = std::fs::remove_dir_all(&project);
+        naming
+    }
+
+    /// CC `:178-195`: the name becomes the session's title and agent name, in
+    /// its transcript, and the prompt border's name, its color kept.
+    #[test]
+    fn naming_the_session_from_the_plan_saves_the_title_and_the_agent_name() {
+        let naming = name_from_plan(None, r#"{"name":"plan-name"}"#);
+        assert_eq!(naming.title.as_deref(), Some("plan-name"));
+        assert_eq!(naming.agent_name.as_deref(), Some("plan-name"));
+        assert!(
+            naming.transcript.contains(r#""type":"custom-title""#)
+                && naming.transcript.contains(r#""type":"agent-name""#),
+            "{}",
+            naming.transcript
+        );
+        assert_eq!(
+            naming.border,
+            Some(
+                crate::utils::session_restore::RestoredStandaloneAgentContext {
+                    name: "plan-name".to_string(),
+                    color: Some("blue".to_string()),
+                }
+            )
+        );
+        // The name is asked for with a streaming request, which reads the
+        // local API's plain JSON reply as a failed stream, and then without
+        // streaming (the fallback `queryModelWithoutStreaming` takes).
+        assert!(
+            !naming.requests.is_empty()
+                && naming
+                    .requests
+                    .iter()
+                    .all(|request| request.starts_with("POST /v1/messages")),
+            "{:?}",
+            naming.requests
+        );
+    }
+
+    /// CC `:183`: a session titled by the time the name comes is left as it
+    /// is.
+    #[test]
+    fn naming_the_session_from_the_plan_leaves_a_session_titled_meanwhile() {
+        let naming = name_from_plan(Some("Named"), r#"{"name":"plan-name"}"#);
+        assert!(!naming.requests.is_empty(), "the name was asked for");
+        assert_eq!(naming.title.as_deref(), Some("Named"));
+        assert_eq!(naming.agent_name, None);
+        assert!(
+            !naming.transcript.contains("custom-title"),
+            "{}",
+            naming.transcript
+        );
+        assert_eq!(
+            naming.border,
+            Some(
+                crate::utils::session_restore::RestoredStandaloneAgentContext {
+                    name: "old".to_string(),
+                    color: Some("blue".to_string()),
+                }
+            )
+        );
+    }
+
+    /// CC `:183` `if (!name || …) return`: an empty name is no name.
+    #[test]
+    fn naming_the_session_from_the_plan_ignores_an_empty_name() {
+        let naming = name_from_plan(None, r#"{"name":""}"#);
+        assert!(!naming.requests.is_empty(), "the name was asked for");
+        assert_eq!(naming.title, None);
+        assert_eq!(naming.agent_name, None);
+        assert!(
+            !naming.transcript.contains("custom-title"),
+            "{}",
+            naming.transcript
+        );
     }
 }
