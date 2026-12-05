@@ -57,9 +57,9 @@
 # `\\?\` prefix is dropped for the same reason). An empty `TMPDIR` falls back
 # to `/tmp`, as an unset one does, instead of resolving to this repository.
 # `set lazy` keeps a `TMPDIR` that cannot be resolved from failing the recipes
-# that never use the project (`check`, `fmt`, `clippy`, and the mirror recipes
-# in scripts/source-only.just, which the setting covers too); it
-# needs just 1.48.0 or later (added in 1.47.0, stable from 1.48.0).
+# that never use the project (`check`, `fmt`, `clippy`, and any imported
+# recipes, which the setting covers too); it needs just 1.48.0 or later
+# (added in 1.47.0, stable from 1.48.0).
 #
 # Mutable harness state lives under `target/test-home`, so a clean checkout has
 # every immutable input and `cargo clean` reliably resets generated state. Each
@@ -75,11 +75,9 @@
 
 set lazy
 
-# Recipes that only work in this repository (they need scripts/, which the
-# public mirror does not carry): `env-reads-remaining` and the mirror replay.
-# The mirror carries this justfile, so the import is optional — over there the
-# file is absent and those recipes simply do not exist. A recipe that runs
-# from what the mirror carries belongs here instead.
+# Optional extra recipes. The import is optional: where the file is absent
+# those recipes simply do not exist. A recipe that needs only what this tree
+# holds belongs here instead.
 import? 'scripts/source-only.just'
 
 home    := justfile_directory() / "target/test-home" / uuid()
@@ -90,8 +88,7 @@ project := trim_start_match(canonicalize(tmpdir), '\\?\') / "cometix-test-projec
 # (the `claude-<uid>` project temp dirs, `/tmp` by default), so what they leave
 # behind — tens of entries a run — goes with it when `_prep` clears roots a day
 # old. On Windows both temp dir readers take TEMP/TMP instead and only the
-# `claude` subtree moves (docs/WINDOWS_TEST_CHECKLIST.md W17). It sits
-# under the host temp directory as given, not canonicalized: on macOS that is
+# `claude` subtree moves. It sits under the host temp directory as given, not canonicalized: on macOS that is
 # the `/var` symlink into `/private/var`, the shape the path tests resolve.
 # The project copy stays beside it rather than in it: memory discovery walks
 # every ancestor of the project, and the root fills with the tests' fixtures.
@@ -132,12 +129,12 @@ scratch := trim_end_match(tmpdir, "/") / "cometix-test-run-" + replace_regex(uui
 # takes the global ignore file from `$HOME/.gitconfig` — so with HOME not
 # pinned its global ignore still follows the host.
 iso  := 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC= DISABLE_TELEMETRY= NODE_ENV= CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR= COMETIX_TEST_PROJECT_DIR=' + quote(project) + ' TMPDIR=' + quote(scratch) + ' CLAUDE_CODE_TMPDIR=' + quote(scratch) + ' GIT_CONFIG_GLOBAL=' + quote(home / "gitconfig") + ' GIT_CONFIG_NOSYSTEM=1'
-# Third pinning layer: model/endpoint/auth variables the HOST Claude Code
-# session injects via its --settings env block (verified 2026-08-19: a host
-# profile sets ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN /
+# Third pinning layer: model/endpoint/auth variables a HOST Claude Code
+# session can inject via its --settings env block (a host profile may set
+# ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN /
 # ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL / CLAUDE_CLASSIFIER_MODEL, which
-# 26 `_like_official` model/auth assertions then read instead of the built-in
-# defaults — task #49/#50). These need `env -u`, NOT the `VAR=` empty-string
+# `_like_official` model/auth assertions would then read instead of the
+# built-in defaults). These need `env -u`, NOT the `VAR=` empty-string
 # form the privacy vars use: the model resolvers take `env::var(..)` without
 # an is-empty filter (utils/model/model.rs:24-26), so an empty string would be
 # adopted as a model NAME. Tests that need one of these set establish it
@@ -154,9 +151,8 @@ iso  := 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC= DISABLE_TELEMETRY= NODE_ENV= 
 # starts its own `test_env::FailingApi`. `NO_PROXY` keeps loopback direct, so
 # the local servers tests start are reached as before; CC's axios-style match
 # cannot exempt `[::1]` on every port, so a test server listens on 127.0.0.1
-# or localhost. Tests that need proxy variables set them. The isolation census
-# in docs/CLEANUP_BACKLOG.md (C2-1) ran both audiences behind a recording proxy
-# with no failure.
+# or localhost. Tests that need proxy variables set them. Both audiences have
+# run behind a recording proxy with no failure.
 #
 # cargo runs under the same variables and would fetch a missing crate through
 # the fence; the empty `CARGO_HTTP_PROXY` (its `http.proxy`, read before them;
@@ -388,7 +384,7 @@ check *args:
 check-release *args:
     cargo check --release {{args}}
 
-# Release build of the binary — what the `/kitty-tui-test` smoke runs as
+# Release build of the binary — what a manual terminal smoke test runs as
 # target/release/cometix. No env pinning: nothing executes here.
 build-release *args:
     cargo build --release {{args}}
@@ -404,8 +400,8 @@ fmt *args:
     cargo fmt {{args}}
 
 # Full clippy over the library, binaries and tests, both audiences. Warnings
-# report and do not gate: the lint debt is worked through by area (see
-# docs/CLEANUP_BACKLOG.md). Deny-by-default lints still fail the run. The one
+# report and do not gate: the lint debt is worked through by area.
+# Deny-by-default lints still fail the run. The one
 # lint enforced at deny level by this repo is `env-clippy` below.
 clippy *args:
     cargo clippy --lib --bins --tests {{args}}
@@ -447,7 +443,7 @@ test-doc:
 # not cover: the audience is a THIRD axis, next to host state and process
 # isolation.
 #
-# Measured 2026-08-05:
+# Measured when the feature was introduced:
 #   131  production gate sites
 #    50  `#[cfg(feature = "anthropic_internal")]`  — NOT COMPILED by `just check`
 #    13  `cfg!(feature = "anthropic_internal")`    — compiled, branch never taken
@@ -481,8 +477,7 @@ test-all-audiences:
     just test-ant || rc=1
     exit $rc
 
-# EMPTY as of 2026-08-05. `just test` is expected to be fully green; a red test
-# is a red test.
+# EMPTY. `just test` is expected to be fully green; a red test is a red test.
 #
 # The list held five. NONE was a product defect — every one was a broken fixture
 # or a leaked host variable, and each had been sitting behind a note telling the
@@ -514,8 +509,7 @@ test-all-audiences:
 #
 # Load-sensitive flakes are a separate matter: they pass on an idle machine and
 # fail under contention, so compare same-filter runs on a quiet machine before
-# calling one a regression. The list lives in docs/CLEANUP_BACKLOG.md § C, not
-# here.
+# calling one a regression. They are not listed here.
 known-failures := ''
 
 test-known-failures:
@@ -524,8 +518,8 @@ test-known-failures:
 # clippy.toml's `disallowed-methods` (raw `std::env` reads and writes, imports
 # and aliases included) over production code, both audiences. It is the only
 # lint this checks; the allowed sites carry `#[allow(clippy::disallowed_methods)]`.
-# Test code keeps `std::env::temp_dir()` for scratch directories, so it is left
-# to `env-reads-remaining` (scripts/source-only.just, this repository only).
+# Test code keeps `std::env::temp_dir()` for scratch directories, so it is
+# left to a separate check.
 # This recipe checks this host's target only (`cfg(windows)` and Linux-only
 # code go unchecked) and the default and internal feature sets; `-A warnings`
 # would also hide a clippy.toml path clippy failed to resolve.
