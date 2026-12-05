@@ -226,8 +226,8 @@ iso  := 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC= DISABLE_TELEMETRY= NODE_ENV= 
 # `.config/nextest.toml`, and `NEXTEST_NO_TESTS=pass` would let a mistyped
 # filter run nothing and exit 0; the recipes run the default profile, once.
 #
-# The keychain fence: no test may reach this machine's macOS keychain, reads
-# included (the host holds the user's real Claude credentials). The port's
+# The keychain fence: no test may reach the host's macOS keychain, reads
+# included (it may hold real Claude credentials). The port's
 # `security` calls are compiled out of test builds; `tests/fixtures/fence-bin`
 # goes first on PATH as well, so anything else that runs `security` under a
 # recipe gets the fence's stand-in, which fails as a missing item does.
