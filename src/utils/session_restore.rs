@@ -332,7 +332,10 @@ pub fn process_resumed_conversation(
     >,
     mut agent_definitions: Arc<crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult>,
 ) -> Result<ProcessedResume, String> {
-    if let Some(warning) =
+    // `if (feature('COORDINATOR_MODE'))` (`sessionRestore.ts:428`).
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+    ) && let Some(warning) =
         crate::coordinator::coordinator_mode::match_session_mode(result.mode.as_deref())
     {
         append_resume_system_warning(
@@ -644,7 +647,9 @@ pub fn extract_todos_from_transcript(messages: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+    };
     use serde_json::json;
 
     /// CC `useSwarmInitialization.ts:40-48`: the pair comes off the FIRST
@@ -1381,6 +1386,63 @@ mod tests {
                 if hook.attachment_type() == "hook_additional_context"
         )));
         assert!(!written.contains("resume-context-marker"), "{written}");
+    }
+
+    /// `sessionRestore.ts:428`: the resumed session's mode is matched only
+    /// under the COORDINATOR_MODE build feature. The production build
+    /// (`build.ts:115`, off) leaves a coordinator session's mode alone — no
+    /// switch, no warning; with the feature on, the resume enters it.
+    #[test]
+    fn a_resumed_coordinator_session_switches_mode_only_under_the_build_feature() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let _coordinator = EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE");
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let resume = || {
+            let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+                Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                    crate::types::logs::LogOption {
+                        session_id: Some("coordinator-session".to_string()),
+                        messages: vec![json!({
+                            "type": "user",
+                            "timestamp": "2026-07-12T00:00:00.000Z",
+                            "message": {"role": "user", "content": "resume me"}
+                        })],
+                        mode: Some("coordinator".to_string()),
+                        ..crate::types::logs::LogOption::default()
+                    },
+                )),
+                None,
+            )
+            .unwrap();
+            let processed = process_resumed_conversation(
+                loaded,
+                None,
+                Arc::new(
+                    crate::tools::agent_tool::load_agents_dir::AgentDefinitionsResult::default(),
+                ),
+            )
+            .expect("resume should process");
+            let warned = format!("{:?}", processed.messages)
+                .contains("Entered coordinator mode to match resumed session.");
+            let switched = crate::utils::process_env::var("CLAUDE_CODE_COORDINATOR_MODE").is_some();
+            (warned, switched)
+        };
+
+        let production = resume();
+        let dev = {
+            let _feature = FeatureOverrideGuard::set(
+                crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+                true,
+            );
+            resume()
+        };
+
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        assert_eq!(production, (false, false));
+        assert_eq!(dev, (true, true));
     }
 
     #[test]

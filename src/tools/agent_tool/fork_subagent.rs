@@ -253,7 +253,7 @@ pub fn build_worktree_notice(parent_cwd: &str, worktree_cwd: &str) -> String {
 mod tests {
     use super::*;
     use crate::types::message::{AssistantContent, ToolUseBlock};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     /// CC `forkSubagent.ts:60-71` — the synthetic fork agent runs in `bubble`
     /// so its permission prompts reach the parent terminal.
@@ -376,11 +376,12 @@ mod tests {
     /// non-interactive session veto it at runtime.
     ///
     /// This replaces the closed-gate LEDGER pin that guarded the flip. It is
-    /// the tripwire in the other direction now: the build feature follows
-    /// `scripts/build.ts:45` (`FORK_SUBAGENT: true`), so an ordinary
-    /// interactive session takes the fork branch at all four gate sites, and
-    /// silently losing either veto would hand a fork path to the two contexts
-    /// CC withholds it from.
+    /// the tripwire in the other direction now: the feature table has the
+    /// build feature on, so an ordinary interactive session takes the fork
+    /// branch at all four gate sites, and silently losing either veto would
+    /// hand a fork path to the two contexts CC withholds it from. (The table
+    /// follows an older `build.ts`; the reference one, `:46`, has it off —
+    /// registered in `docs/TODO.md`.)
     #[test]
     fn fork_gate_follows_the_build_feature_and_both_runtime_vetoes() {
         let _lock = TEST_ENV_LOCK
@@ -392,12 +393,20 @@ mod tests {
             crate::utils::feature_flags::feature_enabled(
                 crate::utils::feature_flags::FeatureFlag::ForkSubagent
             ),
-            "scripts/build.ts:45 ships FORK_SUBAGENT on"
+            "the feature table ships FORK_SUBAGENT on"
         );
         assert!(is_fork_subagent_enabled());
 
         {
             let _coordinator_on = EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1");
+            assert!(
+                is_fork_subagent_enabled(),
+                "build.ts:115 ships COORDINATOR_MODE off: the switch alone is no coordinator mode"
+            );
+            let _feature = FeatureOverrideGuard::set(
+                crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+                true,
+            );
             assert!(
                 !is_fork_subagent_enabled(),
                 "forkSubagent.ts:34 — coordinator mode owns orchestration"

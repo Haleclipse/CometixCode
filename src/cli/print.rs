@@ -941,8 +941,11 @@ fn resumed_seed(
     config: &CliConfig,
     mut loaded: crate::utils::session_restore::ResumeLoadResult,
 ) -> QueryEngineResumeSeed {
-    // Coordinator mode follows the resumed session's (`:4917-4943`).
-    if let Some(warning) =
+    // Coordinator mode follows the resumed session's, under the build
+    // feature (`:4917-4943`).
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+    ) && let Some(warning) =
         crate::coordinator::coordinator_mode::match_session_mode(loaded.mode.as_deref())
     {
         eprintln!("{warning}");
@@ -5827,7 +5830,60 @@ mod mcp_server_status_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions, TEST_ENV_LOCK,
+    };
+
+    /// `print.ts:4917-4943`: the resumed session's mode is matched only under
+    /// the COORDINATOR_MODE build feature, off in the production build
+    /// (`build.ts:115`): there a coordinator session's mode is left alone.
+    #[test]
+    fn a_print_resume_switches_coordinator_mode_only_under_the_build_feature() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::services::hooks::test_support::capture_no_settings_hooks();
+        let _coordinator = EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE");
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        let resume = || {
+            let loaded = crate::utils::conversation_recovery::load_conversation_for_resume(
+                Some(crate::utils::conversation_recovery::ResumeSource::Log(
+                    crate::types::logs::LogOption {
+                        session_id: Some("print-coordinator-session".to_string()),
+                        messages: vec![serde_json::json!({
+                            "type": "user",
+                            "timestamp": "2026-07-12T00:00:00.000Z",
+                            "message": {"role": "user", "content": "resume me"}
+                        })],
+                        mode: Some("coordinator".to_string()),
+                        ..crate::types::logs::LogOption::default()
+                    },
+                )),
+                None,
+            )
+            .unwrap();
+            let _ = resumed_seed(&CliConfig::default(), loaded);
+            crate::utils::process_env::var("CLAUDE_CODE_COORDINATOR_MODE").is_some()
+        };
+
+        let production = resume();
+        let dev = {
+            let _feature = FeatureOverrideGuard::set(
+                crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+                true,
+            );
+            resume()
+        };
+
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
+        assert!(!production, "the production build left the mode alone");
+        assert!(
+            dev,
+            "with the feature on the resume entered coordinator mode"
+        );
+    }
 
     /// CC `main.tsx:3683-3689`: with the policy's forceLoginOrgUUID set and
     /// a token the closed OAuth gate keeps from being checked, the headless

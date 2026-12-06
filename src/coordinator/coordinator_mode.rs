@@ -428,16 +428,29 @@ You:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
+    /// `f` in a build with the feature on (a dev build: `build.ts:115`),
+    /// with the runtime switch `enabled` or not.
     fn with_coordinator_env<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::CoordinatorMode, true);
         let _env = if enabled {
             EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1")
         } else {
             EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE")
         };
         f()
+    }
+
+    /// The production build has the feature off (`build.ts:115`
+    /// `COORDINATOR_MODE: isDev`): the runtime switch alone does nothing.
+    #[test]
+    fn the_production_build_ignores_the_runtime_switch() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1");
+        assert!(!is_coordinator_mode());
+        assert!(get_coordinator_user_context(&["docs"], None).is_empty());
     }
 
     #[test]
@@ -451,9 +464,6 @@ mod tests {
 
     #[test]
     fn match_session_mode_flips_env_and_returns_warning() {
-        if !feature_enabled(FeatureFlag::CoordinatorMode) {
-            return;
-        }
         with_coordinator_env(false, || {
             let warning = match_session_mode(Some("coordinator"));
             assert_eq!(
@@ -482,9 +492,6 @@ mod tests {
 
     #[test]
     fn get_coordinator_user_context_lists_tools_and_mcp() {
-        if !feature_enabled(FeatureFlag::CoordinatorMode) {
-            return;
-        }
         with_coordinator_env(true, || {
             let ctx = get_coordinator_user_context(&["docs", "git"], None);
             let content = ctx.get("workerToolsContext").expect("workerToolsContext");

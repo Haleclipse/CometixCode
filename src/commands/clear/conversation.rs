@@ -317,7 +317,7 @@ mod tests {
     };
     use crate::tasks::types::TaskStateOther;
     use crate::utils::session_restore::RestoredStandaloneAgentContext;
-    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// `clearConversation` with no REPL around it: no messages, no
     /// conversation id, an empty read cache. The process runtime is up, as
@@ -755,31 +755,47 @@ mod tests {
         assert!(meta.custom_title.is_none());
         assert!(meta.tag.is_none());
         assert!(meta.agent_name.is_none());
-        assert_eq!(meta.mode.as_deref(), Some("normal"));
+        // Cleared with the rest; the production build re-stamps no mode.
+        assert_eq!(meta.mode, None);
         assert!(crate::utils::session_storage::current_session_file_for_test().is_none());
     }
 
-    /// CC `conversation.ts:230-238`: the new session is stamped with the mode
-    /// the process is in, `normal` included, though the cleared metadata
-    /// held none.
+    /// CC `conversation.ts:230-238`: under the COORDINATOR_MODE build feature
+    /// the new session is stamped with the mode the process is in, `normal`
+    /// included, though the cleared metadata held none; the production
+    /// build, with the feature off, stamps nothing.
     #[test]
     fn clear_stamps_the_mode_the_process_is_in() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let store = AppStore::new(AppState::default(), None);
-        let mut modes = Vec::new();
-        for coordinator in [false, true] {
-            let _mode = if coordinator {
-                crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1")
-            } else {
-                crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE")
-            };
-            crate::utils::session_storage::clear_session_metadata();
-            clear(&store);
-            modes.push(crate::utils::session_storage::get_current_session_metadata().mode);
-        }
+        let modes = |store: &AppStore| {
+            let mut modes = Vec::new();
+            for coordinator in [false, true] {
+                let _mode = if coordinator {
+                    crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1")
+                } else {
+                    crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE")
+                };
+                crate::utils::session_storage::clear_session_metadata();
+                clear(store);
+                modes.push(crate::utils::session_storage::get_current_session_metadata().mode);
+            }
+            modes
+        };
+        // The production build (`build.ts:115`, `COORDINATOR_MODE: isDev`)
+        // stamps nothing.
+        let production = modes(&store);
+        let dev = {
+            let _feature = FeatureOverrideGuard::set(
+                crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+                true,
+            );
+            modes(&store)
+        };
         crate::utils::session_storage::clear_session_metadata();
+        assert_eq!(production, [None, None]);
         assert_eq!(
-            modes,
+            dev,
             [Some("normal".to_string()), Some("coordinator".to_string())]
         );
     }

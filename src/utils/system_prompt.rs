@@ -278,7 +278,7 @@ impl CliSystemPromptOverrides {
 mod tests {
     use super::*;
     use crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     /// Clear coordinator env so default/custom priority tests are deterministic.
     fn without_coordinator_env<T>(f: impl FnOnce() -> T) -> T {
@@ -368,16 +368,20 @@ mod tests {
 
     #[test]
     fn build_effective_coordinator_when_env_set_and_no_agent() {
-        if !feature_enabled(FeatureFlag::CoordinatorMode) {
-            return;
-        }
         let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _coordinator = EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1");
-        let prompt = build_effective_system_prompt(args_custom_default_append(
-            Some("CUSTOM"),
-            vec!["DEFAULT".into()],
-            Some("APPEND"),
-        ));
+        let build = || {
+            build_effective_system_prompt(args_custom_default_append(
+                Some("CUSTOM"),
+                vec!["DEFAULT".into()],
+                Some("APPEND"),
+            ))
+        };
+        // The production build (`build.ts:115`): the custom prompt.
+        assert_eq!(build(), vec!["CUSTOM".to_string(), "APPEND".to_string()]);
+        // A build with the feature on: the coordinator's.
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::CoordinatorMode, true);
+        let prompt = build();
         assert!(prompt[0].contains("coordinator"));
         assert_eq!(prompt.last().map(String::as_str), Some("APPEND"));
     }

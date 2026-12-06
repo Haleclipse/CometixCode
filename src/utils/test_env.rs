@@ -71,6 +71,59 @@ pub static TEST_ENV_LOCK: std::sync::LazyLock<TestEnvLock> =
 /// `HOME` elsewhere: tests pin the home directory through it.
 pub const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
+/// Overrides of the source-controlled feature table, which
+/// `feature_flags::feature_enabled` reads first in tests: `(guard id, flag,
+/// enabled)`, the latest set last.
+static FEATURE_OVERRIDES: std::sync::Mutex<
+    Vec<(u64, crate::utils::feature_flags::FeatureFlag, bool)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// The override the latest live [`FeatureOverrideGuard`] for `flag` holds,
+/// if any.
+pub(crate) fn feature_override(flag: crate::utils::feature_flags::FeatureFlag) -> Option<bool> {
+    FEATURE_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(_, overridden, _)| *overridden == flag)
+        .map(|(_, _, enabled)| *enabled)
+}
+
+/// Turns a build feature on (or off) for the test holding it, so the code it
+/// gates stays tested whatever the production table says. Dropping it takes
+/// back its own override: the flag then reads what an earlier live guard
+/// set, else the table. Process-wide, as the table is: every thread of the
+/// test sees it, and nextest's process per test keeps it from any other
+/// test. Set it before mounting a component that reads the flag, and keep it
+/// until the component is gone: a hook called under `feature_enabled` must
+/// see the same answer on every render.
+#[must_use = "the override lasts only while the guard is held"]
+pub struct FeatureOverrideGuard {
+    id: u64,
+}
+
+impl FeatureOverrideGuard {
+    pub fn set(flag: crate::utils::feature_flags::FeatureFlag, enabled: bool) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FEATURE_OVERRIDES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((id, flag, enabled));
+        Self { id }
+    }
+}
+
+impl Drop for FeatureOverrideGuard {
+    fn drop(&mut self) {
+        FEATURE_OVERRIDES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, _, _)| *id != self.id);
+    }
+}
+
 /// The other half of `TEST_ENV_LOCK`'s bargain: the lock serialises the
 /// mutations, this undoes them.
 ///

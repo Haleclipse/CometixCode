@@ -325,8 +325,11 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
     FeatureSwitch {
         flag: FeatureFlag::CoordinatorMode,
         cc_growthbook_name: "COORDINATOR_MODE",
-        enabled: true,
-        note: "Build feature for coordinator system prompt / mode detection; runtime still requires CLAUDE_CODE_COORDINATOR_MODE.",
+        // scripts/build.ts:115 `COORDINATOR_MODE: isDev`: off in the
+        // production build, so CLAUDE_CODE_COORDINATOR_MODE does nothing
+        // there and no session is stamped with the mode it runs in.
+        enabled: false,
+        note: "Build feature for coordinator system prompt / mode detection; scripts/build.ts:115 sets it to isDev, off in production. Where on, the runtime still requires CLAUDE_CODE_COORDINATOR_MODE. Tests of the code it gates turn it on with test_env::FeatureOverrideGuard.",
     },
     FeatureSwitch {
         flag: FeatureFlag::Proactive,
@@ -596,6 +599,10 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
 ];
 
 pub fn feature_enabled(flag: FeatureFlag) -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = crate::utils::test_env::feature_override(flag) {
+        return enabled;
+    }
     FEATURE_SWITCHES
         .iter()
         .find(|switch| switch.flag == flag)
