@@ -1108,7 +1108,7 @@ mod tests {
             ),
             (
                 "lifecycle::execute_session_end_hooks",
-                !lifecycle::execute_session_end_hooks(&config, "clear", vec![])
+                !lifecycle::execute_session_end_hooks(&config, "clear", vec![], None)
                     .await
                     .is_empty(),
             ),
@@ -1826,6 +1826,7 @@ mod tests {
             &capture.config("SessionEnd", None),
             "clear",
             capture.base_env(),
+            None,
         )
         .await;
         assert_key_set(

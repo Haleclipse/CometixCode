@@ -65,9 +65,10 @@ fn hook_result_messages(results: &[AggregatedHookResult]) -> Vec<HookResultMessa
     messages
 }
 
-/// Async owner for CC `processSessionStartHooks(source, …)` used from query
-/// and compact tasks. This avoids nesting `block_on` inside Tokio workers.
-pub async fn process_session_start_hooks_async(
+/// Maps to: CC `processSessionStartHooks(source, …)` (`utils/sessionStart.ts`),
+/// async as CC's is. A caller with no async context of its own (the resume
+/// paths) bridges it with `block_on_hook_future` at the call.
+pub async fn process_session_start_hooks(
     source: &str,
     session_id: Option<&str>,
     agent_type: Option<&str>,
@@ -105,19 +106,6 @@ pub async fn process_session_start_hooks_async(
     )
     .await;
     hook_result_messages(&results)
-}
-
-/// Synchronous startup adapter for call sites that run before the Tokio query
-/// runtime. Async consumers must call [`process_session_start_hooks_async`].
-pub fn process_session_start_hooks(
-    source: &str,
-    session_id: Option<&str>,
-    agent_type: Option<&str>,
-    model: Option<&str>,
-) -> Vec<HookResultMessage> {
-    crate::services::hooks::block_on_hook_future(process_session_start_hooks_async(
-        source, session_id, agent_type, model,
-    ))
 }
 
 #[cfg(test)]
@@ -203,7 +191,9 @@ mod tests {
             false,
         );
 
-        let hook_messages = process_session_start_hooks("startup", None, None, None);
+        let hook_messages = crate::services::hooks::block_on_hook_future(
+            process_session_start_hooks("startup", None, None, None),
+        );
         crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
 
         let kinds = hook_messages
@@ -326,8 +316,12 @@ mod tests {
             false,
         );
 
-        let messages =
-            process_session_start_hooks("resume", Some("plugin-resume-session"), None, None);
+        let messages = crate::services::hooks::block_on_hook_future(process_session_start_hooks(
+            "resume",
+            Some("plugin-resume-session"),
+            None,
+            None,
+        ));
         assert!(messages.iter().any(|message| matches!(
             &message.attachment,
             Attachment::HookSuccess { content, .. } if content == "plugin-session-start"
@@ -371,8 +365,15 @@ mod tests {
         );
         crate::bootstrap::state::set_main_thread_agent_type(Some("reviewer".to_string()));
 
-        process_session_start_hooks("clear", None, None, None);
-        process_session_start_hooks("compact", None, Some("explorer"), None);
+        crate::services::hooks::block_on_hook_future(process_session_start_hooks(
+            "clear", None, None, None,
+        ));
+        crate::services::hooks::block_on_hook_future(process_session_start_hooks(
+            "compact",
+            None,
+            Some("explorer"),
+            None,
+        ));
 
         let text = std::fs::read_to_string(&marker).unwrap();
         let _ = std::fs::remove_file(&marker);

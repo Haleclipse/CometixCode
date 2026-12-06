@@ -709,7 +709,7 @@ pub async fn compact_conversation(
             .call(CompactProgressEvent::HooksStart {
                 hook_type: CompactHookType::SessionStart,
             });
-        let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
+        let hook_messages = crate::utils::session_start::process_session_start_hooks(
             "compact",
             None,
             None,
@@ -970,7 +970,7 @@ pub async fn partial_compact_conversation(
             .call(CompactProgressEvent::HooksStart {
                 hook_type: CompactHookType::SessionStart,
             });
-        let hook_results = crate::utils::session_start::process_session_start_hooks_async(
+        let hook_results = crate::utils::session_start::process_session_start_hooks(
             "compact",
             None,
             None,

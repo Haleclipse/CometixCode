@@ -957,16 +957,12 @@ fn generate_session_title_from_new_messages(
 
 /// Maps to: CC `clearConversation` (`commands/clear/conversation.ts:49-251`)
 /// called with the REPL's setters — by `/clear` (`clear.ts`) and by the
-/// initial-message effect (`REPL.tsx:4107-4115`) alike. The AppState, caches,
-/// session id and SessionStart hooks are
-/// [`crate::commands::clear::clear_conversation`]; the REPL's own state is
-/// here: the read cache and nested memory paths cleared in place (`:130-132`),
-/// the restored resume stores dropped (the AppState spread at `:170-200`
-/// keeps the directory and rule grants instead of rerunning startup), a new
-/// `conversationId` so the rows remount (`:119-122`), and the conversation
-/// the SessionStart('clear') messages (`setMessages(() => [])`, then
-/// `setMessages(() => hookMessages)` when there are any, `:109`, `:245-250`).
-fn clear_repl_conversation(
+/// initial-message effect (`REPL.tsx:4107-4118`) alike, each awaiting it.
+/// `setMessages` replaces the conversation, and with it the stores restored
+/// for it on a resume (the AppState spread at `:170-200` keeps the directory
+/// and rule grants instead of rerunning startup); `setConversationId` is a
+/// new id, so the rows remount.
+async fn clear_repl_conversation(
     app_store: &crate::state::store::AppStore,
     history_state: &mut State<Arc<Vec<HistoryEntry>>>,
     conversation_id: &mut State<u64>,
@@ -974,19 +970,25 @@ fn clear_repl_conversation(
     loaded_nested_memory_paths: &crate::tool::SharedOrderedTriggerSet,
     resume_restore_stores: &mut State<ResumeRestoreStores>,
 ) {
-    resume_restore_stores.set(ResumeRestoreStores::default());
-    let cache = read_file_state.read().clone();
-    cache.clear();
-    loaded_nested_memory_paths.clear();
-    conversation_id.set(conversation_id.get().wrapping_add(1));
-    let clear_outcome = crate::commands::clear::clear_conversation(app_store);
-    history_state.set(Arc::new(
-        clear_outcome
-            .session_start_messages
-            .into_iter()
-            .map(|message| HistoryEntry::Message(Message::Attachment(message)))
-            .collect(),
-    ));
+    let read_file_state = read_file_state.read().clone();
+    let mut set_messages = |messages: Vec<crate::types::message::HookResultMessage>| {
+        resume_restore_stores.set(ResumeRestoreStores::default());
+        history_state.set(Arc::new(
+            messages
+                .into_iter()
+                .map(|message| HistoryEntry::Message(Message::Attachment(message)))
+                .collect(),
+        ));
+    };
+    let mut set_conversation_id = || conversation_id.set(conversation_id.get().wrapping_add(1));
+    crate::commands::clear::clear_conversation(crate::commands::clear::ClearConversationParams {
+        set_messages: &mut set_messages,
+        read_file_state: &read_file_state,
+        loaded_nested_memory_paths: Some(loaded_nested_memory_paths),
+        store: app_store,
+        set_conversation_id: Some(&mut set_conversation_id),
+    })
+    .await;
 }
 
 /// Maps to CC `REPL.tsx:3562-3575`, the head of `onQuery` when it queries:
@@ -4148,21 +4150,28 @@ fn resume(
         &crate::bootstrap::state::get_session_id(),
     );
     if !crate::utils::env_utils::is_bare_mode() {
+        // `signal: AbortSignal.timeout(sessionEndTimeoutMs)` (:2401).
+        let signal = crate::tool::AbortController::timeout(std::time::Duration::from_millis(
+            crate::services::hooks::exec::get_session_end_hook_timeout_ms(),
+        ));
         let _ = crate::services::hooks::block_on_hook_future(
             crate::services::hooks::lifecycle::execute_session_end_hooks(
                 &hooks_config,
                 "resume",
                 Vec::new(),
+                Some(&signal),
             ),
         );
     }
     // CC REPL.tsx:2407-2420: hooks see the old global identity and receive
     // the target identity explicitly. The switch happens only below.
-    let hook_result_messages = crate::utils::session_start::process_session_start_hooks(
-        "resume",
-        Some(&session_id),
-        agent_type.as_deref(),
-        model.as_deref(),
+    let hook_result_messages = crate::services::hooks::block_on_hook_future(
+        crate::utils::session_start::process_session_start_hooks(
+            "resume",
+            Some(&session_id),
+            agent_type.as_deref(),
+            model.as_deref(),
+        ),
     );
     // `messages.push(...hookMessages)` (:2413): attachment messages, read by
     // both projections like any other.
@@ -5785,7 +5794,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &read_file_state,
                         &loaded_nested_memory_paths,
                         &mut resume_restore_stores,
-                    );
+                    )
+                    .await;
                     haiku_title_attempted.store(false, std::sync::atomic::Ordering::SeqCst);
                     haiku_title.set(None);
                     bash_tools.write().clear();
@@ -8519,7 +8529,8 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         &read_file_state,
                         &loaded_nested_memory_paths_for_submit,
                         &mut resume_restore_stores,
-                    );
+                    )
+                    .await;
                     // CC's clear leaves `contentReplacementStateRef` as it is
                     // (`clear/conversation.ts` does not touch it).
                     let rows = crate::utils::process_user_input::process_slash_command::local_text_command_result(
@@ -15325,8 +15336,7 @@ mod tests {
         // As in `clear_retains_directory_grants_matches_official_repl_lifecycle`:
         // the "(no content)" row is appended in the pass that runs
         // clearConversation. Multi-threaded, like the CLI's runtime
-        // (`main.rs`, `Runtime::new()`): the clear handler waits for the hook
-        // synchronously, so another thread has to drive the hook process.
+        // (`main.rs`, `Runtime::new()`).
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -15443,6 +15453,181 @@ mod tests {
             .expect("the stdout row");
         assert!(time(caveat) >= latest_hook, "{written:?}");
         assert!(time(stdout) >= latest_hook, "{written:?}");
+    }
+
+    /// CC awaits `clearConversation` (`commands/clear/conversation.ts:69`,
+    /// `:245`) on its event loop, which renders and takes keys while the
+    /// SessionEnd hooks run. Here a SessionEnd hook holds the clear until the
+    /// test lets it go: the prompt is redrawn and a typed key shows in it
+    /// first, and only once the hook ends is the conversation cleared.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_repl_renders_and_takes_keys_while_clears_session_end_hook_runs() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = env_lock().lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-clear-session-end-wait-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _env = install_keybindings_test_env(root.clone());
+        let started = root.join("session-end-started");
+        let gate = root.join("session-end-gate");
+        let _vars = [
+            EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            // The run's budget is the hook's to end, not the clear's.
+            EnvVarGuard::set("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", "60000"),
+        ];
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        let previous_session_id = crate::bootstrap::state::get_session_id();
+        let previous_project_dir = crate::bootstrap::state::get_session_project_dir();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(json!({
+                    "SessionEnd": [{"matcher": "clear", "hooks": [{
+                        "type": "command",
+                        "command": format!(
+                            "touch '{}'; while [ ! -f '{}' ]; do sleep 0.05; done",
+                            started.display(),
+                            gate.display()
+                        ),
+                        "timeout": 60
+                    }]}]
+                })),
+                ..crate::utils::settings::SettingsJson::default()
+            },
+            None,
+            false,
+        );
+        let (probe, _query_channels) = held_query_probe("unused");
+        let theme = *theme::current();
+        let mut app = element! {
+            ContextProvider(value: Context::owned(probe.clone())) {
+                ContextProvider(value: Context::owned(crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings())) {
+                    ContextProvider(value: Context::owned(theme)) {
+                        IsolatedRepl
+                    }
+                }
+            }
+        }
+        .into_any();
+        let suggestion = "Clear conversation history and free up context";
+        let frames = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                // A hand-written loop: releasing the hook is not a key
+                // (PORTING, "组件渲染测试的写法").
+                let (event_tx, event_rx) = futures::channel::mpsc::unbounded::<TerminalEvent>();
+                let mut render_loop = Box::pin(app.mock_terminal_render_loop(
+                    MockTerminalConfig::with_events(event_rx).with_size(100, 32),
+                ));
+                let mut frames: Vec<String> = Vec::new();
+                async fn until(
+                    render_loop: &mut (impl futures::Stream<Item = Canvas> + Unpin),
+                    frames: &mut Vec<String>,
+                    what: &str,
+                    shows: impl Fn(&str) -> bool,
+                ) {
+                    eprintln!("clear script: waiting for {what}");
+                    loop {
+                        assert!(
+                            frames.len() < REPL_SCRIPT_MAX_FRAMES,
+                            "never rendered {what}; frames=\n{}",
+                            frames.join("\n--- frame ---\n")
+                        );
+                        let canvas = render_loop.next().await.expect("the render loop ended");
+                        frames.push(canvas_lines(&canvas).join("\n"));
+                        if shows(frames.last().unwrap()) {
+                            return;
+                        }
+                    }
+                }
+
+                until(&mut render_loop, &mut frames, "a first frame", |_| true).await;
+                for c in "/clear".chars() {
+                    let _ = event_tx.unbounded_send(key(KeyCode::Char(c)));
+                }
+                until(
+                    &mut render_loop,
+                    &mut frames,
+                    "the /clear suggestion",
+                    |frame| frame.contains("❯ /clear") && frame.contains(suggestion),
+                )
+                .await;
+                let _ = event_tx.unbounded_send(key(KeyCode::Enter));
+                // The submitted prompt is cleared while the hook still runs.
+                until(
+                    &mut render_loop,
+                    &mut frames,
+                    "the cleared prompt",
+                    |frame| !frame.contains(suggestion),
+                )
+                .await;
+                // The hook is running before the key is sent; the render
+                // loop is driven meanwhile, as the hook only starts when the
+                // clear is polled.
+                eprintln!("clear script: waiting for the SessionEnd hook to start");
+                while !started.exists() {
+                    tokio::select! {
+                        canvas = render_loop.next() => {
+                            let canvas = canvas.expect("the render loop ended");
+                            frames.push(canvas_lines(&canvas).join("\n"));
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+                    }
+                }
+                let _ = event_tx.unbounded_send(key(KeyCode::Char('x')));
+                until(&mut render_loop, &mut frames, "the typed key", |frame| {
+                    frame.contains("❯ x")
+                })
+                .await;
+                assert!(
+                    !frames.last().unwrap().contains("(no content)"),
+                    "the clear finished before the hook was let go; frames=\n{}",
+                    frames.join("\n--- frame ---\n")
+                );
+                // Nothing is cleared before the hooks end (`:69-74` first):
+                // the same conversation, the same session.
+                assert_eq!(
+                    probe
+                        .snapshot
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .conversation_id,
+                    0
+                );
+                assert_eq!(
+                    crate::bootstrap::state::get_session_id(),
+                    previous_session_id
+                );
+                std::fs::write(&gate, "").unwrap();
+                until(
+                    &mut render_loop,
+                    &mut frames,
+                    "the cleared conversation",
+                    |frame| frame.contains("(no content)"),
+                )
+                .await;
+                frames
+            });
+
+        let cleared_session_id = crate::bootstrap::state::get_session_id();
+        let conversation_id = probe
+            .snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .conversation_id;
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        crate::utils::session_storage::clear_session_metadata();
+        crate::bootstrap::state::switch_session(previous_session_id.clone(), previous_project_dir);
+        assert!(frames.last().unwrap().contains("(no content)"));
+        assert_ne!(cleared_session_id, previous_session_id);
+        assert_eq!(conversation_id, 1);
     }
 
     /// The plan message a clear-context plan approval leaves
@@ -29886,8 +30071,8 @@ mod tests {
         // row in the same pass that runs clearConversation, so the handler
         // has run once it is on screen.
         //
-        // Use the CLI's Tokio executor shape; clearConversation contains a
-        // synchronous futures executor boundary and cannot nest in LocalPool.
+        // Use the CLI's Tokio executor shape: clearConversation's hooks run
+        // child processes on the tokio reactor.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

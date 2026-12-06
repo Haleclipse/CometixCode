@@ -393,6 +393,33 @@ impl Default for AbortController {
 }
 
 impl AbortController {
+    /// Maps to: DOM `AbortSignal.timeout(ms)` — a signal that aborts, with a
+    /// `TimeoutError`, once `duration` has passed. The timer is a wall clock
+    /// of its own, as the DOM's is, so it fires whatever the caller's runtime
+    /// is doing; it holds the signal until then.
+    ///
+    /// A thread, not a timer on the process runtime (PORTING A3):
+    /// `runtime_handle_for_detached_work` refuses where no process runtime
+    /// is published, and a budget that never fires is the hang this signal
+    /// is for. The thread sleeps out the whole duration, as the DOM's timer
+    /// outlives a finished run; a very long budget leaves it sleeping.
+    pub fn timeout(duration: std::time::Duration) -> Self {
+        let controller = Self::default();
+        let timer = controller.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cometix-abort-signal-timeout".into())
+            .spawn(move || {
+                std::thread::sleep(duration);
+                timer.abort_with_reason("TimeoutError");
+            });
+        // No thread, no timer: the signal aborts now rather than never, so a
+        // run under it does nothing (a SessionEnd run skips its hooks).
+        if spawned.is_err() {
+            controller.abort_with_reason("TimeoutError");
+        }
+        controller
+    }
+
     pub fn child_of(parent: AbortController) -> Self {
         Self {
             aborted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

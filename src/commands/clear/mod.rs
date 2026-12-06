@@ -5,4 +5,4 @@ pub mod caches;
 pub mod conversation;
 
 pub use caches::clear_session_caches;
-pub use conversation::clear_conversation;
+pub use conversation::{ClearConversationParams, clear_conversation};

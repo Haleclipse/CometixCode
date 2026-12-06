@@ -392,13 +392,19 @@ pub async fn execute_notification_hooks(
     .await;
 }
 
-/// Maps to: CC `executeSessionEndHooks(reason, ...)` (hooks.ts:4097-4157).
+/// Maps to: CC `executeSessionEndHooks(reason, ...)` (hooks.ts:4097-4141).
 /// Uses the shorter SessionEnd timeout (`get_session_end_hook_timeout_ms`)
-/// since the process is exiting or the conversation is being cleared.
+/// since the process is exiting or the conversation is being cleared, and
+/// the caller's `signal`, which every CC caller makes
+/// `AbortSignal.timeout(getSessionEndHookTimeoutMs())`: the budget of the
+/// whole run, a hook's own longer `timeout` included. A command hook it
+/// cancels fails with `Hook cancelled`; a callback hook it stops answers
+/// `{}`.
 pub async fn execute_session_end_hooks(
     config: &RegisteredHooks,
     reason: &str,
     base_env: Vec<(String, String)>,
+    signal: Option<&crate::tool::AbortController>,
 ) -> Vec<HookResult> {
     // Maps to: CC `hooks.ts:3016-3036` reached through
     // `executeHooksOutsideREPL({hookInput, matchQuery: reason, …})`
@@ -411,6 +417,10 @@ pub async fn execute_session_end_hooks(
     }
     let matched = get_matching_hooks(config, HookEvent::SessionEnd, reason, None);
     if matched.is_empty() {
+        return Vec::new();
+    }
+    // `:3051-3053`: a run whose signal has already aborted runs nothing.
+    if signal.is_some_and(crate::tool::AbortController::is_aborted) {
         return Vec::new();
     }
 
@@ -451,16 +461,41 @@ pub async fn execute_session_end_hooks(
                 // which mints a fresh `randomUUID()` per callback hook
                 // (`:3095`). Old shape: `None` — the same null the shared
                 // `execute_event` used to hand every other lifecycle event.
-                let json = super::exec::exec_callback_hook(
+                let run = super::exec::exec_callback_hook(
                     callback,
                     input_str,
                     Some(uuid::Uuid::new_v4().to_string()),
-                )
-                .await;
+                );
+                // `:3087-3100`: the callback runs under the run's signal
+                // combined with its own timeout, or the budget. The SDK's
+                // callback answers `{}` once that fires (`structuredIO.ts:
+                // 661-686`, after `sendRequest`'s rejection, `:483-506`).
+                // Deviation: CC also tells the host with a
+                // `control_cancel_request`; the port's callback takes no
+                // signal, so its request is dropped unanswered.
+                // `hook.timeout ? hook.timeout * 1000 : timeoutMs`: a zero
+                // timeout is falsy, the budget then.
+                let timeout = callback
+                    .timeout
+                    .filter(|&seconds| seconds > 0)
+                    .map_or(get_session_end_hook_timeout_ms(), |seconds| {
+                        seconds.saturating_mul(1000)
+                    });
+                let stopped =
+                    super::exec::combined_signal_fires(signal, Duration::from_millis(timeout));
+                let json =
+                    match futures::future::select(std::pin::pin!(run), std::pin::pin!(stopped))
+                        .await
+                    {
+                        futures::future::Either::Left((json, _)) => json,
+                        futures::future::Either::Right(_) => Default::default(),
+                    };
                 (process_hook_json_output(&json, "callback"), None)
             }
             crate::schemas::hooks::RegisteredHook::Command(command) => {
-                // Every CC caller passes `timeoutMs: getSessionEndHookTimeoutMs()`.
+                // Every CC caller passes `timeoutMs: getSessionEndHookTimeoutMs()`,
+                // and the run's `signal` over it (`createCombinedAbortSignal`,
+                // `hooks.ts:3279-3283`): whichever ends first cancels the hook.
                 let timeout = command.timeout_ms(get_session_end_hook_timeout_ms());
                 let start = Instant::now();
                 let exec_result = exec_command_hook(
@@ -470,7 +505,7 @@ pub async fn execute_session_end_hooks(
                     base_env.clone(),
                     hook.plugin_root.as_deref(),
                     hook.plugin_id.as_deref(),
-                    None,
+                    signal,
                 )
                 .await;
 
@@ -1663,13 +1698,142 @@ mod tests {
         .unwrap();
         let config = registered_config(&config);
 
-        let results = execute_session_end_hooks(&config, "resume", Vec::new()).await;
+        let results = execute_session_end_hooks(&config, "resume", Vec::new(), None).await;
 
         assert_eq!(results.len(), 1);
         let stdout = results[0].stdout.as_deref().unwrap_or_default();
         assert!(stdout.contains("\"hook_event_name\":\"SessionEnd\""));
         assert!(stdout.contains("\"reason\":\"resume\""));
         assert!(stdout.contains("\"session_id\":"));
+    }
+
+    /// CC's callers bound the whole SessionEnd run with
+    /// `AbortSignal.timeout(getSessionEndHookTimeoutMs())`, combined with
+    /// each hook's own timeout (`hooks.ts:3279-3283`): a hook whose own
+    /// `timeout` is a minute is cancelled once the run's signal fires.
+    #[tokio::test]
+    async fn the_runs_signal_cancels_a_session_end_hook_with_a_longer_timeout() {
+        let _trust = SessionTrustGuard::accepted();
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "SessionEnd": [{
+                "matcher": "*",
+                "hooks": [{"command": "sleep 5", "timeout": 60}]
+            }]
+        }))
+        .unwrap();
+        let config = registered_config(&config);
+        let signal = crate::tool::AbortController::timeout(Duration::from_millis(100));
+
+        let results = execute_session_end_hooks(&config, "clear", Vec::new(), Some(&signal)).await;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].stderr.as_deref(), Some("Hook cancelled"));
+    }
+
+    /// `hooks.ts:3051-3053`: a run whose signal aborted before it started
+    /// runs no hook and reports none.
+    #[tokio::test]
+    async fn a_session_end_run_whose_signal_already_aborted_runs_nothing() {
+        let _trust = SessionTrustGuard::accepted();
+        let config: HooksConfig = serde_json::from_value(serde_json::json!({
+            "SessionEnd": [{"matcher": "*", "hooks": [{"command": "cat", "timeout": 5}]}]
+        }))
+        .unwrap();
+        let config = registered_config(&config);
+        let signal = crate::tool::AbortController::default();
+        signal.abort();
+
+        let results = execute_session_end_hooks(&config, "clear", Vec::new(), Some(&signal)).await;
+
+        assert!(results.is_empty(), "{results:?}");
+    }
+
+    /// The same signal reaches an SDK callback hook (`hooks.ts:3087-3100`),
+    /// whose `sendRequest` rejects on it and answers `{}`
+    /// (`structuredIO.ts:661-686`): a callback that has not answered by then
+    /// is not waited for.
+    #[tokio::test]
+    async fn the_runs_signal_stops_waiting_for_a_session_end_callback() {
+        let _trust = SessionTrustGuard::accepted();
+        let late =
+            crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(|_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        serde_json::json!({"systemMessage": "late"})
+                    })
+                }),
+                timeout: Some(60),
+            });
+        let config: RegisteredHooks = [(
+            HookEvent::SessionEnd.as_str().to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![late],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]
+        .into_iter()
+        .collect();
+        let signal = crate::tool::AbortController::timeout(Duration::from_millis(100));
+
+        let results = execute_session_end_hooks(&config, "other", Vec::new(), Some(&signal)).await;
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].system_message, None);
+    }
+
+    /// `hooks.ts:3087`: `hook.timeout ? hook.timeout * 1000 : timeoutMs` —
+    /// a callback's own timeout bounds it, and a zero one is falsy, so the
+    /// budget does. The budget here is a minute and there is no signal.
+    #[tokio::test]
+    async fn a_session_end_callbacks_own_timeout_bounds_it_unless_zero() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _budget = crate::utils::test_env::EnvVarGuard::set(
+            "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS",
+            "60000",
+        );
+        let _trust = SessionTrustGuard::accepted();
+        let answering = |timeout: u64, after: Duration, message: &'static str| {
+            crate::schemas::hooks::RegisteredHook::Callback(crate::schemas::hooks::HookCallback {
+                callback: std::sync::Arc::new(move |_input: serde_json::Value, _tool_use_id| {
+                    Box::pin(async move {
+                        tokio::time::sleep(after).await;
+                        serde_json::json!({ "systemMessage": message })
+                    })
+                }),
+                timeout: Some(timeout),
+            })
+        };
+        let config: RegisteredHooks = [(
+            HookEvent::SessionEnd.as_str().to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                matcher: None,
+                hooks: vec![
+                    answering(1, Duration::from_secs(5), "past its own second"),
+                    answering(0, Duration::from_millis(100), "within the budget"),
+                ],
+                plugin_root: None,
+                plugin_name: None,
+                plugin_id: None,
+            }],
+        )]
+        .into_iter()
+        .collect();
+
+        let results = execute_session_end_hooks(&config, "other", Vec::new(), None).await;
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.system_message.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some("within the budget")]
+        );
     }
 
     #[tokio::test]
@@ -1819,7 +1983,7 @@ mod tests {
         execute_setup_hooks(&config, "init", Vec::new(), None).await;
         execute_stop_failure_hooks(&config, "API boom", None, None, None, None, Vec::new()).await;
         execute_notification_hooks(&config, "hello", "permission", None, Vec::new()).await;
-        execute_session_end_hooks(&config, "clear", Vec::new()).await;
+        execute_session_end_hooks(&config, "clear", Vec::new(), None).await;
 
         let seen = logged(&log);
         assert_eq!(

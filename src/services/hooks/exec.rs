@@ -29,8 +29,8 @@ const SESSION_END_HOOK_TIMEOUT_MS_DEFAULT: u64 = 1_500;
 /// 10) to a positive finite number, else the 1.5s default. Each of CC's
 /// SessionEnd runs takes it as each hook's default timeout and as the budget
 /// for the whole run (`gracefulShutdown.ts:412`, `REPL.tsx:2397`,
-/// `clear/conversation.ts:68`). Here every run takes the first; only the
-/// signal shutdown also bounds the whole run (QE census W2 registrations).
+/// `clear/conversation.ts:68`), the latter as `AbortSignal.timeout`
+/// ([`crate::tool::AbortController::timeout`]).
 pub fn get_session_end_hook_timeout_ms() -> u64 {
     use crate::utils::process_env::JsTruthy;
     let parsed = crate::utils::process_env::var("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS")
@@ -74,6 +74,46 @@ pub async fn exec_callback_hook(
     serde_json::from_value(value).unwrap_or_default()
 }
 
+/// Resolves once CC's `createCombinedAbortSignal(abort, { timeoutMs })`
+/// would abort: `abort` aborts, or `timeout` passes, whichever is first.
+/// The timer and the listener are set by this call, as CC sets them before
+/// it runs the hook (`hooks.ts:4758`, `:3088-3091`).
+///
+/// It stands in for awaiting that signal; `createCombinedAbortSignal` itself
+/// (`utils/combinedAbortSignal.ts`) is not ported (`docs/MODULE_MAP.tsv`).
+pub(super) fn combined_signal_fires(
+    abort: Option<&crate::tool::AbortController>,
+    timeout: Duration,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let timed_out = futures_timer::Delay::new(timeout);
+    let aborted: futures::future::BoxFuture<'static, ()> = match abort {
+        None => Box::pin(std::future::pending()),
+        Some(abort) => {
+            let (abort_tx, abort_rx) = futures::channel::oneshot::channel::<()>();
+            let abort_tx = std::sync::Mutex::new(Some(abort_tx));
+            // Dropped once the race is over: CC's `cleanup()` removing the
+            // listener. A signal that aborted before the listener went in
+            // drops the sender, which resolves the receiver all the same.
+            let listener = abort.add_abort_listener(move |_| {
+                if let Some(abort_tx) = abort_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _ = abort_tx.send(());
+                }
+            });
+            Box::pin(async move {
+                let _listener = listener;
+                let _ = abort_rx.await;
+            })
+        }
+    };
+    async move {
+        futures::future::select(aborted, timed_out).await;
+    }
+}
+
 /// Maps to: CC `executeFunctionHook` (`utils/hooks.ts:4740-4838`).
 ///
 /// The hook's timeout and the caller's signal are raced here, as
@@ -114,30 +154,7 @@ pub async fn execute_function_hook(
         return cancelled();
     }
 
-    let aborted = async {
-        let Some(abort) = abort else {
-            return std::future::pending::<()>().await;
-        };
-        let (abort_tx, abort_rx) = futures::channel::oneshot::channel::<()>();
-        let abort_tx = std::sync::Mutex::new(Some(abort_tx));
-        // Dropped once this resolves: CC's `cleanup()` removing the listener.
-        // A signal that aborted before the listener went in drops the sender,
-        // which resolves the receiver all the same.
-        let _listener = abort.add_abort_listener(move |_| {
-            if let Some(abort_tx) = abort_tx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                let _ = abort_tx.send(());
-            }
-        });
-        let _ = abort_rx.await;
-    };
-    let timed_out = futures_timer::Delay::new(Duration::from_millis(callback_timeout_ms));
-    let stopped = async {
-        futures::future::select(std::pin::pin!(aborted), std::pin::pin!(timed_out)).await;
-    };
+    let stopped = combined_signal_fires(abort, Duration::from_millis(callback_timeout_ms));
 
     // `:4772-4787`: the callback against the combined signal; a timeout or
     // abort rejects with "Function hook cancelled", which `:4810-4819` turns

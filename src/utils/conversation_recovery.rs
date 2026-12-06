@@ -148,11 +148,13 @@ pub fn load_conversation_for_resume(
     restore_skill_state_from_messages(&messages);
     let deserialized =
         crate::utils::conversation::deserialize_messages_with_interrupt_detection(messages);
-    let hook_result_messages = crate::utils::session_start::process_session_start_hooks(
-        "resume",
-        session_id.as_deref(),
-        None,
-        None,
+    let hook_result_messages = crate::services::hooks::block_on_hook_future(
+        crate::utils::session_start::process_session_start_hooks(
+            "resume",
+            session_id.as_deref(),
+            None,
+            None,
+        ),
     );
     // CC `:565-568`: the hook messages are attachment messages appended to
     // the one array, so both projections read them like any other.

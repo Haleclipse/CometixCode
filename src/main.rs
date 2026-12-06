@@ -1157,7 +1157,7 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
             let run =
                 crate::utils::process_runtime::AsyncContextSnapshot::capture().scope(async move {
                     let _ = sender.send(
-                        crate::utils::session_start::process_session_start_hooks_async(
+                        crate::utils::session_start::process_session_start_hooks(
                             "startup",
                             None,
                             agent_type.as_deref(),

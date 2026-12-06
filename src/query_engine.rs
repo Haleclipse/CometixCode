@@ -1260,7 +1260,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
         // (`print.ts:5193-5196`, `main.tsx:3674-3677`), here at the first
         // submit, into the array `loadInitialMessages` would have filled.
         if !resumed {
-            let hook_messages = crate::utils::session_start::process_session_start_hooks_async(
+            let hook_messages = crate::utils::session_start::process_session_start_hooks(
                 "startup", None, None, None,
             )
             .await;

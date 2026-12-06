@@ -423,20 +423,21 @@ fn shutdown(exit_code: i32, reason: &str) -> ! {
     }
 
     // SessionEnd hooks, one budget for each hook's default timeout and for
-    // the whole run. No caller of CC's `gracefulShutdown` passes
-    // `getAppState` (signals, `/exit`, `renderAndRun`), so only the settings
-    // and registered hooks run (`executeHooksOutsideREPL`). Exceptions, the
-    // timeout included, are ignored.
+    // the whole run (`signal: AbortSignal.timeout(sessionEndTimeoutMs)`,
+    // `gracefulShutdown.ts:473-477`). No caller of CC's `gracefulShutdown`
+    // passes `getAppState` (signals, `/exit`, `renderAndRun`), so only the
+    // settings and registered hooks run (`executeHooksOutsideREPL`).
+    // Exceptions, the timeout included, are ignored.
     let hooks = crate::services::hooks::load_hooks_config().config;
     let reason = reason.to_string();
     crate::services::hooks::block_on_hook_future(async move {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(session_end_timeout_ms),
-            crate::services::hooks::lifecycle::execute_session_end_hooks(
-                &hooks,
-                &reason,
-                Vec::new(),
-            ),
+        let signal =
+            crate::tool::AbortController::timeout(Duration::from_millis(session_end_timeout_ms));
+        crate::services::hooks::lifecycle::execute_session_end_hooks(
+            &hooks,
+            &reason,
+            Vec::new(),
+            Some(&signal),
         )
         .await;
     });

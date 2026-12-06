@@ -11,19 +11,18 @@ use crate::state::store::AppStore;
 use crate::tasks::types::TaskState;
 use crate::types::message::HookResultMessage;
 
-/// Result of [`clear_conversation`] for the REPL to apply to local UI bags
-/// (messages / query abort already owned by the caller, matching CC's
-/// `setMessages` + context clear split).
-#[derive(Clone, Debug, Default)]
-pub struct ClearConversationOutcome {
-    /// Agent IDs whose per-agent caches were preserved across the clear.
-    pub preserved_agent_ids: HashSet<String>,
-    /// New session id after [`crate::bootstrap::state::regenerate_session_id`].
-    pub new_session_id: String,
-    /// SessionStart hook messages the new conversation starts with (CC
-    /// `setMessages(() => hookMessages)` when non-empty); the command's own
-    /// rows follow them.
-    pub session_start_messages: Vec<HookResultMessage>,
+/// Maps to: CC `clearConversation`'s parameters (`conversation.ts:49-65`).
+/// `getAppState`/`setAppState` are the store. `discoveredSkillNames` has no
+/// counterpart: the port's set lives on each turn's tool context, not on
+/// the REPL.
+pub struct ClearConversationParams<'a> {
+    /// `setMessages(() => messages)`: the conversation, replaced.
+    pub set_messages: &'a mut (dyn FnMut(Vec<HookResultMessage>) + Send),
+    pub read_file_state: &'a crate::tool::SharedFileStateCache,
+    pub loaded_nested_memory_paths: Option<&'a crate::tool::SharedOrderedTriggerSet>,
+    pub store: &'a AppStore,
+    /// `setConversationId(randomUUID())`: a new conversation id.
+    pub set_conversation_id: Option<&'a mut (dyn FnMut() + Send)>,
 }
 
 /// Maps to: CC `shouldKillTask` —
@@ -169,13 +168,20 @@ fn apply_clear_conversation_app_state_mut(state: &mut AppState) -> Vec<(String, 
     killed
 }
 
-/// Maps to: CC `clearConversation(...)`.
-pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
-    let snapshot = store.get();
-    let preserved_agent_ids = collect_preserved_agent_ids(&snapshot.tasks);
-    let local_agent_repoints = collect_running_local_agent_repoints(&snapshot.tasks);
-    let worktree_before = crate::utils::worktree::get_current_worktree_session();
-    let mode_before = crate::utils::session_storage::get_current_session_metadata().mode;
+/// Maps to: CC `clearConversation(...)` (`conversation.ts:49-251`). Its two
+/// waits are the SessionEnd hooks — the whole run bounded by
+/// `getSessionEndHookTimeoutMs()` — and the SessionStart hooks; the caller's
+/// task, the REPL's, keeps rendering and taking keys meanwhile, as CC's event
+/// loop does. Everything between them runs in one go, so no frame shows a
+/// half-cleared conversation.
+pub async fn clear_conversation(params: ClearConversationParams<'_>) {
+    let ClearConversationParams {
+        set_messages,
+        read_file_state,
+        loaded_nested_memory_paths,
+        store,
+        set_conversation_id,
+    } = params;
 
     // CC `conversation.ts:69-74` passes `getAppState` into
     // `executeSessionEndHooks`, which forwards it to `executeHooksOutsideREPL`
@@ -188,27 +194,41 @@ pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
     let hooks_config = crate::services::hooks::load_hooks_config_with_session_hooks(
         &crate::bootstrap::state::get_session_id(),
     );
-    let _ = futures::executor::block_on(
-        crate::services::hooks::lifecycle::execute_session_end_hooks(
-            &hooks_config,
-            "clear",
-            Vec::new(),
-        ),
-    );
+    // Execute SessionEnd hooks before clearing (bounded by
+    // CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, default 1.5s)
+    let signal = crate::tool::AbortController::timeout(std::time::Duration::from_millis(
+        crate::services::hooks::exec::get_session_end_hook_timeout_ms(),
+    ));
+    crate::services::hooks::lifecycle::execute_session_end_hooks(
+        &hooks_config,
+        "clear",
+        Vec::new(),
+        Some(&signal),
+    )
+    .await;
 
-    apply_clear_conversation_app_state(store);
+    // `:87-107`: the tasks as they are once the hooks are done.
+    let snapshot = store.get();
+    let preserved_agent_ids = collect_preserved_agent_ids(&snapshot.tasks);
+    let local_agent_repoints = collect_running_local_agent_repoints(&snapshot.tasks);
+
+    // `:109`, `:119-122`.
+    set_messages(Vec::new());
+    if let Some(set_conversation_id) = set_conversation_id {
+        set_conversation_id();
+    }
 
     crate::commands::clear::clear_session_caches(&preserved_agent_ids);
-    crate::utils::plans::clear_all_plan_slugs();
 
     // Maps to: CC `conversation.ts:129` `setCwd(getOriginalCwd())` — the cwd
     // state only; the process cwd stays put.
     //
     // Deviation (docs/CWD_STATE_DESIGN.md §8b): CC lets a throw (the original
     // directory no longer exists) escape `clearConversation`, skipping the
-    // rest of the clear. This owner runs after the command's result rows are
-    // built and has no error channel, so the failure is logged, the cwd state
-    // is left as it was, and the clear proceeds.
+    // rest of the clear, and `/clear` reports it as a command error
+    // (`processSlashCommand.tsx:935-946`). This function returns nothing to
+    // its callers, so the failure is logged, the cwd state is left as it
+    // was, and the clear proceeds.
     if let Err(error) =
         crate::utils::shell::set_cwd(&crate::bootstrap::state::get_original_cwd(), None)
     {
@@ -216,6 +236,15 @@ pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
             "/clear could not reset the cwd to the original cwd: {error}"
         ));
     }
+    // `:130-132`.
+    read_file_state.clear();
+    if let Some(loaded_nested_memory_paths) = loaded_nested_memory_paths {
+        loaded_nested_memory_paths.clear();
+    }
+
+    apply_clear_conversation_app_state(store);
+
+    crate::utils::plans::clear_all_plan_slugs();
 
     crate::utils::session_storage::clear_session_metadata();
 
@@ -244,29 +273,38 @@ pub fn clear_conversation(store: &AppStore) -> ClearConversationOutcome {
         let _ = crate::utils::task::disk_output::init_task_output_as_symlink(task_id, target);
     }
 
-    if let Some(mode) = mode_before {
-        crate::utils::session_storage::save_mode(&mode);
+    // `:230-238`: re-persist the mode the process is in, whether or not the
+    // cleared metadata held one.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::CoordinatorMode,
+    ) {
+        crate::utils::session_storage::save_mode(
+            if crate::coordinator::coordinator_mode::is_coordinator_mode() {
+                "coordinator"
+            } else {
+                "normal"
+            },
+        );
     }
     // CC: getCurrentWorktreeSession() then saveWorktreeState — process session
     // survives clearSessionMetadata; re-stamp for --resume.
-    if let Some(ref session) = worktree_before {
+    if let Some(ref session) = crate::utils::worktree::get_current_worktree_session() {
         crate::utils::session_storage::save_worktree_state(
             crate::utils::worktree::worktree_session_to_persisted_json(session),
         );
     }
 
-    // CC processSessionStartHooks('clear') → setMessages when non-empty.
-    let session_start_messages = crate::utils::session_start::process_session_start_hooks(
+    // Execute SessionStart hooks after clearing (`:245-250`), then update
+    // messages with hook results.
+    let hook_messages = crate::utils::session_start::process_session_start_hooks(
         "clear",
         Some(&new_session_id),
         None,
         None,
-    );
-
-    ClearConversationOutcome {
-        preserved_agent_ids,
-        new_session_id,
-        session_start_messages,
+    )
+    .await;
+    if !hook_messages.is_empty() {
+        set_messages(hook_messages);
     }
 }
 
@@ -280,6 +318,21 @@ mod tests {
     use crate::tasks::types::TaskStateOther;
     use crate::utils::session_restore::RestoredStandaloneAgentContext;
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
+
+    /// `clearConversation` with no REPL around it: no messages, no
+    /// conversation id, an empty read cache. The process runtime is up, as
+    /// in the CLI: SessionStart loads the plugins on it.
+    fn clear(store: &AppStore) {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let mut set_messages = |_: Vec<HookResultMessage>| {};
+        crate::services::hooks::block_on_hook_future(clear_conversation(ClearConversationParams {
+            set_messages: &mut set_messages,
+            read_file_state: &crate::tool::SharedFileStateCache::default(),
+            loaded_nested_memory_paths: None,
+            store,
+            set_conversation_id: None,
+        }));
+    }
 
     /// CC `conversation.ts:147-160`: a running foreground shell task the
     /// clear drops has its kill cleanup unregistered, as nobody else will.
@@ -414,7 +467,7 @@ mod tests {
                 )),
             );
         });
-        let _ = clear_conversation(&store);
+        clear(&store);
         let tasks = &store.get().tasks;
         assert!(!tasks.contains_key("fg"));
         assert!(tasks.contains_key("bg"));
@@ -626,17 +679,12 @@ mod tests {
             on_reject: Arc::new(|_| {}),
         });
 
-        let outcome = clear_conversation(&store);
-        assert_ne!(outcome.new_session_id, before);
-        assert_eq!(
-            crate::bootstrap::state::get_session_id(),
-            outcome.new_session_id
-        );
+        clear(&store);
+        assert_ne!(crate::bootstrap::state::get_session_id(), before);
         assert_eq!(
             crate::bootstrap::state::get_parent_session_id().as_deref(),
             Some(before.as_str())
         );
-        assert!(outcome.preserved_agent_ids.contains("keep@team"));
         assert!(has_permission_callback("perm-keep"));
         // CC's updater (`conversation.ts:168-190`) resets five fields and
         // spreads the rest of `prev`: the pending worker and sandbox
@@ -674,7 +722,7 @@ mod tests {
         store.replace_with(|state| {
             Arc::make_mut(&mut state.attribution).prompt_count = 7;
         });
-        let _ = clear_conversation(&store);
+        clear(&store);
         assert_eq!(store.get().attribution.prompt_count, 0);
         let meta = crate::utils::session_storage::get_current_session_metadata();
         assert!(meta.worktree_session.is_some());
@@ -701,7 +749,7 @@ mod tests {
         crate::utils::session_storage::save_mode("normal");
 
         let store = AppStore::new(AppState::default(), None);
-        let _ = clear_conversation(&store);
+        clear(&store);
 
         let meta = crate::utils::session_storage::get_current_session_metadata();
         assert!(meta.custom_title.is_none());
@@ -709,6 +757,31 @@ mod tests {
         assert!(meta.agent_name.is_none());
         assert_eq!(meta.mode.as_deref(), Some("normal"));
         assert!(crate::utils::session_storage::current_session_file_for_test().is_none());
+    }
+
+    /// CC `conversation.ts:230-238`: the new session is stamped with the mode
+    /// the process is in, `normal` included, though the cleared metadata
+    /// held none.
+    #[test]
+    fn clear_stamps_the_mode_the_process_is_in() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let store = AppStore::new(AppState::default(), None);
+        let mut modes = Vec::new();
+        for coordinator in [false, true] {
+            let _mode = if coordinator {
+                crate::utils::test_env::EnvVarGuard::set("CLAUDE_CODE_COORDINATOR_MODE", "1")
+            } else {
+                crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE")
+            };
+            crate::utils::session_storage::clear_session_metadata();
+            clear(&store);
+            modes.push(crate::utils::session_storage::get_current_session_metadata().mode);
+        }
+        crate::utils::session_storage::clear_session_metadata();
+        assert_eq!(
+            modes,
+            [Some("normal".to_string()), Some("coordinator".to_string())]
+        );
     }
 
     /// CC `conversation.ts:129` `setCwd(getOriginalCwd())`: `/clear` drops a
@@ -728,7 +801,7 @@ mod tests {
         let process_cwd = std::env::current_dir().unwrap();
 
         let store = AppStore::new(AppState::default(), None);
-        let _ = clear_conversation(&store);
+        clear(&store);
 
         let observed = (
             crate::bootstrap::state::get_cwd_state(),
@@ -736,5 +809,54 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(observed, (root, process_cwd));
+    }
+
+    /// CC `conversation.ts:66-74`: the SessionEnd run is bounded by
+    /// `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS` as a whole, over a hook's own
+    /// longer `timeout`: the hook is cancelled before it writes its marker.
+    #[cfg(not(windows))]
+    #[test]
+    fn clear_bounds_its_session_end_hooks_by_the_session_end_budget() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-clear-session-end-budget-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _project = PinnedProjectDir::at(&root);
+        let marker = root.join("hook-finished");
+        let _vars = [
+            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_SIMPLE"),
+            crate::utils::test_env::EnvVarGuard::set(
+                "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS",
+                "100",
+            ),
+        ];
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &crate::utils::settings::SettingsJson {
+                hooks: Some(serde_json::json!({
+                    "SessionEnd": [{"matcher": "clear", "hooks": [{
+                        "type": "command",
+                        "command": format!("sleep 2; touch '{}'", marker.display()),
+                        "timeout": 60
+                    }]}]
+                })),
+                ..crate::utils::settings::SettingsJson::default()
+            },
+            None,
+            false,
+        );
+
+        let store = AppStore::new(AppState::default(), None);
+        // A run the budget does not end waits for the hook, which writes the
+        // marker before the clear returns; a cancelled hook's shell is
+        // killed before it gets there.
+        clear(&store);
+
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        let finished = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!finished, "the SessionEnd hook ran past the budget");
     }
 }
