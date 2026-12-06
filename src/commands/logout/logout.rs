@@ -61,8 +61,11 @@ pub async fn perform_logout(clear_onboarding: bool) -> anyhow::Result<()> {
     crate::utils::auth::remove_api_key().await?;
 
     // Wipe all secure storage data on logout
-    let secure_storage = crate::utils::secure_storage::get_secure_storage();
-    if let Err(error) = secure_storage.delete()
+    let deleted = {
+        let _section = crate::utils::secure_storage::enter_store_section();
+        crate::utils::secure_storage::get_secure_storage().delete()
+    };
+    if let Err(error) = deleted
         && crate::utils::auth::is_credential_store_refusal(&error)
     {
         return Err(error);
@@ -268,6 +271,32 @@ mod tests {
         assert!(error.is::<crate::constants::oauth::OAuthCredentialSideEffectsUnavailable>());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The store's delete waits for a write of the store under way
+    /// (PORTING.md A7), so that write cannot put back what the logout wiped.
+    #[test]
+    fn the_logouts_delete_waits_for_another_write_of_the_store() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let credentials = server
+            .config_home()
+            .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name());
+        std::fs::write(
+            &credentials,
+            serde_json::json!({"claudeAiOauth": {"accessToken": "stored-access"}}).to_string(),
+        )
+        .unwrap();
+        let held = crate::utils::secure_storage::write_while_store_section_held(1, || {
+            block_on(perform_logout(false)).unwrap();
+        });
+        assert_eq!(held.sections, 1);
+        assert!(!credentials.exists());
     }
 
     /// Mounts the panel and runs its render loop until `on_done` or

@@ -14,12 +14,21 @@ impl SecureStorageBackend for MacOsKeychainStorage {
     }
 
     /// Maps to: CC `utils/secureStorage/macOsKeychainStorage.ts:28-67` `read`.
+    ///
+    /// Rust-only (PORTING.md A7): CC's read is synchronous, so no write of
+    /// the store starts and ends while it runs; here one on another thread
+    /// can, and what the `security` call returned may predate it. Every
+    /// write moves the cache to a new generation (`clearKeychainCache`, and
+    /// the entry an update leaves), so the result is cached only when the
+    /// generation is still the one this read started under — the check
+    /// `readAsync`'s `.then` already makes (`:80-82`).
     fn read(&self) -> Option<SecureStorageData> {
-        let previous = super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cache
-            .clone();
+        let (previous, generation) = {
+            let state = super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.cache.clone(), state.generation)
+        };
         if previous.cached_at.is_some_and(|cached_at| {
             cached_at.elapsed() < super::mac_os_keychain_helpers::KEYCHAIN_CACHE_TTL
         }) {
@@ -54,14 +63,15 @@ impl SecureStorageBackend for MacOsKeychainStorage {
             let value = String::from_utf8(output.stdout).ok()?;
             serde_json::from_str(value.trim()).ok()
         })();
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(test)]
         let parsed: Option<SecureStorageData> = {
-            #[cfg(test)]
             crate::utils::auth::record_auth_io(
                 crate::utils::auth::AuthIoOperation::KeychainSubprocess,
             );
-            None
+            scripted_sync_read()
         };
+        #[cfg(all(not(target_os = "macos"), not(test)))]
+        let parsed: Option<SecureStorageData> = None;
         if parsed.is_none() && previous.data.is_some() {
             crate::utils::debug::log_for_debugging_with_level(
                 "[keychain] read failed; serving stale cache",
@@ -69,13 +79,15 @@ impl SecureStorageBackend for MacOsKeychainStorage {
             );
         }
         let data = parsed.or(previous.data);
-        super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+        let mut state = super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cache = super::mac_os_keychain_helpers::KeychainCacheRecord {
-            data: data.clone(),
-            cached_at: Some(std::time::Instant::now()),
-        };
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generation == generation {
+            state.cache = super::mac_os_keychain_helpers::KeychainCacheRecord {
+                data: data.clone(),
+                cached_at: Some(std::time::Instant::now()),
+            };
+        }
         data
     }
 
@@ -164,6 +176,8 @@ impl MacOsKeychainStorage {
         if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
+        #[cfg(test)]
+        super::assert_in_store_section();
         super::mac_os_keychain_helpers::clear_keychain_cache();
         if service_name_result.is_err() {
             return Ok(SecureStorageUpdate::default());
@@ -212,17 +226,30 @@ impl MacOsKeychainStorage {
                 .map(|status| status.success())
                 .unwrap_or(false)
         };
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(test)]
+        let updated = {
+            let _ = (SECURITY_STDIN_LINE_LIMIT, command, hex_value);
+            scripted_write()
+        };
+        #[cfg(all(not(target_os = "macos"), not(test)))]
         let updated = {
             let _ = (SECURITY_STDIN_LINE_LIMIT, command, hex_value);
             false
         };
 
         if updated {
-            super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
+            let mut state = super::mac_os_keychain_helpers::KEYCHAIN_CACHE_STATE
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .cache = super::mac_os_keychain_helpers::KeychainCacheRecord {
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Rust-only (PORTING.md A7): CC's update is synchronous, so the
+            // invalidation above is the last state a read can see before
+            // this entry. Here a read on another thread can start during the
+            // write and get the keychain as it was before it; a new
+            // generation keeps that result out of the cache, as the
+            // invalidation keeps out a read started before the write.
+            state.generation = state.generation.wrapping_add(1);
+            state.read_in_flight = None;
+            state.cache = super::mac_os_keychain_helpers::KeychainCacheRecord {
                 data: Some(data.clone()),
                 cached_at: Some(std::time::Instant::now()),
             };
@@ -248,6 +275,8 @@ impl MacOsKeychainStorage {
         if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
+        #[cfg(test)]
+        super::assert_in_store_section();
         super::mac_os_keychain_helpers::clear_keychain_cache();
         let Ok(service_name) = service_name_result else {
             return Ok(false);
@@ -272,12 +301,21 @@ impl MacOsKeychainStorage {
                 .map(|status| status.success())
                 .unwrap_or(false)
         };
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(test)]
+        let deleted = {
+            let _ = (&username, &service_name);
+            scripted_write()
+        };
+        #[cfg(all(not(target_os = "macos"), not(test)))]
         let deleted = {
             let _ = (&username, &service_name);
             false
         };
 
+        // Rust-only (PORTING.md A7): as in `update_with`, a read that
+        // started on another thread during the delete may hold what was
+        // deleted; invalidating again leaves the cache as CC's delete does.
+        super::mac_os_keychain_helpers::clear_keychain_cache();
         Ok(deleted)
     }
 }
@@ -464,6 +502,60 @@ pub(crate) fn script_keychain_read(read: ScriptedRead) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push_back(read);
+}
+
+/// A sync read's `security` call in a test build: `read` runs while the call
+/// is under way and gives its result.
+#[cfg(test)]
+type ScriptedSyncRead = Box<dyn FnOnce() -> Option<SecureStorageData> + Send>;
+
+#[cfg(test)]
+static SCRIPTED_SYNC_READ: std::sync::Mutex<Option<ScriptedSyncRead>> = std::sync::Mutex::new(None);
+
+/// Scripts the next sync keychain read; an unscripted one fails.
+#[cfg(test)]
+pub(crate) fn script_keychain_sync_read(
+    read: impl FnOnce() -> Option<SecureStorageData> + Send + 'static,
+) {
+    *SCRIPTED_SYNC_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(read));
+}
+
+#[cfg(test)]
+fn scripted_sync_read() -> Option<SecureStorageData> {
+    let read = SCRIPTED_SYNC_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    read.and_then(|read| read())
+}
+
+/// A keychain write's `security` call (an add or a delete) in a test build:
+/// `write` runs while the call is under way and says whether it succeeded.
+#[cfg(test)]
+type ScriptedWrite = Box<dyn FnOnce() -> bool + Send>;
+
+#[cfg(test)]
+static SCRIPTED_WRITES: std::sync::Mutex<std::collections::VecDeque<ScriptedWrite>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Queues the next keychain write; an unscripted one fails.
+#[cfg(test)]
+pub(crate) fn script_keychain_write(write: impl FnOnce() -> bool + Send + 'static) {
+    SCRIPTED_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push_back(Box::new(write));
+}
+
+#[cfg(test)]
+fn scripted_write() -> bool {
+    let write = SCRIPTED_WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop_front();
+    write.is_some_and(|write| write())
 }
 
 #[cfg(test)]
@@ -809,6 +901,127 @@ mod tests {
         assert_eq!(cache_state().data, Some(fresh));
         assert!(!in_flight());
         super::super::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// The L2 gate open while it lives, for a test whose keychain writes are
+    /// scripted.
+    struct OpenGate;
+
+    impl OpenGate {
+        fn open() -> Self {
+            crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+            Self
+        }
+    }
+
+    impl Drop for OpenGate {
+        fn drop(&mut self) {
+            crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
+        }
+    }
+
+    type StartedRead = std::sync::Arc<
+        std::sync::Mutex<Option<futures::future::BoxFuture<'static, Option<SecureStorageData>>>>,
+    >;
+
+    /// Scripts the next keychain write to start an async read while it runs
+    /// (another thread's, which CC's synchronous write leaves no room for)
+    /// and succeed; the read is held open until the returned sender sends.
+    fn read_during_next_write() -> (
+        StartedRead,
+        futures::channel::oneshot::Sender<Option<SecureStorageData>>,
+    ) {
+        let release = pending_read();
+        let started = StartedRead::default();
+        let during = std::sync::Arc::clone(&started);
+        script_keychain_write(move || {
+            *during.lock().unwrap() = Some(MacOsKeychainStorage.read_async());
+            true
+        });
+        (started, release)
+    }
+
+    /// A read started while an update writes (PORTING.md A7) returns what
+    /// it read, and the cache keeps the update's entry.
+    #[test]
+    fn a_read_started_during_an_update_leaves_its_entry_alone() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gate = OpenGate::open();
+        seed_cache(None, expired());
+        let old = serde_json::json!({"claudeAiOauth": {"accessToken": "old"}});
+        let new = serde_json::json!({"claudeAiOauth": {"accessToken": "new"}});
+        let (started, release) = read_during_next_write();
+
+        let section = super::super::enter_store_section();
+        assert!(
+            MacOsKeychainStorage
+                .update_with(false, &new)
+                .unwrap()
+                .success
+        );
+        drop(section);
+        assert_eq!(cache_state().data, Some(new.clone()));
+
+        release.send(Some(old.clone())).unwrap();
+        let read = started.lock().unwrap().take().unwrap();
+        assert_eq!(block_on(read), Some(old));
+        assert_eq!(cache_state().data, Some(new));
+        super::super::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// A sync read an update overtook (PORTING.md A7) returns what it read
+    /// and leaves the update's entry in the cache.
+    #[test]
+    fn a_sync_read_overtaken_by_an_update_leaves_its_entry_alone() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gate = OpenGate::open();
+        seed_cache(None, expired());
+        let old = serde_json::json!({"claudeAiOauth": {"accessToken": "old"}});
+        let new = serde_json::json!({"claudeAiOauth": {"accessToken": "new"}});
+        script_keychain_write(|| true);
+        let (read, written) = (old.clone(), new.clone());
+        script_keychain_sync_read(move || {
+            let _section = super::super::enter_store_section();
+            assert!(
+                MacOsKeychainStorage
+                    .update_with(false, &written)
+                    .unwrap()
+                    .success
+            );
+            Some(read)
+        });
+
+        assert_eq!(MacOsKeychainStorage.read(), Some(old));
+        assert_eq!(cache_state().data, Some(new));
+        super::super::mac_os_keychain_helpers::clear_keychain_cache();
+    }
+
+    /// A read started while a delete runs (PORTING.md A7) returns what it
+    /// read, and the cache is left invalidated, as CC's delete leaves it.
+    #[test]
+    fn a_read_started_during_a_delete_leaves_the_cache_invalidated() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gate = OpenGate::open();
+        let old = serde_json::json!({"claudeAiOauth": {"accessToken": "old"}});
+        seed_cache(Some(old.clone()), std::time::Duration::ZERO);
+        let (started, release) = read_during_next_write();
+
+        let section = super::super::enter_store_section();
+        assert!(MacOsKeychainStorage.delete_with(false).unwrap());
+        drop(section);
+
+        release.send(Some(old.clone())).unwrap();
+        let read = started.lock().unwrap().take().unwrap();
+        assert_eq!(block_on(read), Some(old));
+        let cached = cache_state();
+        assert_eq!((cached.data, cached.cached_at), (None, None));
+        assert!(!in_flight());
     }
 
     /// A read whose awaiter is dropped still settles: the cache is written

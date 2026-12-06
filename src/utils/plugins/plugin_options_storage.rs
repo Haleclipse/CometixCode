@@ -89,6 +89,7 @@ pub fn save_plugin_options(
             non_sensitive.insert(key.clone(), value.clone());
         }
     }
+    let section = crate::utils::secure_storage::enter_store_section();
     let storage = crate::utils::secure_storage::get_secure_storage();
     let first = storage.read();
     let existing_secure = first
@@ -119,6 +120,7 @@ pub fn save_plugin_options(
             ));
         }
     }
+    drop(section);
     let settings = crate::utils::settings::get_initial_settings();
     let existing = settings
         .plugin_configs
@@ -177,6 +179,7 @@ pub fn delete_plugin_options(plugin_id: &str) {
             ));
         }
     }
+    let _section = crate::utils::secure_storage::enter_store_section();
     let storage = crate::utils::secure_storage::get_secure_storage();
     if let Some(mut existing) = storage.read() {
         if let Some(secrets) = existing
@@ -349,6 +352,48 @@ fn normalize_plugin_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
+
+    /// Both writes of the secure store are one store section from the read
+    /// (PORTING.md A7): started while another write of the store is under
+    /// way, each waits for it and keeps it.
+    #[test]
+    fn the_secret_writes_wait_for_another_write_of_the_store() {
+        use crate::utils::secure_storage::{
+            enter_store_section, get_secure_storage, write_while_store_section_held,
+        };
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _server = crate::utils::test_env::FakeOAuthServer::start();
+        let saved = write_while_store_section_held(1, || {
+            let mut values = PluginOptionValues::new();
+            values.insert("token".to_string(), "abc".into());
+            let schema = serde_json::json!({"token": {"sensitive": true}});
+            save_plugin_options("toolbox@market", &values, &schema).unwrap();
+        });
+        assert_eq!(saved.sections, 1);
+        let saved = saved.store.unwrap();
+        assert_eq!(saved["held"], true);
+        assert_eq!(saved["pluginSecrets"]["toolbox@market"]["token"], "abc");
+
+        {
+            let _section = enter_store_section();
+            get_secure_storage()
+                .update(&serde_json::json!({"pluginSecrets": {
+                    "toolbox@market": {"token": "abc"},
+                    "other@market": {"key": "value"},
+                }}))
+                .unwrap();
+        }
+        let deleted = write_while_store_section_held(1, || delete_plugin_options("toolbox@market"));
+        assert_eq!(deleted.sections, 1);
+        let deleted = deleted.store.unwrap();
+        assert_eq!(deleted["held"], true);
+        assert_eq!(
+            deleted["pluginSecrets"],
+            serde_json::json!({"other@market": {"key": "value"}})
+        );
+    }
 
     #[test]
     fn option_string_matches_official_number_and_array_coercion() {

@@ -95,12 +95,14 @@ fn read_storage_object() -> serde_json::Map<String, Value> {
 }
 
 /// `{...existing, [slot]: {...existing[slot], [key]: value}}`, updated; the
-/// update's result as `storage.update` gives it (L2 refusals as `Err`).
+/// update's result as `storage.update` gives it (L2 refusals as `Err`). One
+/// store section, from the read to the write.
 fn update_slot(
     slot: &str,
     key: String,
     value: Value,
 ) -> anyhow::Result<crate::utils::secure_storage::SecureStorageUpdate> {
+    let _section = crate::utils::secure_storage::enter_store_section();
     let mut existing = read_storage_object();
     let mut entries = match existing.get(slot) {
         Some(Value::Object(entries)) => entries.clone(),
@@ -112,8 +114,10 @@ fn update_slot(
     crate::utils::secure_storage::get_secure_storage().update(&Value::Object(existing))
 }
 
-/// `if (!existing?.[slot]?.[key]) return; delete …; storage.update(existing)`.
+/// `if (!existing?.[slot]?.[key]) return; delete …; storage.update(existing)`,
+/// one store section.
 fn clear_slot_entry(slot: &str, key: &str) -> anyhow::Result<()> {
+    let _section = crate::utils::secure_storage::enter_store_section();
     let storage = crate::utils::secure_storage::get_secure_storage();
     let Some(mut existing) = storage.read() else {
         return Ok(());
@@ -933,6 +937,43 @@ mod tests {
         assert_eq!(jwt_exp("a.eyJleHAiOjF9==.c"), Some(1.0));
         assert_eq!(jwt_exp("a.eyJleHAiOiIxIn0.c"), None);
         assert_eq!(jwt_exp("a.b"), None);
+    }
+
+    /// Both slot writes are one store section from the read (PORTING.md
+    /// A7): started while another write of the store is under way, each
+    /// waits for it and keeps it.
+    #[test]
+    fn the_slot_writes_wait_for_another_write_of_the_store() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _server = FakeOAuthServer::start();
+        let issuer = "https://idp.example.com/tenant";
+        let key = issuer_key(issuer);
+
+        let saved = crate::utils::secure_storage::write_while_store_section_held(1, move || {
+            save_idp_client_secret(issuer, "secret").unwrap();
+        });
+        assert_eq!(saved.sections, 1);
+        let saved = saved.store.unwrap();
+        assert_eq!(saved["held"], true);
+        assert_eq!(saved["mcpXaaIdpConfig"][&key]["clientSecret"], "secret");
+
+        {
+            let _section = crate::utils::secure_storage::enter_store_section();
+            crate::utils::secure_storage::get_secure_storage()
+                .update(
+                    &serde_json::json!({"mcpXaaIdpConfig": {key.clone(): {"clientSecret": "s"}}}),
+                )
+                .unwrap();
+        }
+        let cleared = crate::utils::secure_storage::write_while_store_section_held(1, move || {
+            clear_idp_client_secret(issuer).unwrap();
+        });
+        assert_eq!(cleared.sections, 1);
+        let cleared = cleared.store.unwrap();
+        assert_eq!(cleared["held"], true);
+        assert_eq!(cleared["mcpXaaIdpConfig"].get(&key), None);
     }
 
     use crate::utils::test_env::FakeOAuthServer;

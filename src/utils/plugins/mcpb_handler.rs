@@ -170,6 +170,7 @@ pub fn save_mcp_server_user_config(
                 non_sensitive.insert(key.clone(), value.clone());
             }
         }
+        let section = crate::utils::secure_storage::enter_store_section();
         let storage = crate::utils::secure_storage::get_secure_storage();
         let k = server_secrets_key(plugin_id, server_name);
         let first = storage.read();
@@ -203,6 +204,7 @@ pub fn save_mcp_server_user_config(
                 ));
             }
         }
+        drop(section);
         let settings = crate::utils::settings::get_initial_settings();
         let old = settings
             .plugin_configs
@@ -979,6 +981,30 @@ mod tests {
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::io::Write;
+
+    /// The secret write is one store section from its read (PORTING.md A7):
+    /// started while another write of the store is under way, it waits for
+    /// it and keeps it.
+    #[test]
+    fn the_secret_write_waits_for_another_write_of_the_store() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _server = crate::utils::test_env::FakeOAuthServer::start();
+        let held = crate::utils::secure_storage::write_while_store_section_held(1, || {
+            let mut config = UserConfigValues::new();
+            config.insert("token".to_string(), "abc".into());
+            let schema = serde_json::json!({"token": {"sensitive": true}});
+            save_mcp_server_user_config("toolbox@market", "docs", &config, &schema).unwrap();
+        });
+        assert_eq!(held.sections, 1);
+        let stored = held.store.unwrap();
+        assert_eq!(stored["held"], true);
+        assert_eq!(
+            stored["pluginSecrets"]["toolbox@market/docs"]["token"],
+            "abc"
+        );
+    }
 
     fn temp_dir(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(

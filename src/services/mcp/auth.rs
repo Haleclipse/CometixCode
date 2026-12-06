@@ -826,7 +826,8 @@ mod runtime {
         // key `prev` has keeps its place; `refreshToken: r ?? prev?.refreshToken`
         // is absent when both are; `scope: tokens.scope` is `undefined` when
         // the response has none, which `JSON.stringify` drops, so the old
-        // scope goes. The update's result is unread.
+        // scope goes. The update's result is unread. One store section.
+        let _section = crate::utils::secure_storage::enter_store_section();
         let mut credentials = read_credentials_json_for_update();
         if !credentials.is_object() {
             credentials = serde_json::json!({});
@@ -914,6 +915,7 @@ mod runtime {
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
         let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let _section = crate::utils::secure_storage::enter_store_section();
         let mut credentials = read_credentials_json_for_update();
         if !credentials.is_object() {
             credentials = serde_json::json!({});
@@ -969,6 +971,7 @@ mod runtime {
             .filter(|url| !url.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("MCP OAuth server is missing URL"))?;
         let server_key = get_server_key(server_name, transport_type, server_url, &config.headers);
+        let _section = crate::utils::secure_storage::enter_store_section();
         let storage = crate::utils::secure_storage::get_secure_storage();
         let Some(mut existing) = storage.read() else {
             return Ok(());
@@ -1912,6 +1915,7 @@ mod runtime {
                 let Some(server_key) = self.server_key() else {
                     return Ok(());
                 };
+                let _section = crate::utils::secure_storage::enter_store_section();
                 let mut existing_data = read_credentials_json_for_update();
                 let entry = mcp_oauth_entry_mut(&mut existing_data, &server_key);
                 entry.insert("serverName".to_string(), self.server_name.clone().into());
@@ -2050,6 +2054,7 @@ mod runtime {
                         state.authorization_server_url
                     ),
                 );
+                let _section = crate::utils::secure_storage::enter_store_section();
                 let mut existing_data = read_credentials_json_for_update();
                 let entry = mcp_oauth_entry_mut(&mut existing_data, &server_key);
                 entry.insert("serverName".to_string(), self.server_name.clone().into());
@@ -2152,6 +2157,7 @@ mod runtime {
                 if let Some(scopes) = kept.filter(|_| !self.handle_redirection)
                     && let Some(server_key) = self.server_key()
                 {
+                    let _section = crate::utils::secure_storage::enter_store_section();
                     let mut existing_data = read_credentials_json_for_update();
                     if let Some(existing) = existing_data
                         .get_mut("mcpOAuth")
@@ -2258,6 +2264,7 @@ mod runtime {
             scope: sdk::InvalidationScope,
         ) -> BoxFuture<'_, anyhow::Result<()>> {
             Box::pin(async move {
+                let _section = crate::utils::secure_storage::enter_store_section();
                 let Some(mut existing_data) =
                     crate::utils::secure_storage::get_secure_storage().read()
                 else {
@@ -2342,6 +2349,7 @@ mod runtime {
                             .is_some_and(|token| !token.is_empty())
                     ),
                 );
+                let _section = crate::utils::secure_storage::enter_store_section();
                 let mut existing_data = read_credentials_json_for_update();
                 let entry = mcp_oauth_entry_mut(&mut existing_data, &server_key);
                 entry.insert("serverName".to_string(), self.server_name.clone().into());
@@ -2901,6 +2909,10 @@ mod runtime {
             crate::utils::log::log_mcp_debug(server_name, "No tokens to revoke");
         }
 
+        // The clear and the step-up write below run in one synchronous
+        // stretch in CC, so one store section: another write landing between
+        // them would have its discovery state replaced by the one revoked.
+        let _section = crate::utils::secure_storage::enter_store_section();
         // Always clear local tokens, regardless of server-side revocation result.
         clear_server_tokens_from_local_storage(server_name, &server_key)?;
 
@@ -3223,6 +3235,7 @@ mod runtime {
         server_name: &str,
         server_key: &str,
     ) -> anyhow::Result<()> {
+        let _section = crate::utils::secure_storage::enter_store_section();
         let Some(mut existing_data) = crate::utils::secure_storage::get_secure_storage().read()
         else {
             return Ok(());
@@ -3712,18 +3725,21 @@ mod runtime {
             // If client not found, clear the stored client ID and suggest retry
             if oauth_error.code == "invalid_client"
                 && oauth_error.message.contains("Client not found")
-                && let Some(mut existing_data) =
-                    crate::utils::secure_storage::get_secure_storage().read()
-                && let Some(entry) = existing_data
-                    .get_mut("mcpOAuth")
-                    .and_then(|entries| entries.get_mut(&server_key))
-                    .and_then(Value::as_object_mut)
             {
-                entry.remove("clientId");
-                entry.remove("clientSecret");
-                refusal = crate::utils::secure_storage::get_secure_storage()
-                    .update(&existing_data)
-                    .err();
+                let _section = crate::utils::secure_storage::enter_store_section();
+                if let Some(mut existing_data) =
+                    crate::utils::secure_storage::get_secure_storage().read()
+                    && let Some(entry) = existing_data
+                        .get_mut("mcpOAuth")
+                        .and_then(|entries| entries.get_mut(&server_key))
+                        .and_then(Value::as_object_mut)
+                {
+                    entry.remove("clientId");
+                    entry.remove("clientSecret");
+                    refusal = crate::utils::secure_storage::get_secure_storage()
+                        .update(&existing_data)
+                        .err();
+                }
             }
         }
         flow_event("tengu_mcp_oauth_flow_error", failure);
@@ -4183,6 +4199,150 @@ mod tests {
 
         clear_mcp_client_config("docs", &test_http_config()).unwrap();
         assert_eq!(keys(), ["a", "m", "z"]);
+    }
+
+    /// Runs `write`, one of the store's writers here, while another write of
+    /// the store holds the store section at `write`'s section — its only
+    /// one — over a store with the server's entry (no tokens, so a revocation
+    /// sends nothing; a step-up scope to keep) and its client config. A
+    /// section that starts before its read (PORTING.md A7) keeps the other
+    /// write's `held`, which this checks; returns the store and the server's
+    /// key.
+    fn mcp_store_write_with_section_held(write: impl FnOnce() + Send + 'static) -> (Value, String) {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        let key = get_server_key("docs", "http", "https://example.com/mcp", &BTreeMap::new());
+        write_flow_store(
+            &server,
+            serde_json::json!({
+                "mcpOAuth": {key.clone(): {
+                    "serverName": "docs",
+                    "serverUrl": "https://example.com/mcp",
+                    "accessToken": "",
+                    "expiresAt": 1,
+                    "stepUpScope": "admin",
+                    "clientId": "stored-client",
+                }},
+                "mcpOAuthClientConfig": {key.clone(): {"clientSecret": "old"}},
+            }),
+        );
+        let held = crate::utils::secure_storage::write_while_store_section_held(1, write);
+        assert_eq!(held.sections, 1);
+        let stored = held.store.unwrap();
+        assert_eq!(stored["held"], true);
+        (stored, key)
+    }
+
+    fn transport_provider() -> std::sync::Arc<ClaudeAuthProvider> {
+        ClaudeAuthProvider::new("docs", &test_http_config())
+    }
+
+    #[test]
+    fn saving_a_client_secret_waits_for_another_write_of_the_store() {
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            save_mcp_client_secret("docs", &test_http_config(), "new").unwrap();
+        });
+        assert_eq!(stored["mcpOAuthClientConfig"][&key]["clientSecret"], "new");
+    }
+
+    #[test]
+    fn clearing_a_client_config_waits_for_another_write_of_the_store() {
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            clear_mcp_client_config("docs", &test_http_config()).unwrap();
+        });
+        assert_eq!(stored["mcpOAuthClientConfig"].get(&key), None);
+    }
+
+    #[test]
+    fn saving_client_information_waits_for_another_write_of_the_store() {
+        use crate::utils::mcp_sdk::client::auth::OAuthClientProvider as _;
+        use crate::utils::mcp_sdk::shared::auth as shared;
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            let client = shared::OAuthClientInformationFull {
+                raw: serde_json::json!({}),
+                client: shared::OAuthClientInformation {
+                    client_id: "dcr-client".to_string(),
+                    client_secret: None,
+                },
+            };
+            block_on(transport_provider().save_client_information(client)).unwrap();
+        });
+        assert_eq!(stored["mcpOAuth"][&key]["clientId"], "dcr-client");
+    }
+
+    #[test]
+    fn saving_a_discovery_state_waits_for_another_write_of_the_store() {
+        use crate::utils::mcp_sdk::client::auth::{self as sdk, OAuthClientProvider as _};
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            let state = sdk::OAuthDiscoveryState {
+                authorization_server_url: "https://as.example.com".to_string(),
+                ..Default::default()
+            };
+            block_on(transport_provider().save_discovery_state(state)).unwrap();
+        });
+        assert_eq!(
+            stored["mcpOAuth"][&key]["discoveryState"]["authorizationServerUrl"],
+            "https://as.example.com"
+        );
+    }
+
+    #[test]
+    fn persisting_a_step_up_scope_waits_for_another_write_of_the_store() {
+        use crate::utils::mcp_sdk::client::auth::OAuthClientProvider as _;
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            let url = url::Url::parse("https://as.example.com/authorize?scope=admin+write");
+            block_on(transport_provider().redirect_to_authorization(url.unwrap())).unwrap();
+        });
+        assert_eq!(stored["mcpOAuth"][&key]["stepUpScope"], "admin write");
+    }
+
+    #[test]
+    fn invalidating_credentials_waits_for_another_write_of_the_store() {
+        use crate::utils::mcp_sdk::client::auth::{self as sdk, OAuthClientProvider as _};
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            block_on(transport_provider().invalidate_credentials(sdk::InvalidationScope::All))
+                .unwrap();
+        });
+        assert_eq!(stored["mcpOAuth"].get(&key), None);
+    }
+
+    #[test]
+    fn saving_tokens_waits_for_another_write_of_the_store() {
+        use crate::utils::mcp_sdk::client::auth::OAuthClientProvider as _;
+        use crate::utils::mcp_sdk::shared::auth as shared;
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            let tokens = shared::OAuthTokens {
+                access_token: "mcp-new".to_string(),
+                id_token: None,
+                token_type: "Bearer".to_string(),
+                expires_in: Some(3600.0),
+                scope: None,
+                refresh_token: Some("mcp-refresh-2".to_string()),
+            };
+            block_on(transport_provider().save_tokens(tokens)).unwrap();
+        });
+        assert_eq!(stored["mcpOAuth"][&key]["refreshToken"], "mcp-refresh-2");
+    }
+
+    /// A revocation's clear and its step-up write are one section, CC's
+    /// synchronous stretch.
+    #[test]
+    fn a_revocations_writes_wait_for_another_write_of_the_store() {
+        let (stored, key) = mcp_store_write_with_section_held(|| {
+            block_on(revoke_server_tokens("docs", &test_http_config(), true)).unwrap();
+        });
+        assert_eq!(
+            stored["mcpOAuth"][&key],
+            serde_json::json!({
+                "serverName": "docs",
+                "serverUrl": "https://example.com/mcp",
+                "accessToken": "",
+                "expiresAt": 0,
+                "stepUpScope": "admin",
+            })
+        );
     }
 
     #[test]
@@ -5759,6 +5919,49 @@ mod tests {
         assert_eq!(events[1].1.get("http_status"), None);
     }
 
+    /// The flow's last write of the store, the stored client dropped after a
+    /// "Client not found" refusal, is a store section from its read
+    /// (PORTING.md A7). The held section is the flow's last, so a section
+    /// added before it fails here rather than moving the check off it. Only
+    /// a configured client gets there (the SDK's retry with no client
+    /// fails before the exchange), and none is stored, so the write leaves
+    /// the entry as it was: `held` is what shows it read after the other.
+    #[test]
+    fn a_not_found_clients_removal_waits_for_another_write_of_the_store() {
+        const LAST_SECTION: usize = 6;
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        serve_flow_authorization_server(&server);
+        server.respond(
+            MCP_TOKEN_ROUTE,
+            401,
+            r#"{"error":"invalid_client","error_description":"Client not found"}"#,
+        );
+        let config = crate::services::mcp::types::ScopedMcpServerConfig {
+            oauth: Some(serde_json::json!({"clientId": "configured-client"})),
+            ..flow_config(&server)
+        };
+        let key = flow_server_key(&config);
+        write_flow_store(&server, serde_json::json!({}));
+
+        let held =
+            crate::utils::secure_storage::write_while_store_section_held(LAST_SECTION, move || {
+                let run = run_flow(
+                    &config,
+                    McpOAuthFlowOptions::default(),
+                    redirect_with_code("code-1"),
+                );
+                assert_eq!(run.result.unwrap_err().to_string(), "Client not found");
+            });
+        assert_eq!(held.sections, LAST_SECTION);
+        let stored = held.store.unwrap();
+        assert_eq!(stored["held"], true);
+        assert_eq!(stored["mcpOAuth"][&key]["serverName"], "docs");
+    }
+
     /// CC `:1296-1305`: a refusal whose body is no OAuth error is the SDK's
     /// `ServerError` naming the status, which the error event reports.
     #[test]
@@ -6838,6 +7041,31 @@ mod tests {
         fn id_token_cached(&self) -> bool {
             crate::services::mcp::xaa_idp_login::get_cached_idp_id_token(&self.issuer).is_some()
         }
+    }
+
+    /// The tokens an XAA login exchanged are written in one store section
+    /// from the read (PORTING.md A7), the login's only one with an id_token
+    /// cached: started while another write of the store is under way, the
+    /// write waits for it and keeps it.
+    #[test]
+    fn an_xaa_logins_token_write_waits_for_another_write_of_the_store() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let setup = XaaSetup::start(true);
+        let config = setup.config.clone();
+        let held = crate::utils::secure_storage::write_while_store_section_held(1, move || {
+            block_on(perform_mcp_oauth_flow(
+                "docs",
+                &config,
+                McpOAuthFlowOptions::default(),
+            ))
+            .unwrap();
+        });
+        assert_eq!(held.sections, 1);
+        let stored = held.store.unwrap();
+        assert_eq!(stored["held"], true);
+        assert_eq!(stored["mcpOAuth"][&setup.key]["accessToken"], "mcp-xaa");
     }
 
     /// CC `:647-845`, the gate open with an id_token cached: no IdP login,

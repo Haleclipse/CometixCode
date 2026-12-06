@@ -923,6 +923,7 @@ pub(crate) fn save_oauth_tokens_if_needed(
         });
     };
 
+    let _section = crate::utils::secure_storage::enter_store_section();
     let secure_storage = crate::utils::secure_storage::get_secure_storage();
     let storage_backend = secure_storage.name().to_string();
     let mut credentials = secure_storage
@@ -2800,6 +2801,34 @@ mod tests {
         assert_eq!(prepared["claudeAiOauth"]["subscriptionType"], "");
         assert_eq!(prepared["claudeAiOauth"]["rateLimitTier"], "");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The save is one store section from its read (PORTING.md A7): started
+    /// while another write of the store is under way, it waits for it and
+    /// keeps it.
+    #[test]
+    fn saving_oauth_tokens_waits_for_another_write_of_the_store() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _server = crate::utils::test_env::FakeOAuthServer::start();
+        let held = crate::utils::secure_storage::write_while_store_section_held(1, || {
+            save_oauth_tokens_if_needed(&OAuthTokens {
+                access_token: "new-access".to_string(),
+                refresh_token: Some("new-refresh".to_string()),
+                expires_at: Some(1_900_000_000_000),
+                scopes: vec!["user:inference".to_string()],
+                subscription_type: None,
+                rate_limit_tier: None,
+                profile: None,
+                token_account: None,
+            })
+            .unwrap();
+        });
+        assert_eq!(held.sections, 1);
+        let stored = held.store.unwrap();
+        assert_eq!(stored["held"], true);
+        assert_eq!(stored["claudeAiOauth"]["refreshToken"], "new-refresh");
     }
 
     #[test]

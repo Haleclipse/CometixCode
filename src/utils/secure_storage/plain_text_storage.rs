@@ -109,6 +109,8 @@ impl PlainTextStorage {
         if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
+        #[cfg(test)]
+        super::assert_in_store_section();
         let updated = (|| -> std::io::Result<()> {
             if let Err(error) =
                 crate::utils::fs_operations::get_fs_implementation().mkdir_sync(&storage_dir, None)
@@ -144,6 +146,8 @@ impl PlainTextStorage {
         if !crate::constants::oauth::oauth_credential_side_effects_enabled() {
             return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
         }
+        #[cfg(test)]
+        super::assert_in_store_section();
         match crate::utils::fs_operations::get_fs_implementation().unlink_sync(&storage_path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
