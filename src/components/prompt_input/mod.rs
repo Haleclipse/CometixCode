@@ -5852,13 +5852,29 @@ mod tests {
         assert!(global.contains("Global Search"), "canvas=\n{global}");
         assert!(global.contains("Type to search"), "canvas=\n{global}");
 
-        let history = prompt_after_events(
-            false,
-            vec![key_with_modifiers(
-                KeyCode::Char('r'),
-                KeyModifiers::CONTROL,
-            )],
+        let ctrl_r = || {
+            prompt_after_events(
+                false,
+                vec![key_with_modifiers(
+                    KeyCode::Char('r'),
+                    KeyModifiers::CONTROL,
+                )],
+            )
+        };
+        // The production build has HISTORY_PICKER off (SrcRef
+        // `scripts/build.ts:50`): ctrl+r is useHistorySearch's inline search
+        // (`useHistorySearch.ts:236-241`), not the picker.
+        let inline = ctrl_r();
+        assert!(inline.contains("search prompts:"), "canvas=\n{inline}");
+        assert!(!inline.contains("Search prompts"), "canvas=\n{inline}");
+
+        // A build with it on: the picker (`PromptInput.tsx:2226-2238`). Set
+        // before the prompt mounts.
+        let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::HistoryPicker,
+            true,
         );
+        let history = ctrl_r();
         assert!(history.contains("Search prompts"), "canvas=\n{history}");
         if prompt_history::get_history().is_empty() {
             assert!(history.contains("No history yet"), "canvas=\n{history}");

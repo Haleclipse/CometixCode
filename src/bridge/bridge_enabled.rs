@@ -13,7 +13,7 @@ use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 /// Bedrock/Vertex/Foundry, apiKeyHelper/gateway deployments, env-var API
 /// keys, and Console API logins. CC's positive `feature('BRIDGE_MODE')`
 /// ternary is mirrored by `FeatureFlag::BridgeMode` (production default:
-/// enabled, matching CC scripts/build.ts:41). CC wraps its subscriber call
+/// enabled, matching CC SrcRef scripts/build.ts:42). CC wraps its subscriber call
 /// in try/catch for pre-config access; the Rust config path is non-throwing,
 /// so no equivalent guard is needed.
 ///

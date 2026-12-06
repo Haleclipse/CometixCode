@@ -1393,7 +1393,8 @@ pub fn declared_commands_for_tests() -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     #[test]
     fn description_source_annotations_match_bun_prompt_and_plugin_gates() {
@@ -1947,36 +1948,42 @@ mod tests {
     }
 
     /// CC `commands/branch/index.ts:8`
-    /// `aliases: feature('FORK_SUBAGENT') ? [] : ['fork']`, with
-    /// `scripts/build.ts:45` shipping `FORK_SUBAGENT: true` in production. The
-    /// first assertion is the wiring itself — alias presence must track the
-    /// build feature, so flipping the switch table flips the alias — and the
-    /// rest pins the branch that table currently selects.
+    /// `aliases: feature('FORK_SUBAGENT') ? [] : ['fork']`. The production
+    /// build has the feature off (SrcRef `scripts/build.ts:46`), so `/fork`
+    /// is `/branch`; a build with it on drops the alias.
     #[test]
     fn branch_alias_tracks_the_fork_subagent_build_feature() {
-        use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+        let branch_aliases = || {
+            let catalog = commands();
+            let branch = find_command("branch", &catalog).expect("/branch is declared");
+            (
+                branch
+                    .aliases
+                    .iter()
+                    .map(|alias| alias.to_string())
+                    .collect::<Vec<_>>(),
+                find_command("fork", &catalog).map(|command| command.name.to_string()),
+            )
+        };
 
-        let catalog = commands();
-        let branch = find_command("branch", &catalog).expect("/branch is declared");
         assert_eq!(
-            branch.aliases.is_empty(),
-            feature_enabled(FeatureFlag::ForkSubagent),
-            "aliases must be [] exactly when feature('FORK_SUBAGENT') is on"
+            branch_aliases(),
+            (vec!["fork".to_string()], Some("branch".to_string()))
         );
-
-        assert!(feature_enabled(FeatureFlag::ForkSubagent));
-        assert!(branch.aliases.is_empty());
-        assert!(find_command("fork", &catalog).is_none());
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::ForkSubagent, true);
+        assert_eq!(branch_aliases(), (Vec::new(), None));
     }
 
     /// CC 2.1.88's `commands/fork/index.ts` is a `@generated-stub` (`export {}`
-    /// only), so `commands.ts:113-117`'s `forkCmd` has no portable body and
-    /// Cometix registers no `/fork` — the same treatment every other
-    /// stub-backed CC command gets here. The user-visible consequence is an
-    /// unknown skill (`processSlashCommand.tsx:443-470`), as for any name the
-    /// command list does not hold.
+    /// only), so `commands.ts:113-117`'s `forkCmd` — loaded only in a build
+    /// with FORK_SUBAGENT on, where `/branch` gives up the `fork` alias — has
+    /// no portable body and Cometix registers no `/fork`: the same treatment
+    /// every other stub-backed CC command gets here. The user-visible
+    /// consequence is an unknown skill (`processSlashCommand.tsx:443-470`), as
+    /// for any name the command list does not hold.
     #[test]
     fn fork_resolves_to_an_unknown_skill_like_other_stub_commands() {
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::ForkSubagent, true);
         let catalog = commands();
         for stub_backed in ["fork", "buddy", "peers", "share", "teleport", "workflows"] {
             assert!(
@@ -2010,6 +2017,8 @@ mod tests {
     #[test]
     fn branch_alias_ignores_the_runtime_vetoes_that_gate_the_fork_route() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        // A build with the feature on, where the runtime gate could matter.
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::ForkSubagent, true);
         let _headless = crate::tools::agent_tool::fork_subagent::fork_veto_environment();
         assert!(
             !crate::tools::agent_tool::fork_subagent::is_fork_subagent_enabled(),
@@ -2190,8 +2199,6 @@ mod tests {
 
     #[test]
     fn mcp_skill_commands_match_feature_gate_and_source_predicate() {
-        use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
-
         // A plain MCP prompt carries no `loadedFrom`, so it is never an MCP
         // skill; one marked `'mcp'` is.
         let plain = crate::services::mcp::client::mcp_command_for_test(
@@ -2214,17 +2221,17 @@ mod tests {
         local.loaded_from = None;
         local.source = CommandSource::ProjectSettings;
 
-        let actual = get_mcp_skill_commands(&[plain, enabled, disabled, local]);
-        if feature_enabled(FeatureFlag::McpSkills) {
-            assert_eq!(
-                actual
-                    .iter()
-                    .map(|command| command.name.as_ref())
-                    .collect::<Vec<_>>(),
-                vec!["mcp:enabled"]
-            );
-        } else {
-            assert!(actual.is_empty());
-        }
+        let commands = [plain, enabled, disabled, local];
+        let skill_names = || {
+            get_mcp_skill_commands(&commands)
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // The production build (SrcRef `scripts/build.ts:61`): none.
+        assert!(skill_names().is_empty());
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::McpSkills, true);
+        assert_eq!(skill_names(), ["mcp:enabled"]);
     }
 }

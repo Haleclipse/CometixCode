@@ -1678,15 +1678,18 @@ mod tests {
             classifier: "auto-mode".to_string(),
             reason: "3 consecutive actions were blocked".to_string(),
         };
-        let classifier_enabled = crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::BashClassifier,
-        ) || crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::TranscriptClassifier,
-        );
-        assert_eq!(
-            serialize_decision_reason(Some(&classifier)),
-            classifier_enabled.then(|| "3 consecutive actions were blocked".to_string()),
-        );
+        use crate::utils::feature_flags::FeatureFlag;
+        use crate::utils::test_env::FeatureOverrideGuard;
+        let returned = Some("3 consecutive actions were blocked".to_string());
+        // The production build: TRANSCRIPT_CLASSIFIER on, BASH_CLASSIFIER off
+        // (SrcRef `scripts/build.ts:76`).
+        assert_eq!(serialize_decision_reason(Some(&classifier)), returned);
+        {
+            let _transcript = FeatureOverrideGuard::set(FeatureFlag::TranscriptClassifier, false);
+            assert_eq!(serialize_decision_reason(Some(&classifier)), None);
+            let _bash = FeatureOverrideGuard::set(FeatureFlag::BashClassifier, true);
+            assert_eq!(serialize_decision_reason(Some(&classifier)), returned);
+        }
     }
 
     #[test]

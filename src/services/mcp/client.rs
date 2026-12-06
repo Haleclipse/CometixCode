@@ -8083,8 +8083,9 @@ rl.on('line', line => {
             notify_through(&sender, &store, record_client).await;
             assert_eq!(tool_names(&store.get().mcp.tools), ["lookup"]);
 
-            // The resources handler writes its own record too, and with
-            // `MCP_SKILLS` the prompts alongside the resources.
+            // The resources handler writes its own record too: in the
+            // production build (MCP_SKILLS off, SrcRef `scripts/build.ts:61`)
+            // the resources only (`useManageMCPConnections.ts:739-741`).
             other
                 .notification("fixture/emit-resources", serde_json::json!({}))
                 .await
@@ -8096,8 +8097,26 @@ rl.on('line', line => {
             .await;
             let state = store.get();
             assert_eq!(state.mcp.clients.len(), 1);
+            assert!(state.mcp.commands.is_empty());
+            assert_eq!(state.mcp.resources[SERVER][0].uri, "file:///tmp/notes.txt");
+
+            // With MCP_SKILLS on, the prompts are refetched and written
+            // alongside the resources (`:718-738`).
+            let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
+                crate::utils::feature_flags::FeatureFlag::McpSkills,
+                true,
+            );
+            other
+                .notification("fixture/emit-resources", serde_json::json!({}))
+                .await
+                .expect("the fixture is told to notify");
+            until_state(&store, "the prompts written with the resources", |state| {
+                !state.mcp.commands.is_empty()
+            })
+            .await;
             assert_eq!(
-                state
+                store
+                    .get()
                     .mcp
                     .commands
                     .iter()
@@ -8105,7 +8124,6 @@ rl.on('line', line => {
                     .collect::<Vec<_>>(),
                 [mcp_prompt_command_name(SERVER, "daily")]
             );
-            assert_eq!(state.mcp.resources[SERVER][0].uri, "file:///tmp/notes.txt");
 
             runtime::clear_server_cache(SERVER, None).await;
         });

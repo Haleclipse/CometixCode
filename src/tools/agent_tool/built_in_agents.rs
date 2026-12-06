@@ -17,7 +17,7 @@ use super::load_agents_dir::AgentDefinition;
 ///
 /// Maps to: CC `builtInAgents.ts:13-20` `areExplorePlanAgentsEnabled` —
 /// `feature('BUILTIN_EXPLORE_PLAN_AGENTS')` is ON in production builds
-/// (`scripts/build.ts:44`), then the `tengu_amber_stoat` GrowthBook gate
+/// (SrcRef `scripts/build.ts:45`), then the `tengu_amber_stoat` GrowthBook gate
 /// (fallback true). GrowthBook delivery is out of scope for this port
 /// (user ruling): the gate lives as a hardcoded switch-table entry.
 pub fn are_explore_plan_agents_enabled() -> bool {
@@ -104,7 +104,7 @@ mod tests {
     fn built_in_agents_match_official_default_and_sdk_entrypoint_gate() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         // CC builtInAgents.ts:45-52: base pair, then Explore/Plan (gate ON in
-        // production external builds — build.ts:44 + tengu_amber_stoat
+        // production external builds — SrcRef build.ts:45 + tengu_amber_stoat
         // fallback true), then guide for non-SDK entrypoints.
         let default = {
             let _inputs = pin_inputs(None, None, false);

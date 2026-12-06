@@ -319,6 +319,15 @@ mod tests {
     fn fork_boilerplate_collapses_to_the_directive() {
         let content =
             crate::tools::agent_tool::fork_subagent::build_child_message("audit the auth flow");
+        // The production build has no FORK_SUBAGENT (SrcRef
+        // `scripts/build.ts:46`) and so no collapse: the element shows as it
+        // is, as in CC's external build.
+        assert!(render_user_text(&content, true).contains("STOP. READ THIS FIRST."));
+
+        let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::ForkSubagent,
+            true,
+        );
         let rendered = render_user_text(&content, true);
 
         assert!(rendered.contains("audit the auth flow"));
@@ -347,6 +356,11 @@ mod tests {
     #[test]
     fn fork_boilerplate_collapse_ignores_the_runtime_vetoes() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        // A build with the feature on, where the runtime vetoes could matter.
+        let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::ForkSubagent,
+            true,
+        );
         let _headless = crate::tools::agent_tool::fork_subagent::fork_veto_environment();
         assert!(
             !crate::tools::agent_tool::fork_subagent::is_fork_subagent_enabled(),

@@ -1034,22 +1034,37 @@ mod tests {
     fn get_tools_runs_official_is_enabled_filter_without_dropping_default_question_tool() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let previous_channels = crate::bootstrap::state::get_allowed_channels();
-        crate::bootstrap::state::set_allowed_channels(vec![
-            crate::bootstrap::state::ChannelEntry::server("telegram", false),
-        ]);
-        let tools = get_tools(&crate::tool::ToolPermissionContext::default())
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<std::collections::BTreeSet<_>>();
+        let asks_questions = |channels: Vec<crate::bootstrap::state::ChannelEntry>| {
+            crate::bootstrap::state::set_allowed_channels(channels);
+            get_tools(&crate::tool::ToolPermissionContext::default())
+                .into_iter()
+                .any(|tool| {
+                    tool.name
+                        == crate::tools::ask_user_question_tool::prompt::ASK_USER_QUESTION_TOOL_NAME
+                })
+        };
+        let telegram = || {
+            vec![crate::bootstrap::state::ChannelEntry::server(
+                "telegram", false,
+            )]
+        };
+
+        // The port keeps KAIROS_CHANNELS off (a registered deviation from
+        // SrcRef `scripts/build.ts:109`): the question tool stays, a channel
+        // allowed or not.
+        let without_channels_built = asks_questions(telegram());
+        // With the feature on, a channel allowed disables it
+        // (`AskUserQuestionTool.tsx:225-237`), and only then.
+        let channels_built = {
+            let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
+                crate::utils::feature_flags::FeatureFlag::KairosChannels,
+                true,
+            );
+            (asks_questions(telegram()), asks_questions(Vec::new()))
+        };
         crate::bootstrap::state::set_allowed_channels(previous_channels);
 
-        // The hardcoded feature-switch table keeps `KAIROS`/`KAIROS_CHANNELS`
-        // off by default, so AskUserQuestion remains enabled just like CC when
-        // that build-feature expression is false.
-        assert!(
-            tools.contains(
-                crate::tools::ask_user_question_tool::prompt::ASK_USER_QUESTION_TOOL_NAME
-            )
-        );
+        assert!(without_channels_built);
+        assert_eq!(channels_built, (false, true));
     }
 }

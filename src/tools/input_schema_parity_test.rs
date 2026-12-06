@@ -231,7 +231,7 @@ const GATE_DEPENDENT_ORACLE_PATCHES: &[OraclePatch] = &[
         "CC `AgentTool.tsx:205` declares `mode` with `permissionModeSchema()` — \
          `z.enum(PERMISSION_MODES)`, the INTERNAL set — and `types/permissions.ts:33-38` \
          appends `auto` to it under `feature('TRANSCRIPT_CLASSIFIER')`, which \
-         `scripts/build.ts:76` lists as true. CC exports `externalPermissionModeSchema` \
+         SrcRef `scripts/build.ts:77` lists as true. CC exports `externalPermissionModeSchema` \
          one line below (`permissionMode.ts:22-24`) and AgentTool does not use it; \
          `PermissionUpdateSchema.ts:64` is its only user.",
     ),
@@ -246,11 +246,10 @@ const GATE_DEPENDENT_ORACLE_PATCHES: &[OraclePatch] = &[
             }
         },
         "CC `AgentTool.tsx:252-254` returns `schema.omit({ run_in_background: true })` \
-         when `isBackgroundTasksDisabled || isForkSubagentEnabled()`, and \
-         `scripts/build.ts:45` ships `FORK_SUBAGENT: true`, so production drops the \
-         property — forking routes every spawn through `forceAsync` (`:812`) and the \
-         parameter would be a no-op. Under `bun` the dump saw `feature('FORK_SUBAGENT')` \
-         false and kept it. The condition is read back off \
+         when `isBackgroundTasksDisabled || isForkSubagentEnabled()`. SrcRef \
+         `scripts/build.ts:46` ships `FORK_SUBAGENT: false`, so production keeps the \
+         property, as the `bun` dump did; a build with the feature on drops it, \
+         forking every spawn through `forceAsync` (`:812`). The condition is read back off \
          `agent_tool::omits_run_in_background`, the same predicate the schema builder \
          uses, so this entry tracks both halves of that `||` instead of asserting one.",
     ),

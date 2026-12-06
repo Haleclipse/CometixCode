@@ -389,12 +389,11 @@ pub fn dont_ask_reject_message(tool_name: &str) -> String {
 /// `PermissionDenyDecision.message` (`utils/permissions/permissions.ts:910`,
 /// consumed at `services/tools/toolExecution.ts:1023`).
 ///
-/// `feature('BASH_CLASSIFIER')` selects between two rule hints. This port's
-/// profile is the production external build, where `scripts/build.ts:73` lists
-/// `BASH_CLASSIFIER: true` under "Generally available (ON in production)", so
-/// the live branch is the `Bash(prompt: …)` hint. The guard is ported rather
-/// than its outcome: `FeatureFlag::BashClassifier` keeps the other branch
-/// reachable if the switch is ever flipped. Note this build flag is distinct
+/// `feature('BASH_CLASSIFIER')` selects between two rule hints. The production
+/// build has it off (SrcRef `scripts/build.ts:76`), so the live branch is the
+/// plain Bash rule hint. The guard is ported rather than its outcome:
+/// `FeatureFlag::BashClassifier` keeps the `Bash(prompt: …)` branch for a
+/// build with the feature on. Note this build flag is distinct
 /// from CC's runtime `isClassifierPermissionsEnabled()`
 /// (`utils/permissions/bashClassifier.ts:24-26`), which the external stub
 /// hardcodes to `false`.
@@ -4187,36 +4186,48 @@ mod tests {
     /// composed from `AUTO_MODE_REJECTION_PREFIX` (`:252-253`) and
     /// `DENIAL_WORKAROUND_GUIDANCE` (`:226-232`).
     ///
-    /// The rule hint is behind `feature('BASH_CLASSIFIER')`, which
-    /// `scripts/build.ts:73` sets to `true` for the production external build
-    /// this port targets, so the `Bash(prompt: …)` half is the live one.
+    /// The rule hint is behind `feature('BASH_CLASSIFIER')`, off in the
+    /// production build (SrcRef `scripts/build.ts:76`), so the plain Bash
+    /// rule hint is the live one; a build with it on hints `Bash(prompt: …)`.
     #[test]
     fn build_yolo_rejection_message_matches_official_copy() {
-        assert!(crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::BashClassifier
-        ));
+        const BODY: &str = "Permission for this action has been denied. Reason: this command \
+             deletes tracked files. If you have other tasks that don't depend on this action, \
+             continue working on those. IMPORTANT: You *may* attempt to accomplish this action \
+             using other tools that might naturally be used to accomplish this goal, e.g. using \
+             head instead of cat. But you *should not* attempt to work around this denial in \
+             malicious ways, e.g. do not use your ability to run tests to execute non-test \
+             actions. You should only try to work around this restriction in reasonable ways that \
+             do not attempt to bypass the intent behind this denial. If you believe this \
+             capability is essential to complete the user's request, STOP and explain to the user \
+             what you were trying to do and why you need this permission. Let the user decide how \
+             to proceed. ";
 
         let message = build_yolo_rejection_message("this command deletes tracked files");
         assert_eq!(
             message,
-            "Permission for this action has been denied. Reason: this command deletes tracked files. \
-             If you have other tasks that don't depend on this action, continue working on those. \
-             IMPORTANT: You *may* attempt to accomplish this action using other tools that might \
-             naturally be used to accomplish this goal, e.g. using head instead of cat. But you \
-             *should not* attempt to work around this denial in malicious ways, e.g. do not use your \
-             ability to run tests to execute non-test actions. You should only try to work around \
-             this restriction in reasonable ways that do not attempt to bypass the intent behind \
-             this denial. If you believe this capability is essential to complete the user's \
-             request, STOP and explain to the user what you were trying to do and why you need this \
-             permission. Let the user decide how to proceed. To allow this type of action in the \
-             future, the user can add a permission rule like Bash(prompt: <description of allowed \
-             action>) to their settings. At the end of your session, recommend what permission \
-             rules to add so you don't get blocked again."
+            format!(
+                "{BODY}To allow this type of action in the future, the user can add a Bash \
+                 permission rule to their settings."
+            )
         );
-
         // `isClassifierDenial` (`utils/messages.ts:259-261`) keys off the same
         // prefix, so the UI's short-summary branch must recognise this string.
         assert!(is_classifier_denial(&message));
+
+        let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::BashClassifier,
+            true,
+        );
+        assert_eq!(
+            build_yolo_rejection_message("this command deletes tracked files"),
+            format!(
+                "{BODY}To allow this type of action in the future, the user can add a permission \
+                 rule like Bash(prompt: <description of allowed action>) to their settings. At \
+                 the end of your session, recommend what permission rules to add so you don't get \
+                 blocked again."
+            )
+        );
     }
 
     /// Maps to: CC `utils/messages.ts:288-298`

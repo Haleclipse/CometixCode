@@ -200,7 +200,7 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         flag: FeatureFlag::BuiltinExplorePlanAgents,
         cc_growthbook_name: "tengu_amber_stoat",
         enabled: true,
-        note: "Explore/Plan built-in agents gate; CC fallback true ('3P default: true — Bedrock/Vertex keep agents enabled'), A/B treatment false is the exception. Build feature BUILTIN_EXPLORE_PLAN_AGENTS is ON in production (build.ts:44).",
+        note: "Explore/Plan built-in agents gate; CC fallback true ('3P default: true — Bedrock/Vertex keep agents enabled'), A/B treatment false is the exception. Build feature BUILTIN_EXPLORE_PLAN_AGENTS is ON in production (SrcRef build.ts:45).",
     },
     FeatureSwitch {
         flag: FeatureFlag::VoiceModeDisabledKillswitch,
@@ -307,20 +307,21 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
     FeatureSwitch {
         flag: FeatureFlag::HistoryPicker,
         cc_growthbook_name: "HISTORY_PICKER",
-        // Build feature, not GrowthBook: `scripts/build.ts:49` lists it under
-        // "Generally available (ON in production)".
-        enabled: true,
-        note: "Build feature: scripts/build.ts:49. ctrl+r opens PromptInput's history picker (PromptInput.tsx:2226-2238) and useHistorySearch's inline history:search binding is inactive (useHistorySearch.ts:236-241).",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:50`
+        // `HISTORY_PICKER: false` ("official 2.1.88: bundle token-distance
+        // search").
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:50, off in the official 2.1.88 build. Where on, ctrl+r opens PromptInput's history picker (PromptInput.tsx:2226-2238) and useHistorySearch's inline history:search binding is inactive (useHistorySearch.ts:236-241).",
     },
     FeatureSwitch {
         flag: FeatureFlag::ForkSubagent,
         cc_growthbook_name: "FORK_SUBAGENT",
-        // Build feature, not GrowthBook: `scripts/build.ts:45` lists
-        // `FORK_SUBAGENT: true` under "Generally available (ON in production)",
-        // so production CC evaluates `feature('FORK_SUBAGENT')` to true and so
-        // does this table.
-        enabled: true,
-        note: "Build feature: scripts/build.ts:45 lists FORK_SUBAGENT under \"Generally available (ON in production)\". The build flag only decides which code EXISTS; forkSubagent.ts:33-38 is the runtime gate and still returns false under coordinator mode and non-interactive sessions, which is_fork_subagent_enabled mirrors. With it on, the Agent tool omits run_in_background from its schema (AgentTool.tsx:252-254), its description carries the fork sections and the fork examples (prompt.ts:78-113/:115-154), a missing subagent_type selects the synthetic fork agent instead of general-purpose (AgentTool.tsx:480-483), and forceAsync routes EVERY spawn through the async <task-notification> model (:812).",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:46`
+        // `FORK_SUBAGENT: false` ("official 2.1.88: gated modules absent
+        // from its sourcemap"), so production CC evaluates
+        // `feature('FORK_SUBAGENT')` to false and so does this table.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:46, off in the official 2.1.88 build. The build flag only decides which code EXISTS; forkSubagent.ts:33-38 is the runtime gate and still returns false under coordinator mode and non-interactive sessions, which is_fork_subagent_enabled mirrors. With it on, the Agent tool omits run_in_background from its schema (AgentTool.tsx:252-254), its description carries the fork sections and the fork examples (prompt.ts:78-113/:115-154), a missing subagent_type selects the synthetic fork agent instead of general-purpose (AgentTool.tsx:480-483), and forceAsync routes EVERY spawn through the async <task-notification> model (:812).",
     },
     FeatureSwitch {
         flag: FeatureFlag::CoordinatorMode,
@@ -346,13 +347,20 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
     FeatureSwitch {
         flag: FeatureFlag::KairosChannels,
         cc_growthbook_name: "KAIROS_CHANNELS",
+        // Deviation: SrcRef `scripts/build.ts:109` has `KAIROS_CHANNELS:
+        // true` (the official 2.1.88 build ships the channel components).
+        // Kept off with ChannelsEnabled: the channels feature — the
+        // `--channels` flags (`main.tsx:2462-2560`, `:5294-5307`), the
+        // development-channels confirmation (`interactiveHelpers.tsx:331-390`)
+        // — is not ported and is its own batch, and the gated readers would
+        // otherwise run on every MCP connection.
         enabled: false,
-        note: "Build feature for the channels-only Kairos slice; CC always reads it OR-ed with KAIROS. Off until the channels runtime is ported.",
+        note: "Build feature for the channels-only Kairos slice; CC always reads it OR-ed with KAIROS. A registered deviation from SrcRef scripts/build.ts:109 (on): off until the channels feature is ported as its own batch.",
     },
     FeatureSwitch {
         flag: FeatureFlag::KairosPushNotification,
         cc_growthbook_name: "KAIROS_PUSH_NOTIFICATION",
-        // Build feature, not GrowthBook: `scripts/build.ts:111` lists
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:112` lists
         // `KAIROS_PUSH_NOTIFICATION: isDev`, i.e. OFF in production.
         enabled: false,
         note: "Build feature for the push-notification-only Kairos slice; CC always reads it OR-ed with KAIROS. The Config push-notification settings (supportedSettings.ts:164-185) and /config's notification label and push rows (Settings/Config.tsx:766/:791, components/settings/items.rs) honour the OR; PushNotificationTool is unported.",
@@ -381,20 +389,21 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
     FeatureSwitch {
         flag: FeatureFlag::BashClassifier,
         cc_growthbook_name: "BASH_CLASSIFIER",
-        // Build feature, not GrowthBook: `scripts/build.ts:73` lists
-        // `BASH_CLASSIFIER: true` under "Generally available (ON in
-        // production)", so production CC evaluates `feature(...)` to true.
-        enabled: true,
-        note: "Build gate selecting which classifier code exists (rule-hint copy in buildYoloRejectionMessage, pendingClassifierCheck plumbing). The runtime half stays disabled separately: utils/permissions/bash_classifier.rs mirrors CC's external stub isClassifierPermissionsEnabled() -> false.",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:76`
+        // `BASH_CLASSIFIER: false` ("official 2.1.88: bundle token-distance
+        // search"), so production CC evaluates `feature(...)` to false.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:76, off in the official 2.1.88 build. Where on, it selects which classifier code exists (rule-hint copy in buildYoloRejectionMessage, pendingClassifierCheck plumbing). The runtime half stays disabled separately: utils/permissions/bash_classifier.rs mirrors CC's external stub isClassifierPermissionsEnabled() -> false.",
     },
     FeatureSwitch {
         flag: FeatureFlag::AgentMemorySnapshot,
         cc_growthbook_name: "AGENT_MEMORY_SNAPSHOT",
-        // Build feature, not GrowthBook: `scripts/build.ts:78` lists
-        // `AGENT_MEMORY_SNAPSHOT: true` under "Generally available (ON in
-        // production)", so production CC evaluates `feature(...)` to true.
-        enabled: true,
-        note: "Project-snapshot bootstrap for user-scope agent memory runs at definition load; the prompt-update half only records pendingSnapshotUpdate because SnapshotUpdateDialog is a @generated-stub in CC 2.1.88.",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:79`
+        // `AGENT_MEMORY_SNAPSHOT: false` ("official 2.1.88: bundle
+        // token-distance search"), so production CC evaluates `feature(...)`
+        // to false.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:79, off in the official 2.1.88 build. Where on, the project-snapshot bootstrap for user-scope agent memory runs at definition load; the prompt-update half only records pendingSnapshotUpdate because SnapshotUpdateDialog is a @generated-stub in CC 2.1.88.",
     },
     FeatureSwitch {
         flag: FeatureFlag::HiveEvidence,
@@ -429,16 +438,18 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
     FeatureSwitch {
         flag: FeatureFlag::BridgeMode,
         cc_growthbook_name: "BRIDGE_MODE",
-        // CC ships BRIDGE_MODE on in production builds (scripts/build.ts:41
-        // "Generally available (ON in production)").
+        // CC ships BRIDGE_MODE on in production builds (SrcRef
+        // `scripts/build.ts:42`).
         enabled: true,
         note: "Remote Control build gate mirrors CC production (on); pill/dialog reachability still requires the isBridgeEnabled entitlement and a replBridgeEnabled producer (absent in Cometix — no bridge transport). /config's remoteControlAtStartup row follows BRIDGE_MODE && isBridgeEnabled() (Settings/Config.tsx:1092).",
     },
     FeatureSwitch {
         flag: FeatureFlag::McpSkills,
         cc_growthbook_name: "MCP_SKILLS",
-        enabled: true,
-        note: "CC 2.1.88 build fetches MCP skills from servers that support resources (`client.ts:2172-2176`, `fetchMcpSkillsForClient`) and lists `loadedFrom: 'mcp'` commands as skills. Plain MCP prompts are never skills. Cometix has no MCP skill producer (the rebuild's `mcpSkills.ts` is a stub), so the gated readers find nothing.",
+        // Build feature: SrcRef `scripts/build.ts:61` `MCP_SKILLS: false`
+        // ("official 2.1.88: gated modules absent from its sourcemap").
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:61, off in the official 2.1.88 build. Where on, CC fetches MCP skills from servers that support resources (`client.ts:2172-2176`, `fetchMcpSkillsForClient`) and lists `loadedFrom: 'mcp'` commands as skills. Plain MCP prompts are never skills. Cometix has no MCP skill producer (`mcpSkills.ts` is a stub), so the gated readers find nothing either way.",
     },
     FeatureSwitch {
         flag: FeatureFlag::ExperimentalSkillSearch,

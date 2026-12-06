@@ -10,44 +10,26 @@
 //! parent's exact tool pool, the parent conversation and `useExactTools` into
 //! `run_agent` (CC `AgentTool.tsx:712-911`), and fork RESUME landed with #109.
 //!
-//! The route is LIVE. `FeatureFlag::ForkSubagent` follows CC
-//! `scripts/build.ts:45` (`FORK_SUBAGENT: true`, "Generally available (ON in
-//! production)"), so the four gate sites take their production branch:
-//! `mod.rs#omits_run_in_background` drops `run_in_background` from the Agent
-//! schema (`AgentTool.tsx:252-254`), `prompt.rs#get_prompt` swaps in the fork
-//! sections and the fork examples (`prompt.ts:78-113`, `:115-154`),
+//! The route is built and OFF in production: `FeatureFlag::ForkSubagent`
+//! follows SrcRef `scripts/build.ts:46` (`FORK_SUBAGENT: false`, "official
+//! 2.1.88: gated modules absent from its sourcemap"), so the shipped build
+//! takes the pre-fork branch at every gate site. A build with the feature on
+//! — tests reach it through [`fork_gate_environment`] — takes the fork
+//! branch: `mod.rs#omits_run_in_background` drops `run_in_background` from
+//! the Agent schema (`AgentTool.tsx:252-254`), `prompt.rs#get_prompt` swaps in
+//! the fork sections and examples (`prompt.ts:78-113`, `:115-154`),
 //! `mod.rs#selected_agent_definition` routes a missing `subagent_type` to
-//! [`fork_agent_definition`] (`AgentTool.tsx:480-483`), and `mod.rs`'s
-//! `should_run_background` forces every spawn async (`:812` `forceAsync`).
-//! [`is_fork_subagent_enabled`] keeps the two runtime exits CC has
-//! (`forkSubagent.ts:33-38`), so coordinator mode and non-interactive sessions
-//! still see the pre-fork behaviour.
+//! [`fork_agent_definition`] (`AgentTool.tsx:480-483`), `mod.rs`'s
+//! `should_run_background` forces every spawn async (`:812` `forceAsync`),
+//! the system prompt's agent section carries the fork copy
+//! (`constants/prompts.ts:316-319`), `/branch` gives up its `fork` alias
+//! (`commands/branch/index.ts:8`), and a fork child's boilerplate collapses to
+//! its directive (`UserTextMessage.tsx:154-161`). [`is_fork_subagent_enabled`]
+//! keeps the two runtime exits CC has (`forkSubagent.ts:33-38`).
 //!
-//! CC reads the gate at four more places this port does not, all outside the
-//! Agent tool and all now DIVERGENT rather than merely unported — the flip is
-//! what made them so, and each needs its own owner's batch:
-//!
-//! - `constants/prompts.ts:316-319` `getAgentToolSection()` — the system prompt
-//!   swaps to the fork copy ("Calling Agent without a subagent_type creates a
-//!   fork…"); `constants/prompts.rs#get_agent_tool_section` has only the
-//!   default arm. `:374-381`'s Explore/Plan bullets are dropped by the same
-//!   gate, and the port has never had them, so THAT half now agrees.
-//! - `commands/branch/index.ts:8` — `aliases: feature('FORK_SUBAGENT') ? [] :
-//!   ['fork']`, so production `/fork` is its own command
-//!   (`commands.ts:113-117`, `:321`) and `/branch` loses the alias.
-//!   `commands/mod.rs` still aliases `/fork` to `/branch` unconditionally.
-//!   CC's `commands/fork/index.ts` is a generated stub, so only the alias half
-//!   is portable.
-//! - `components/messages/UserTextMessage.tsx:154-161` — a fork child's first
-//!   message renders through `UserForkBoilerplateMessage`, collapsing the
-//!   `<fork-boilerplate>` rules block to the directive. That component has no
-//!   source in `../rebuild`, so the port shows the raw boilerplate.
-//! - `AgentTool.tsx:1021` / `resumeAgent.ts:252` — `enableSummarization` ORs
-//!   the gate in. The whole agent-progress-summarization seam is unported.
-//!
-//! `ToolSearchTool/prompt.ts:76-82` is the one that flipped the other way: it
-//! un-defers the Agent tool under the gate, which is what
-//! `tool_search_tool/prompt.rs#is_deferred_tool` already did unconditionally.
+//! Not ported under the gate: `enableSummarization`'s OR
+//! (`AgentTool.tsx:1021`, `resumeAgent.ts:252`) — agent-progress
+//! summarization is unported as a whole.
 
 use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
 use crate::types::ids::ToolUseId;
@@ -78,15 +60,36 @@ pub fn is_fork_subagent_enabled() -> bool {
         && !crate::bootstrap::state::get_is_non_interactive_session()
 }
 
-/// Hold [`is_fork_subagent_enabled`]'s two runtime vetoes off, so a test that
-/// asserts CC's production (fork-on) branch reads the build feature and not
-/// leaked host state. The caller holds `TEST_ENV_LOCK`; the returned guards
-/// restore the previous values when they drop.
+/// A build with the FORK_SUBAGENT feature on — the production build has it
+/// off (SrcRef `scripts/build.ts:46`) — and [`is_fork_subagent_enabled`]'s two
+/// runtime vetoes held off, so a test of the fork branch reads the build
+/// feature and not leaked host state. The caller holds `TEST_ENV_LOCK`; the
+/// guards restore the previous state when they drop.
 ///
 /// [`fork_veto_environment`] is the inverse, for the branches CC still takes
 /// when a session cannot host a fork.
 #[cfg(test)]
-pub(crate) fn fork_gate_environment() -> [EnvVarGuard; 4] {
+pub(crate) struct ForkGateEnvironment {
+    _feature: crate::utils::test_env::FeatureOverrideGuard,
+    _env: [EnvVarGuard; 4],
+}
+
+#[cfg(test)]
+pub(crate) fn fork_gate_environment() -> ForkGateEnvironment {
+    ForkGateEnvironment {
+        _feature: crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::ForkSubagent,
+            true,
+        ),
+        _env: fork_vetoes_off(),
+    }
+}
+
+/// [`is_fork_subagent_enabled`]'s runtime vetoes held off, the build left as
+/// the table has it: a production-build test then reads the build feature
+/// alone, whatever the host environment sets.
+#[cfg(test)]
+pub(crate) fn fork_vetoes_off() -> [EnvVarGuard; 4] {
     [
         EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE"),
         EnvVarGuard::unset("CLAUDE_CODE_NON_INTERACTIVE"),
@@ -373,28 +376,23 @@ mod tests {
 
     /// The three legs of `forkSubagent.ts:33-38`, in CC's order: the build
     /// feature decides which code exists, then coordinator mode and then a
-    /// non-interactive session veto it at runtime.
-    ///
-    /// This replaces the closed-gate LEDGER pin that guarded the flip. It is
-    /// the tripwire in the other direction now: the feature table has the
-    /// build feature on, so an ordinary interactive session takes the fork
-    /// branch at all four gate sites, and silently losing either veto would
-    /// hand a fork path to the two contexts CC withholds it from. (The table
-    /// follows an older `build.ts`; the reference one, `:46`, has it off —
-    /// registered in `docs/TODO.md`.)
+    /// non-interactive session veto it at runtime. The production build has
+    /// the feature off (SrcRef `scripts/build.ts:46`), so no session forks;
+    /// in a build with it on, silently losing either veto would hand a fork
+    /// path to the two contexts CC withholds it from.
     #[test]
     fn fork_gate_follows_the_build_feature_and_both_runtime_vetoes() {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let _vetoes_off = fork_vetoes_off();
+            assert!(
+                !is_fork_subagent_enabled(),
+                "SrcRef build.ts:46 ships FORK_SUBAGENT off: no fork in an interactive session"
+            );
+        }
         let _fork_gate = fork_gate_environment();
-
-        assert!(
-            crate::utils::feature_flags::feature_enabled(
-                crate::utils::feature_flags::FeatureFlag::ForkSubagent
-            ),
-            "the feature table ships FORK_SUBAGENT on"
-        );
         assert!(is_fork_subagent_enabled());
 
         {

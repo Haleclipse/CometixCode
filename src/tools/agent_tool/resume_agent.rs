@@ -9,10 +9,10 @@
 //! (`toolUseContext.renderedSystemPrompt`, CC `Tool.ts:293-299`, or the
 //! `getSystemPrompt` + `buildEffectiveSystemPrompt` recompute fallback) and
 //! reruns the worker with `override.systemPrompt` + `useExactTools: true` on
-//! the parent's own tool pool. Fork SPAWN is live
-//! (`fork_subagent.rs#is_fork_subagent_enabled` follows
-//! `scripts/build.ts:45`), so a resumed fork reaches this path in any session
-//! the gate's two runtime vetoes do not withhold it from.
+//! the parent's own tool pool. Fork SPAWN is built behind
+//! `fork_subagent.rs#is_fork_subagent_enabled`, whose build feature is off in
+//! production (SrcRef `scripts/build.ts:46`); a resumed fork transcript still
+//! reaches this path, the resume reading what the transcript holds.
 //!
 //! Naming/shape note — the private helpers below
 //! ([`resolve_resumed_agent_definition`], [`recover_fork_parent_system_prompt`],

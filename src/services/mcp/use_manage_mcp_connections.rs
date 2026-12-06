@@ -411,9 +411,10 @@ pub(crate) async fn handle_mcp_prompts_list_changed_event(
 }
 
 /// Maps to: CC `ResourceListChangedNotificationSchema` handler
-/// (`useManageMCPConnections.ts:705-751`). With `MCP_SKILLS`, the build CC
-/// ships, the prompts are refetched alongside the resources and written
-/// with them (`:718-738`); the MCP skill producer is a stub in the source
+/// (`useManageMCPConnections.ts:705-751`). The production build has
+/// `MCP_SKILLS` off (SrcRef `scripts/build.ts:61`) and writes the resources
+/// only (`:739-741`); with it on, the prompts are refetched alongside the
+/// resources and written with them (`:718-738`); the MCP skill producer is a stub in the source
 /// (`skills/mcpSkills.ts`), so its share of the commands is empty, and the
 /// skill index clear is `EXPERIMENTAL_SKILL_SEARCH`'s, which is off.
 pub(crate) async fn handle_mcp_resources_list_changed_event(

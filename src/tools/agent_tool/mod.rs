@@ -2291,10 +2291,9 @@ impl crate::tool::ToolCall for AgentTool {
             // CC `AgentTool.tsx:804-832` `shouldRunAsync`: coordinator mode
             // forces every spawn async (isCoordinator, :806-808). The KAIROS
             // assistantForceAsync leg stays absent with its build feature
-            // (KAIROS is dev-only, build.ts:106). The proactive leg's build
-            // feature IS on in production (build.ts:62) — its absence here is
-            // the `src/proactive/index.ts` generated-stub source seam, not a
-            // feature gate.
+            // (KAIROS is dev-only, SrcRef build.ts:107). The proactive leg's
+            // build feature is off in production too (build.ts:63), and its
+            // source `src/proactive/index.ts` is a generated stub.
             let should_run_background = (requested_background
                 || agent_definition.background
                 || crate::coordinator::coordinator_mode::is_coordinator_mode()
@@ -2797,6 +2796,23 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
+    /// CC `AgentTool.tsx:240-254`: the production build has no fork (SrcRef
+    /// `scripts/build.ts:46`), so the schema advertises `run_in_background`.
+    /// The schema is memoized for the process (`lazySchema`, the port's
+    /// `OnceLock`), so each build is its own test.
+    #[test]
+    fn the_production_agent_schema_advertises_run_in_background() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        let _vetoes = fork_subagent::fork_vetoes_off();
+        assert!(
+            agent_tool_schema()
+                .input_schema
+                .pointer("/properties/run_in_background")
+                .is_some()
+        );
+    }
+
     #[test]
     fn agent_tool_schema_matches_official_base_input_shape() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -2828,11 +2844,11 @@ mod tests {
         }
         // Maps to CC `AgentTool.tsx:252-254` — `.omit({ run_in_background:
         // true })` whenever `isBackgroundTasksDisabled ||
-        // isForkSubagentEnabled()`. The env leg is pinned OFF and both fork
-        // vetoes are pinned off too, so this asserts the FORK leg alone:
-        // `build.ts:45` ships `FORK_SUBAGENT` on, `forceAsync` (`:812`) routes
-        // every spawn through the async model, and the parameter is not
-        // advertised because it could only be a no-op.
+        // isForkSubagentEnabled()`. The env leg is pinned OFF and, in a build
+        // with FORK_SUBAGENT on, both fork vetoes are pinned off too, so this
+        // asserts the FORK leg alone: `forceAsync` (`:812`) routes every spawn
+        // through the async model, and the parameter is not advertised
+        // because it could only be a no-op.
         assert!(
             schema
                 .input_schema
@@ -5381,16 +5397,24 @@ mod tests {
             crate::types::permissions::PermissionMode::Default,
         );
 
-        let result = futures::executor::block_on(AgentTool.call(
-            &request.input,
-            &request,
-            &context_with_agent_definitions(vec![
-                crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
-            ]),
-            None,
-            None,
-            None,
-        ));
+        // A turn's runtime — `current_thread`, as `query.rs#spawn_query`'s —
+        // with no process runtime published: the worker's tool pool is
+        // assembled on it, and the background launch then finds no runtime
+        // to outlive the turn.
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(AgentTool.call(
+                &request.input,
+                &request,
+                &context_with_agent_definitions(vec![
+                    crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent(),
+                ]),
+                None,
+                None,
+                None,
+            ));
 
         assert!(matches!(
             result.data,
@@ -6768,7 +6792,7 @@ mod tests {
     fn startup_gate_environment(
         cli_args: &[&str],
     ) -> (
-        [EnvVarGuard; 4],
+        fork_subagent::ForkGateEnvironment,
         EnvVarGuard,
         EnvVarGuard,
         crate::bootstrap::state::IsInteractiveGuard,
@@ -6786,11 +6810,10 @@ mod tests {
     }
 
     /// A headless `cometix -p` run takes the pre-fork branch at all four gate
-    /// sites, with no env var involved.
+    /// sites, with no env var involved, even in a build with FORK_SUBAGENT on
+    /// (the production build has it off, SrcRef `scripts/build.ts:46`).
     ///
-    /// This is the assertion `feature_flags.rs` promised when `ForkSubagent`
-    /// flipped to `scripts/build.ts:45`'s production value: the build feature
-    /// decides which code exists, and `forkSubagent.ts:35`'s
+    /// The build feature decides which code exists, and `forkSubagent.ts:35`'s
     /// `getIsNonInteractiveSession()` veto is what keeps headless sessions off
     /// it. Before `main.tsx:1104-1120` was ported that veto could not fire —
     /// `IS_INTERACTIVE` had no production writer — so every assertion below
@@ -6855,8 +6878,9 @@ mod tests {
         assert!(!crate::coordinator::coordinator_mode::is_coordinator_mode());
     }
 
-    /// The pair's other half: an interactive session still forks. Without it
-    /// the headless test above would be satisfied by a gate wired shut.
+    /// The pair's other half: in a build with FORK_SUBAGENT on, an interactive
+    /// session forks. Without it the headless test above would be satisfied
+    /// by a gate wired shut.
     #[test]
     fn an_interactive_startup_still_takes_the_fork_branch_at_every_gate() {
         let _env_lock = TEST_ENV_LOCK

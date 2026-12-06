@@ -91,10 +91,9 @@ fn current_examples() -> String {
 
 /// Maps to CC `tools/AgentTool/prompt.ts:66-287` `getPrompt(...)`.
 ///
-/// CC also branches on `isInProcessTeammate()` for the trailing spawn-parameter
-/// note. That identity lives in an AsyncLocalStorage store CC reads ambiently;
-/// this port carries it on `ToolUseContext.agent_id`, which the schema builder
-/// has no access to, so only the `isTeammate()` branch is reachable here.
+/// `isInProcessTeammate()` reads the teammate context the in-process runner
+/// runs under (`teammate_context::is_in_process_teammate`, the port of CC's
+/// AsyncLocalStorage store), so a teammate's description is built inside it.
 pub fn get_prompt(
     agent_definitions: &[AgentDefinition],
     is_coordinator: bool,
@@ -185,9 +184,13 @@ pub fn get_prompt(
         ""
     };
 
+    // `prompt.ts:258-262`: `!DISABLE_BACKGROUND_TASKS && !isInProcessTeammate()
+    // && !forkEnabled`.
+    let in_process_teammate = crate::utils::teammate_context::is_in_process_teammate();
     let background_notes = if !crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").as_deref(),
-    ) && !fork_enabled
+    ) && !in_process_teammate
+        && !fork_enabled
     {
         "\n- You can optionally run agents in the background using the run_in_background parameter. When an agent runs in the background, you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.\n- **Foreground vs background**: Use foreground (default) when you need the agent's results before you can proceed — e.g., research agents whose findings inform your next steps. Use background when you have genuinely independent work to do in parallel."
     } else {
@@ -213,7 +216,10 @@ pub fn get_prompt(
         ""
     };
 
-    let teammate_note = if crate::utils::teammate::is_teammate() {
+    // `prompt.ts:276-283`.
+    let teammate_note = if in_process_teammate {
+        "\n- The run_in_background, name, team_name, and mode parameters are not available in this context. Only synchronous subagents are supported."
+    } else if crate::utils::teammate::is_teammate() {
         "\n- The name, team_name, and mode parameters are not available in this context — teammates cannot spawn other teammates. Omit them to spawn a subagent."
     } else {
         ""
@@ -330,9 +336,9 @@ mod tests {
         assert!(!prompt.contains("- general-purpose:"));
     }
 
-    /// `prompt.ts:78` reads the fork gate once and five sections branch on it.
-    /// `scripts/build.ts:45` ships it on, so this is the description the model
-    /// actually receives.
+    /// `prompt.ts:78` reads the fork gate once and five sections branch on it;
+    /// this is the description a build with FORK_SUBAGENT on sends (production
+    /// has it off, SrcRef `scripts/build.ts:46`).
     #[test]
     fn non_coordinator_prompt_carries_the_official_sections() {
         let _guard = TEST_ENV_LOCK
@@ -455,5 +461,53 @@ mod tests {
 
         assert!(!prompt.contains("run_in_background parameter"));
         assert!(!prompt.contains("**Foreground vs background**"));
+    }
+
+    /// `prompt.ts:258-262`, `:276-283`: an in-process teammate gets no
+    /// background notes and its own spawn-parameter note. The production
+    /// build has no fork (SrcRef `scripts/build.ts:46`), so these are the
+    /// notes a session reads.
+    #[test]
+    fn an_in_process_teammate_reads_only_synchronous_subagents() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _list_in_messages = EnvVarGuard::unset("CLAUDE_CODE_AGENT_LIST_IN_MESSAGES");
+        let _background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        const IN_PROCESS: &str = "The run_in_background, name, team_name, and mode parameters are not available in this context. Only synchronous subagents are supported.";
+        let prompt = || {
+            get_prompt(
+                &[agent("general-purpose", "Use for general tasks")],
+                false,
+                None,
+            )
+        };
+
+        let leader = prompt();
+        assert!(leader.contains("run_in_background parameter"), "{leader}");
+        assert!(!leader.contains(IN_PROCESS));
+
+        let teammate =
+            futures::executor::block_on(crate::utils::teammate_context::run_with_teammate_context(
+                crate::utils::teammate_context::create_teammate_context(
+                    crate::utils::teammate_context::CreateTeammateContextConfig {
+                        agent_id: "worker@team".to_string(),
+                        agent_name: "worker".to_string(),
+                        team_name: "team".to_string(),
+                        color: None,
+                        plan_mode_required: false,
+                        parent_session_id: "parent".to_string(),
+                        abort_controller: crate::tool::AbortController::default(),
+                    },
+                ),
+                async { prompt() },
+            ));
+        assert!(
+            !teammate.contains("run_in_background parameter"),
+            "{teammate}"
+        );
+        assert!(!teammate.contains("**Foreground vs background**"));
+        assert!(teammate.contains(IN_PROCESS), "{teammate}");
+        assert!(!teammate.contains("teammates cannot spawn other teammates"));
     }
 }

@@ -400,25 +400,44 @@ fn get_session_specific_guidance_section(
     if !crate::bootstrap::state::get_is_non_interactive_session() {
         items.push(PromptItem::Text("If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt — the `!` prefix runs the command in this session so its output lands directly in the conversation.".to_string()));
     }
-    if enabled_tools.contains(crate::tools::agent_tool::constants::AGENT_TOOL_NAME) {
+    let has_agent_tool =
+        enabled_tools.contains(crate::tools::agent_tool::constants::AGENT_TOOL_NAME);
+    if has_agent_tool {
         items.push(PromptItem::Text(get_agent_tool_section()));
     }
-    // CC `constants/prompts.ts:374-381` appends two Explore-agent bullets
-    // ("For simple, directed codebase searches…" / "For broader codebase
-    // exploration and deep research…") under `hasAgentTool &&
-    // areExplorePlanAgentsEnabled() && !isForkSubagentEnabled()`. This port has
-    // never carried them, and `isForkSubagentEnabled()` is now TRUE in an
-    // interactive session (`FORK_SUBAGENT` is on in production,
-    // `scripts/build.ts:45`), so CC drops them too and the two sides agree on
-    // the production path by accident rather than by port.
-    //
-    // Deliberate: do NOT "restore" these bullets from CC source without also
-    // porting the `areExplorePlanAgentsEnabled() && !is_fork_subagent_enabled()`
-    // guard and `hasEmbeddedSearchTools()`'s search-tool naming. Adding them
-    // unguarded would make the interactive prompt DIVERGE, because the branch
-    // that emits them is the one CC does not take in production. They are only
-    // reachable on the vetoed side of the gate (coordinator mode or a
-    // non-interactive session), which is the seam this note books.
+    // Maps to: CC `constants/prompts.ts:374-381` — the two Explore-agent
+    // bullets, under `hasAgentTool && areExplorePlanAgentsEnabled() &&
+    // !isForkSubagentEnabled()`. The production build has no fork (SrcRef
+    // `scripts/build.ts:46`), so these are what an interactive session reads;
+    // a fork build drops them for the fork copy above.
+    if has_agent_tool
+        && crate::tools::agent_tool::built_in_agents::are_explore_plan_agents_enabled()
+        && !crate::tools::agent_tool::fork_subagent::is_fork_subagent_enabled()
+    {
+        // `:360-362`.
+        let search_tools = if crate::utils::embedded_tools::has_embedded_search_tools() {
+            format!(
+                "`find` or `grep` via the {} tool",
+                crate::tools::bash_tool::tool_name::BASH_TOOL_NAME
+            )
+        } else {
+            format!(
+                "the {} or {}",
+                crate::tools::glob_tool::prompt::GLOB_TOOL_NAME,
+                crate::tools::grep_tool::prompt::GREP_TOOL_NAME
+            )
+        };
+        let explore_agent_type =
+            crate::tools::agent_tool::built_in::explore_agent::explore_agent().agent_type;
+        items.push(PromptItem::Text(format!(
+            "For simple, directed codebase searches (e.g. for a specific file/class/function) use {search_tools} directly."
+        )));
+        items.push(PromptItem::Text(format!(
+            "For broader codebase exploration and deep research, use the {} tool with subagent_type={explore_agent_type}. This is slower than using {search_tools} directly, so use this only when a simple, directed search proves to be insufficient or when your task will clearly require more than {} queries.",
+            crate::tools::agent_tool::constants::AGENT_TOOL_NAME,
+            crate::tools::agent_tool::built_in::explore_agent::EXPLORE_AGENT_MIN_QUERIES
+        )));
+    }
     // Maps to: CC `constants/prompts.ts:382-384`. Built-in prompt commands
     // such as /init do not qualify the listing returned by getSkillToolCommands.
     if has_skills {
@@ -1106,9 +1125,10 @@ mod tests {
         get_session_specific_guidance_section(&enabled_tools, &[]).expect("agent tool bullet")
     }
 
-    /// CC `constants/prompts.ts:316-321`. Production ships `FORK_SUBAGENT: true`
-    /// (`scripts/build.ts:45`) and `isForkSubagentEnabled()` clears both runtime
-    /// vetoes in an INTERACTIVE session, so this is the arm real CC emits.
+    /// CC `constants/prompts.ts:316-321`, in a build with FORK_SUBAGENT on
+    /// (production has it off, SrcRef `scripts/build.ts:46`), where
+    /// `isForkSubagentEnabled()` clears both runtime vetoes in an INTERACTIVE
+    /// session.
     #[test]
     fn agent_tool_section_ships_the_fork_copy_in_an_interactive_session() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
@@ -1153,20 +1173,46 @@ mod tests {
         assert!(!section.contains("creates a fork"));
     }
 
-    /// Both arms reach the guidance section, and the interactive one pins the
-    /// deliberate omission documented at `get_session_specific_guidance_section`:
-    /// CC `constants/prompts.ts:374-381`'s two Explore-agent bullets are gated on
-    /// `!isForkSubagentEnabled()`, so production CC does not emit them either.
-    /// Restoring them unguarded would turn an accidental agreement into a real
-    /// divergence — this assertion is the tripwire for that.
+    /// CC `constants/prompts.ts:374-381`'s two Explore-agent bullets are gated
+    /// on `areExplorePlanAgentsEnabled() && !isForkSubagentEnabled()`. The
+    /// production build has no fork (SrcRef `scripts/build.ts:46`), so an
+    /// interactive session reads the bullets and no fork copy; a fork build
+    /// reads the fork copy instead.
     #[test]
-    fn interactive_session_guidance_carries_the_fork_copy_and_no_explore_bullets() {
+    fn interactive_session_guidance_carries_the_explore_bullets_or_the_fork_copy() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _embedded = EnvVarGuard::unset("EMBEDDED_SEARCH_TOOLS");
+        const SIMPLE: &str = "For simple, directed codebase searches (e.g. for a specific file/class/function) use the Glob or Grep directly.";
+        const BROAD: &str = "For broader codebase exploration and deep research, use the Agent tool with subagent_type=Explore. This is slower than using the Glob or Grep directly, so use this only when a simple, directed search proves to be insufficient or when your task will clearly require more than 3 queries.";
+
+        {
+            let _interactive = pin_session_interactivity(false);
+            let _coordinator = EnvVarGuard::unset("CLAUDE_CODE_COORDINATOR_MODE");
+            let guidance = agent_tool_guidance();
+            assert!(guidance.starts_with("# Session-specific guidance"));
+            assert!(guidance.contains(SIMPLE), "guidance={guidance}");
+            assert!(guidance.contains(BROAD), "guidance={guidance}");
+            assert!(!guidance.contains(FORK_COPY_HEAD));
+
+            // `:360-362`: with bfs/ugrep embedded, the search tools are named
+            // through Bash.
+            let _embedded = EnvVarGuard::set("EMBEDDED_SEARCH_TOOLS", "1");
+            let _entrypoint = EnvVarGuard::unset("CLAUDE_CODE_ENTRYPOINT");
+            let guidance = agent_tool_guidance();
+            assert!(
+                guidance.contains("For simple, directed codebase searches (e.g. for a specific file/class/function) use `find` or `grep` via the Bash tool directly."),
+                "guidance={guidance}"
+            );
+            assert!(
+                guidance.contains(
+                    "This is slower than using `find` or `grep` via the Bash tool directly"
+                )
+            );
+        }
+
         let _fork_gate = crate::tools::agent_tool::fork_subagent::fork_gate_environment();
         assert!(crate::tools::agent_tool::fork_subagent::is_fork_subagent_enabled());
-
         let guidance = agent_tool_guidance();
-        assert!(guidance.starts_with("# Session-specific guidance"));
         assert!(guidance.contains(FORK_COPY_HEAD));
         assert!(!guidance.contains("For simple, directed codebase searches"));
         assert!(!guidance.contains("For broader codebase exploration and deep research"));
@@ -1229,7 +1275,15 @@ mod tests {
             assert!(guidance.contains(
                 "the `!` prefix runs the command in this session so its output lands directly in the conversation."
             ));
-            // The `!` affordance and the fork copy are the interactive pair.
+            // The production build has no fork (SrcRef `scripts/build.ts:46`);
+            // in a build with it, the `!` affordance and the fork copy are the
+            // interactive pair.
+            assert!(!guidance.contains(FORK_COPY_HEAD));
+            let _fork = crate::tools::agent_tool::fork_subagent::fork_gate_environment();
+            let _interactive = pin_session_interactivity(false);
+            let guidance = get_session_specific_guidance_section(&enabled_tools, &[])
+                .expect("interactive guidance has both bullets");
+            assert!(guidance.contains(SHELL_HINT_HEAD), "guidance={guidance}");
             assert!(guidance.contains(FORK_COPY_HEAD));
         }
 

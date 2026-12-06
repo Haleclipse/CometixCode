@@ -206,8 +206,13 @@ static FOREGROUND_529_RETRY_SOURCES: LazyLock<HashSet<RetryQuerySource>> = LazyL
     set.insert(RetryQuerySource::VerificationAgent);
     set.insert(RetryQuerySource::SideQuestion);
     set.insert(RetryQuerySource::AutoMode);
-    // bash_classifier is ant-only; included unconditionally for now.
-    set.insert(RetryQuerySource::BashClassifier);
+    // `withRetry.ts:81`: bash_classifier only in a build with
+    // BASH_CLASSIFIER, off in production (SrcRef `scripts/build.ts:76`).
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::BashClassifier,
+    ) {
+        set.insert(RetryQuerySource::BashClassifier);
+    }
     set
 });
 

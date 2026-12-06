@@ -2914,7 +2914,9 @@ mod tests {
         get_pending_lsp_diagnostic_count, register_pending_lsp_diagnostic,
         reset_all_lsp_diagnostic_state,
     };
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir,
+    };
 
     /// The main thread after a `cd dir`: user input (and its `@`-mentions) is
     /// processed there (CC `processUserInput`), where `getCwd()` is the cwd
@@ -3773,6 +3775,10 @@ mod tests {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // MCP skills exist only in a build with MCP_SKILLS on; the production
+        // build has it off (SrcRef `scripts/build.ts:61`).
+        let _feature =
+            FeatureOverrideGuard::set(crate::utils::feature_flags::FeatureFlag::McpSkills, true);
         let _node_env = EnvVarGuard::unset("NODE_ENV");
         struct SentSkillNamesRestore(
             std::collections::HashMap<String, std::collections::HashSet<String>>,
@@ -3899,6 +3905,10 @@ mod tests {
     #[test]
     fn skill_listing_prefers_live_app_state_mcp_commands_over_snapshot() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        // A build with MCP_SKILLS on (production: off, SrcRef
+        // `scripts/build.ts:61`).
+        let _feature =
+            FeatureOverrideGuard::set(crate::utils::feature_flags::FeatureFlag::McpSkills, true);
         struct SentSkillNamesRestore(
             std::collections::HashMap<String, std::collections::HashSet<String>>,
         );
