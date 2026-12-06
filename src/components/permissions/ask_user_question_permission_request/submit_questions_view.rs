@@ -104,7 +104,8 @@ pub fn SubmitQuestionsView<'a>(
             SubmitQuestionsResponse::Cancel
         });
     }
-    // An accept and a cancel in one poll report the accept only.
+    // One answer per render, the earlier of an accept and a cancel in one
+    // poll; an accept behind a cancel comes on the next render.
     else if cancelled {
         (props.on_final_response)(SubmitQuestionsResponse::Cancel);
     }

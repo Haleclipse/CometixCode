@@ -1788,6 +1788,30 @@ mod tests {
         assert_eq!(auto_name_requests(), Vec::new());
     }
 
+    /// Esc then Enter in one read on the "No" row with feedback typed: the
+    /// Esc answers first, a reject with nothing, as CC's `onCancel` runs
+    /// before the input's `onSubmit`; the submit's reject with the feedback
+    /// comes after it, which the settled prompt ignores.
+    #[test]
+    fn exit_plan_mode_esc_and_enter_in_one_read_on_the_no_row_cancel_first() {
+        let _home = plan_home(Some("Plan body"));
+        clear_exit_state();
+        let played = play(
+            ExitPlanHarnessProps::default(),
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 3.", chars("rev")),
+                KeyBatch::after("rev", vec![key(KeyCode::Esc), key(KeyCode::Enter)]),
+            ],
+        );
+        assert!(
+            played.last.contains("calls=[Deny,Deny:rev]"),
+            "frame=\n{}",
+            played.last
+        );
+    }
+
     /// CC `:380-386`, `:390-392`: Shift+Tab approves with auto-accept edits,
     /// carrying what was typed in the "No" row ("approve with this
     /// feedback").

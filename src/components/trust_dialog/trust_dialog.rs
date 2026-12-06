@@ -525,20 +525,26 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _project = TempProjectDir::with_files(&[]);
-        let shutdowns = |keys: Vec<TerminalEvent>| {
+        let shutdowns = |batches: Vec<KeyBatch>| {
             crate::utils::graceful_shutdown::intercept_graceful_shutdown_for_test();
-            let (_, dones) = drive(Vec::new(), vec![KeyBatch::after("overlays=[select]", keys)]);
+            let (_, dones) = drive(Vec::new(), batches);
             assert_eq!(dones, 0);
             crate::utils::graceful_shutdown::intercepted_graceful_shutdowns_for_test()
         };
+        let ready = |keys: Vec<TerminalEvent>| vec![KeyBatch::after("overlays=[select]", keys)];
         let other = |code: i32| vec![(code, "other".to_string())];
-        assert_eq!(shutdowns(vec![key(KeyCode::Esc)]), other(1));
+        assert_eq!(shutdowns(ready(vec![key(KeyCode::Esc)])), other(1));
+        // The Enter waits for the arrow's frame: read with it, it would take
+        // the option focused before it, as CC's does.
         assert_eq!(
-            shutdowns(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+            shutdowns(vec![
+                KeyBatch::after("overlays=[select]", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+            ]),
             other(1)
         );
-        assert_eq!(shutdowns(vec![key(KeyCode::Char('n'))]), other(0));
-        assert_eq!(shutdowns(vec![ctrl('c'), ctrl('c')]), other(1));
+        assert_eq!(shutdowns(ready(vec![key(KeyCode::Char('n'))])), other(0));
+        assert_eq!(shutdowns(ready(vec![ctrl('c'), ctrl('c')])), other(1));
     }
 
     /// CC `:126-158`: accepting outside the home directory saves the

@@ -425,7 +425,7 @@ struct ComputerUseTccSelectProps<'a> {
 /// L1 (inline Select state carrier, PORTING.md): CC writes this Select inline
 /// in the Dialog (`:127`); the port's Select only renders, and its state lives
 /// here in its place, so its keys are read before the Dialog's `confirm:no`.
-/// An accept and a cancel in one poll report the accept first.
+/// An accept and a cancel in one poll are reported in the order they arrived.
 #[component]
 fn ComputerUseTccSelect<'a>(
     props: &mut ComputerUseTccSelectProps<'a>,
@@ -461,7 +461,8 @@ fn ComputerUseTccSelect<'a>(
             ..Default::default()
         },
     );
-    // Both are taken every render, so neither is left to fire later.
+    // Both are taken every render; an accept that arrived after a cancel
+    // comes on the next one, in CC's order.
     let accepted = events.take_accepted().and_then(|value| {
         props
             .options
@@ -659,7 +660,8 @@ struct ComputerUseAppListSelectProps<'a> {
 /// L1 (inline Select state carrier, PORTING.md): CC writes this Select inline
 /// in the Dialog (`:293-297`); the port's Select only renders, and its state
 /// lives here in its place, so its keys are read before the Dialog's
-/// `confirm:no`. An accept and a cancel in one poll report the accept first.
+/// `confirm:no`. An accept and a cancel in one poll are reported in the order
+/// they arrived.
 #[component]
 fn ComputerUseAppListSelect<'a>(
     props: &mut ComputerUseAppListSelectProps<'a>,
@@ -715,7 +717,8 @@ fn ComputerUseAppListSelect<'a>(
             ..Default::default()
         },
     );
-    // Both are taken every render, so neither is left to fire later.
+    // Both are taken every render; an accept that arrived after a cancel
+    // comes on the next one, in CC's order.
     let accepted = events.take_accepted();
     let cancelled = events.take_cancelled();
     if let Some(value) = accepted {
@@ -1114,11 +1117,10 @@ mod tests {
         );
     }
 
-    /// One answer per mount: Esc and `n` in one read deny once, and a later
-    /// Enter adds nothing; an Enter on Allow and an Esc in one read allow,
-    /// the Enter answering first as in CC. Esc then Enter in one read also
-    /// allow: the carrier reports the accept first, where CC's Esc, first to
-    /// arrive, denies (PORTING's same-frame keys row).
+    /// One answer per mount, the first key to arrive giving it, as CC's
+    /// settled promise ignores a later `onDone` (`wrapper.tsx:385-391`): Esc
+    /// and `n` in one read deny once, and a later Enter adds nothing; Esc
+    /// then Enter in one read deny; an Enter on Allow then an Esc allow.
     #[test]
     fn the_app_list_answers_once_for_keys_in_one_read() {
         let twice = answer(
@@ -1132,16 +1134,21 @@ mod tests {
             twice.contains(&format!("calls=[{DENY_ALL}]")),
             "frame=\n{twice}"
         );
-        for keys in [
-            vec![key(KeyCode::Enter), key(KeyCode::Esc)],
-            vec![key(KeyCode::Esc), key(KeyCode::Enter)],
-        ] {
-            let together = answer(app_request(), vec![ready(keys)]);
-            assert!(
-                together
-                    .contains("calls=[granted=[\"com.apple.Terminal\"] denied=[\"MissingApp\"]]"),
-                "frame=\n{together}"
-            );
-        }
+        let denied = answer(
+            app_request(),
+            vec![ready(vec![key(KeyCode::Esc), key(KeyCode::Enter)])],
+        );
+        assert!(
+            denied.contains(&format!("calls=[{DENY_ALL}]")),
+            "frame=\n{denied}"
+        );
+        let allowed = answer(
+            app_request(),
+            vec![ready(vec![key(KeyCode::Enter), key(KeyCode::Esc)])],
+        );
+        assert!(
+            allowed.contains("calls=[granted=[\"com.apple.Terminal\"] denied=[\"MissingApp\"]]"),
+            "frame=\n{allowed}"
+        );
     }
 }

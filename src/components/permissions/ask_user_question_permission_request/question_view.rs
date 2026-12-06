@@ -518,7 +518,7 @@ struct QuestionViewSelectProps {
 /// inline in QuestionView (:308-337), keyed by the question and absent for
 /// preview and multi-select questions; the port's Select only renders, and
 /// its state lives here in its place. An accept and a cancel in one poll
-/// report the accept first.
+/// are reported in the order they arrived.
 #[component]
 fn QuestionViewSelect(
     props: &QuestionViewSelectProps,

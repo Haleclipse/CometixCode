@@ -300,7 +300,7 @@ pub fn PermissionPrompt(
         focused_value.set(Some(value));
     }
     // CC :118-152 `handleInputModeToggle`. Tab is read after the frame's
-    // arrows (use_select_input's keybinding hooks drain first), so the value
+    // arrows (use_select_input's keybinding hook drains first), so the value
     // toggled is the one just focused and the order against `onFocus` above
     // does not change the outcome; what a frame's keys come to is pinned by
     // `permission_prompt_reads_tab_after_the_frames_arrows`.
@@ -565,7 +565,7 @@ mod tests {
     }
 
     /// What keys read in one frame come to. use_select_input's keybinding
-    /// hooks (the arrows) drain before its raw hook (Tab), so Tab acts on the
+    /// hook (the arrows) drains before its raw hook (Tab), so Tab acts on the
     /// option the arrows land on, whatever order the keys came in; CC reads
     /// them key by key. The outcome matches CC when Tab starts on a feedback
     /// option or comes last, and differs when it starts elsewhere and the

@@ -478,8 +478,8 @@ struct TerminalSetupSelectProps<'a> {
 /// L1 (inline Select state carrier, PORTING.md): CC writes this Select
 /// inline in the terminal-setup step (Onboarding.tsx:196-218), so it mounts
 /// only while that step shows; the port's Select only renders, and its
-/// state lives here in its place. An accept and a cancel in one poll report
-/// the accept first.
+/// state lives here in its place. An accept and a cancel in one poll are
+/// reported in the order they arrived.
 #[component]
 fn TerminalSetupSelect<'a>(
     props: &mut TerminalSetupSelectProps<'a>,
@@ -512,7 +512,8 @@ fn TerminalSetupSelect<'a>(
             ..Default::default()
         },
     );
-    // Both are taken every render, so neither is left to fire later.
+    // Both are taken every render; an accept that arrived after a cancel
+    // comes on the next one, in CC's order.
     let accepted = events.take_accepted();
     let cancelled = events.take_cancelled();
     if let Some(value) = accepted {
@@ -1295,7 +1296,13 @@ mod tests {
     // CC Onboarding.tsx:208-218: select install awaits settlement; refusal and
     // cancellation advance without calling the installer. Real keybinding
     // contexts and the production file installer are required in this fixture.
-    fn run_terminal_onboarding(keys: Vec<KeyCode>, fail_write: bool) -> (usize, bool) {
+    /// Each key is sent once a frame shows its text, if it names one: an
+    /// Enter read with an arrow would take the option focused before the
+    /// arrow, as CC's does.
+    fn run_terminal_onboarding(
+        keys: Vec<(KeyCode, Option<&'static str>)>,
+        fail_write: bool,
+    ) -> (usize, bool) {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let root =
             std::env::temp_dir().join(format!("terminal-onboarding-{}", uuid::Uuid::new_v4()));
@@ -1374,7 +1381,16 @@ mod tests {
                     }
                 }
             }
-            for code in keys {
+            for (code, after) in keys {
+                if let Some(after) = after {
+                    eprintln!("terminal onboarding: waiting for {after:?}");
+                    loop {
+                        let frame = frames.next().await.expect("the onboarding ended").to_string();
+                        if frame.contains(after) {
+                            break;
+                        }
+                    }
+                }
                 sender.send(key(code)).await.unwrap();
             }
             // Frames keep the step running until it completes; one that never
@@ -1407,7 +1423,7 @@ mod tests {
     #[test]
     fn onboarding_terminal_install_matches_official_completion_after_write() {
         assert_eq!(
-            run_terminal_onboarding(vec![KeyCode::Enter], false),
+            run_terminal_onboarding(vec![(KeyCode::Enter, None)], false),
             (1, true)
         );
     }
@@ -1415,7 +1431,7 @@ mod tests {
     #[test]
     fn onboarding_terminal_install_matches_official_rejection_still_advances() {
         assert_eq!(
-            run_terminal_onboarding(vec![KeyCode::Enter], true),
+            run_terminal_onboarding(vec![(KeyCode::Enter, None)], true),
             (1, false)
         );
     }
@@ -1423,7 +1439,10 @@ mod tests {
     #[test]
     fn onboarding_terminal_skip_matches_official_no_installer() {
         assert_eq!(
-            run_terminal_onboarding(vec![KeyCode::Down, KeyCode::Enter], false),
+            run_terminal_onboarding(
+                vec![(KeyCode::Down, None), (KeyCode::Enter, Some("❯ 2."))],
+                false
+            ),
             (1, false)
         );
     }
@@ -1431,7 +1450,7 @@ mod tests {
     #[test]
     fn onboarding_terminal_escape_matches_official_single_cancel() {
         assert_eq!(
-            run_terminal_onboarding(vec![KeyCode::Esc], false),
+            run_terminal_onboarding(vec![(KeyCode::Esc, None)], false),
             (1, false)
         );
     }

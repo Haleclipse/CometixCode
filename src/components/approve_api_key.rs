@@ -133,7 +133,8 @@ struct ApproveApiKeySelectProps<'a> {
 /// L1 (inline Select state carrier, PORTING.md): CC writes this Select
 /// inline in the Dialog (:60-76); the port's Select only renders, and its
 /// state lives here in its place, so its keys are read before the Dialog's
-/// confirm:no. An accept and a cancel in one poll report the accept first.
+/// confirm:no. An accept and a cancel in one poll are reported in the order
+/// they arrived.
 #[component]
 fn ApproveApiKeySelect<'a>(
     props: &mut ApproveApiKeySelectProps<'a>,
@@ -166,7 +167,8 @@ fn ApproveApiKeySelect<'a>(
             ..Default::default()
         },
     );
-    // Both are taken every render, so neither is left to fire later.
+    // Both are taken every render; an accept that arrived after a cancel
+    // comes on the next one, in CC's order.
     let accepted = events.take_accepted();
     let cancelled = events.take_cancelled();
     if let Some(value) = accepted {

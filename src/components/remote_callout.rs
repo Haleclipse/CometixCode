@@ -276,15 +276,18 @@ mod tests {
     #[test]
     fn remote_callout_enter_and_cancel_report_the_selection() {
         let results = Arc::new(Mutex::new(Vec::<RemoteCalloutSelection>::new()));
-        for keys in [
-            vec![key(KeyCode::Enter)],
-            vec![key(KeyCode::Down), key(KeyCode::Enter)],
-            vec![key(KeyCode::Esc)],
+        let ready = |keys: Vec<TerminalEvent>| KeyBatch::after("overlays=[select]", keys);
+        // The second Enter waits for the arrow's frame: read with it, it
+        // would take the option focused before it, as CC's does.
+        for batches in [
+            vec![ready(vec![key(KeyCode::Enter)])],
+            vec![
+                ready(vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+            ],
+            vec![ready(vec![key(KeyCode::Esc)])],
         ] {
-            drive(
-                vec![KeyBatch::after("overlays=[select]", keys)],
-                results.clone(),
-            );
+            drive(batches, results.clone());
         }
 
         assert_eq!(

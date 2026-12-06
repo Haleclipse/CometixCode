@@ -18,13 +18,38 @@
 //! Keybinding handlers must be Send + 'static, so accept/cancel surface as
 //! take-able events the consumer maps onto its callbacks in the component
 //! body (the same seam as PromptInput's take_pending_* pattern).
+//!
+//! Keys read together (CC `App.tsx:388-400` runs a read's keys in one
+//! batch, no render between them) reach CC's handlers in arrival order, so
+//! `[Esc, Enter]` calls `onCancel` and then `onChange`, and a resolve-once
+//! consumer keeps the cancel. The four Select actions are one
+//! `use_keybindings` set, as CC's, which sees a frame's keys in order; an
+//! accept is stamped with its arrival and held back from
+//! [`SelectInputEvents::take_accepted`] while a cancel that arrived before
+//! it is untaken, so a consumer taking both meets them in that order. Each
+//! slot keeps its earliest untaken event: the one a resolve-once consumer
+//! answers with, where CC calls the callback again for a later one.
+//! Deviation: the held-back accept comes a render later, after whatever
+//! the cancel changed, or not at all if the cancel unmounted the Select;
+//! CC calls `onChange` with the same render's closure either way.
+//! Number keys come from the raw hook, which iocraft runs after the
+//! keybinding hook has seen the whole frame (PORTING "一帧读到多个按键"):
+//! a number before an Esc in one frame is ordered after it, the cancel.
+//!
+//! As in CC, accept takes the option focused when the Select last rendered
+//! (its closure's `state.focusedValue`, `:136-147`), not one an arrow read
+//! in the same batch moved to: navigation dispatches to a reducer, so
+//! arrows add up, but accept and `selectFocusedOption` read the render's
+//! value.
 
 use super::use_select_state::SelectState;
 use crate::context::overlay_context::OverlayRegistration;
 use crate::keybindings::keybinding_context::KeybindingRuntime;
 use crate::keybindings::types::ContextName;
-use crate::keybindings::use_keybinding::use_keybinding;
+use crate::keybindings::use_keybinding::{KeybindingHandlers, use_keybindings};
 use iocraft::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maps to: CC `disableSelection?: boolean | 'numeric'`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,8 +111,10 @@ impl Default for UseSelectInputOptions {
 /// the handlers).
 #[derive(Clone, Copy)]
 pub struct SelectInputEvents {
-    accepted: State<Option<String>>,
-    cancelled: State<bool>,
+    /// The earliest untaken accept, with its arrival stamp.
+    accepted: State<Option<(u64, String)>>,
+    /// The earliest untaken cancel's arrival stamp.
+    cancelled: State<Option<u64>>,
     toggled: State<Option<String>>,
     up_from_first: State<bool>,
     down_from_last: State<bool>,
@@ -105,22 +132,29 @@ impl SelectInputEvents {
         toggled
     }
 
-    /// The value committed via Enter or a number key (CC onChange).
+    /// The value committed via Enter or a number key (CC onChange). Held
+    /// back while a cancel that arrived before it is untaken: CC calls
+    /// `onCancel` first, and the accept comes once the cancel is taken.
     pub fn take_accepted(&self) -> Option<String> {
-        let accepted = self.accepted.read().clone();
-        if accepted.is_some() {
-            let mut state = self.accepted;
-            state.set(None);
+        let (arrived, value) = self.accepted.read().clone()?;
+        if self
+            .cancelled
+            .get()
+            .is_some_and(|cancelled| cancelled < arrived)
+        {
+            return None;
         }
-        accepted
+        let mut state = self.accepted;
+        state.set(None);
+        Some(value)
     }
 
     /// Escape while cancellable (CC onCancel).
     pub fn take_cancelled(&self) -> bool {
-        let cancelled = self.cancelled.get();
+        let cancelled = self.cancelled.get().is_some();
         if cancelled {
             let mut state = self.cancelled;
-            state.set(false);
+            state.set(None);
         }
         cancelled
     }
@@ -180,8 +214,10 @@ pub fn use_select_input(
     state: SelectState,
     options: UseSelectInputOptions,
 ) -> SelectInputEvents {
-    let accepted = hooks.use_state(|| Option::<String>::None);
-    let cancelled = hooks.use_state(|| false);
+    let accepted = hooks.use_state(|| Option::<(u64, String)>::None);
+    let cancelled = hooks.use_state(|| Option::<u64>::None);
+    // Arrival stamps for accept and cancel, across both input layers.
+    let arrivals = hooks.use_const(|| Arc::new(AtomicU64::new(0)));
     let toggled = hooks.use_state(|| Option::<String>::None);
     let up_from_first = hooks.use_state(|| false);
     let down_from_last = hooks.use_state(|| false);
@@ -223,21 +259,16 @@ pub fn use_select_input(
     let has_on_down_from_last_item = options.has_on_down_from_last_item;
     let metas = options.option_metas;
 
-    // CC :112-148 — navigation/accept only while not in an input option.
-    let nav_active = {
-        let metas = metas.clone();
-        move || !is_disabled && !focused_meta(&state, &metas).is_some_and(|meta| meta.is_input)
-    };
-    {
+    // CC :112-173 — one handler set in the Select context, active while not
+    // disabled: navigation and accept while the focused option is not an
+    // input (CC :115), cancel while cancellable (:150-154).
+    let mut handlers: KeybindingHandlers = Vec::new();
+    if !focused_meta(&state, &metas).is_some_and(|meta| meta.is_input) {
         let metas_for_next = metas.clone();
         let mut down_from_last = down_from_last;
-        use_keybinding(
-            hooks,
-            keybinding_runtime.clone(),
-            "select:next",
-            ContextName::Select,
-            nav_active.clone(),
-            move || {
+        handlers.push((
+            "select:next".to_string(),
+            Box::new(move || {
                 // CC :116-125 — with onDownFromLastItem, the last item emits
                 // the edge event instead of wrapping.
                 if has_on_down_from_last_item {
@@ -249,19 +280,13 @@ pub fn use_select_input(
                 }
                 state.navigation.focus_next_option();
                 true
-            },
-        );
-    }
-    {
+            }),
+        ));
         let metas_for_previous = metas.clone();
         let mut up_from_first = up_from_first;
-        use_keybinding(
-            hooks,
-            keybinding_runtime.clone(),
-            "select:previous",
-            ContextName::Select,
-            nav_active.clone(),
-            move || {
+        handlers.push((
+            "select:previous".to_string(),
+            Box::new(move || {
                 // CC :126-135 — with onUpFromFirstItem and the viewport at
                 // the top, the first item emits the edge event instead of
                 // wrapping.
@@ -275,24 +300,21 @@ pub fn use_select_input(
                 }
                 state.navigation.focus_previous_option();
                 true
-            },
-        );
-    }
-    {
+            }),
+        ));
         let metas_for_accept = metas.clone();
         let mut accepted = accepted;
-        use_keybinding(
-            hooks,
-            keybinding_runtime.clone(),
-            "select:accept",
-            ContextName::Select,
-            nav_active,
-            move || {
+        let arrivals = Arc::clone(&arrivals);
+        // The render's focused option, which CC's closure reads.
+        let focused_at_render = state.focused_value();
+        handlers.push((
+            "select:accept".to_string(),
+            Box::new(move || {
                 // CC :136-147.
                 if disable_selection == DisableSelection::Yes {
                     return true;
                 }
-                let Some(focused) = state.focused_value() else {
+                let Some(focused) = focused_at_render.clone() else {
                     return true;
                 };
                 if metas_for_accept
@@ -301,32 +323,48 @@ pub fn use_select_input(
                 {
                     return true;
                 }
-                state.select_focused_option();
-                accepted.set(Some(focused));
+                // `selectFocusedOption`: `setValue(navigation.focusedValue)`
+                // of the same render (use-select-state.ts:146-148).
+                let mut value = state.value;
+                value.set(Some(focused.clone()));
+                if accepted.read().is_none() {
+                    accepted.set(Some((arrivals.fetch_add(1, Ordering::SeqCst), focused)));
+                }
                 true
-            },
-        );
+            }),
+        ));
     }
-    {
+    if has_on_cancel {
         let mut cancelled = cancelled;
-        use_keybinding(
-            hooks,
-            keybinding_runtime,
-            "select:cancel",
-            ContextName::Select,
-            move || !is_disabled && has_on_cancel,
-            move || {
-                cancelled.set(true);
+        let arrivals = Arc::clone(&arrivals);
+        handlers.push((
+            "select:cancel".to_string(),
+            Box::new(move || {
+                if cancelled.get().is_none() {
+                    cancelled.set(Some(arrivals.fetch_add(1, Ordering::SeqCst)));
+                }
                 true
-            },
-        );
+            }),
+        ));
     }
+    use_keybindings(
+        hooks,
+        keybinding_runtime,
+        handlers,
+        ContextName::Select,
+        move || !is_disabled,
+    );
 
     // CC :173-286 — remaining raw keys: numbers, pageUp/pageDown, space.
     hooks.use_propagated_terminal_events({
         let metas = metas;
         let mut accepted = accepted;
         let mut toggled = toggled;
+        let mut accept = move |value: String| {
+            if accepted.read().is_none() {
+                accepted.set(Some((arrivals.fetch_add(1, Ordering::SeqCst), value)));
+            }
+        };
         move |event| {
             if is_disabled {
                 return;
@@ -444,14 +482,14 @@ pub fn use_select_input(
                         // CC :265-277 — pre-filled or allow-empty inputs
                         // auto-submit; empty ones just take focus.
                         if meta.input_has_value || meta.allow_empty_submit_to_cancel {
-                            accepted.set(Some(meta.value.clone()));
+                            accept(meta.value.clone());
                         } else {
                             state.navigation.focus_option(&meta.value);
                         }
                         event.stop_propagation();
                         return;
                     }
-                    accepted.set(Some(meta.value.clone()));
+                    accept(meta.value.clone());
                     event.stop_propagation();
                 }
                 _ => {}
@@ -464,7 +502,185 @@ pub fn use_select_input(
 
 #[cfg(test)]
 mod tests {
+    use super::super::use_select_state::{UseSelectStateProps, use_select_state};
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
+
+    fn key(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    #[derive(Default, Props)]
+    struct SelectCallsProps {
+        /// `c` is an input option.
+        last_is_input: bool,
+    }
+
+    /// The default bindings, for the Select below.
+    #[component]
+    fn CallsHarness(props: &SelectCallsProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let runtime = hooks.use_const(|| {
+            KeybindingRuntime::new(crate::keybindings::default_bindings::default_bindings())
+        });
+        element! {
+            ContextProvider(value: Context::owned(runtime.clone())) {
+                SelectCalls(last_is_input: props.last_is_input)
+            }
+        }
+    }
+
+    /// A cancellable Select of `a`, `b`, `c` that shows its focus and lists
+    /// the callbacks it made, in order, taking both events each render as
+    /// the dialogs do.
+    #[component]
+    fn SelectCalls(props: &SelectCallsProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let values = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let state = use_select_state(
+            &mut hooks,
+            UseSelectStateProps {
+                visible_option_count: None,
+                values: values.clone(),
+                default_value: None,
+                focus_value: None,
+            },
+        );
+        let events = use_select_input(
+            &mut hooks,
+            state,
+            UseSelectInputOptions {
+                has_on_cancel: true,
+                option_metas: values
+                    .iter()
+                    .map(|value| SelectInputOptionMeta {
+                        value: value.clone(),
+                        is_input: props.last_is_input && value == "c",
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let mut calls = hooks.use_state(Vec::<String>::new);
+        let accepted = events.take_accepted();
+        let cancelled = events.take_cancelled();
+        if let Some(value) = accepted {
+            calls.write().push(format!("change:{value}"));
+        }
+        if cancelled {
+            calls.write().push("cancel".to_string());
+        }
+        let focused = state.focused_value().unwrap_or_default();
+        element! {
+            Text(content: format!("focused={focused} calls=[{}]", calls.read().join(",")))
+        }
+    }
+
+    /// The callbacks once `batches` are played.
+    fn calls_after(last_is_input: bool, batches: Vec<KeyBatch>) -> String {
+        let played = play_keys(
+            element!(CallsHarness(last_is_input)).into_any(),
+            (60, 6),
+            batches,
+        );
+        let last = played.settled.last().expect("a frame").to_string();
+        let start = last.find("calls=[").expect("the calls line");
+        last[start..]
+            .lines()
+            .next()
+            .expect("the calls line")
+            .to_string()
+    }
+
+    /// The callbacks once `keys` are read together (CC `App.tsx:388-400`:
+    /// one batch, its keys to every handler in turn).
+    fn calls_for_keys_read_together(keys: Vec<KeyCode>) -> String {
+        calls_after(
+            false,
+            KeyBatch::all_at_once(keys.into_iter().map(key).collect()),
+        )
+    }
+
+    /// CC calls a read's handlers in arrival order: `[Esc, Enter]` cancels
+    /// before it accepts, which a resolve-once consumer — a permission
+    /// dialog — answers as a rejection; `[Enter, Esc]` accepts first.
+    #[test]
+    fn keys_read_together_reach_cancel_and_accept_in_arrival_order() {
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Esc, KeyCode::Enter]),
+            "calls=[cancel,change:a]"
+        );
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Enter, KeyCode::Esc]),
+            "calls=[change:a,cancel]"
+        );
+    }
+
+    /// A second Esc in the read does not displace the first, so the accept
+    /// between them still comes after a cancel: a rejection, as in CC.
+    #[test]
+    fn a_second_cancel_read_together_does_not_displace_the_first() {
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Esc, KeyCode::Enter, KeyCode::Esc]),
+            "calls=[cancel,change:a]"
+        );
+    }
+
+    /// A second Enter in the read does not displace the first, so the
+    /// accept still comes before the cancel between them, as in CC.
+    #[test]
+    fn a_second_accept_read_together_does_not_displace_the_first() {
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Enter, KeyCode::Esc, KeyCode::Enter]),
+            "calls=[change:a,cancel]"
+        );
+    }
+
+    /// One handler set, as CC's, whose accept reads the render's focused
+    /// option (CC `:136-147`): an Enter read with an arrow takes the option
+    /// focused before it, whichever came first.
+    #[test]
+    fn an_accept_read_with_an_arrow_takes_the_option_focused_at_render() {
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Enter, KeyCode::Down]),
+            "calls=[change:a]"
+        );
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Down, KeyCode::Enter]),
+            "calls=[change:a]"
+        );
+    }
+
+    /// An arrow onto an input option read with an Enter: the Enter accepts
+    /// the option focused at render (CC), not the input it moved onto.
+    #[test]
+    fn an_accept_read_with_an_arrow_onto_an_input_takes_the_rendered_option() {
+        assert_eq!(
+            calls_after(
+                true,
+                vec![
+                    KeyBatch::new(vec![key(KeyCode::Down)]),
+                    KeyBatch::after("focused=b", vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+                ],
+            ),
+            "calls=[change:b]"
+        );
+    }
+
+    /// A number key after Esc in one read is answered after the cancel. One
+    /// before it is too: the raw hook sees the frame after the keybinding
+    /// hook (PORTING "一帧读到多个按键"), so a cancel comes first either way
+    /// — the rejection, never an approval CC would not give.
+    #[test]
+    fn a_number_key_read_with_esc_is_answered_after_the_cancel() {
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Esc, KeyCode::Char('2')]),
+            "calls=[cancel,change:b]"
+        );
+        assert_eq!(
+            calls_for_keys_read_together(vec![KeyCode::Char('2'), KeyCode::Esc]),
+            "calls=[cancel,change:b]"
+        );
+    }
 
     #[test]
     fn digit_normalization_matches_official_full_width_handling() {

@@ -543,14 +543,16 @@ mod tests {
     /// CC `:67-83`: "Not now" and the Select's cancel (`:103`) close;
     /// "Don't ask again" writes the dismissal and closes. The Select is the
     /// `select` overlay while it is shown (`use-select-input.ts:99-101`).
+    /// Each Enter waits for the arrows' frame: read with them, it would
+    /// take the option focused before them, as CC's does.
     #[test]
     fn desktop_upsell_startup_not_now_closes_and_never_also_dismisses() {
         let home = ConfigHome::with(serde_json::json!({}));
         let (_, dones) = drive(
-            vec![KeyBatch::after(
-                "overlays=[select]",
-                vec![key(KeyCode::Down), key(KeyCode::Enter)],
-            )],
+            vec![
+                KeyBatch::after("overlays=[select]", vec![key(KeyCode::Down)]),
+                KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
+            ],
             DesktopHandoffState::Checking,
         );
         assert_eq!(dones, 1);
@@ -571,10 +573,13 @@ mod tests {
 
         let home = ConfigHome::with(serde_json::json!({}));
         let (_, dones) = drive(
-            vec![KeyBatch::after(
-                "overlays=[select]",
-                vec![key(KeyCode::Down), key(KeyCode::Down), key(KeyCode::Enter)],
-            )],
+            vec![
+                KeyBatch::after(
+                    "overlays=[select]",
+                    vec![key(KeyCode::Down), key(KeyCode::Down)],
+                ),
+                KeyBatch::after("❯ 3.", vec![key(KeyCode::Enter)]),
+            ],
             DesktopHandoffState::Checking,
         );
         assert_eq!(dones, 1);

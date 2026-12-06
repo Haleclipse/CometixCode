@@ -1135,6 +1135,35 @@ mod tests {
         assert!(both.last.contains("calls=[Deny]"), "frame=\n{}", both.last);
     }
 
+    /// Esc then Enter in one terminal read answer the Esc first, a reject:
+    /// CC calls `onCancel`, then `onChange`, whose allow the prompt, already
+    /// settled, ignores. Enter then Esc answer the allow first.
+    #[test]
+    fn file_permission_dialog_answers_esc_and_enter_in_one_read_in_arrival_order() {
+        let project = TempProjectDir::with_files(&[("src/main.rs", "")]);
+        let path = project.path().join("src/main.rs").display().to_string();
+        let rejected = answer_file_dialog(
+            &path,
+            None,
+            vec![ready(vec![key(KeyCode::Esc), key(KeyCode::Enter)])],
+        );
+        assert!(
+            rejected.last.contains("calls=[Deny,AllowOnce]"),
+            "frame=\n{}",
+            rejected.last
+        );
+        let allowed = answer_file_dialog(
+            &path,
+            None,
+            vec![ready(vec![key(KeyCode::Enter), key(KeyCode::Esc)])],
+        );
+        assert!(
+            allowed.last.contains("calls=[AllowOnce"),
+            "frame=\n{}",
+            allowed.last
+        );
+    }
+
     /// CC `useFilePermissionDialog.ts:63`, `:85`: the options follow the
     /// context as it changes — an additional working directory added while
     /// the dialog is up turns the outside-directory session label into the

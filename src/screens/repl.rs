@@ -20032,7 +20032,8 @@ mod tests {
     fn repl_remote_callout_enable_turns_the_bridge_on_and_dismiss_does_not() {
         // Mirror the process runtime published by the production entrypoint.
         crate::utils::process_runtime::initialize_test_process_runtime();
-        let answer = |keys: Vec<TerminalEvent>| {
+        let callout = "Enable Remote Control for this session";
+        let answer = |mut steps: Vec<_>| {
             let mut initial = crate::state::app_state_store::AppState::default();
             initial.show_remote_callout = true;
             initial.repl_bridge_outbound_only = true;
@@ -20043,13 +20044,8 @@ mod tests {
                 }
             }
             .into_any();
-            run_repl_script(
-                app,
-                vec![
-                    script_step(&["Enable Remote Control for this session"], keys),
-                    script_step(&["? for shortcuts"], Vec::new()),
-                ],
-            );
+            steps.push(script_step(&["? for shortcuts"], Vec::new()));
+            run_repl_script(app, steps);
             let state = store.get();
             (
                 state.show_remote_callout,
@@ -20060,11 +20056,16 @@ mod tests {
         };
 
         assert_eq!(
-            answer(vec![key(KeyCode::Enter)]),
+            answer(vec![script_step(&[callout], vec![key(KeyCode::Enter)])]),
             (false, true, true, false)
         );
+        // The Enter waits for the arrow's frame: read with it, it would take
+        // the option focused before it, as CC's does.
         assert_eq!(
-            answer(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
+            answer(vec![
+                script_step(&[callout], vec![key(KeyCode::Down)]),
+                script_step(&["❯ 2."], vec![key(KeyCode::Enter)]),
+            ]),
             (false, false, false, true)
         );
     }
