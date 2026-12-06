@@ -212,8 +212,10 @@ enum StructuredInput {
     ControlCancel(String),
     KeepAlive,
     EnvironmentUpdate(indexmap::IndexMap<String, String>),
-    /// A message taken in as history, and the line as it was sent: CC echoes
-    /// an assistant line itself (`print.ts:4047-4049` `output.enqueue(message)`).
+    /// An assistant or system message taken in as history (`print.ts:4042-4051`;
+    /// a user line, a tool result's included, is a prompt), and the line as
+    /// it was sent: CC echoes an assistant line itself (`:4047-4049`
+    /// `output.enqueue(message)`).
     History(Message, serde_json::Value),
     /// A system line `toInternalMessages` maps to nothing — any but a compact
     /// boundary (`mappers.ts:51-69`) — with the line's [`line_event_id`]: it
@@ -2364,59 +2366,10 @@ impl HeadlessStreaming {
             // An assistant or system line closed its lifecycle on arrival
             // ([`take_on_arrival`]).
             Ok(StructuredInput::History(message, raw)) => {
-                match &message {
-                    // CC runs `:4060-4100` for every user message; the port
-                    // takes a tool-result one in as history, and it
-                    // initializes and dedupes the same, by the id the line
-                    // carries. It is not echoed: CC's acknowledgment set
-                    // leaves out tool results (`QueryEngine.ts:466-474`).
-                    Message::User(_) => {
-                        self.input.initialized = true;
-                        let event_id = line_event_id(&raw);
-                        if let Some(duplicate) = duplicate_user_message_uuid(
-                            event_id.as_deref(),
-                            &mut self.input.received_user_uuids,
-                        ) {
-                            if self.input.replay_user_messages {
-                                crate::utils::debug::log_for_debugging(&format!(
-                                    "Sending acknowledgment for duplicate user message: {}",
-                                    duplicate.uuid
-                                ));
-                                write_output(
-                                    &self.output,
-                                    duplicate_user_message_ack(
-                                        raw.get("message").unwrap_or(&serde_json::Value::Null),
-                                        duplicate.uuid,
-                                        raw.get("timestamp"),
-                                    ),
-                                );
-                            }
-                            // `:4086-4093`.
-                            if duplicate.exists_in_session {
-                                crate::utils::command_lifecycle::notify_command_lifecycle(
-                                    duplicate.uuid,
-                                    crate::utils::command_lifecycle::CommandLifecycleState::Completed,
-                                );
-                            }
-                            return false;
-                        }
-                        // The port's own: CC queues the line as a prompt and
-                        // closes it after its turn (`:2248-2250`); taken in
-                        // here, it closes as the events handled inline do
-                        // (`:2819-2828`).
-                        if let Some(uuid) = &event_id {
-                            crate::utils::command_lifecycle::notify_command_lifecycle(
-                                uuid,
-                                crate::utils::command_lifecycle::CommandLifecycleState::Completed,
-                            );
-                        }
-                    }
-                    // `:4041-4050`: an assistant line is echoed as it was
-                    // sent ("so CCR displays them"); a system one is not.
-                    Message::Assistant(_) if self.input.replay_user_messages => {
-                        write_output(&self.output, raw.clone());
-                    }
-                    _ => {}
+                // `:4041-4050`: an assistant line is echoed as it was sent
+                // ("so CCR displays them"); a system one is not.
+                if matches!(message, Message::Assistant(_)) && self.input.replay_user_messages {
+                    write_output(&self.output, raw.clone());
                 }
                 self.engine.push_history(message);
                 false
@@ -3369,15 +3322,11 @@ fn take_on_arrival(
     engine_control: &crate::query_engine::QueryEngineControl,
     suggestion: &SharedSuggestionState,
 ) -> bool {
-    // A user line's history arm is the port's own; it closes on the main
-    // loop, after its duplicate check (see `HeadlessStreaming::handle_input`).
     let event_id = match input {
         Ok(StructuredInput::Control(_, uuid) | StructuredInput::UnmappedSystem(uuid)) => {
             uuid.clone()
         }
-        Ok(StructuredInput::History(message, raw)) if !matches!(message, Message::User(_)) => {
-            line_event_id(raw)
-        }
+        Ok(StructuredInput::History(_, raw)) => line_event_id(raw),
         _ => None,
     };
     if let Some(uuid) = &event_id {
@@ -5274,10 +5223,6 @@ fn parse_stream_json_value(
         .next()
         .map(|message| StructuredInput::History(message, value.clone()))
         .unwrap_or_else(|| StructuredInput::UnmappedSystem(line_event_id(value)))),
-        Some("user") | None if stream_user_has_tool_result(value) => {
-            parse_stream_user_history(value, line_number)
-                .map(|message| StructuredInput::History(message, value.clone()))
-        }
         Some("user") | None => parse_stream_user_content(value, line_number).map(|text| {
             use crate::utils::message_queue_manager::QueuePriority;
             StructuredInput::User(UserInput {
@@ -5317,9 +5262,9 @@ fn parse_stream_user_content(
         .pointer("/message/content")
         .or_else(|| value.get("content"))
         .ok_or_else(|| format!("stream-json line {line_number} has no message content"))?;
-    // Blocks of any type are queued as sent (`print.ts:4102-4109`); the text
-    // is their text blocks'. A line holding a `tool_result` block does not
-    // get here: the port reads it as history (`stream_user_has_tool_result`).
+    // Blocks of any type are queued as sent (`print.ts:4102-4109`), a
+    // `tool_result` among them — CC takes only assistant and system lines in
+    // as history (`:4042-4051`); the text is their text blocks'.
     match content {
         serde_json::Value::String(value) => Ok(value.clone()),
         serde_json::Value::Array(blocks) => Ok(blocks
@@ -5332,111 +5277,6 @@ fn parse_stream_user_content(
             "stream-json line {line_number} has invalid content"
         )),
     }
-}
-
-fn stream_user_has_tool_result(value: &serde_json::Value) -> bool {
-    value
-        .pointer("/message/content")
-        .or_else(|| value.get("content"))
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|blocks| {
-            blocks.iter().any(|block| {
-                block.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
-            })
-        })
-}
-
-fn parse_stream_user_history(
-    value: &serde_json::Value,
-    line_number: usize,
-) -> Result<Message, String> {
-    let blocks = value
-        .pointer("/message/content")
-        .or_else(|| value.get("content"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| format!("stream-json line {line_number} has no user history content"))?;
-    // CC's adapter restores the envelope-level `tool_use_result` onto the
-    // recreated user message (`remote/sdkMessageAdapter.ts:190,205`
-    // `createUserMessage({ toolUseResult: msg.tool_use_result })`); the Rust
-    // rows carry it on the ToolResult block.
-    let envelope_tool_use_result = value.get("tool_use_result").cloned();
-    let mut content = Vec::new();
-    for block in blocks {
-        match block.get("type").and_then(serde_json::Value::as_str) {
-            Some("text") => {
-                if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
-                    content.push(crate::types::message::UserContent::Text(text.to_string()));
-                }
-            }
-            Some("tool_result") => {
-                let Some(tool_use_id) =
-                    block.get("tool_use_id").and_then(serde_json::Value::as_str)
-                else {
-                    continue;
-                };
-                let raw_content = block
-                    .get("content")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!(""));
-                let (text, content_blocks) = match raw_content {
-                    serde_json::Value::String(text) => (text, Vec::new()),
-                    serde_json::Value::Array(blocks) => {
-                        let converted = blocks
-                            .iter()
-                            .map(crate::types::message::ToolResultContentBlock::from_structured_value)
-                            .collect::<Vec<_>>();
-                        let text = blocks
-                            .iter()
-                            .filter_map(|block| {
-                                block.get("text").and_then(serde_json::Value::as_str)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        (text, converted)
-                    }
-                    value => (value.to_string(), Vec::new()),
-                };
-                content.push(crate::types::message::UserContent::ToolResult(
-                    crate::types::message::ToolResult {
-                        tool_use_id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
-                        content: text,
-                        is_error: block
-                            .get("is_error")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false),
-                        content_blocks,
-                        tool_use_result: envelope_tool_use_result.clone(),
-                    },
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(Message::User(crate::types::message::UserMessage {
-        // Stream-json envelopes carry the real message uuid; mint only when
-        // the line predates it.
-        uuid: value
-            .get("uuid")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        timestamp: value
-            .get("timestamp")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(timestamp).ok())
-            .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-            .unwrap_or_else(chrono::Utc::now),
-        content,
-        is_compact_summary: false,
-        plan_content: None,
-        image_paste_ids: None,
-        is_visible_in_transcript_only: false,
-        mcp_meta: None,
-        source_tool_assistant_uuid: None,
-        permission_mode: None,
-        origin: None,
-        summarize_metadata: None,
-    }))
 }
 
 /// Maps to CC `cli/print.ts:4042-4052`: history replay delegates to the
@@ -12500,6 +12340,85 @@ mod tests {
         assert_eq!(left, ["second"]);
     }
 
+    /// CC `print.ts:4042-4110`: a host that ran a tool itself sends its
+    /// result on a user line, which is a prompt like any other — a turn runs
+    /// with the result after the assistant's call, and the host gets its
+    /// result message. Read as history instead, nothing ran and the host
+    /// waited for a result that never came.
+    #[test]
+    fn a_tool_result_line_runs_a_turn_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("tool-result-line");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Got it.".to_string())
+        });
+        let (mut session, input, output) = headless_session(CliConfig::default());
+        let call = serde_json::json!({"type": "tool_use", "id": "toolu_host",
+            "name": "Read", "input": {"file_path": "README.md"}});
+        let result = serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_host",
+            "content": "manifest"});
+        input
+            .try_send(
+                parse_stream_json_line(
+                    &serde_json::json!({"type": "assistant", "uuid": "assistant-host",
+                    "message": {"id": "msg_host", "role": "assistant", "model": "claude-test",
+                        "content": [call.clone()], "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 1, "output_tokens": 1,
+                            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}})
+                    .to_string(),
+                    1,
+                )
+                .map_err(String::from),
+            )
+            .unwrap();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": [result.clone()]}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let messages = requests[0]["messages"].as_array().unwrap();
+        let called = messages
+            .iter()
+            .position(|message| message["role"] == "assistant" && message["content"][0] == call)
+            .unwrap_or_else(|| panic!("{:#}", requests[0]));
+        let sent = last_user_blocks(&requests[0]);
+        assert_eq!(
+            (
+                &sent[0]["type"],
+                &sent[0]["tool_use_id"],
+                &sent[0]["content"]
+            ),
+            (&result["type"], &result["tool_use_id"], &result["content"]),
+            "{:#}",
+            requests[0]
+        );
+        assert_eq!(called + 1, messages.len() - 1, "{:#}", requests[0]);
+        let written = written(&output);
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+        assert_eq!(results(&written)[0]["result"], "Got it.", "{written:#?}");
+    }
+
     /// CC `print.ts:1946-1982`: prompts queued before `run()` dequeues go to
     /// the model as one prompt, joined by newlines under the last uuid. With
     /// replay on, print acknowledges the others itself, before the ask, and
@@ -14158,9 +14077,6 @@ mod tests {
                 "role": "assistant",
                 "content": [{"type": "tool_use", "id": "toolu_h", "name": "Read",
                     "input": {"file_path": "/x"}}]}}),
-            serde_json::json!({"type": "user", "uuid": "result-1", "message": {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "toolu_h", "content": "r"}]}}),
             serde_json::json!({"type": "user", "uuid": "stored-result", "message": {
                 "role": "user",
                 "content": [{"type": "tool_result", "tool_use_id": "toolu_s", "content": "s"}]}}),
@@ -14194,7 +14110,6 @@ mod tests {
                 "ctl-1 Completed".to_string(),
                 "sys-1 Completed".to_string(),
                 "hist-1 Completed".to_string(),
-                "result-1 Completed".to_string(),
                 "stored-result Completed".to_string(),
                 format!("{stored} Completed"),
                 format!("{first} Started"),
@@ -17148,22 +17063,25 @@ mod tests {
         assert!(validate(config("sonnet", "claude-sonnet-4-6")).is_ok());
     }
 
+    /// CC `print.ts:4042-4110`: only assistant and system lines are history;
+    /// a user line holding a tool result is a prompt like any other, its
+    /// blocks queued as sent.
     #[test]
-    fn stream_json_parses_tool_result_history() {
+    fn stream_json_parses_a_tool_result_line_as_a_prompt() {
+        let block = serde_json::json!({"type": "tool_result", "tool_use_id": "tool-1",
+            "content": "done", "is_error": false});
         let parsed = parse_stream_json_line(
-            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":"done","is_error":false}]}}"#,
+            &serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": [block.clone()]}})
+            .to_string(),
             1,
         )
         .unwrap();
-        assert!(matches!(
-            parsed,
-            StructuredInput::History(Message::User(user), _)
-                if matches!(
-                    user.content.as_slice(),
-                    [crate::types::message::UserContent::ToolResult(result)]
-                        if result.tool_use_id.0 == "tool-1" && result.content == "done"
-                )
-        ));
+        let StructuredInput::User(user) = parsed else {
+            panic!("expected a prompt, got {parsed:?}");
+        };
+        assert_eq!(user.blocks, Some(vec![block]));
+        assert!(!user.is_empty_prompt());
     }
 
     #[test]

@@ -797,11 +797,11 @@ pub(crate) fn parse_user_content_block(
             let content_blocks = match block.get("content") {
                 Some(serde_json::Value::Array(arr)) => arr
                     .iter()
-                    .filter_map(|content_block| {
+                    .map(|content_block| {
                         use crate::types::message::{
                             ToolResultContentBlock, ToolResultMediaSource,
                         };
-                        match content_block
+                        let typed = || match content_block
                             .get("type")
                             .and_then(serde_json::Value::as_str)
                         {
@@ -843,7 +843,14 @@ pub(crate) fn parse_user_content_block(
                                 })
                             }
                             _ => None,
-                        }
+                        };
+                        // A block it cannot type — another type, a URL or
+                        // text document, a malformed one — whole, as CC
+                        // sends the SDK's blocks and resumes the recorded
+                        // ones (`createUserMessage({content})`).
+                        typed().unwrap_or_else(|| {
+                            ToolResultContentBlock::RawBlock(content_block.clone())
+                        })
                     })
                     .collect::<Vec<_>>(),
                 _ => Vec::new(),
@@ -1638,6 +1645,40 @@ mod tests {
                 crate::types::message::ToolResultContentBlock::ToolReference { .. }
             ]
         ));
+    }
+
+    /// A tool result's blocks the reader cannot type — another type, a URL
+    /// document, a text block without text — are kept whole and written back
+    /// as they came, as CC's `createUserMessage({content})` keeps the SDK's
+    /// blocks and a resume the recorded ones.
+    #[test]
+    fn a_tool_results_untyped_blocks_are_kept_whole() {
+        use crate::types::message::ToolResultContentBlock;
+        let search = json!({"type": "search_result", "source": "https://e.invalid",
+            "title": "t", "content": [{"type": "text", "text": "hit"}]});
+        let url_document = json!({"type": "document", "source": {"type": "url", "url": "https://e.invalid/a.pdf"}});
+        let textless = json!({"type": "text"});
+        let block = json!({"type": "tool_result", "tool_use_id": "toolu_kept",
+            "content": [search.clone(), {"type": "text", "text": "plain"},
+                url_document.clone(), textless.clone()]});
+        let Some(UserContent::ToolResult(result)) =
+            parse_user_content_block(&block, &serde_json::Value::Null)
+        else {
+            panic!("expected a tool result");
+        };
+        assert_eq!(
+            result.content_blocks,
+            vec![
+                ToolResultContentBlock::RawBlock(search.clone()),
+                ToolResultContentBlock::text("plain"),
+                ToolResultContentBlock::RawBlock(url_document.clone()),
+                ToolResultContentBlock::RawBlock(textless.clone()),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&result.content_blocks).unwrap(),
+            json!([search, {"type": "text", "text": "plain"}, url_document, textless])
+        );
     }
 
     /// Maps to CC conversationRecovery.ts:205-246 and messages.ts:355-433.

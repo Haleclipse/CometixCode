@@ -652,8 +652,9 @@ pub enum ToolResultContentBlock {
     RawImage(serde_json::Value),
     /// Any other block `smooshIntoToolResult` folds in from a user message's
     /// [`UserContent::RawBlock`] (`messages.ts:2534-2600` concatenates the
-    /// siblings whatever their type). Serializes as the raw block; built for
-    /// the request only, never read back from a transcript.
+    /// siblings whatever their type), or one a tool result held that the
+    /// reader (`conversation::parse_user_content_block`) cannot type — from
+    /// an SDK user line or a transcript. Serializes as the raw block.
     #[serde(untagged)]
     RawBlock(serde_json::Value),
 }
