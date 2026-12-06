@@ -6,11 +6,12 @@
 //! polling unread mailbox messages, routing structured swarm protocol messages,
 //! and delivering/queuing regular teammate messages. [`use_inbox_poller`] is
 //! that hook (its interval, mount poll and delivery effect); the REPL calls it
-//! with `handleIncomingPrompt`. Its `poll_inbox_once`/`deliver_*` read
-//! `AppState` once and write it through updaters on `prev` at the points CC
-//! calls `setAppState`, so a write another writer makes in between — a mode
-//! change, the mailbox attachment marking a message processed, the sandbox
-//! ask's pending indicator — survives.
+//! with `handleIncomingPrompt`. A poll reads the mailbox off the render
+//! thread and processes what it read on it ([`process_unread_messages`]);
+//! that and `deliver_*` read `AppState` once and write it through updaters on
+//! `prev` at the points CC calls `setAppState`, so a write another writer
+//! makes in between — a mode change, the mailbox attachment marking a message
+//! processed, the sandbox ask's pending indicator — survives.
 
 use crate::constants::xml::TEAMMATE_MESSAGE_TAG;
 use crate::state::app_state_store::AppState;
@@ -334,6 +335,8 @@ impl Default for InboxPollerConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InboxPollOutcome {
     pub unread_count: usize,
+    /// Whether [`poll_inbox_once`] marked anything read.
+    #[cfg(test)]
     pub marked_read: bool,
     pub queued_count: usize,
     /// The shutdown approvals' pane kills, for the caller to spawn (CC
@@ -349,34 +352,133 @@ pub struct InboxPollOutcome {
     pub plan_approval_request_count: usize,
     pub team_permission_update_count: usize,
     pub mode_set_request_count: usize,
+    /// The mailbox writes CC `void`s (`:201` marking the messages read,
+    /// `:628` a plan approval's response), for the caller to run off the
+    /// render thread; [`poll_inbox_once`] runs them in place.
+    pub deferred_writes: Vec<DeferredMailboxWrite>,
 }
 
-/// Maps to: CC `useInboxPoller.ts#poll` (`:139-874`). `AppState` is read once
-/// (`store.getState()`, `:143`) and written through updaters on `prev` where
-/// CC calls `setAppState`; worker permission requests go to the leader's
-/// dialog queue through its bridge (`:259`, `:338-345`). Regular messages go
-/// to `on_submit_message` when the session is idle, and are queued when it
-/// refuses or the session is busy (`:843-858`). Pane kills come back in the
-/// outcome for the caller to spawn.
+/// A mailbox write [`process_unread_messages`] leaves to its caller, as CC
+/// leaves it to a promise nobody awaits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeferredMailboxWrite {
+    /// `markMessagesAsRead(agentName, teamName)`.
+    MarkRead {
+        agent_name: String,
+        team_name: Option<String>,
+    },
+    /// `writeToMailbox(recipient, message, teamName)`.
+    Message {
+        recipient: String,
+        message: TeammateMessageInput,
+        team_name: Option<String>,
+    },
+}
+
+impl DeferredMailboxWrite {
+    /// Runs the write: whether a mark changed anything, or whether a message
+    /// was delivered (a failure logged, as CC's `writeToMailbox` logs it).
+    pub fn run(self) -> bool {
+        match self {
+            Self::MarkRead {
+                agent_name,
+                team_name,
+            } => mark_messages_as_read(&agent_name, team_name.as_deref()),
+            Self::Message {
+                recipient,
+                message,
+                team_name,
+            } => match write_to_mailbox(&recipient, message, team_name.as_deref()) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, %recipient, "failed to deliver a mailbox message");
+                    false
+                }
+            },
+        }
+    }
+}
+
+/// What a poll reads the mailbox for, taken before the read: CC's
+/// `store.getState()` and `getAgentNameToPoll` (`:143-145`), which the rest of
+/// the poll goes on using after its `await`.
+#[derive(Clone)]
+pub struct InboxRead {
+    pub current_app_state: std::sync::Arc<AppState>,
+    pub agent_name: String,
+    pub team_name: Option<String>,
+}
+
+/// Maps to: CC `useInboxPoller.ts#poll` up to its read (`:139-150`): the
+/// state and the agent to read the mailbox for, `None` when disabled or with
+/// no agent to poll for.
+pub fn begin_inbox_read(store: &AppStore, config: &InboxPollerConfig) -> Option<InboxRead> {
+    if !config.enabled {
+        return None;
+    }
+    let current_app_state = store.get();
+    let team_context = current_app_state.team_context.as_deref();
+    let agent_name = get_agent_name_to_poll(team_context)?;
+    let team_name = team_context.map(|context| context.team_name.clone());
+    Some(InboxRead {
+        current_app_state,
+        agent_name,
+        team_name,
+    })
+}
+
+/// Maps to: CC `useInboxPoller.ts#poll` (`:139-874`) in one call, for the
+/// tests of its processing: the read, the processing and, in place, the
+/// writes CC voids — the hook reads off the render thread and runs the
+/// writes detached.
+#[cfg(test)]
 pub fn poll_inbox_once(
     store: &AppStore,
     config: &InboxPollerConfig,
     on_submit_message: &dyn Fn(String) -> bool,
 ) -> InboxPollOutcome {
-    if !config.enabled {
-        return InboxPollOutcome::default();
-    }
-
-    let current_app_state = store.get();
-    let team_context = current_app_state.team_context.as_deref();
-    let Some(agent_name) = get_agent_name_to_poll(team_context) else {
+    let Some(read) = begin_inbox_read(store, config) else {
         return InboxPollOutcome::default();
     };
-    let team_name = team_context.map(|context| context.team_name.as_str());
-    let unread = read_unread_messages(&agent_name, team_name);
+    let unread = read_unread_messages(&read.agent_name, read.team_name.as_deref());
+    let mut outcome = process_unread_messages(store, config, on_submit_message, &read, unread);
+    for write in std::mem::take(&mut outcome.deferred_writes) {
+        let mark = matches!(write, DeferredMailboxWrite::MarkRead { .. });
+        let changed = write.run();
+        if mark {
+            outcome.marked_read = changed;
+        }
+    }
+    outcome
+}
+
+/// Maps to: CC `useInboxPoller.ts#poll` after its `await readUnreadMessages`
+/// (`:150-874`), on the render thread as CC's continuation runs on its event
+/// loop. `AppState` is the one read before the read (`:143`), written
+/// through updaters on `prev` where CC calls `setAppState`; worker permission
+/// requests go to the leader's dialog queue through its bridge (`:259`,
+/// `:338-345`). Regular messages go to `on_submit_message` when the session
+/// is idle, and are queued when it refuses or the session is busy
+/// (`:843-858`). Pane kills and the writes CC voids come back in the outcome
+/// for the caller to spawn.
+pub fn process_unread_messages(
+    store: &AppStore,
+    config: &InboxPollerConfig,
+    on_submit_message: &dyn Fn(String) -> bool,
+    read: &InboxRead,
+    unread: Vec<TeammateMessage>,
+) -> InboxPollOutcome {
     if unread.is_empty() {
         return InboxPollOutcome::default();
     }
+    let current_app_state = &read.current_app_state;
+    let agent_name = read.agent_name.as_str();
+    let team_context = current_app_state.team_context.as_deref();
+    let team_name = read.team_name.as_deref();
+    let mark_read = || DeferredMailboxWrite::MarkRead {
+        agent_name: agent_name.to_string(),
+        team_name: read.team_name.clone(),
+    };
 
     let is_teammate = crate::utils::teammate::is_teammate();
     // `:158-195`: before classifying, over every unread message.
@@ -395,12 +497,14 @@ pub fn poll_inbox_once(
     handle_sandbox_permission_responses(store, &groups.sandbox_permission_responses, is_teammate);
     handle_team_permission_updates(store, &groups.team_permission_updates, is_teammate);
     handle_mode_set_requests(store, team_name, &groups.mode_set_requests, is_teammate);
+    let mut deferred_writes = Vec::new();
     handle_plan_approval_requests(
         store,
         &current_app_state,
         &groups.plan_approval_requests,
         is_team_lead,
         &mut groups.regular_messages,
+        &mut deferred_writes,
     );
     handle_shutdown_requests(
         &groups.shutdown_requests,
@@ -429,11 +533,12 @@ pub fn poll_inbox_once(
         plan_approval_request_count: groups.plan_approval_requests.len(),
         team_permission_update_count: groups.team_permission_updates.len(),
         mode_set_request_count: groups.mode_set_requests.len(),
+        deferred_writes,
         ..InboxPollOutcome::default()
     };
 
     if groups.regular_messages.is_empty() {
-        outcome.marked_read = mark_messages_as_read(&agent_name, team_name);
+        outcome.deferred_writes.push(mark_read());
         return outcome;
     }
 
@@ -457,7 +562,7 @@ pub fn poll_inbox_once(
         outcome.queued_count = queued_messages.len();
         queue_messages(queued_messages);
     }
-    outcome.marked_read = mark_messages_as_read(&agent_name, team_name);
+    outcome.deferred_writes.push(mark_read());
     outcome
 }
 
@@ -528,38 +633,165 @@ pub struct UseInboxPollerProps {
     pub on_submit_message: std::sync::Arc<dyn Fn(String) -> bool + Send + Sync>,
 }
 
+/// Test seam: while set, each read the hook starts tells `started` and waits
+/// until `released` holds true.
+#[cfg(test)]
+static READ_HOLD_FOR_TEST: std::sync::Mutex<Option<ReadHold>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[derive(Clone)]
+struct ReadHold {
+    started: std::sync::mpsc::Sender<()>,
+    released: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+fn hold_read_for_test() {
+    let hold = READ_HOLD_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hold) = hold {
+        let _ = hold.started.send(());
+        let (released, release) = &*hold.released;
+        let mut released = released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*released {
+            released = release
+                .wait(released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Test seam: told each time a poll starts a read, on the render thread.
+#[cfg(test)]
+static POLL_STARTED_FOR_TEST: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Test seam: told each time a write the hook ran detached has finished.
+#[cfg(test)]
+static DEFERRED_WRITE_DONE_FOR_TEST: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+/// One poll's read, on its way back to the render thread.
+struct PolledInbox {
+    read: InboxRead,
+    config: InboxPollerConfig,
+    on_submit_message: std::sync::Arc<dyn Fn(String) -> bool + Send + Sync>,
+    unread: Vec<TeammateMessage>,
+}
+
+/// Runs `work` off the render thread, as CC leaves an awaited read or a
+/// `void`ed write to Node, its event loop free meanwhile: on the blocking
+/// pool of the runtime for detached work (PORTING A3 — the process
+/// runtime, else an ambient multi-thread one), or a thread of its own where
+/// there is none. The poller is UI, on no agent's chain, so no async context
+/// goes with it (A5).
+fn spawn_off_render_thread(work: impl FnOnce() + Send + 'static) {
+    match crate::utils::process_runtime::runtime_handle_for_detached_work() {
+        Some(handle) => {
+            handle.spawn_blocking(work);
+        }
+        None => {
+            std::thread::spawn(work);
+        }
+    }
+}
+
 /// Maps to: CC `useInboxPoller` (`:126-969`): polls the mailbox on an
 /// interval while there is an agent to poll for (`:952-954`) and once at
 /// mount (`:956-968`), and delivers queued messages when the session turns
-/// idle (`:876-950`).
+/// idle (`:876-950`). The mailbox is read, and the writes CC voids run, off
+/// the render thread; the rest of a poll runs on it.
 pub fn use_inbox_poller(hooks: &mut iocraft::Hooks, props: UseInboxPollerProps) {
     use iocraft::prelude::*;
     let store = crate::state::app_state::use_app_state_store(hooks);
     // `:136`.
     let inbox_message_count =
         crate::state::app_state::use_app_state(hooks, |state| state.inbox.messages.len());
+    // `:139-874`. The read is CC's `await readUnreadMessages`, which leaves
+    // the event loop free: here it runs off the render thread, and what it
+    // read comes back to the future below, which goes on on the render
+    // thread as CC's continuation does, with the props of the poll that
+    // started it — CC's `poll` closes over them.
+    let (polled_sender, polled) = hooks.use_const(|| {
+        let (sender, receiver) = async_channel::unbounded::<PolledInbox>();
+        (sender, std::sync::Arc::new(receiver))
+    });
     let poll: std::sync::Arc<dyn Fn() + Send + Sync> = {
         let store = store.clone();
         let props = props.clone();
         std::sync::Arc::new(move || {
-            let outcome = poll_inbox_once(
-                &store,
-                &InboxPollerConfig {
-                    enabled: props.enabled,
-                    is_loading: props.is_loading,
-                    focused_input_dialog: props.focused_input_dialog.clone(),
-                },
-                &*props.on_submit_message,
-            );
-            for kill in outcome.pane_kills {
-                crate::utils::swarm::backends::registry::spawn_kill_pane_for_shutdown(
-                    kill.backend_type.as_deref(),
-                    kill.pane_id,
-                    kill.agent_id,
-                );
+            let config = InboxPollerConfig {
+                enabled: props.enabled,
+                is_loading: props.is_loading,
+                focused_input_dialog: props.focused_input_dialog.clone(),
+            };
+            let Some(read) = begin_inbox_read(&store, &config) else {
+                return;
+            };
+            let on_submit_message = std::sync::Arc::clone(&props.on_submit_message);
+            let polled_sender = polled_sender.clone();
+            #[cfg(test)]
+            if let Some(started) = POLL_STARTED_FOR_TEST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = started.send(());
             }
+            spawn_off_render_thread(move || {
+                #[cfg(test)]
+                hold_read_for_test();
+                let unread = read_unread_messages(&read.agent_name, read.team_name.as_deref());
+                // `:152`.
+                if !unread.is_empty() {
+                    let _ = polled_sender.try_send(PolledInbox {
+                        read,
+                        config,
+                        on_submit_message,
+                        unread,
+                    });
+                }
+            });
         })
     };
+    hooks.use_future({
+        let store = store.clone();
+        async move {
+            while let Ok(polled) = polled.recv().await {
+                let outcome = process_unread_messages(
+                    &store,
+                    &polled.config,
+                    &*polled.on_submit_message,
+                    &polled.read,
+                    polled.unread,
+                );
+                for kill in outcome.pane_kills {
+                    crate::utils::swarm::backends::registry::spawn_kill_pane_for_shutdown(
+                        kill.backend_type.as_deref(),
+                        kill.pane_id,
+                        kill.agent_id,
+                    );
+                }
+                for write in outcome.deferred_writes {
+                    spawn_off_render_thread(move || {
+                        write.run();
+                        #[cfg(test)]
+                        if let Some(done) = DEFERRED_WRITE_DONE_FOR_TEST
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                        {
+                            let _ = done.send(());
+                        }
+                    });
+                }
+            }
+        }
+    });
     // `:876-950`, keyed as CC's `:942-950`. CC's keys include
     // `onSubmitMessage`, whose identity changes on every REPL render in
     // 2.1.88: the external `useMoreRight` returns new closures each call
@@ -997,6 +1229,7 @@ fn handle_plan_approval_requests(
     messages: &[TeammateMessage],
     is_team_lead: bool,
     regular_messages: &mut Vec<TeammateMessage>,
+    deferred_writes: &mut Vec<DeferredMailboxWrite>,
 ) {
     if !is_team_lead {
         return;
@@ -1021,24 +1254,19 @@ fn handle_plan_approval_requests(
         let approval =
             create_plan_approval_response_message(request_id, true, None, Some(mode_to_inherit));
         // `:628-636`: `void writeToMailbox(...)`, not awaited — the message
-        // goes on below whether or not the write succeeds.
-        if let Err(error) = write_to_mailbox(
-            &message.from,
-            TeammateMessageInput {
+        // goes on below whether or not the write succeeds, and the write is
+        // left to the caller.
+        deferred_writes.push(DeferredMailboxWrite::Message {
+            recipient: message.from.clone(),
+            message: TeammateMessageInput {
                 from: TEAM_LEAD_NAME.to_string(),
                 text: approval.to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 color: None,
                 summary: None,
             },
-            team_name,
-        ) {
-            tracing::warn!(
-                %error,
-                recipient = %message.from,
-                "failed to deliver plan approval response"
-            );
-        }
+            team_name: team_name.map(str::to_string),
+        });
         // `:638-652`: an in-process teammate's task stops awaiting approval.
         if let Some(task_id) =
             crate::utils::in_process_teammate_helpers::find_in_process_teammate_task_id(
@@ -2258,12 +2486,35 @@ mod tests {
             ))]
         }
 
+        /// Reads the probe's frames until one shows at least `count`
+        /// submissions — at least, as a read the interval started beside the
+        /// one under test may submit the same unread message again, which
+        /// CC's unguarded polls do too.
+        async fn submitted_at_least(
+            frames: &mut (impl futures::Stream<Item = iocraft::Canvas> + Unpin),
+            count: usize,
+        ) {
+            use futures::StreamExt;
+            eprintln!("inbox poller probe: waiting for submitted>={count}");
+            loop {
+                let frame = frames.next().await.expect("the probe ended").to_string();
+                let submitted = frame
+                    .split("submitted=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|number| number.parse::<usize>().ok());
+                if submitted.is_some_and(|submitted| submitted >= count) {
+                    return;
+                }
+            }
+        }
+
         /// CC `useInboxPoller.ts:956-968`: the hook polls once at mount,
-        /// without waiting for its interval. The run ends right after the
-        /// mount settles, so only the mount poll can have submitted the
-        /// unread message — as long as the run ends inside the 1s interval;
-        /// on a machine stalled past that, the first tick would submit it
-        /// and a missing mount poll would go unnoticed.
+        /// without waiting for its interval. The mount poll's effect runs
+        /// before the first frame is drawn, and the interval's first tick is
+        /// armed only after it (iocraft `use_effect`, `use_interval`), so a
+        /// read started by then is the mount poll's; its message is submitted
+        /// once the read comes back.
         #[test]
         fn the_hook_polls_once_at_mount_like_official() {
             let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
@@ -2276,10 +2527,76 @@ mod tests {
             clear_dynamic_team_context();
             write_message(TEAM_LEAD_NAME, "reviewer", "please inspect src/lib.rs");
             let store = team_store(|_| {});
+            let (started_sender, started) = std::sync::mpsc::channel();
+            *POLL_STARTED_FOR_TEST.lock().unwrap() = Some(started_sender);
 
-            let played = play_keys(probe(&store, false, false), (80, 4), Vec::new());
-            let last = played.frames.last().unwrap().to_string();
-            assert!(last.contains("submitted=1"), "{last}");
+            let mut app = probe(&store, false, false);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(futures::stream::pending()).with_size(80, 4),
+            ));
+            futures::executor::block_on(async {
+                use futures::StreamExt;
+                frames.next().await.expect("the first frame");
+                started
+                    .try_recv()
+                    .expect("the mount poll started a read before the first frame");
+                submitted_at_least(&mut frames, 1).await;
+            });
+            *POLL_STARTED_FOR_TEST.lock().unwrap() = None;
+        }
+
+        /// The mailbox read is CC's `await` (`:147`), which leaves the event
+        /// loop free: while the reads are held up, the session still renders
+        /// and takes keys — `n` queues a message the delivery submits — and
+        /// the read's message is submitted once they end; the write CC voids
+        /// (`:864`) then marks it read off the render thread.
+        #[test]
+        fn a_held_up_mailbox_read_does_not_hold_up_the_session() {
+            let _mailbox_lock = crate::utils::teammate_mailbox::TEST_TEAMMATE_MAILBOX_LOCK
+                .lock()
+                .unwrap();
+            let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
+                .lock()
+                .unwrap();
+            crate::utils::teammate_mailbox::clear_mailboxes_for_test();
+            clear_dynamic_team_context();
+            write_message(TEAM_LEAD_NAME, "reviewer", "please inspect src/lib.rs");
+            let store = team_store(|_| {});
+            let (started_sender, started) = std::sync::mpsc::channel();
+            let released =
+                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            *READ_HOLD_FOR_TEST.lock().unwrap() = Some(ReadHold {
+                started: started_sender,
+                released: std::sync::Arc::clone(&released),
+            });
+            let (written_sender, written) = std::sync::mpsc::channel();
+            *DEFERRED_WRITE_DONE_FOR_TEST.lock().unwrap() = Some(written_sender);
+
+            let (keys, events) = async_channel::unbounded();
+            let mut app = probe(&store, false, false);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(80, 4),
+            ));
+            futures::executor::block_on(async {
+                submitted_at_least(&mut frames, 0).await;
+                eprintln!("inbox poller probe: waiting for the mount poll's read to start");
+                started.recv().expect("the mount poll reads the mailbox");
+                for key in press('n') {
+                    keys.send(key).await.unwrap();
+                }
+                submitted_at_least(&mut frames, 1).await;
+                *released.0.lock().unwrap() = true;
+                released.1.notify_all();
+                submitted_at_least(&mut frames, 2).await;
+                eprintln!("inbox poller probe: waiting for the mark-read write");
+                written.recv().expect("the read messages are marked read");
+            });
+            *READ_HOLD_FOR_TEST.lock().unwrap() = None;
+            *DEFERRED_WRITE_DONE_FOR_TEST.lock().unwrap() = None;
+            assert!(
+                crate::utils::teammate_mailbox::read_unread_messages(TEAM_LEAD_NAME, Some("alpha"))
+                    .is_empty()
+            );
         }
 
         /// CC `useInboxPoller.ts:876-950`: the delivery effect submits the

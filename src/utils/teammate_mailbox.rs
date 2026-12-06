@@ -15,7 +15,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
 
 /// Maps to: CC `utils/teammateMailbox.ts#TeammateMessage`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,41 +110,59 @@ fn write_mailbox_to_disk(
         .map_err(|err| format!("Failed to write inbox {}: {err}", path.display()))
 }
 
-struct MailboxFileLock {
-    path: PathBuf,
-}
-
-impl Drop for MailboxFileLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_mailbox_lock(inbox_path: &Path) -> Result<MailboxFileLock, String> {
+/// Maps to: CC `teammateMailbox.ts:31-41` `LOCK_OPTIONS` and the
+/// `lockfile.lock(inboxPath, { lockfilePath, ...LOCK_OPTIONS })` each writer
+/// awaits: proper-lockfile's protocol — a `<inbox>.lock` directory, taken
+/// over once its mtime is older than the 10 s default `stale`, so a lock its
+/// holder left behind (a killed process) is recovered, and Claude Code and
+/// this port exclude each other — with `retry`'s backoff between 5 and
+/// 100 ms over 10 retries. The inbox has to exist (`realpath`). The writers
+/// here are sync (PORTING A4), so the lock is awaited through
+/// [`crate::utils::process_runtime::block_on_from_sync`].
+fn acquire_mailbox_lock(inbox_path: &Path) -> Result<crate::utils::lockfile::LockRelease, String> {
+    use crate::utils::lockfile::{LockOptions, Retries, RetryOptions};
     let lock_path = PathBuf::from(format!("{}.lock", inbox_path.display()));
-    for attempt in 0..=10 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(_) => return Ok(MailboxFileLock { path: lock_path }),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 10 => {
-                let delay_ms = (5_u64 * (attempt + 1)).min(100);
-                std::thread::sleep(Duration::from_millis(delay_ms));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "Failed to acquire inbox lock {}: {err}",
-                    lock_path.display()
-                ));
-            }
-        }
+    // Rust-only: the port's earlier builds took this lock as a plain file,
+    // which proper-lockfile cannot take over (`rmdir`: ENOTDIR), so one a
+    // killed process left would hold every writer off for good, Claude
+    // Code's included. Such a file past the 10 s staleness is removed first,
+    // as the directory it stands for would be taken over.
+    let left_behind = std::fs::symlink_metadata(&lock_path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(10))
+    });
+    if left_behind {
+        let _ = std::fs::remove_file(&lock_path);
     }
-    Err(format!(
-        "Failed to acquire inbox lock {} after retries",
-        lock_path.display()
-    ))
+    let options = LockOptions {
+        lockfile_path: Some(lock_path.clone()),
+        retries: Some(Retries::Options(RetryOptions {
+            retries: Some(10),
+            min_timeout: Some(5.0),
+            max_timeout: Some(100.0),
+        })),
+        ..LockOptions::default()
+    };
+    let inbox = inbox_path.to_path_buf();
+    crate::utils::process_runtime::block_on_from_sync(async move {
+        crate::utils::lockfile::lock(&inbox, options).await
+    })
+    .ok_or_else(|| {
+        format!(
+            "Failed to acquire inbox lock {}: no runtime",
+            lock_path.display()
+        )
+    })?
+    .map_err(|error| {
+        format!(
+            "Failed to acquire inbox lock {}: {error}",
+            lock_path.display()
+        )
+    })
 }
 
 /// Maps to: CC `teammateMailbox.ts#readMailbox`.
@@ -1071,6 +1088,79 @@ mod tests {
         let sandbox_response =
             create_sandbox_permission_response_message("sandbox-1", "example.com", true);
         assert!(is_sandbox_permission_response(&sandbox_response.to_string()).is_some());
+    }
+
+    /// CC `:31-41` and `:165-170`: the inbox lock is proper-lockfile's — a
+    /// `<inbox>.lock` directory. One its holder left behind (a killed
+    /// process), older than the 10 s `stale`, is taken over and the write
+    /// goes through, as is a stale plain file the port's earlier builds left
+    /// there; a fresh one holds the writer off until its retries run out,
+    /// and the write fails without touching the inbox.
+    #[test]
+    fn the_inbox_lock_is_proper_lockfiles_and_a_stale_one_is_taken_over() {
+        let _lock = TEST_TEAMMATE_MAILBOX_LOCK.lock().unwrap();
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        clear_mailboxes_for_test();
+        let root = unique_config_dir("mailbox-lock");
+        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
+        let _io_guard = EnvVarGuard::set("COMETIX_TEST_TEAM_FILE_IO", "1");
+        let _write_guard = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let inbox = root
+            .join("teams")
+            .join("alpha")
+            .join("inboxes")
+            .join("reviewer.json");
+        std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+        std::fs::write(&inbox, "[]").unwrap();
+        let lock_dir = PathBuf::from(format!("{}.lock", inbox.display()));
+        let message = |text: &str| TeammateMessageInput {
+            from: "team-lead".to_string(),
+            text: text.to_string(),
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            color: None,
+            summary: None,
+        };
+
+        std::fs::create_dir(&lock_dir).unwrap();
+        let a_minute_ago = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64
+            - 60_000.0;
+        crate::utils::lockfile::set_mtime(&lock_dir, a_minute_ago).unwrap();
+        write_to_mailbox("reviewer", message("after a crash"), Some("alpha")).unwrap();
+        assert!(
+            !lock_dir.exists(),
+            "the write releases the lock it took over"
+        );
+        let stored: Vec<TeammateMessage> =
+            serde_json::from_str(&std::fs::read_to_string(&inbox).unwrap()).unwrap();
+        assert_eq!(stored.len(), 1);
+
+        std::fs::write(&lock_dir, "pid=1").unwrap();
+        crate::utils::lockfile::set_mtime(&lock_dir, a_minute_ago).unwrap();
+        write_to_mailbox("reviewer", message("after an old build"), Some("alpha")).unwrap();
+        assert!(!lock_dir.exists());
+        let stored: Vec<TeammateMessage> =
+            serde_json::from_str(&std::fs::read_to_string(&inbox).unwrap()).unwrap();
+        assert_eq!(stored.len(), 2);
+
+        let held = crate::utils::lockfile::lock_sync(
+            &inbox,
+            crate::utils::lockfile::LockOptions {
+                lockfile_path: Some(lock_dir.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(lock_dir.is_dir());
+        let error = write_to_mailbox("reviewer", message("while held"), Some("alpha")).unwrap_err();
+        assert!(error.contains("Failed to acquire inbox lock"), "{error}");
+        drop(held);
+        let stored: Vec<TeammateMessage> =
+            serde_json::from_str(&std::fs::read_to_string(&inbox).unwrap()).unwrap();
+        assert_eq!(stored.len(), 2);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
