@@ -835,7 +835,7 @@ mod runtime {
         EventSourceFetch, SseClientTransport, SseTransportError,
     };
     use crate::utils::mcp_sdk::client::streamable_http::{
-        AuthorizedHttpClient, AuthorizedHttpError,
+        AuthorizedHttpClient, AuthorizedHttpError, FetchHttpClient, FetchHttpError,
     };
     use crate::utils::mcp_sdk::shared::transport::{
         FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
@@ -1886,12 +1886,13 @@ mod runtime {
                 crate::bootstrap::state::get_session_id(),
             ),
         ]);
-        // No session re-initialization in the transport, as in
-        // `serve_streamable_http`.
+        // No session re-initialization in the transport, and no timer on
+        // its replies and cancellations, as in `serve_streamable_http`.
         Ok(
             StreamableHttpClientTransportConfig::with_uri(url.to_string())
                 .custom_headers(header_map_from_strings(headers)?)
                 .reinit_on_expired_session(false)
+                .control_request_timeout(Duration::MAX)
                 .auth_header(token),
         )
     }
@@ -1938,7 +1939,7 @@ mod runtime {
         );
         let step_up_provider = Arc::clone(&auth_provider);
         let client = AuthorizedHttpClient::new(
-            streamable_http_client()?,
+            streamable_http_fetch()?,
             auth_provider,
             reqwest::Url::parse(url)?,
             fetch,
@@ -1953,25 +1954,53 @@ mod runtime {
         // rmcp re-initializes an expired session in the transport by default.
         // The SDK transport CC uses throws instead, and the tool call clears
         // the connection and retries on a fresh one (`client.ts:3210-3231`,
-        // `:1912-1922`).
+        // `:1912-1922`). rmcp also gives a reply to the server, or a
+        // cancellation, 5 s in all; the SDK sends those as any other POST,
+        // timed only by the fetch's 60 s until the response headers.
         let transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
             .custom_headers(header_map_from_strings(headers)?)
-            .reinit_on_expired_session(false);
+            .reinit_on_expired_session(false)
+            .control_request_timeout(Duration::MAX);
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
         let handler = CometixMcpClientHandler::new(name);
         let timeout = Duration::from_millis(connection_timeout_ms());
         Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
     }
 
-    /// The client rmcp's Streamable HTTP transport sends with. CC spreads
+    /// The reqwest client under [`streamable_http_fetch`]. CC spreads
     /// `getProxyFetchOptions()` into the transport's `requestInit`
     /// (`client.ts:815-831`, `:887`). rmcp's own default has no idle pool and
-    /// follows no redirect (`default_http_client`); both are kept.
+    /// follows no redirect (`default_http_client`); both are kept, though
+    /// CC's fetch follows redirects.
     pub(super) fn streamable_http_client() -> anyhow::Result<reqwest::Client> {
         Ok(crate::utils::proxy::get_proxy_fetch_options(false)?
             .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
             .build()?)
+    }
+
+    /// The client rmcp's Streamable HTTP transport sends with, for the
+    /// `http` and `claudeai-proxy` transports, with the fetch CC gives them,
+    /// `wrapFetchWithTimeout` (`client.ts:826`, `:890`): each POST times out
+    /// after 60 s without response headers.
+    fn streamable_http_fetch() -> anyhow::Result<FetchHttpClient> {
+        Ok(FetchHttpClient::new(
+            streamable_http_client()?,
+            Duration::from_millis(MCP_REQUEST_TIMEOUT_MS),
+        ))
+    }
+
+    /// What [`serve_claude_ai_proxy_http_with_token`] fails with, for the
+    /// tests.
+    #[cfg(test)]
+    pub(super) async fn claude_ai_proxy_http_error(
+        name: &str,
+        proxy_url: &str,
+        token: String,
+    ) -> Option<anyhow::Error> {
+        serve_claude_ai_proxy_http_with_token(name, proxy_url, token)
+            .await
+            .err()
     }
 
     async fn serve_claude_ai_proxy_http_with_token(
@@ -1983,7 +2012,7 @@ mod runtime {
         // each retry must start a new service with the bearer token it sends.
         let transport_config = claude_ai_proxy_http_config(proxy_url, token)?;
         let transport =
-            StreamableHttpClientTransport::with_client(streamable_http_client()?, transport_config);
+            StreamableHttpClientTransport::with_client(streamable_http_fetch()?, transport_config);
         let handler = CometixMcpClientHandler::new(name);
         let timeout = Duration::from_millis(connection_timeout_ms());
         Ok(tokio::time::timeout(timeout, serve_client(handler, transport)).await??)
@@ -2314,6 +2343,18 @@ mod runtime {
         }
     }
 
+    /// The Streamable HTTP client's own error in `error`, for a transport
+    /// without an auth provider (`claudeai-proxy`).
+    fn fetch_http_error(error: &anyhow::Error) -> Option<&FetchHttpError> {
+        match transport_error(error)?
+            .error
+            .downcast_ref::<StreamableHttpError<FetchHttpError>>()
+        {
+            Some(StreamableHttpError::Client(error)) => Some(error),
+            _ => None,
+        }
+    }
+
     /// The SSE transport's send failure in `error`: the SDK's thrown error.
     fn sse_transport_error(error: &anyhow::Error) -> Option<&anyhow::Error> {
         transport_error(error)?
@@ -2341,13 +2382,17 @@ mod runtime {
 
     pub(super) fn is_auth_error(error: &anyhow::Error) -> bool {
         // CC `errorCode === 401 || e instanceof UnauthorizedError`
-        // (`client.ts:3197-3199`) for the authorizing transports' errors: the
-        // Streamable HTTP client's `StreamableHTTPError` code, or the
-        // redirect either transport could not follow.
+        // (`client.ts:3197-3199`) for the Streamable HTTP transports'
+        // errors: the `StreamableHTTPError` code — the claude.ai proxy's
+        // included, a 401 its fetch's retry still got — or the redirect an
+        // authorizing transport could not follow.
         match authorized_http_error(error) {
             Some(AuthorizedHttpError::Unauthorized(_)) => return true,
             Some(AuthorizedHttpError::Status { status, .. }) => return *status == 401,
             _ => {}
+        }
+        if let Some(FetchHttpError::Status { status, .. }) = fetch_http_error(error) {
+            return *status == 401;
         }
         if is_unauthorized_error(error) {
             return true;
@@ -2360,13 +2405,6 @@ mod runtime {
                 {
                     return true;
                 }
-            }
-            if matches!(
-                cause.downcast_ref::<StreamableHttpError<reqwest::Error>>(),
-                Some(StreamableHttpError::AuthRequired(_))
-                    | Some(StreamableHttpError::InsufficientScope(_))
-            ) {
-                return true;
             }
         }
         // A JSON-RPC error response carries a JSON-RPC code, never an HTTP
@@ -2384,31 +2422,21 @@ mod runtime {
             || message.contains("insufficient scope")
     }
 
-    /// Maps to: CC `client.ts:193-206` `isMcpSessionExpiredError`: a 404 to a
-    /// request that carried a session id — rmcp's
-    /// `StreamableHttpError::SessionExpired`, which reaches the caller inside
-    /// `ServiceError::TransportSend`, over the authorized client of an `http`
-    /// server or the plain one of a `claudeai-proxy` server. CC also requires
-    /// the body's JSON-RPC code -32001; rmcp returns that error before
-    /// reading the body.
+    /// Maps to: CC `client.ts:193-206` `isMcpSessionExpiredError`: a
+    /// `StreamableHTTPError` of 404 whose message — the body's text — holds
+    /// the JSON-RPC code -32001, over the authorized client of an `http`
+    /// server or the plain one of a `claudeai-proxy` server.
     fn is_mcp_session_expired_error(error: &anyhow::Error) -> bool {
-        let session_expired = |cause: &(dyn std::error::Error + 'static)| {
-            matches!(
-                cause.downcast_ref::<StreamableHttpError<reqwest::Error>>(),
-                Some(StreamableHttpError::SessionExpired)
-            ) || matches!(
-                cause.downcast_ref::<StreamableHttpError<AuthorizedHttpError>>(),
-                Some(StreamableHttpError::SessionExpired)
-            )
+        let (status, message) = match (authorized_http_error(error), fetch_http_error(error)) {
+            (Some(AuthorizedHttpError::Status { status, message }), _) => (*status, message),
+            (_, Some(FetchHttpError::Status { status, text, .. })) => (*status, text),
+            _ => return false,
         };
-        error.chain().any(|cause| {
-            session_expired(cause)
-                || matches!(
-                    cause.downcast_ref::<ServiceError>(),
-                    Some(ServiceError::TransportSend(transport))
-                        if session_expired(transport.error.as_ref())
-                )
-        })
+        if status != 404 {
+            return false;
+        }
+        // The SDK embeds the response body text in the error message.
+        message.contains(r#""code":-32001"#) || message.contains(r#""code": -32001"#)
     }
 
     /// Maps to: CC `callMCPTool`'s session-expiry test (`client.ts:3210-3223`):
@@ -9891,16 +9919,86 @@ rl.on('line', line => {
     /// has no scope to persist.
     #[test]
     fn an_http_401_without_a_challenge_still_authorizes_then_needs_auth() {
+        a_bare_401_authorizes_then_needs_auth("unauthorized");
+    }
+
+    /// The same 401 whose body is a JSON-RPC error: still the
+    /// authorization's, whatever its body says (`streamableHttp.js:312-335`)
+    /// — rmcp's own client would hand the error back as the answer.
+    #[test]
+    fn an_http_401_with_a_json_rpc_error_body_still_authorizes_then_needs_auth() {
+        a_bare_401_authorizes_then_needs_auth(
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32001,"message":"Unauthorized"}}"#,
+        );
+    }
+
+    /// The claude.ai proxy's fetch retries on a 401 by its status alone
+    /// (`client.ts:393-420`): a 401 whose body is a JSON-RPC error fails the
+    /// proxy's connect as an auth error, so the retry is reached. The error's
+    /// message names nothing of auth, so only the status can say so.
+    #[test]
+    fn a_claude_ai_proxy_401_with_a_json_rpc_error_body_is_an_auth_error() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        server.respond(
+            "POST /mcp",
+            401,
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32600,"message":"Rejected"}}"#,
+        );
+
+        block_on_with_process_runtime(async {
+            let proxy_url = format!("{}/mcp", server.base_url());
+            let error = runtime::claude_ai_proxy_http_error(SERVER, &proxy_url, "token".into())
+                .await
+                .expect("the proxy connected through a 401");
+            assert!(runtime::is_auth_error(&error), "{error:#}");
+        });
+
+        assert_eq!(routes(&server), ["POST /mcp"]);
+    }
+
+    /// The proxy's transport has no auth provider, so the SDK reads no 403
+    /// challenge (`send`, `:336`) and throws the status; CC's needs-auth test
+    /// is the 401 code alone (`client.ts:3197-3199`): a 403 asking for more
+    /// scope is no auth error, and no token is refreshed for it.
+    #[test]
+    fn a_claude_ai_proxy_403_with_a_scope_challenge_is_not_an_auth_error() {
+        use http_auth_fixture::*;
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let server = crate::utils::test_env::FakeOAuthServer::start();
+        server.respond_with("POST /mcp", |_| crate::utils::test_env::FakeOAuthReply {
+            status: 403,
+            headers: vec![(
+                "www-authenticate".to_string(),
+                r#"Bearer error="insufficient_scope", scope="admin""#.to_string(),
+            )],
+            body: "forbidden".to_string(),
+        });
+
+        block_on_with_process_runtime(async {
+            let proxy_url = format!("{}/mcp", server.base_url());
+            let error = runtime::claude_ai_proxy_http_error(SERVER, &proxy_url, "token".into())
+                .await
+                .expect("the proxy connected through a 403");
+            assert!(!runtime::is_auth_error(&error), "{error:#}");
+        });
+
+        assert_eq!(routes(&server), ["POST /mcp"]);
+    }
+
+    /// A 401 without a challenge, with `body` as JSON, to the first POST.
+    fn a_bare_401_authorizes_then_needs_auth(body: &'static str) {
         use http_auth_fixture::*;
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let server = crate::utils::test_env::FakeOAuthServer::start();
         let _ingress = without_session_ingress(&server);
         let config = config(&server);
-        serve_mcp(&server, |_| {
+        serve_mcp(&server, move |_| {
             Err(crate::utils::test_env::FakeOAuthReply {
                 status: 401,
                 headers: Vec::new(),
-                body: "unauthorized".to_string(),
+                body: body.to_string(),
             })
         });
         serve_authorization_server(&server);

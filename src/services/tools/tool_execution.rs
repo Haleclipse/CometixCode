@@ -11669,8 +11669,7 @@ rl.on('line', line => {
 
     /// CC retries an expired session once (`MAX_SESSION_RETRIES`,
     /// `client.ts:1858`); a second expiry fails the call with
-    /// `McpSessionExpiredError`'s message. rmcp reports the 404 before reading
-    /// its body, so a 404 without CC's -32001 body counts as expired too.
+    /// `McpSessionExpiredError`'s message.
     #[test]
     fn dynamic_mcp_tool_fails_after_its_session_expires_twice() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
@@ -11681,8 +11680,10 @@ rl.on('line', line => {
             .build()
             .unwrap()
             .block_on(async {
-                use crate::services::mcp::client::session_http_fixture::SessionHttpFixture;
-                let fixture = SessionHttpFixture::spawn(|_, _| true, "Not Found").await;
+                use crate::services::mcp::client::session_http_fixture::{
+                    SESSION_NOT_FOUND, SessionHttpFixture,
+                };
+                let fixture = SessionHttpFixture::spawn(|_, _| true, SESSION_NOT_FOUND).await;
                 const SERVER: &str = "expiring-http-fixture";
                 let config = fixture.config();
                 let discovery =
@@ -11716,6 +11717,55 @@ rl.on('line', line => {
                         "tools/call s2"
                     ]
                 );
+
+                crate::services::mcp::client::clear_server_cache(SERVER, None).await;
+            });
+    }
+
+    /// `isMcpSessionExpiredError` (`client.ts:193-206`) takes a 404 for an
+    /// expired session only with the JSON-RPC code -32001 in its body: a
+    /// 404 from anything else — a proxy's page — fails the call with the
+    /// status error, on the same session, nothing reconnected.
+    #[test]
+    fn dynamic_mcp_tool_fails_on_a_404_that_is_not_an_expired_session() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_runtime::initialize_test_process_runtime();
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use crate::services::mcp::client::session_http_fixture::SessionHttpFixture;
+                let fixture =
+                    SessionHttpFixture::spawn(|method, _| method == "tools/call", "Not Found")
+                        .await;
+                const SERVER: &str = "not-found-http-fixture";
+                let config = fixture.config();
+                let discovery =
+                    crate::services::mcp::client::reconnect_mcp_server_impl(SERVER, &config).await;
+                let (request, context) = dynamic_mcp_tool_call(discovery, "lookup");
+                let message = LocalToolExecutor
+                    .result_after_permission(
+                        &request,
+                        PermissionPromptChoice::AllowOnce,
+                        &context,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("dynamic MCP tool should produce a result");
+                let block = user_tool_result_block(&message).expect("a tool result");
+                assert_eq!(block.derived_status(), ToolResultStatus::Error);
+                assert!(
+                    block
+                        .content
+                        .contains("Error POSTing to endpoint: Not Found")
+                        && !block.content.contains("session expired"),
+                    "{}",
+                    block.content
+                );
+                assert_eq!(fixture.log(), ["initialize s1", "tools/call s1"]);
 
                 crate::services::mcp::client::clear_server_cache(SERVER, None).await;
             });

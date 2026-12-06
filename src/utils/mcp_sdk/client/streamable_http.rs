@@ -7,9 +7,10 @@
 //! and `_startOrAuthSse`'s 401 (`:78-113`, `_authThenStart` `:36-57`).
 //!
 //! rmcp's Streamable HTTP transport carries the rest of
-//! `StreamableHTTPClientTransport`; this is the client it sends with, around
-//! rmcp's own reqwest client, which reports a 401 as `AuthRequired` and a 403
-//! with a challenge as `InsufficientScope`.
+//! `StreamableHTTPClientTransport`; this is the client it sends with:
+//! [`FetchHttpClient`], `send`'s POST and what it makes of the answer
+//! (`:288-416`) over the fetch CC gives the transport, and
+//! [`AuthorizedHttpClient`] around it, which authorizes.
 
 use super::super::shared::transport::{FetchLike, create_fetch_with_init};
 use super::auth::{
@@ -34,8 +35,9 @@ pub(crate) enum AuthorizedHttpError {
     Unauthorized(UnauthorizedError),
     /// `auth()` failing.
     Auth(anyhow::Error),
-    /// The SDK's `StreamableHTTPError` with a status: a 401 right after an
-    /// authorization, a 403 after its upscoping, a 403 that is not one.
+    /// The SDK's `StreamableHTTPError` with a status: a POST answered not
+    /// `ok` (`Error POSTing to endpoint: ${text}`), a 401 right after an
+    /// authorization, a 403 after its upscoping.
     Status { status: u16, message: String },
 }
 
@@ -62,6 +64,315 @@ impl std::error::Error for AuthorizedHttpError {
     }
 }
 
+/// How [`FetchHttpClient`] fails, besides rmcp's own errors.
+#[derive(Debug)]
+pub(crate) enum FetchHttpError {
+    /// The fetch's.
+    Fetch(reqwest::Error),
+    /// `send`'s `StreamableHTTPError` for a POST answered not `ok`
+    /// (`:312-365`): the status is its `code`, the body's text is in its
+    /// message. An authorizing transport reads the response's
+    /// `WWW-Authenticate` too; a transport without one does not.
+    Status {
+        status: u16,
+        text: String,
+        www_authenticate: Option<String>,
+    },
+}
+
+impl std::fmt::Display for FetchHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fetch(error) => write!(formatter, "{error}"),
+            // `StreamableHTTPError` (`:12-16`) of
+            // `Error POSTing to endpoint: ${text}` (`:364`).
+            Self::Status { text, .. } => write!(
+                formatter,
+                "Streamable HTTP error: Error POSTing to endpoint: {text}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FetchHttpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fetch(error) => Some(error),
+            Self::Status { .. } => None,
+        }
+    }
+}
+
+/// The HTTP client rmcp's Streamable HTTP transport sends with: the SDK
+/// transport's `send` (`:288-416`) without its auth provider — which
+/// [`AuthorizedHttpClient`] adds around it — over the fetch CC gives the
+/// transport.
+///
+/// - A POST's headers are `_commonHeaders`' (`:58-77`) — the token and the
+///   session, then the headers rmcp hands over (the server's own, and the
+///   protocol version) over them — and `send`'s content type and `accept`
+///   over all of those.
+/// - A POST answered not `ok` fails with its status and body
+///   ([`FetchHttpError::Status`]), whatever the body is. A 202, or any `ok`
+///   answer to a message holding no request, is accepted unread; a
+///   request's answer is an event stream or JSON, by content type, or an
+///   error.
+/// - Each POST has `request_timeout` until its response headers, a GET — a
+///   long-lived SSE stream — none: CC's `wrapFetchWithTimeout`
+///   (`services/mcp/client.ts:492-550`), whose duration `client.rs` gives.
+///   Its timer lives here, not with CC's other fetches in `client.rs`: the
+///   transport's fetch is rmcp's `StreamableHttpClient`, and a POST's JSON
+///   answer is read inside it, so only here can the timer end with the
+///   headers.
+/// - An SSE stream's events are not bounded in size: the SDK's
+///   `eventsource-parser` has no bound.
+///
+/// A GET, and a DELETE, are rmcp's own reqwest client's
+/// (`transport/common/reqwest/streamable_http_client.rs`, rmcp 3.5.1). The
+/// SDK sends no DELETE CC reaches: `close()` aborts (`:280-287`), and CC
+/// never calls `terminateSession`; rmcp's worker sends one as it exits.
+#[derive(Clone)]
+pub(crate) struct FetchHttpClient {
+    inner: reqwest::Client,
+    request_timeout: std::time::Duration,
+}
+
+impl FetchHttpClient {
+    pub(crate) fn new(inner: reqwest::Client, request_timeout: std::time::Duration) -> Self {
+        Self {
+            inner,
+            request_timeout,
+        }
+    }
+
+    /// The fetch's `TimeoutError` (`new DOMException('The operation timed
+    /// out.', 'TimeoutError')`).
+    fn timed_out() -> StreamableHttpError<FetchHttpError> {
+        StreamableHttpError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "The operation timed out.",
+        ))
+    }
+
+    /// CC's `wrapFetchWithTimeout` (`services/mcp/client.ts:492-550`) for a
+    /// POST: the response once its headers come — its body is read after,
+    /// untimed (`cleanup()` once `baseFetch` resolves) — or the timeout
+    /// after `request_timeout` without them. Its `accept` is `send`'s, set
+    /// already.
+    async fn fetch(
+        &self,
+        request: reqwest::Request,
+    ) -> Result<reqwest::Response, StreamableHttpError<FetchHttpError>> {
+        tokio::time::timeout(self.request_timeout, self.inner.execute(request))
+            .await
+            .map_err(|_| Self::timed_out())?
+            .map_err(|error| StreamableHttpError::Client(FetchHttpError::Fetch(error)))
+    }
+}
+
+/// The SDK transport's `accept` on a POST (`:298`).
+const STREAMABLE_HTTP_ACCEPT: &str = "application/json, text/event-stream";
+
+/// A response header as `Headers.get` reads it: each value's bytes as
+/// Latin-1, several values joined with `, `.
+fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    let values: Vec<String> = headers
+        .get_all(name)
+        .iter()
+        .map(|value| {
+            value
+                .as_bytes()
+                .iter()
+                .map(|&byte| char::from(byte))
+                .collect()
+        })
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// rmcp's error for its own reqwest client, as [`FetchHttpClient`]'s.
+fn from_reqwest(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpError<FetchHttpError> {
+    map_client_error(error, FetchHttpError::Fetch)
+}
+
+/// rmcp's `json_rpc_body_preview`: an unusable body, at most 256 bytes.
+fn json_rpc_body_preview(body: &[u8]) -> String {
+    if body.is_empty() {
+        return "<empty>".to_string();
+    }
+    let lossy = String::from_utf8_lossy(body);
+    let mut end = lossy.len().min(256);
+    while end > 0 && !lossy.is_char_boundary(end) {
+        end -= 1;
+    }
+    lossy[..end].to_string()
+}
+
+impl StreamableHttpClient for FetchHttpClient {
+    type Error = FetchHttpError;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            usize::MAX,
+        )
+        .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        _max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        use futures::StreamExt;
+        use reqwest::header::{ACCEPT, CONTENT_TYPE};
+        use rmcp::model::ServerJsonRpcMessage;
+        let fetch_error = |error| StreamableHttpError::Client(FetchHttpError::Fetch(error));
+        let mut request = self.inner.post(uri.as_ref());
+        if let Some(token) = auth_header {
+            request = request.bearer_auth(token);
+        }
+        if let Some(session_id) = &session_id {
+            request = request.header("mcp-session-id", session_id.as_ref());
+        }
+        let mut request = request.json(&message).build().map_err(fetch_error)?;
+        let headers = request.headers_mut();
+        for (name, value) in custom_headers {
+            headers.insert(name, value);
+        }
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static(STREAMABLE_HTTP_ACCEPT));
+        let response = self.fetch(request).await?;
+        let status = response.status();
+        let session_id = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if !status.is_success() {
+            let www_authenticate = header_text(response.headers(), "www-authenticate");
+            // `await response.text().catch(() => null)`.
+            let text = response.text().await.unwrap_or_else(|_| "null".to_string());
+            return Err(StreamableHttpError::Client(FetchHttpError::Status {
+                status: status.as_u16(),
+                text,
+                www_authenticate,
+            }));
+        }
+        // If the response is 202 Accepted, there's no body to process
+        if status == reqwest::StatusCode::ACCEPTED {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+        if !matches!(message, ClientJsonRpcMessage::Request(_)) {
+            // No requests in message but got 200 OK - still need to release connection
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+        let content_type = header_text(response.headers(), "content-type");
+        let includes = |mime: &str| {
+            content_type
+                .as_deref()
+                .is_some_and(|value| value.contains(mime))
+        };
+        if includes("text/event-stream") {
+            let stream = sse_stream::SseStream::from_bytes_stream(response.bytes_stream()).boxed();
+            return Ok(StreamableHttpPostResponse::Sse(stream, session_id));
+        }
+        if includes("application/json") {
+            let body = response.bytes().await.map_err(fetch_error)?;
+            // An array of messages, which the SDK takes too, fails to parse:
+            // rmcp's answer is one message.
+            return serde_json::from_slice::<ServerJsonRpcMessage>(&body)
+                .map(|parsed| StreamableHttpPostResponse::Json(parsed, session_id))
+                .map_err(|error| {
+                    StreamableHttpError::UnexpectedServerResponse(
+                        format!(
+                            "could not parse JSON response as ServerJsonRpcMessage: {error}: {}",
+                            json_rpc_body_preview(&body)
+                        )
+                        .into(),
+                    )
+                });
+        }
+        // `Unexpected content type: ${contentType}`.
+        Err(StreamableHttpError::UnexpectedContentType(content_type))
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.inner
+            .delete_session(uri, session_id, auth_header, custom_headers)
+            .await
+            .map_err(from_reqwest)
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<
+        BoxStream<'static, Result<sse_stream::Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            usize::MAX,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        _max_sse_event_size: usize,
+    ) -> Result<
+        BoxStream<'static, Result<sse_stream::Sse, SseError>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        self.inner
+            .get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id,
+                auth_header,
+                custom_headers,
+                usize::MAX,
+            )
+            .await
+            .map_err(from_reqwest)
+    }
+}
+
 /// The transport's authorization state (`_hasCompletedAuthFlow`,
 /// `_lastUpscopingHeader`, `_resourceMetadataUrl`, `_scope`).
 #[derive(Default)]
@@ -77,7 +388,7 @@ struct AuthorizationState {
 /// `authProvider`.
 #[derive(Clone)]
 pub(crate) struct AuthorizedHttpClient {
-    inner: reqwest::Client,
+    inner: FetchHttpClient,
     provider: Arc<dyn OAuthClientProvider>,
     server_url: url::Url,
     /// `_fetchWithInit`: the fetch a 401's `auth()` runs with.
@@ -96,7 +407,7 @@ impl AuthorizedHttpClient {
     /// (`:24-35`): `_fetch` is `fetch`, `_fetchWithInit` it with the init's
     /// headers — the custom headers the inner client sends too.
     pub(crate) fn new(
-        inner: reqwest::Client,
+        inner: FetchHttpClient,
         provider: Arc<dyn OAuthClientProvider>,
         server_url: url::Url,
         fetch: Arc<dyn FetchLike>,
@@ -194,19 +505,19 @@ impl AuthorizedHttpClient {
     }
 
     /// `send`'s 403 (`:336-362`): an `insufficient_scope` challenge
-    /// authorizes with its scope, once per challenge; any other 403 fails.
+    /// authorizes with its scope, once per challenge; any other 403 fails
+    /// with the response's `text`.
     async fn authorize_after_forbidden(
         &self,
         www_authenticate: &str,
+        text: &str,
     ) -> Result<(), AuthorizedHttpError> {
         (self.on_forbidden)(www_authenticate);
         let params = extract_www_authenticate_params(Some(www_authenticate));
         if params.error.as_deref() != Some("insufficient_scope") {
-            // `Error POSTing to endpoint: ${text}`; rmcp's error does not
-            // carry the body, so the text is empty.
             return Err(AuthorizedHttpError::Status {
                 status: 403,
-                message: "Error POSTing to endpoint: ".to_string(),
+                message: format!("Error POSTing to endpoint: {text}"),
             });
         }
         {
@@ -235,7 +546,7 @@ impl AuthorizedHttpClient {
     /// requests go through `_fetch` (`:89`, `:443`).
     fn lift_detecting_step_up(
         &self,
-        error: StreamableHttpError<reqwest::Error>,
+        error: StreamableHttpError<FetchHttpError>,
     ) -> StreamableHttpError<AuthorizedHttpError> {
         if let StreamableHttpError::InsufficientScope(forbidden) = &error {
             (self.on_forbidden)(&forbidden.www_authenticate_header);
@@ -244,12 +555,30 @@ impl AuthorizedHttpClient {
     }
 }
 
-/// rmcp's error for the inner client, as the authorized client's.
-fn lift(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpError<AuthorizedHttpError> {
+/// The inner client's error as the authorized client's: a POST's status
+/// as the same `StreamableHTTPError`.
+fn lift(error: StreamableHttpError<FetchHttpError>) -> StreamableHttpError<AuthorizedHttpError> {
+    map_client_error(error, |error| match error {
+        FetchHttpError::Fetch(error) => AuthorizedHttpError::Http(error),
+        FetchHttpError::Status { status, text, .. } => AuthorizedHttpError::Status {
+            status,
+            message: format!("Error POSTing to endpoint: {text}"),
+        },
+    })
+}
+
+/// An rmcp error with its client error mapped by `map`; the rest as they
+/// are.
+fn map_client_error<E, F>(
+    error: StreamableHttpError<E>,
+    map: impl FnOnce(E) -> F,
+) -> StreamableHttpError<F>
+where
+    E: std::error::Error + Send + Sync + 'static,
+    F: std::error::Error + Send + Sync + 'static,
+{
     match error {
-        StreamableHttpError::Client(error) => {
-            StreamableHttpError::Client(AuthorizedHttpError::Http(error))
-        }
+        StreamableHttpError::Client(error) => StreamableHttpError::Client(map(error)),
         StreamableHttpError::Sse(error) => StreamableHttpError::Sse(error),
         StreamableHttpError::Io(error) => StreamableHttpError::Io(error),
         StreamableHttpError::UnexpectedEndOfStream => StreamableHttpError::UnexpectedEndOfStream,
@@ -286,24 +615,21 @@ fn lift(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpError<Autho
 }
 
 /// A 401 the inner client reported — any 401, as the SDK's `send` and
-/// `_startOrAuthSse` take it, a challenge or not: rmcp's `AuthRequired`
-/// (a `WWW-Authenticate` came with it); a GET's bare 401 status; a POST's
-/// bare 401, which rmcp 3.5.1 reports only as the text
-/// `HTTP 401 Unauthorized: <body>`. Deviation: a POST's bare 401 whose body
-/// is a JSON-RPC error rmcp hands back as that message, a success to this
-/// client, so it is not authorized.
-fn unauthorized_challenge(error: &StreamableHttpError<reqwest::Error>) -> Option<Option<String>> {
+/// `_startOrAuthSse` take it, a challenge or not, whatever the body: a
+/// POST's status; a GET's, which rmcp's own client reports as
+/// `AuthRequired` when a `WWW-Authenticate` came with it.
+fn unauthorized_challenge(error: &StreamableHttpError<FetchHttpError>) -> Option<Option<String>> {
     match error {
+        StreamableHttpError::Client(FetchHttpError::Status {
+            status: 401,
+            www_authenticate,
+            ..
+        }) => Some(www_authenticate.clone()),
         StreamableHttpError::AuthRequired(error) => {
             Some(Some(error.www_authenticate_header.clone()))
         }
-        StreamableHttpError::Client(error)
+        StreamableHttpError::Client(FetchHttpError::Fetch(error))
             if error.status() == Some(reqwest::StatusCode::UNAUTHORIZED) =>
-        {
-            Some(None)
-        }
-        StreamableHttpError::UnexpectedServerResponse(message)
-            if message.starts_with("HTTP 401 ") =>
         {
             Some(None)
         }
@@ -377,9 +703,15 @@ impl StreamableHttpClient for AuthorizedHttpClient {
                             .map_err(client_error)?;
                         continue;
                     }
-                    if let StreamableHttpError::InsufficientScope(forbidden) = &error {
-                        let header = forbidden.www_authenticate_header.clone();
-                        self.authorize_after_forbidden(&header)
+                    // A 403 without a challenge has no `insufficient_scope`
+                    // error to read: the status error as it is.
+                    if let StreamableHttpError::Client(FetchHttpError::Status {
+                        status: 403,
+                        www_authenticate: Some(header),
+                        text,
+                    }) = &error
+                    {
+                        self.authorize_after_forbidden(header, text)
                             .await
                             .map_err(client_error)?;
                         continue;
@@ -471,5 +803,318 @@ impl StreamableHttpClient for AuthorizedHttpClient {
                 result => return result.map_err(|error| self.lift_detecting_step_up(error)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::utils::test_env::{FakeOAuthReply, FakeOAuthServer, TEST_ENV_LOCK};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn timed_out(error: &StreamableHttpError<FetchHttpError>) -> bool {
+        matches!(
+            error,
+            StreamableHttpError::Io(error)
+                if error.kind() == std::io::ErrorKind::TimedOut
+                    && error.to_string() == "The operation timed out."
+        )
+    }
+
+    fn fetch_client() -> FetchHttpClient {
+        crate::utils::tls_provider::install_crypto_provider();
+        FetchHttpClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            Duration::from_secs(60),
+        )
+    }
+
+    fn message(json: serde_json::Value) -> ClientJsonRpcMessage {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn ping() -> ClientJsonRpcMessage {
+        message(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+    }
+
+    fn initialized() -> ClientJsonRpcMessage {
+        message(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+    }
+
+    /// A server on the test's runtime that, for each connection, reads the
+    /// request's head, then writes `head`, waits `delay` and writes `body`.
+    async fn serve_slowly(head: &'static str, delay: Duration, body: &'static str) -> Arc<str> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 4096];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = stream.read(&mut chunk).await.unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    tokio::time::sleep(delay).await;
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                    // Held open: the client reads to the length it was told.
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        format!("http://{address}/mcp").into()
+    }
+
+    /// CC `wrapFetchWithTimeout` (`services/mcp/client.ts:492-550`): a POST
+    /// that gets no response headers within the timeout fails with the
+    /// fetch's `TimeoutError`. The clock is the runtime's, paused: it moves to
+    /// the next timer once every task waits — here the server holding the
+    /// request and the client waiting for its answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_post_without_response_headers_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Takes each request and never answers it.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                held.push(stream);
+            }
+        });
+        let uri: Arc<str> = format!("http://{address}/mcp").into();
+
+        let started = tokio::time::Instant::now();
+        // Bounds a request left untimed, which would otherwise wait forever.
+        let posted = tokio::time::timeout(
+            Duration::from_secs(600),
+            fetch_client().post_message(uri, ping(), None, None, HashMap::new()),
+        )
+        .await
+        .expect("the POST was never timed out");
+        assert!(posted.as_ref().is_err_and(timed_out), "{:?}", posted.err());
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        server.abort();
+    }
+
+    /// The fetch's timer ends with the response headers (`cleanup()` once
+    /// `baseFetch` resolves): a body that comes after the 60 s is read.
+    /// While the headers are on their way the clock must not jump to the
+    /// timer, which it would whenever the runtime parks before the socket
+    /// reports them; a blocking task holds the auto-advance off until they
+    /// are in.
+    #[tokio::test(start_paused = true)]
+    async fn the_fetchs_timer_ends_with_the_response_headers() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let uri = serve_slowly(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 36\r\n\r\n",
+            Duration::from_secs(90),
+            body,
+        )
+        .await;
+        assert_eq!(body.len(), 36);
+        let client = fetch_client();
+        let request = client.inner.post(uri.as_ref()).build().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || held.recv());
+
+        let started = tokio::time::Instant::now();
+        let response = client.fetch(request).await.expect("the headers");
+        release.send(()).unwrap();
+        hold.await.unwrap().unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(response.bytes().await.unwrap(), body.as_bytes());
+        assert_eq!(started.elapsed(), Duration::from_secs(90));
+    }
+
+    /// A GET — a long-lived SSE stream — has no timer
+    /// (`wrapFetchWithTimeout`'s `method === 'GET'`).
+    #[tokio::test(start_paused = true)]
+    async fn a_get_waits_for_its_headers_untimed() {
+        let uri = serve_slowly(
+            "",
+            Duration::from_secs(90),
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+        )
+        .await;
+
+        let started = tokio::time::Instant::now();
+        let streamed = fetch_client()
+            .get_stream(uri, Some("session".into()), None, None, HashMap::new())
+            .await;
+        assert!(streamed.is_ok(), "{:?}", streamed.err());
+        assert_eq!(started.elapsed(), Duration::from_secs(90));
+    }
+
+    /// `send` (`:312-365`): a POST answered not `ok` fails with its status and
+    /// body, whatever the body — a JSON-RPC error included, which rmcp's
+    /// own client would hand back as the answer.
+    #[tokio::test]
+    async fn a_post_not_ok_fails_with_its_status_and_body() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start();
+        let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"Bad"}}"#;
+        server.respond("POST /mcp", 400, body);
+        let uri: Arc<str> = format!("{}/mcp", server.base_url()).into();
+
+        let posted = fetch_client()
+            .post_message(uri, ping(), None, None, HashMap::new())
+            .await;
+        match posted {
+            Err(StreamableHttpError::Client(FetchHttpError::Status {
+                status: 400,
+                text,
+                www_authenticate: None,
+            })) => assert_eq!(text, body),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+
+    /// `Headers.get('WWW-Authenticate')` of a 401: the header's bytes as
+    /// Latin-1 — a challenge that is not ASCII is still a challenge — and
+    /// several headers joined with `, `.
+    #[tokio::test]
+    async fn a_401s_challenges_are_read_as_headers_get_reads_them() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start();
+        server.respond_with("POST /mcp", |_| FakeOAuthReply {
+            status: 401,
+            headers: vec![
+                (
+                    "www-authenticate".to_string(),
+                    r#"Bearer error_description="expiré""#.to_string(),
+                ),
+                ("www-authenticate".to_string(), "Basic".to_string()),
+            ],
+            body: String::new(),
+        });
+        let uri: Arc<str> = format!("{}/mcp", server.base_url()).into();
+
+        let posted = fetch_client()
+            .post_message(uri, ping(), None, None, HashMap::new())
+            .await;
+        match posted {
+            Err(StreamableHttpError::Client(FetchHttpError::Status {
+                status: 401,
+                www_authenticate,
+                ..
+            })) => assert_eq!(
+                www_authenticate.as_deref(),
+                // `é` sent as UTF-8, read byte by byte.
+                Some("Bearer error_description=\"expir\u{c3}\u{a9}\", Basic")
+            ),
+            other => panic!("{:?}", other.err()),
+        }
+    }
+
+    /// `send`'s answers (`:366-410`): an `ok` answer to a message without a
+    /// request is accepted unread, whatever it holds; a request's answer that
+    /// is neither an event stream nor JSON is an error.
+    #[tokio::test]
+    async fn an_ok_answer_is_read_only_for_a_request() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start();
+        server.respond_with("POST /mcp", |_| FakeOAuthReply {
+            status: 200,
+            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+            body: "ok".to_string(),
+        });
+        let uri: Arc<str> = format!("{}/mcp", server.base_url()).into();
+        let client = fetch_client();
+
+        let notified = client
+            .post_message(uri.clone(), initialized(), None, None, HashMap::new())
+            .await;
+        assert!(
+            matches!(notified, Ok(StreamableHttpPostResponse::Accepted)),
+            "{:?}",
+            notified.err()
+        );
+        let requested = client
+            .post_message(uri, ping(), None, None, HashMap::new())
+            .await;
+        assert!(
+            matches!(
+                &requested,
+                Err(StreamableHttpError::UnexpectedContentType(Some(content_type)))
+                    if content_type == "text/plain"
+            ),
+            "{:?}",
+            requested.err()
+        );
+    }
+
+    /// `_commonHeaders` (`:58-77`) spreads the request's own headers over
+    /// the token and the session; `send` then sets the content type and
+    /// `accept` (`:297-298`) over everything. No header the server's config
+    /// names fails the request.
+    #[tokio::test]
+    async fn a_posts_own_headers_go_over_the_transports_and_accept_over_all() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = FakeOAuthServer::start();
+        server.respond("POST /mcp", 202, "");
+        let uri: Arc<str> = format!("{}/mcp", server.base_url()).into();
+        let custom_headers = HashMap::from([
+            (
+                HeaderName::from_static("accept"),
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("text/plain"),
+            ),
+            (
+                HeaderName::from_static("mcp-session-id"),
+                HeaderValue::from_static("configured"),
+            ),
+            (
+                HeaderName::from_static("x-server"),
+                HeaderValue::from_static("own"),
+            ),
+        ]);
+
+        let posted = fetch_client()
+            .post_message(
+                uri,
+                initialized(),
+                Some("negotiated".into()),
+                Some("token".to_string()),
+                custom_headers,
+            )
+            .await;
+        assert!(
+            matches!(posted, Ok(StreamableHttpPostResponse::Accepted)),
+            "{:?}",
+            posted.err()
+        );
+        let requests = server.requests();
+        let values = |name: &str| -> Vec<&str> {
+            requests[0]
+                .headers
+                .iter()
+                .filter(|(header, _)| header == name)
+                .map(|(_, value)| value.as_str())
+                .collect()
+        };
+        assert_eq!(values("accept"), [STREAMABLE_HTTP_ACCEPT]);
+        assert_eq!(values("content-type"), ["application/json"]);
+        assert_eq!(values("mcp-session-id"), ["configured"]);
+        assert_eq!(values("authorization"), ["Bearer token"]);
+        assert_eq!(values("x-server"), ["own"]);
     }
 }

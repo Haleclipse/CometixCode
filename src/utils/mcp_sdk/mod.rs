@@ -5,11 +5,11 @@
 //! `auth()` and what it is built from — and the transports' authorization,
 //! ported file by file from the package's `dist/esm`: `client/auth.rs` ≙
 //! `client/auth.js`, `client/sse.rs` ≙ `client/sse.js` (the legacy SSE
-//! transport whole), `client/streamable_http.rs` ≙ the authorization part of
-//! `client/streamableHttp.js`, `shared/auth.rs` ≙ `shared/auth.js`,
+//! transport whole), `client/streamable_http.rs` ≙ `client/streamableHttp.js`'s
+//! `send` and its authorization, `shared/auth.rs` ≙ `shared/auth.js`,
 //! `shared/auth_utils.rs` ≙ `shared/auth-utils.js`, `shared/transport.rs` ≙
 //! `shared/transport.js`. rmcp carries the rest of the SDK: the protocol, the
-//! Streamable HTTP transport around the authorized client, stdio.
+//! Streamable HTTP transport sending with the carrier's clients, stdio.
 
 pub(crate) mod client;
 pub(crate) mod shared;
