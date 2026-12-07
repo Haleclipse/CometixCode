@@ -3139,10 +3139,22 @@ pub fn PromptInput<'a>(
     let theme = hooks.use_context::<Theme>();
     let exit_hint = text_input.exit_hint().map(|s| s.to_string());
     let input_is_empty = input.read().is_empty();
-    let use_brief_layout = use_app_state(&mut hooks, |state| {
-        // Maps to: CC PromptInput `isBriefOnly && !viewingAgentTaskId`.
-        state.is_brief_only && state.viewing_agent_task_id.is_none()
-    });
+    // Maps to: CC `:449-458` `briefOwnsGap`: in the brief-only view the brief
+    // spinner and idle status own the gap above the input, so the prompt
+    // drops its top margin. The read sits inside the build-feature ternary
+    // (constant for the process, so the hook order is stable).
+    let brief_owns_gap = if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    ) {
+        use_app_state(&mut hooks, |state| {
+            use crate::utils::process_env::JsTruthy;
+            state.is_brief_only && state.viewing_agent_task_id.as_deref().truthy().is_none()
+        })
+    } else {
+        false
+    };
     // Maps to: CC PromptInput `viewingAgentTaskId` → agent name/color lookup.
     let (effective_viewing_agent_name, viewing_agent_color_name) =
         use_app_state(&mut hooks, |state| {
@@ -3830,15 +3842,16 @@ pub fn PromptInput<'a>(
         .collect::<Vec<_>>();
     // Each queued row sits inside its `QueuedMessageProvider`'s paddingX
     // (`QueuedMessageContext.tsx:34`, `:42`), none in the brief-only view.
-    // The queue hides for a viewed agent, so `use_brief_layout` (brief-only
-    // and no agent in view) is that view wherever the queue shows. There, a
-    // prompt row that takes the brief layout (`UserPromptMessage.tsx:67-79`,
-    // which is `isBriefEnabled()` inlined) is a `You` label line over its
-    // text indented by two (`HighlightedThinkingText.tsx:34-42`).
+    // The queue hides for a viewed agent, so `brief_owns_gap` (brief-only and
+    // no agent in view, under the same build features) is that view wherever
+    // the queue shows. There, a prompt row that takes the brief layout
+    // (`UserPromptMessage.tsx:67-79`, which is `isBriefEnabled()` inlined) is
+    // a `You` label line over its text indented by two
+    // (`HighlightedThinkingText.tsx:34-42`).
     let queue_row_columns = text_input_columns
-        .saturating_sub(if use_brief_layout { 0 } else { 4 })
+        .saturating_sub(if brief_owns_gap { 0 } else { 4 })
         .max(1);
-    let brief_prompt_rows = use_brief_layout && crate::tools::brief_tool::is_brief_enabled();
+    let brief_prompt_rows = brief_owns_gap && crate::tools::brief_tool::is_brief_enabled();
     let queue_height = if queued_commands_viewing_agent || queue_preview_commands.is_empty() {
         0
     } else {
@@ -3996,7 +4009,7 @@ pub fn PromptInput<'a>(
     // Official PromptInput wraps with `marginTop={briefOwnsGap ? 0 : 1}`.
     // Keep margin on an outer shell so a fixed inner height + Overflow::Hidden
     // cannot collapse the blank row under LogoHeader on empty startup.
-    let prompt_margin_top = if use_brief_layout { 0u32 } else { 1u32 };
+    let prompt_margin_top = if brief_owns_gap { 0u32 } else { 1u32 };
     element! {
         View(
             flex_direction: FlexDirection::Column,
@@ -7145,18 +7158,36 @@ mod tests {
         );
     }
 
-    /// PromptInput over a store whose view is `brief_only`, with `queued` in
-    /// the command queue (cleared after); the canvas's last non-blank line.
-    /// The caller holds `TEST_QUEUE_LOCK`.
+    /// [`prompt_canvas_with_queue`]'s last non-blank line.
     fn last_prompt_line_with_queue(queued: &[String], brief_only: bool) -> String {
+        prompt_canvas_with_queue(queued, brief_only)
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The first frame of PromptInput in an 80-column terminal, over a store
+    /// whose view is `brief_only`, with `queued` in the command queue
+    /// (cleared after). The caller holds `TEST_QUEUE_LOCK`.
+    fn prompt_canvas_with_queue(queued: &[String], brief_only: bool) -> String {
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.is_brief_only = brief_only;
+        prompt_canvas_over(queued, initial)
+    }
+
+    /// [`prompt_canvas_with_queue`] over a given initial state.
+    fn prompt_canvas_over(
+        queued: &[String],
+        initial: crate::state::app_state_store::AppState,
+    ) -> String {
         crate::utils::message_queue_manager::clear_command_queue();
         for value in queued {
             crate::utils::message_queue_manager::enqueue(
                 crate::utils::message_queue_manager::QueuedCommand::new(value.clone(), "prompt"),
             );
         }
-        let mut initial = crate::state::app_state_store::AppState::default();
-        initial.is_brief_only = brief_only;
         let mut app = element! {
             ContextProvider(value: Context::owned(
                 crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
@@ -7184,11 +7215,85 @@ mod tests {
         });
         crate::utils::message_queue_manager::clear_command_queue();
         canvas
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default()
-            .to_string()
+    }
+
+    /// CC `:449-458`, `:2979` with KAIROS_BRIEF on, as in the production
+    /// build: the brief-only view's spinner owns the gap above the input, so
+    /// the prompt starts at its border instead of a blank row.
+    #[test]
+    fn the_brief_only_view_owns_the_gap_above_the_prompt() {
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let first_line = |brief_only: bool| {
+            prompt_canvas_with_queue(&[], brief_only)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(
+            first_line(false).trim().is_empty(),
+            "{:?}",
+            first_line(false)
+        );
+        assert!(
+            first_line(true).trim_start().starts_with('─'),
+            "{:?}",
+            first_line(true)
+        );
+    }
+
+    /// Without the brief build features the view is never read: the gap
+    /// stays. Set before mounting.
+    #[test]
+    fn the_prompt_keeps_its_gap_without_the_brief_build_features() {
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, false);
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let canvas = prompt_canvas_with_queue(&[], true);
+        let first_line = canvas.lines().next().unwrap_or_default();
+        assert!(first_line.trim().is_empty(), "canvas=\n{canvas}");
+    }
+
+    /// KAIROS alone is the other arm of the build gate. Set before mounting.
+    #[test]
+    fn kairos_alone_lets_the_brief_only_view_own_the_gap() {
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, true);
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let canvas = prompt_canvas_with_queue(&[], true);
+        let first_line = canvas.lines().next().unwrap_or_default();
+        assert!(
+            first_line.trim_start().starts_with('─'),
+            "canvas=\n{canvas}"
+        );
+    }
+
+    /// CC `:454-458`: a viewed agent keeps the gap, and an empty task id is
+    /// no agent, by JS truthiness.
+    #[test]
+    fn a_viewed_agent_keeps_the_gap_in_the_brief_only_view() {
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        let first_line = |viewing: &str| {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            initial.is_brief_only = true;
+            initial.viewing_agent_task_id = Some(viewing.to_string());
+            let canvas = prompt_canvas_over(&[], initial);
+            canvas.lines().next().unwrap_or_default().to_string()
+        };
+        assert!(first_line("a").trim().is_empty(), "{:?}", first_line("a"));
+        assert!(
+            first_line("").trim_start().starts_with('─'),
+            "{:?}",
+            first_line("")
+        );
     }
 
     /// The prompt's height counts each queued row as it lays out, inside its

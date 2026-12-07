@@ -16,6 +16,7 @@ pub mod add_dir;
 pub mod advisor;
 pub mod agents;
 pub mod branch;
+pub mod brief;
 pub mod btw;
 pub mod clear;
 pub mod color;
@@ -889,6 +890,27 @@ fn commands() -> Vec<Command> {
             .executable(execution::call_sandbox),
     ];
 
+    // Maps to CC `commands.ts:66-68`, `:324`: `/brief` is in the list only
+    // under `feature('KAIROS') || feature('KAIROS_BRIEF')`, after `vim` (the
+    // web, fork, buddy and proactive entries between them have no port).
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    ) {
+        let after_vim = result
+            .iter()
+            .position(|command| command.name == "vim")
+            .map_or(result.len(), |index| index + 1);
+        result.insert(
+            after_vim,
+            Command::local_ui(brief::NAME, brief::DESCRIPTION)
+                .enabled_when(brief::is_enabled)
+                .immediate()
+                .executable(brief::call),
+        );
+    }
+
     // Maps to CC `!isUsing3PServices() ? [logout, login()] : []`.
     if !is_using_3p_services() {
         result.push(logout::command().enabled_when(logout_enabled));
@@ -1581,11 +1603,12 @@ mod tests {
         let _demo = EnvVarGuard::unset("IS_DEMO");
 
         let catalog = commands();
-        // 71 direct descriptors + provider-conditioned logout/login + internal /version.
+        // 72 direct descriptors (with /brief, under KAIROS_BRIEF) +
+        // provider-conditioned logout/login + internal /version.
         let base_len = if crate::utils::build_profile::build_audience().is_internal() {
-            72
+            73
         } else {
-            71
+            72
         };
         assert!(catalog.len() == base_len || catalog.len() == base_len + 2);
         assert_eq!(
@@ -1657,6 +1680,7 @@ mod tests {
             "usage",
             "insights",
             "vim",
+            "brief",
             "think-back",
             "thinkback-play",
             "permissions",
@@ -1974,6 +1998,54 @@ mod tests {
         );
         let _feature = FeatureOverrideGuard::set(FeatureFlag::ForkSubagent, true);
         assert_eq!(branch_aliases(), (Vec::new(), None));
+    }
+
+    /// CC `commands.ts:66-68`, `:324` with KAIROS_BRIEF on, as in the
+    /// production build: `/brief` is in the list, right after `/vim`.
+    #[test]
+    fn the_production_build_lists_brief_after_vim() {
+        let catalog = commands();
+        let vim = catalog
+            .iter()
+            .position(|command| command.name == "vim")
+            .expect("/vim is declared");
+        assert_eq!(catalog[vim + 1].name, "brief");
+    }
+
+    /// `tengu_kairos_brief_config` leaves the listed `/brief` disabled.
+    #[test]
+    fn the_production_build_leaves_brief_disabled() {
+        let catalog = commands();
+        let brief = find_command("brief", &catalog).expect("/brief is declared");
+        assert!(!is_command_enabled(brief));
+        let _config = FeatureOverrideGuard::set(FeatureFlag::KairosBriefConfig, true);
+        assert!(is_command_enabled(brief));
+    }
+
+    /// CC `brief.ts:47-57`: an immediate local UI command.
+    #[test]
+    fn brief_is_an_immediate_local_ui_command() {
+        let catalog = commands();
+        let brief = find_command("brief", &catalog).expect("/brief is declared");
+        assert_eq!(brief.kind, CommandKind::LocalUi);
+        assert!(brief.immediate);
+        assert_eq!(command_description(brief), "Toggle brief-only mode");
+    }
+
+    /// Without the brief build features the list has no `/brief`.
+    #[test]
+    fn no_brief_command_without_the_brief_build_features() {
+        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, false);
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        assert!(find_command("brief", &commands()).is_none());
+    }
+
+    /// KAIROS alone is the other arm of the build gate.
+    #[test]
+    fn kairos_alone_lists_brief() {
+        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, true);
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        assert!(find_command("brief", &commands()).is_some());
     }
 
     /// CC 2.1.88's `commands/fork/index.ts` is a `@generated-stub` (`export {}`

@@ -139,6 +139,9 @@ pub enum FeatureFlag {
     /// Maps to CC GrowthBook `tengu_review_bughunter_config`'s `enabled`
     /// (`commands/review/ultrareviewEnabled.ts:8-14`, fallback `null`).
     UltrareviewConfig,
+    /// Maps to CC GrowthBook `tengu_kairos_brief_config`'s
+    /// `enable_slash_command` (`commands/brief.ts:20-45`, default false).
+    KairosBriefConfig,
     /// Maps to CC GrowthBook `tengu_hive_evidence` (TodoWrite verification nudge).
     HiveEvidence,
     /// Maps to CC GrowthBook `tengu_destructive_command_warning`.
@@ -590,6 +593,12 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         note: "CC's own fallback is null, so cfg?.enabled === true is false (ultrareviewEnabled.ts:8-14): /ultrareview is hidden and the prompt neither highlights the ultrareview keyword nor announces it (PromptInput.tsx:750-755, :984-994, :1060-1069).",
     },
     FeatureSwitch {
+        flag: FeatureFlag::KairosBriefConfig,
+        cc_growthbook_name: "tengu_kairos_brief_config",
+        enabled: false,
+        note: "DEFAULT_BRIEF_CONFIG has enable_slash_command: false (brief.ts:29-31), the value a malformed or absent config falls back to: /brief is not enabled.",
+    },
+    FeatureSwitch {
         flag: FeatureFlag::HiveEvidence,
         cc_growthbook_name: "tengu_hive_evidence",
         enabled: false,
@@ -870,6 +879,7 @@ mod tests {
             "ULTRATHINK",
             "tengu_turtle_carbon",
             "tengu_review_bughunter_config",
+            "tengu_kairos_brief_config",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }
