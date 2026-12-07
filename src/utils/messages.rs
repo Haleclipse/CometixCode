@@ -1100,10 +1100,16 @@ pub fn get_messages_after_compact_boundary_with_options(
 ) -> Vec<crate::types::message::Message> {
     let boundary_index = find_last_compact_boundary_index(messages);
     let sliced = messages[boundary_index.unwrap_or(0)..].to_vec();
-    if options.include_snipped {
-        sliced
-    } else {
+    // CC `messages.ts:4648`: the snipped view is projected only under
+    // `feature('HISTORY_SNIP')`, off in the production build.
+    if !options.include_snipped
+        && crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::HistorySnip,
+        )
+    {
         crate::services::compact::snip_projection::project_snipped_view(sliced)
+    } else {
+        sliced
     }
 }
 

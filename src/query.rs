@@ -801,7 +801,12 @@ where
             model_messages.push(attachment.model_message);
         }
     }
-    let mut budget_tracker = token_budget::create_budget_tracker();
+    // CC `query.ts:280`: `feature('TOKEN_BUDGET') ? createBudgetTracker() :
+    // null`, off in the production build.
+    let mut budget_tracker = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TokenBudget,
+    )
+    .then(token_budget::create_budget_tracker);
     let mut turn_output_tokens = 0i64;
     let mut max_output_tokens_recovery_count = 0u32;
     // Maps to CC `query.ts` `State.hasAttemptedReactiveCompact`: prevents
@@ -954,29 +959,36 @@ where
             // tool_result batches are replaced in-memory with the official cleared
             // content marker instead of persisted previews.
 
-            // Maps to: CC `query.ts` `snipCompactIfNeeded(...)` before
-            // microcompact. In this source snapshot both `snipCompact.ts` and
-            // `tools/SnipTool/prompt.ts` are generated empty stubs, so Rust keeps a
-            // safe no-op at the official control-flow point and only threads the
-            // official `tokensFreed` value into autocompact.
-            let snip_result =
-                crate::services::compact::snip_compact::snip_compact_if_needed(messages_for_query);
-            // CC query.ts:406-407 `yield snipResult.boundaryMessage` — a whole
-            // Message. Snip boundaries do not trip the REPL's compact reset
-            // (isCompactBoundaryMessage checks subtype 'compact_boundary'
-            // only, utils/messages.ts:4608-4612), so they append like any
-            // other yielded message (REPL.tsx:3496).
-            for boundary_message in snip_result.boundary_messages {
-                if event_tx
-                    .send(QueryEvent::Message(boundary_message))
-                    .await
-                    .is_err()
-                {
-                    return Ok(transitions::Terminal::new("aborted_streaming"));
+            // Maps to: CC `query.ts:400-409` `snipCompactIfNeeded(...)` before
+            // microcompact, under `feature('HISTORY_SNIP')` (off in the
+            // production build). In this source snapshot both `snipCompact.ts`
+            // and `tools/SnipTool/prompt.ts` are generated empty stubs, so Rust
+            // keeps a safe no-op at the official control-flow point and only
+            // threads the official `tokensFreed` value into autocompact.
+            let mut snip_tokens_freed = 0;
+            if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::HistorySnip,
+            ) {
+                let snip_result = crate::services::compact::snip_compact::snip_compact_if_needed(
+                    messages_for_query,
+                );
+                // CC query.ts:406-407 `yield snipResult.boundaryMessage` — a
+                // whole Message. Snip boundaries do not trip the REPL's compact
+                // reset (isCompactBoundaryMessage checks subtype
+                // 'compact_boundary' only, utils/messages.ts:4608-4612), so
+                // they append like any other yielded message (REPL.tsx:3496).
+                for boundary_message in snip_result.boundary_messages {
+                    if event_tx
+                        .send(QueryEvent::Message(boundary_message))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(transitions::Terminal::new("aborted_streaming"));
+                    }
                 }
+                snip_tokens_freed = snip_result.tokens_freed;
+                messages_for_query = snip_result.messages;
             }
-            let snip_tokens_freed = snip_result.tokens_freed;
-            messages_for_query = snip_result.messages;
 
             // Maps to: CC `query.ts` `deps.microcompact(messagesForQuery,
             // toolUseContext, querySource)` before `deps.autocompact(...)`.
@@ -1006,26 +1018,39 @@ where
                     return Ok(transitions::Terminal::new("aborted_streaming"));
                 }
             }
+            // CC `query.ts:423-425`: `feature('CACHED_MICROCOMPACT') ?
+            // compactionInfo?.pendingCacheEdits : undefined`.
             pending_cache_edits = microcompact_result
                 .compaction_info
-                .and_then(|info| info.pending_cache_edits);
+                .and_then(|info| info.pending_cache_edits)
+                .filter(|_| {
+                    crate::utils::feature_flags::feature_enabled(
+                        crate::utils::feature_flags::FeatureFlag::CachedMicrocompact,
+                    )
+                });
             messages_for_query = microcompact_result.messages;
 
-            // Maps to: CC `query.ts` `contextCollapse.applyCollapsesIfNeeded(...)`
-            // after microcompact and before autocompact. The current service is a
-            // store-backed no-op seam until context collapse operations are ported.
-            let collapse_context = loop_local_tool_use_context(
-                &params,
-                messages_for_query.clone(),
-                Some(query_tracking.clone()),
-                &abort_controller,
-            );
-            let collapse_result = crate::services::context_collapse::apply_collapses_if_needed(
-                messages_for_query,
-                &collapse_context,
-                &params.query_source,
-            );
-            messages_for_query = collapse_result.messages;
+            // Maps to: CC `query.ts:440-447` `contextCollapse.applyCollapsesIfNeeded(...)`
+            // after microcompact and before autocompact, under
+            // `feature('CONTEXT_COLLAPSE')` (off in the production build). The
+            // current service is a store-backed no-op seam until context
+            // collapse operations are ported.
+            if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::ContextCollapse,
+            ) {
+                let collapse_context = loop_local_tool_use_context(
+                    &params,
+                    messages_for_query.clone(),
+                    Some(query_tracking.clone()),
+                    &abort_controller,
+                );
+                let collapse_result = crate::services::context_collapse::apply_collapses_if_needed(
+                    messages_for_query,
+                    &collapse_context,
+                    &params.query_source,
+                );
+                messages_for_query = collapse_result.messages;
+            }
 
             // Maps to: CC `query.ts` `deps.autocompact(...)` and
             // `buildPostCompactMessages(compactionResult)` before the model call.
@@ -1193,8 +1218,16 @@ where
                     .iter()
                     .rposition(|message| matches!(message, Message::User(_)))
             });
-            let cached_mc_pinned_edits =
-                crate::services::compact::micro_compact::get_pinned_cache_edits();
+            // CC `claude.ts:1532`: `cachedMCEnabled ? getPinnedCacheEdits() :
+            // []`, where cachedMCEnabled needs `feature('CACHED_MICROCOMPACT')`
+            // (`:1190`).
+            let cached_mc_pinned_edits = if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::CachedMicrocompact,
+            ) {
+                crate::services::compact::micro_compact::get_pinned_cache_edits()
+            } else {
+                Vec::new()
+            };
             // CC `:667` `getToolPermissionContext` reads `getAppState()` again
             // when the request is made, every attempt.
             permission_context = live_permission_context(&params.tool_use_context);
@@ -2241,8 +2274,12 @@ where
             }
             // CC `claude.ts:2833-2836` follows `queryModel`'s try/catch, which
             // returns on a user abort (`:2794-2799`): an aborted request,
-            // even one aborted before the stream opened, marks nothing.
-            if !abort_controller.is_aborted() {
+            // even one aborted before the stream opened, marks nothing. The
+            // mark itself sits under `feature('CACHED_MICROCOMPACT')`.
+            if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::CachedMicrocompact,
+            ) && !abort_controller.is_aborted()
+            {
                 crate::services::compact::micro_compact::mark_tools_sent_to_api_state();
             }
         }
@@ -2368,8 +2405,16 @@ where
                 // context-collapse gets the first chance only for prompt-too-long
                 // overflow, then reactive compact gets the common recovery slot.
                 // If neither can recover, the API error surfaces before stop
-                // hooks to avoid error→hook retry spirals.
-                if !is_withheld_media {
+                // hooks to avoid error→hook retry spirals. The collapse drain
+                // runs only under `feature('CONTEXT_COLLAPSE')`
+                // (query.ts:1089-1093, off in the production build); its
+                // "previous transition is not collapse_drain_retry" conjunct is
+                // not tracked here.
+                if !is_withheld_media
+                    && crate::utils::feature_flags::feature_enabled(
+                        crate::utils::feature_flags::FeatureFlag::ContextCollapse,
+                    )
+                {
                     let collapse_recovery =
                         crate::services::context_collapse::recover_from_overflow(
                             messages_for_query.clone(),
@@ -2580,54 +2625,60 @@ where
             }
 
             turn_output_tokens += assistant_output_tokens(&assistant_messages);
-            match token_budget::check_token_budget(
-                &mut budget_tracker,
-                None,
-                params.token_budget,
-                turn_output_tokens,
-            ) {
-                token_budget::TokenBudgetDecision::Continue(decision) => {
-                    model_messages = messages_for_query.clone();
-                    model_messages.extend(
-                        assistant_messages
-                            .iter()
-                            .cloned()
-                            .map(crate::types::message::Message::Assistant),
-                    );
-                    let nudge_user_message = crate::types::message::UserMessage {
-                        uuid: uuid::Uuid::new_v4().to_string(),
-                        timestamp: chrono::Utc::now(),
-                        // CC `createUserMessage({ content: decision.nudgeMessage,
-                        // isMeta: true })` (query.ts:1324-1327).
-                        content: vec![crate::types::message::UserContent::MetaText(
-                            decision.nudge_message,
-                        )],
-                        is_compact_summary: false,
-                        plan_content: None,
-                        image_paste_ids: None,
-                        is_visible_in_transcript_only: false,
-                        mcp_meta: None,
-                        source_tool_assistant_uuid: None,
-                        permission_mode: None,
-                        origin: None,
-                        summarize_metadata: None,
-                    };
-                    // CC `query.ts:1309-1340` — same shape as the
-                    // max_output_tokens recovery message above: the nudge goes
-                    // into the next `State.messages` and is never yielded.
-                    model_messages.push(crate::types::message::Message::User(nudge_user_message));
-                    max_output_tokens_override = None;
-                    stop_hook_active = None;
-                    if transitions::Continue::with_reason("token_budget_continuation")
-                        .should_continue_query_loop()
-                    {
-                        continue 'query_loop;
-                    }
-                }
-                token_budget::TokenBudgetDecision::Stop(_decision) => {
-                    return Ok(transitions::Terminal::new("completed"));
+            // CC `query.ts:1308-1358`: the budget check runs only under
+            // `feature('TOKEN_BUDGET')`; every other path completes the turn.
+            if let Some(budget_tracker) = budget_tracker.as_mut()
+                && let token_budget::TokenBudgetDecision::Continue(decision) =
+                    token_budget::check_token_budget(
+                        budget_tracker,
+                        None,
+                        params.token_budget,
+                        turn_output_tokens,
+                    )
+            {
+                model_messages = messages_for_query.clone();
+                model_messages.extend(
+                    assistant_messages
+                        .iter()
+                        .cloned()
+                        .map(crate::types::message::Message::Assistant),
+                );
+                let nudge_user_message = crate::types::message::UserMessage {
+                    uuid: uuid::Uuid::new_v4().to_string(),
+                    timestamp: chrono::Utc::now(),
+                    // CC `createUserMessage({ content: decision.nudgeMessage,
+                    // isMeta: true })` (query.ts:1324-1327).
+                    content: vec![crate::types::message::UserContent::MetaText(
+                        decision.nudge_message,
+                    )],
+                    is_compact_summary: false,
+                    plan_content: None,
+                    image_paste_ids: None,
+                    is_visible_in_transcript_only: false,
+                    mcp_meta: None,
+                    source_tool_assistant_uuid: None,
+                    permission_mode: None,
+                    origin: None,
+                    summarize_metadata: None,
+                };
+                // CC `query.ts:1309-1340` — same shape as the
+                // max_output_tokens recovery message above: the nudge goes
+                // into the next `State.messages` and is never yielded.
+                model_messages.push(crate::types::message::Message::User(nudge_user_message));
+                // CC `query.ts:1332-1334`: the continued state resets the
+                // max-output-tokens recovery count, the reactive-compact
+                // attempt and the output-token override.
+                max_output_tokens_recovery_count = 0;
+                has_attempted_reactive_compact = false;
+                max_output_tokens_override = None;
+                stop_hook_active = None;
+                if transitions::Continue::with_reason("token_budget_continuation")
+                    .should_continue_query_loop()
+                {
+                    continue 'query_loop;
                 }
             }
+            return Ok(transitions::Terminal::new("completed"));
         }
 
         // CC's StreamingToolExecutor owns one live ToolUseContext. If a
@@ -3583,9 +3634,9 @@ fn should_preempt_context_blocking_limit_with_owners(
     autocompact_compacted: bool,
     context_collapse_owns_overflow: bool,
 ) -> bool {
-    // Maps to CC `query.ts` hard blocking-limit guard after autocompact: skip
-    // the synthetic prompt-too-long preempt when the current call is itself a
-    // compact/session-memory/marble-origami reducer. Those sources must reach
+    // Maps to CC `query.ts:625-631` hard blocking-limit guard after
+    // autocompact: skip the synthetic prompt-too-long preempt when the current
+    // call is itself a compact/session-memory reducer. Those sources must reach
     // the model so they can shrink context instead of deadlocking on the guard.
     // Also skip when context-collapse owns recovery: upstream lets collapse see
     // the real API overflow instead of starving it with a synthetic preempt.
@@ -3594,7 +3645,7 @@ fn should_preempt_context_blocking_limit_with_owners(
     }
     !matches!(
         query_source,
-        QuerySource::Compact | QuerySource::SessionMemory | QuerySource::MarbleOrigami
+        QuerySource::Compact | QuerySource::SessionMemory
     )
 }
 
@@ -5004,7 +5055,10 @@ mod tests {
     use crate::types::permissions::{
         PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
     };
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+    };
 
     /// An ask the test answers through `answer` (or never, to leave it
     /// pending).
@@ -5935,7 +5989,8 @@ mod tests {
             &QuerySource::SessionMemory,
             false
         ));
-        assert!(!should_preempt_context_blocking_limit(
+        // `query.ts:625-631` spares only compact and session_memory.
+        assert!(should_preempt_context_blocking_limit(
             &QuerySource::MarbleOrigami,
             false
         ));
@@ -8761,9 +8816,12 @@ mod tests {
         assert!(saw_media_error);
     }
 
+    /// CC `query.ts:800-809` (withhold), `:1089-1093` (drain) and `:1176`
+    /// (surface) under `feature('CONTEXT_COLLAPSE')`.
     #[test]
     fn query_actor_withholds_prompt_too_long_for_context_collapse_before_surface() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _context_collapse = FeatureOverrideGuard::set(FeatureFlag::ContextCollapse, true);
         crate::utils::process_env::set("CLAUDE_CONTEXT_COLLAPSE", "1");
 
         #[derive(Clone, Debug)]
@@ -11007,13 +11065,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn query_actor_defers_cached_microcompact_boundary_until_api_usage_delta() {
-        let _cached_mc_guard = crate::services::compact::micro_compact::TEST_CACHED_MC_LOCK
-            .lock()
-            .unwrap();
-        crate::services::compact::micro_compact::reset_microcompact_state();
-
+    /// Runs a turn whose microcompact queues a cache edit for
+    /// `toolu_cached_old`; returns the terminal, the requests and the events.
+    fn run_cached_microcompact_turn() -> (
+        transitions::Terminal,
+        Vec<crate::query::deps::CallModelRequest>,
+        Vec<QueryEvent>,
+    ) {
         #[derive(Clone, Debug)]
         struct CachedMcDeps {
             seen_requests:
@@ -11107,9 +11165,25 @@ mod tests {
                 event_tx,
                 command_rx,
             ));
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        let requests = std::mem::take(&mut *seen_requests.lock().unwrap());
+        (terminal, requests, events)
+    }
+
+    /// CC `query.ts:423-425`, `:870-890` under `feature('CACHED_MICROCOMPACT')`.
+    #[test]
+    fn query_actor_defers_cached_microcompact_boundary_until_api_usage_delta() {
+        let _cached_mc_guard = crate::services::compact::micro_compact::TEST_CACHED_MC_LOCK
+            .lock()
+            .unwrap();
+        crate::services::compact::micro_compact::reset_microcompact_state();
+        let _cached_microcompact = FeatureOverrideGuard::set(FeatureFlag::CachedMicrocompact, true);
+        let (terminal, requests, events) = run_cached_microcompact_turn();
 
         assert_eq!(terminal.reason, "completed");
-        let requests = seen_requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].options.cached_mc_enabled);
         assert_eq!(
@@ -11121,9 +11195,8 @@ mod tests {
                 .map(|edit| edit.cache_reference.as_str()),
             Some("toolu_cached_old")
         );
-        drop(requests);
         let mut saw_boundary = false;
-        while let Ok(event) = event_rx.try_recv() {
+        for event in events {
             // CC query.ts:884: the deferred cached-MC boundary is a whole
             // system Message yield, not a render-only row.
             if let QueryEvent::Message(crate::types::message::Message::System(
@@ -11142,6 +11215,29 @@ mod tests {
             }
         }
         assert!(saw_boundary);
+    }
+
+    /// `CACHED_MICROCOMPACT` is off in the production build (SrcRef
+    /// `scripts/build.ts:55`): queued cache edits never reach the request,
+    /// and no deferred boundary follows.
+    #[test]
+    fn the_production_build_sends_no_cache_edits() {
+        let _cached_mc_guard = crate::services::compact::micro_compact::TEST_CACHED_MC_LOCK
+            .lock()
+            .unwrap();
+        crate::services::compact::micro_compact::reset_microcompact_state();
+        let (terminal, requests, events) = run_cached_microcompact_turn();
+
+        assert_eq!(terminal.reason, "completed");
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].options.cached_mc_enabled);
+        assert!(requests[0].options.cached_mc_new_cache_edits.is_none());
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            QueryEvent::Message(crate::types::message::Message::System(
+                crate::types::message::SystemMessage::MicrocompactBoundary { .. }
+            ))
+        )));
     }
 
     #[test]
@@ -12089,8 +12185,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn query_actor_token_budget_continue_adds_nudge_to_next_request() {
+    /// What a `+1k` turn left behind: the terminal, each request's messages,
+    /// the actor's events and each request's query tracking.
+    type TokenBudgetTurn = (
+        transitions::Terminal,
+        Vec<Vec<crate::types::message::Message>>,
+        Vec<QueryEvent>,
+        Vec<Option<crate::services::api::claude::QueryChainTracking>>,
+    );
+
+    /// Runs a turn whose prompt asks for 1k output tokens and whose first
+    /// answer spends 500.
+    fn run_token_budget_turn() -> TokenBudgetTurn {
         #[derive(Clone, Debug)]
         struct BudgetDeps {
             calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -12179,9 +12285,23 @@ mod tests {
                 event_tx,
                 command_rx,
             ));
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        let seen = std::mem::take(&mut *seen_messages.lock().unwrap());
+        let tracking = std::mem::take(&mut *seen_tracking.lock().unwrap());
+        (terminal, seen, events, tracking)
+    }
+
+    /// CC `query.ts:1308-1358` under `feature('TOKEN_BUDGET')`: a turn short
+    /// of its budget continues with a meta nudge.
+    #[test]
+    fn query_actor_token_budget_continue_adds_nudge_to_next_request() {
+        let _token_budget = FeatureOverrideGuard::set(FeatureFlag::TokenBudget, true);
+        let (terminal, seen, events, tracking) = run_token_budget_turn();
 
         assert_eq!(terminal.reason, "completed");
-        let seen = seen_messages.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert!(seen[1].iter().any(|message| matches!(
             message,
@@ -12195,10 +12315,6 @@ mod tests {
         // CC `query.ts:1309-1340` never yields the nudge — it only lands in
         // the next `State.messages`. Emitting it would put it in REPL history
         // and, through `useLogMessages`, in the transcript CC never writes.
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(event);
-        }
         assert!(
             !events.iter().any(|event| matches!(
                 event,
@@ -12212,7 +12328,6 @@ mod tests {
             )),
             "the token-budget nudge must not cross the actor boundary"
         );
-        let tracking = seen_tracking.lock().unwrap();
         assert_eq!(tracking.len(), 2);
         let first = tracking[0]
             .as_ref()
@@ -12223,6 +12338,16 @@ mod tests {
         assert_eq!(first.depth, 0);
         assert_eq!(second.depth, 1);
         assert_eq!(first.chain_id, second.chain_id);
+    }
+
+    /// `TOKEN_BUDGET` is off in the production build (SrcRef
+    /// `scripts/build.ts:56`): the same turn completes after its first answer.
+    #[test]
+    fn the_production_build_completes_a_turn_short_of_its_token_budget() {
+        let (terminal, seen, _events, _tracking) = run_token_budget_turn();
+
+        assert_eq!(terminal.reason, "completed");
+        assert_eq!(seen.len(), 1);
     }
 
     #[test]

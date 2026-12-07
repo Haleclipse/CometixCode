@@ -23,7 +23,11 @@ pub fn run_post_compact_cleanup(query_source: Option<&QuerySource>) {
     crate::services::compact::micro_compact::reset_microcompact_state();
 
     if is_main_thread {
-        if crate::services::context_collapse::is_context_collapse_enabled() {
+        // CC `postCompactCleanup.ts:42-48`: under the build feature alone,
+        // without asking whether collapse is enabled.
+        if crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::ContextCollapse,
+        ) {
             crate::services::context_collapse::reset_context_collapse();
         }
         // Clear both the memoized outer user-context layer and the underlying

@@ -112,7 +112,7 @@ pub fn get_system_prompt_with_settings(
         dangerous_uncached_system_prompt_section, resolve_system_prompt_sections,
         system_prompt_section,
     };
-    let dynamic_sections = vec![
+    let mut dynamic_sections = vec![
         system_prompt_section("session_guidance", || {
             get_session_specific_guidance_section(&enabled_tools, &skill_tool_commands)
         }),
@@ -152,9 +152,17 @@ pub fn get_system_prompt_with_settings(
         system_prompt_section("summarize_tool_results", || {
             Some(SUMMARIZE_TOOL_RESULTS_SECTION.to_string())
         }),
-        system_prompt_section("token_budget", || Some(TOKEN_BUDGET_SECTION.to_string())),
-        system_prompt_section("brief", get_brief_section),
     ];
+    // CC `prompts.ts:538-551`: the section exists only under
+    // `feature('TOKEN_BUDGET')`, off in the production build.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TokenBudget,
+    ) {
+        dynamic_sections.push(system_prompt_section("token_budget", || {
+            Some(TOKEN_BUDGET_SECTION.to_string())
+        }));
+    }
+    dynamic_sections.push(system_prompt_section("brief", get_brief_section));
     prompt.extend(
         resolve_system_prompt_sections(dynamic_sections)
             .into_iter()
@@ -833,7 +841,8 @@ fn should_use_global_cache_scope() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     // Test-only RAII fixture; no runtime counterpart or additional dependency.
     struct TestDir(std::path::PathBuf);
@@ -1061,17 +1070,37 @@ mod tests {
             .iter()
             .position(|section| section == SUMMARIZE_TOOL_RESULTS_SECTION)
             .expect("summarize section");
-        let token_budget_idx = prompt
-            .iter()
-            .position(|section| section == TOKEN_BUDGET_SECTION)
-            .expect("token budget section");
 
         assert!(env_idx < language_idx);
         assert!(language_idx < output_style_idx);
         assert!(output_style_idx < summarize_idx);
-        assert!(summarize_idx < token_budget_idx);
         assert!(prompt[language_idx].contains("Always respond in French"));
         assert!(prompt[output_style_idx].contains("# Explanatory Style Active"));
+        // `feature('TOKEN_BUDGET')` is off in the production build
+        // (prompts.ts:538-551), so the section is not there.
+        assert!(!prompt.iter().any(|section| section == TOKEN_BUDGET_SECTION));
+    }
+
+    /// CC `prompts.ts:538-551`: under `feature('TOKEN_BUDGET')` the
+    /// token_budget section follows summarize_tool_results.
+    #[test]
+    fn the_token_budget_section_follows_tool_result_advice_under_its_build_feature() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _token_budget = FeatureOverrideGuard::set(FeatureFlag::TokenBudget, true);
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let _auto_memory = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        let settings = crate::utils::settings::types::SettingsJson::default();
+        let prompt = get_system_prompt_with_settings(&[], "claude-sonnet-4-6", &[], &[], &settings);
+
+        let summarize_idx = prompt
+            .iter()
+            .position(|section| section == SUMMARIZE_TOOL_RESULTS_SECTION)
+            .expect("summarize section");
+        let token_budget_idx = prompt
+            .iter()
+            .position(|section| section == TOKEN_BUDGET_SECTION)
+            .expect("token budget section");
+        assert_eq!(token_budget_idx, summarize_idx + 1);
     }
 
     #[test]

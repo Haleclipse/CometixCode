@@ -130,6 +130,16 @@ pub fn turn_workload(
         .then(|| first.clone())
 }
 
+/// Maps to CC `REPL.tsx:3903-3907`: a turn's token budget is parsed from its
+/// input only under `feature('TOKEN_BUDGET')`, off in the production build.
+fn turn_token_budget(input: &str) -> Option<i64> {
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TokenBudget,
+    )
+    .then(|| parse_token_budget(input))
+    .flatten()
+}
+
 /// Maps to CC `types/textInputTypes.ts:367-369` `isValidImagePaste`: an
 /// image paste with content.
 pub fn is_valid_image_paste(
@@ -191,7 +201,7 @@ impl HandlePromptSubmit {
         input: String,
     ) -> HandlePromptSubmitResult {
         let turn_id = Uuid::new_v4().to_string();
-        let token_budget = parse_token_budget(&input);
+        let token_budget = turn_token_budget(&input);
         let tool_use_context = crate::tool::ToolUseContext::default();
         let processed = process_user_input(ProcessUserInputParams {
             input: super::process_user_input::PromptValue::Text(input.clone()),
@@ -257,7 +267,7 @@ impl HandlePromptSubmit {
         processed: ProcessUserInputBaseResult,
         tool_permission_context: ToolPermissionContext,
     ) -> HandlePromptSubmitResult {
-        let token_budget = parse_token_budget(&input);
+        let token_budget = turn_token_budget(&input);
         let query_params = processed.should_query.then(|| QueryParams {
             turn_id,
             input,
@@ -561,7 +571,7 @@ impl HandlePromptSubmit {
         processed: ProcessUserInputBaseResult,
         tool_use_context: crate::tool::ToolUseContext,
     ) -> HandlePromptSubmitResult {
-        let token_budget = parse_token_budget(&input);
+        let token_budget = turn_token_budget(&input);
         let query_params = processed.should_query.then(|| QueryParams {
             turn_id,
             input,
@@ -598,7 +608,8 @@ impl HandlePromptSubmit {
 mod tests {
     use super::*;
     use crate::types::message::{RenderableMessageKind, UserContent};
-    use crate::utils::test_env::{IsolatedProjectSettings, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{FeatureOverrideGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
 
     #[test]
     fn active_prompt_and_bash_inputs_queue_after_immediate_ui_is_checked() {
@@ -1029,8 +1040,10 @@ mod tests {
         )));
     }
 
+    /// CC `REPL.tsx:3903-3907` under `feature('TOKEN_BUDGET')`.
     #[tokio::test(flavor = "current_thread")]
     async fn handle_prompt_submit_deferred_query_carries_parsed_token_budget() {
+        let _token_budget = FeatureOverrideGuard::set(FeatureFlag::TokenBudget, true);
         let handler = HandlePromptSubmit::new(std::sync::Arc::new(
             crate::commands::declared_commands_for_tests(),
         ));
@@ -1059,6 +1072,24 @@ mod tests {
             Some(permission_context)
         );
         assert!(result.pending.is_empty());
+    }
+
+    /// `TOKEN_BUDGET` is off in the production build (SrcRef
+    /// `scripts/build.ts:56`): a "+500k" prompt sets no budget.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_production_build_parses_no_token_budget_from_a_prompt() {
+        let handler = HandlePromptSubmit::new(std::sync::Arc::new(
+            crate::commands::declared_commands_for_tests(),
+        ));
+        let result = handler
+            .submit_prompt_deferred_query(
+                "+500k keep working".to_string(),
+                ToolPermissionContext::default(),
+            )
+            .await;
+
+        let params = result.query_params.expect("a prompt queries");
+        assert_eq!(params.token_budget, None);
     }
 
     #[tokio::test(flavor = "current_thread")]

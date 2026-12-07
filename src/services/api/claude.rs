@@ -4790,8 +4790,15 @@ fn merge_sdk_delta_usage(
 ///
 /// Keeping the lookup at the serialized boundary avoids adding a non-v0.74
 /// field back to the SDK's public `Usage` structs. Raw JSON responses retain
-/// the value; typed v0.74 values correctly fall back to `None`.
+/// the value; typed v0.74 values correctly fall back to `None`. CC reads the
+/// field only under `feature('CACHED_MICROCOMPACT')` (`:2970`, `:3024`), off
+/// in the production build.
 fn sdk_cache_deleted_input_tokens<T: Serialize>(usage: &T) -> Option<u64> {
+    if !crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::CachedMicrocompact,
+    ) {
+        return None;
+    }
     serde_json::to_value(usage)
         .ok()?
         .get("cache_deleted_input_tokens")?
@@ -5772,7 +5779,10 @@ mod tests {
 
     use super::*;
     use crate::utils::betas::TOOL_SEARCH_BETA_HEADER_3P;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+    };
 
     fn wire_test_user_message(text: &str) -> Message {
         Message::User(UserMessage {
@@ -9276,12 +9286,16 @@ mod tests {
         assert_eq!(merged.cache_read_input_tokens, 55);
         assert_eq!(merged.cache_deleted_input_tokens, 0);
 
+        // `claude.ts:2970`, `:3024`: the field is read only under
+        // `feature('CACHED_MICROCOMPACT')`, off in the production build.
+        let usage_with_deletions = serde_json::json!({ "cache_deleted_input_tokens": 64 });
+        assert_eq!(sdk_cache_deleted_input_tokens(&usage_with_deletions), None);
+        let cached_microcompact = FeatureOverrideGuard::set(FeatureFlag::CachedMicrocompact, true);
         assert_eq!(
-            sdk_cache_deleted_input_tokens(&serde_json::json!({
-                "cache_deleted_input_tokens": 64
-            })),
+            sdk_cache_deleted_input_tokens(&usage_with_deletions),
             Some(64)
         );
+        drop(cached_microcompact);
 
         // Every beta stop reason has its own value, the beta-only ones too.
         for (reason, expected) in [

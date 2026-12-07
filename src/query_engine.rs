@@ -1846,7 +1846,10 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
             },
             model_messages: messages.clone(),
             query_source: crate::constants::query_source::QuerySource::Sdk,
-            token_budget: base.token_budget,
+            // `getCurrentTurnTokenBudget()` (query.ts:1312) is snapshotted
+            // only by REPL (REPL.tsx:3903-3907), so a QueryEngine turn carries
+            // no budget even under `feature('TOKEN_BUDGET')`.
+            token_budget: None,
             // `--task-budget` is `Number(value)`, a positive integer once
             // `validate_headless_options` has accepted it; past u64 the
             // integer total saturates.

@@ -22,14 +22,23 @@ pub struct ContextCollapseOverflowRecovery {
 }
 
 /// Maps to: CC `services/contextCollapse/index.ts` `isContextCollapseEnabled()`.
+///
+/// The module exists only under `feature('CONTEXT_COLLAPSE')`, off in the
+/// production build, and its readers check the feature first (`query.ts:616`,
+/// `:800`, `autoCompact.ts:215`); the check lives here once for them. The
+/// call sites that use the module without asking whether it is enabled
+/// (`query.ts:440`, `:1090`, `autoCompact.ts:179`, `postCompactCleanup.ts:42`)
+/// check the feature where they are.
 pub fn is_context_collapse_enabled() -> bool {
-    crate::utils::env_utils::is_env_truthy(
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::ContextCollapse,
+    ) && (crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("COMETIX_CONTEXT_COLLAPSE").as_deref(),
     ) || crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_CONTEXT_COLLAPSE").as_deref(),
     ) || crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CONTEXT_COLLAPSE").as_deref(),
-    )
+    ))
 }
 
 /// Maps to the `resetContextCollapse()` call made by CC
@@ -90,11 +99,29 @@ mod tests {
     use super::*;
     use crate::tool::ToolPermissionContext;
     use crate::tool::ToolUseContext;
-    use crate::utils::test_env::TEST_ENV_LOCK;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
+    /// `CONTEXT_COLLAPSE` is off in the production build (SrcRef
+    /// `scripts/build.ts:52`): no env var turns collapse on, so autocompact
+    /// keeps the context in check.
+    #[test]
+    fn the_production_build_ignores_the_context_collapse_env_vars() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _vars = [
+            "COMETIX_CONTEXT_COLLAPSE",
+            "CLAUDE_CODE_CONTEXT_COLLAPSE",
+            "CLAUDE_CONTEXT_COLLAPSE",
+        ]
+        .map(|name| EnvVarGuard::set(name, "1"));
+        assert!(!is_context_collapse_enabled());
+    }
+
+    /// Under `feature('CONTEXT_COLLAPSE')`.
     #[test]
     fn context_collapse_enabled_honors_official_env_alias() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _context_collapse = FeatureOverrideGuard::set(FeatureFlag::ContextCollapse, true);
         crate::utils::process_env::remove("COMETIX_CONTEXT_COLLAPSE");
         crate::utils::process_env::remove("CLAUDE_CODE_CONTEXT_COLLAPSE");
         crate::utils::process_env::remove("CLAUDE_CONTEXT_COLLAPSE");
@@ -108,6 +135,7 @@ mod tests {
     #[test]
     fn withheld_prompt_too_long_and_recover_overflow_are_safe_noops_until_store_is_ported() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _context_collapse = FeatureOverrideGuard::set(FeatureFlag::ContextCollapse, true);
         crate::utils::process_env::set("CLAUDE_CONTEXT_COLLAPSE", "1");
         let error = crate::types::message::SystemApiErrorMessage {
             content: crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE.to_string(),

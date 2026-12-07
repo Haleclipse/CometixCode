@@ -87,6 +87,24 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('AGENT_MEMORY_SNAPSHOT')` build feature
     /// (`loadAgentsDir.ts:348`, `main.tsx:3279`).
     AgentMemorySnapshot,
+    /// Maps to CC `feature('TOKEN_BUDGET')` build feature (`query.ts:280`,
+    /// `:1308`, `constants/prompts.ts:538`, `REPL.tsx:3903`).
+    TokenBudget,
+    /// Maps to CC `feature('UNATTENDED_RETRY')` build feature
+    /// (`services/api/withRetry.ts:100-104`).
+    UnattendedRetry,
+    /// Maps to CC `feature('CACHED_MICROCOMPACT')` build feature
+    /// (`services/compact/microCompact.ts:276`, `query.ts:423`).
+    CachedMicrocompact,
+    /// Maps to CC `feature('CONTEXT_COLLAPSE')` build feature (`query.ts:18`,
+    /// `services/compact/autoCompact.ts:179/:215`).
+    ContextCollapse,
+    /// Maps to CC `feature('SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED')` build
+    /// feature (`components/AutoUpdaterWrapper.tsx:39-47`).
+    SkipDetectionWhenAutoupdatesDisabled,
+    /// Maps to CC `feature('HISTORY_SNIP')` build feature (`query.ts:401`,
+    /// `utils/collapseReadSearch.ts:37/:181`).
+    HistorySnip,
     /// Maps to CC GrowthBook `tengu_hive_evidence` (TodoWrite verification nudge).
     HiveEvidence,
     /// Maps to CC GrowthBook `tengu_destructive_command_warning`.
@@ -99,7 +117,7 @@ pub enum FeatureFlag {
     DynamicSkillDiscovery,
     /// Maps to CC `feature('BRIDGE_MODE')` build feature.
     BridgeMode,
-    /// Maps to CC build feature `MCP_SKILLS` (enabled in CC 2.1.88).
+    /// Maps to CC build feature `MCP_SKILLS` (off in CC 2.1.88's build).
     McpSkills,
     /// Maps to CC build feature `EXPERIMENTAL_SKILL_SEARCH`.
     ExperimentalSkillSearch,
@@ -406,6 +424,54 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         note: "Build feature: SrcRef scripts/build.ts:79, off in the official 2.1.88 build. Where on, the project-snapshot bootstrap for user-scope agent memory runs at definition load; the prompt-update half only records pendingSnapshotUpdate because SnapshotUpdateDialog is a @generated-stub in CC 2.1.88.",
     },
     FeatureSwitch {
+        flag: FeatureFlag::TokenBudget,
+        cc_growthbook_name: "TOKEN_BUDGET",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:56`
+        // `TOKEN_BUDGET: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:56, off in the official 2.1.88 build. Where on, the system prompt carries the token_budget section (constants/prompts.ts:538-551), REPL parses a '+500k'-style budget from the submitted prompt (REPL.tsx:3903-3907), and the query loop continues the turn with a meta nudge until the budget is spent (query.ts:1308-1355). Only REPL snapshots a turn budget, so a QueryEngine query carries none. Not ported under it: the output_token_usage attachment (attachments.ts:3829), the Spinner budget line (Spinner.tsx:353), the prompt highlight (PromptInput.tsx:779), the snapshot resets on abort and turn end (REPL.tsx:2850/:3986), and REPL's fallback to the budget already in force when the prompt names none.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::UnattendedRetry,
+        cc_growthbook_name: "UNATTENDED_RETRY",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:65`
+        // `UNATTENDED_RETRY: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:65, off in the official 2.1.88 build. Where on, CLAUDE_CODE_UNATTENDED_RETRY retries 429/529 without the attempt cap, with heartbeats (withRetry.ts:100-104).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::CachedMicrocompact,
+        cc_growthbook_name: "CACHED_MICROCOMPACT",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:55`
+        // `CACHED_MICROCOMPACT: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:55, off in the official 2.1.88 build. Where on, main-thread microcompact takes the cache-editing path (microCompact.ts:276-285) and requests carry cache_edits blocks. cachedMicrocompact.ts and cachedMCConfig.ts are generated stubs in 2.1.88, so the port's enable switch (COMETIX_CACHED_MICROCOMPACT, CLAUDE_CODE_CACHED_MICROCOMPACT) and model-support check are its own.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::ContextCollapse,
+        cc_growthbook_name: "CONTEXT_COLLAPSE",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:52`
+        // `CONTEXT_COLLAPSE: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:52, off in the official 2.1.88 build. services/contextCollapse/index.ts is a generated stub in 2.1.88; the port's is_context_collapse_enabled reads COMETIX_/CLAUDE_CODE_/CLAUDE_CONTEXT_COLLAPSE. Where on and enabled, autocompact stands down for collapse (autoCompact.ts:215-222) and a prompt-too-long error is withheld (query.ts:800-809) for its drain (:1089-1093), but the port's collapse core is a no-op, so nothing takes over.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::SkipDetectionWhenAutoupdatesDisabled,
+        cc_growthbook_name: "SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:70`
+        // `SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:70, off in the official 2.1.88 build. Where on, AutoUpdaterWrapper skips installation-type detection while auto-updates are disabled and mounts no updater (AutoUpdaterWrapper.tsx:39-47); off, detection runs and each updater applies its own disabled guard.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::HistorySnip,
+        cc_growthbook_name: "HISTORY_SNIP",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:51`
+        // `HISTORY_SNIP: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:51, off in the official 2.1.88 build. Where on, the query loop runs snipCompactIfNeeded before microcompact (query.ts:401-409) and a collapsed read/search group absorbs the Snip tool silently (collapseReadSearch.ts:181). snipCompact.ts and the Snip tool are generated stubs in 2.1.88, and the port's snip compaction is a no-op.",
+    },
+    FeatureSwitch {
         flag: FeatureFlag::HiveEvidence,
         cc_growthbook_name: "tengu_hive_evidence",
         enabled: false,
@@ -669,6 +735,12 @@ mod tests {
             "MCP_SKILLS",
             "EXPERIMENTAL_SKILL_SEARCH",
             "AGENT_MEMORY_SNAPSHOT",
+            "TOKEN_BUDGET",
+            "UNATTENDED_RETRY",
+            "CACHED_MICROCOMPACT",
+            "CONTEXT_COLLAPSE",
+            "SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED",
+            "HISTORY_SNIP",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }

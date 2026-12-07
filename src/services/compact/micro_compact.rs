@@ -244,15 +244,21 @@ pub fn microcompact_messages_with_configs(
         };
     }
 
-    let model = tool_use_context
-        .main_loop_model
-        .as_deref()
-        .unwrap_or("default");
-    if cached_config.enabled
-        && is_model_supported_for_cache_editing(model)
-        && is_main_thread_source(query_source)
-    {
-        return cached_microcompact_path(messages_for_query, &cached_config);
+    // CC `microCompact.ts:276-285`: the cached path exists only under
+    // `feature('CACHED_MICROCOMPACT')`, off in the production build.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::CachedMicrocompact,
+    ) {
+        let model = tool_use_context
+            .main_loop_model
+            .as_deref()
+            .unwrap_or("default");
+        if cached_config.enabled
+            && is_model_supported_for_cache_editing(model)
+            && is_main_thread_source(query_source)
+        {
+            return cached_microcompact_path(messages_for_query, &cached_config);
+        }
     }
 
     MicrocompactResult {
@@ -532,6 +538,8 @@ fn is_compactable_tool_name(tool_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::FeatureOverrideGuard;
 
     fn lock_cached_mc_state_for_test() -> std::sync::MutexGuard<'static, ()> {
         let guard = TEST_CACHED_MC_LOCK.lock().unwrap();
@@ -991,9 +999,46 @@ mod tests {
         )));
     }
 
+    /// `CACHED_MICROCOMPACT` is off in the production build (SrcRef
+    /// `scripts/build.ts:55`): an enabled cached config queues nothing.
+    #[test]
+    fn the_production_build_takes_no_cached_microcompact_path() {
+        let _state_guard = lock_cached_mc_state_for_test();
+        let messages = vec![
+            assistant_tool_message(&["toolu_old_1", "toolu_old_2", "toolu_recent"], 17),
+            user_tool_result_message(&["toolu_old_1", "toolu_old_2", "toolu_recent"]),
+        ];
+        let context = ToolUseContext {
+            main_loop_model: Some("claude-sonnet-4".to_string()),
+            ..Default::default()
+        };
+
+        let result = microcompact_messages_with_configs(
+            messages.clone(),
+            &context,
+            &QuerySource::Prompt,
+            TimeBasedMicrocompactConfig {
+                enabled: false,
+                gap_threshold_minutes: 60.0,
+                keep_recent: 1,
+            },
+            CachedMicrocompactConfig {
+                enabled: true,
+                trigger_threshold: 2,
+                keep_recent: 1,
+            },
+        );
+
+        assert_eq!(result.messages, messages);
+        assert!(result.compaction_info.is_none());
+        assert!(cached_microcompact_state_for_test().tool_order.is_empty());
+    }
+
+    /// CC `microCompact.ts:276-285` under `feature('CACHED_MICROCOMPACT')`.
     #[test]
     fn cached_microcompact_queues_deletes_and_preserves_messages_like_official() {
         let _state_guard = lock_cached_mc_state_for_test();
+        let _cached_microcompact = FeatureOverrideGuard::set(FeatureFlag::CachedMicrocompact, true);
         let messages = vec![
             assistant_tool_message(&["toolu_old_1", "toolu_old_2", "toolu_recent"], 17),
             user_tool_result_message(&["toolu_old_1", "toolu_old_2", "toolu_recent"]),

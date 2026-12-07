@@ -204,15 +204,29 @@ pub(crate) fn get_tool_search_or_read_info(
             kind: "list",
             mcp_server_name: None,
         },
-        // CC `:149-161` (REPL) and `:177-192`: Snip is absorbed under
-        // `HISTORY_SNIP` (on in the build, `scripts/build.ts:50`); ToolSearch
-        // only with the fullscreen environment on — otherwise it has no
-        // `isSearchOrReadCommand` and breaks the group like any other tool.
-        "snip" | "repl" => ToolCollapseInfo {
+        // CC `:149-161` (REPL) and `:177-192`: Snip is absorbed only under
+        // `HISTORY_SNIP` (off in the production build, SrcRef
+        // `scripts/build.ts:51`); ToolSearch only with the fullscreen
+        // environment on — otherwise it has no `isSearchOrReadCommand` and
+        // breaks the group like any other tool. `SNIP_TOOL_NAME` (`:37`) comes
+        // from `tools/SnipTool/prompt.ts`, a generated stub in 2.1.88, so the
+        // "snip" spelling here is the port's, not one SrcRef can confirm.
+        "repl" => ToolCollapseInfo {
             is_collapsible: true,
             kind: "absorbed_silently",
             mcp_server_name: None,
         },
+        "snip"
+            if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::HistorySnip,
+            ) =>
+        {
+            ToolCollapseInfo {
+                is_collapsible: true,
+                kind: "absorbed_silently",
+                mcp_server_name: None,
+            }
+        }
         "toolsearch" | "tool search" if crate::utils::fullscreen::is_fullscreen_env_enabled() => {
             ToolCollapseInfo {
                 is_collapsible: true,
@@ -890,6 +904,28 @@ pub trait RecentActivity {
 #[cfg(test)]
 mod summary_text_tests {
     use super::*;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::FeatureOverrideGuard;
+
+    /// `HISTORY_SNIP` is off in the production build (SrcRef
+    /// `scripts/build.ts:51`): Snip breaks a group like any tool, while REPL
+    /// stays absorbed (`collapseReadSearch.ts:149-161`).
+    #[test]
+    fn the_production_build_absorbs_repl_but_not_snip() {
+        assert!(!get_tool_search_or_read_info("Snip", None).is_collapsible);
+        let repl = get_tool_search_or_read_info("REPL", None);
+        assert!(repl.is_collapsible);
+        assert_eq!(repl.kind, "absorbed_silently");
+    }
+
+    /// CC `collapseReadSearch.ts:181` under `feature('HISTORY_SNIP')`.
+    #[test]
+    fn snip_is_absorbed_silently_under_its_build_feature() {
+        let _history_snip = FeatureOverrideGuard::set(FeatureFlag::HistorySnip, true);
+        let snip = get_tool_search_or_read_info("Snip", None);
+        assert!(snip.is_collapsible);
+        assert_eq!(snip.kind, "absorbed_silently");
+    }
 
     /// CC `collapseReadSearch.ts:1021-1066`: present tense while active, past
     /// tense once finished, capitalised ONLY when the part opens the sentence,

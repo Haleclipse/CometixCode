@@ -357,9 +357,12 @@ fn should_retry_529(query_source: Option<&RetryQuerySource>) -> bool {
 
 /// Whether persistent (unattended) retry mode is enabled via env var.
 ///
-/// Maps to: CC `services/api/withRetry.ts:100-104`
+/// Maps to: CC `services/api/withRetry.ts:100-104`: the env var counts only
+/// under `feature('UNATTENDED_RETRY')`, off in the production build.
 fn is_persistent_retry_enabled() -> bool {
-    crate::utils::env_utils::is_env_truthy(
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::UnattendedRetry,
+    ) && crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_UNATTENDED_RETRY").as_deref(),
     )
 }
@@ -1393,7 +1396,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     // -- BASE_DELAY_MS --
 
@@ -2009,6 +2013,33 @@ mod tests {
             run("claude-opus-4-20250514").await,
             Err(WithRetryError::CannotRetry(_))
         ));
+    }
+
+    /// `UNATTENDED_RETRY` is off in the production build (SrcRef
+    /// `scripts/build.ts:65`), so `withRetry.ts:100-104` ignores
+    /// CLAUDE_CODE_UNATTENDED_RETRY there.
+    #[test]
+    fn the_production_build_ignores_the_unattended_retry_env_var() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _persistent = EnvVarGuard::set("CLAUDE_CODE_UNATTENDED_RETRY", "1");
+        assert!(!is_persistent_retry_enabled());
+    }
+
+    /// CC `withRetry.ts:100-104` under `feature('UNATTENDED_RETRY')`: the
+    /// env var turns persistent retry on.
+    #[test]
+    fn unattended_retry_follows_its_env_var_under_its_build_feature() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _unattended_retry = FeatureOverrideGuard::set(FeatureFlag::UnattendedRetry, true);
+        let persistent = EnvVarGuard::set("CLAUDE_CODE_UNATTENDED_RETRY", "1");
+        assert!(is_persistent_retry_enabled());
+        drop(persistent);
+        let _unset = EnvVarGuard::unset("CLAUDE_CODE_UNATTENDED_RETRY");
+        assert!(!is_persistent_retry_enabled());
     }
 
     /// CC `withRetry.ts:733-741`, `:765-781`: a Claude.ai subscriber (not

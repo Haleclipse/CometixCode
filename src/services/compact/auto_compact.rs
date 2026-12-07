@@ -177,10 +177,15 @@ pub fn should_auto_compact_with_config(
     snip_tokens_freed: i64,
     config: &crate::utils::config::GlobalConfig,
 ) -> bool {
-    if matches!(
-        query_source,
-        Some("session_memory" | "compact" | "marble_origami")
-    ) {
+    if matches!(query_source, Some("session_memory" | "compact")) {
+        return false;
+    }
+    // CC `autoCompact.ts:179-183`: the ctx-agent (marble_origami) is spared
+    // only under `feature('CONTEXT_COLLAPSE')`, off in the production build.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::ContextCollapse,
+    ) && query_source == Some("marble_origami")
+    {
         return false;
     }
     if !is_auto_compact_enabled_with_config(config) {
@@ -292,7 +297,8 @@ pub async fn auto_compact_if_needed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     fn clear_context_collapse_env() {
         crate::utils::process_env::remove("COMETIX_CONTEXT_COLLAPSE");
@@ -413,7 +419,7 @@ mod tests {
             0,
             &config,
         ));
-        for guarded_source in ["compact", "session_memory", "marble_origami"] {
+        for guarded_source in ["compact", "session_memory"] {
             assert!(!should_auto_compact_with_config(
                 &messages,
                 "claude-sonnet-4-20250514",
@@ -422,8 +428,34 @@ mod tests {
                 &config,
             ));
         }
-
+        // `CONTEXT_COLLAPSE` is off in the production build (SrcRef
+        // `scripts/build.ts:52`): the ctx-agent compacts like any source, and
+        // the env var does not stand autocompact down.
+        assert!(should_auto_compact_with_config(
+            &messages,
+            "claude-sonnet-4-20250514",
+            Some("marble_origami"),
+            0,
+            &config,
+        ));
         crate::utils::process_env::set("CLAUDE_CONTEXT_COLLAPSE", "1");
+        assert!(should_auto_compact_with_config(
+            &messages,
+            "claude-sonnet-4-20250514",
+            Some("repl_main_thread"),
+            0,
+            &config,
+        ));
+        // Under the feature, `autoCompact.ts:179-183` spares the ctx-agent and
+        // `:215-222` lets collapse own the headroom.
+        let context_collapse = FeatureOverrideGuard::set(FeatureFlag::ContextCollapse, true);
+        assert!(!should_auto_compact_with_config(
+            &messages,
+            "claude-sonnet-4-20250514",
+            Some("marble_origami"),
+            0,
+            &config,
+        ));
         assert!(!should_auto_compact_with_config(
             &messages,
             "claude-sonnet-4-20250514",
@@ -431,6 +463,7 @@ mod tests {
             0,
             &config,
         ));
+        drop(context_collapse);
         clear_context_collapse_env();
         crate::utils::process_env::remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
     }

@@ -58,11 +58,16 @@ pub fn select_auto_updater_renderer(
 
 /// Maps to: CC `AutoUpdaterWrapper.tsx:35-58` `checkInstallation`.
 ///
-/// Returns `None` when auto-updates are disabled: CC (`:39-47`) skips the
-/// potentially slow detection entirely, leaving both flags `null` so no
-/// updater child ever mounts (nor any child check loop starts).
+/// Returns `None` when CC (`:39-47`) skips detection: under
+/// `feature('SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED')` with auto-updates
+/// disabled, both flags stay `null` and no updater child mounts. The feature
+/// is off in the production build, so there detection always runs and each
+/// updater applies its own disabled guard.
 pub fn probe_installation_type() -> Option<InstallationType> {
-    if is_auto_updater_disabled() {
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::SkipDetectionWhenAutoupdatesDisabled,
+    ) && is_auto_updater_disabled()
+    {
         log_for_debugging("AutoUpdaterWrapper: Skipping detection, auto-updates disabled");
         return None;
     }
@@ -215,7 +220,8 @@ pub fn auto_update_hint_row_count_from_app(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
 
     #[test]
@@ -236,18 +242,32 @@ mod tests {
         );
     }
 
-    /// Maps to: CC AutoUpdaterWrapper.tsx:39-47 — with auto-updates disabled
-    /// the installation probe is skipped entirely, the flags stay `null`, and
-    /// no updater child is ever selected.
+    /// Maps to: CC AutoUpdaterWrapper.tsx:39-47 — under
+    /// `feature('SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED')`, with auto-updates
+    /// disabled the installation probe is skipped entirely, the flags stay
+    /// `null`, and no updater child is ever selected.
     #[test]
     fn installer_probe_skipped_when_auto_updates_disabled_matches_official() {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _skip_detection =
+            FeatureOverrideGuard::set(FeatureFlag::SkipDetectionWhenAutoupdatesDisabled, true);
         let _disabled = EnvVarGuard::set("DISABLE_AUTOUPDATER", "1");
         let probed = probe_installation_type();
         assert!(probed.is_none(), "disabled updater must skip detection");
         assert_eq!(select_auto_updater_renderer(None, None), None);
+    }
+
+    /// The feature is off in the production build (SrcRef
+    /// `scripts/build.ts:70`): detection runs with auto-updates disabled too.
+    #[test]
+    fn the_production_build_detects_the_installation_with_auto_updates_disabled() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _disabled = EnvVarGuard::set("DISABLE_AUTOUPDATER", "1");
+        assert!(probe_installation_type().is_some());
     }
 
     /// Maps to: CC AutoUpdaterWrapper.tsx:61-63 — nothing renders until both
