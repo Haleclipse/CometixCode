@@ -181,10 +181,16 @@ pub fn direct_footer_row_count_from_app(
                 .is_some_and(|value| !value.trim().is_empty());
         helper_configured && get_api_key_helper_elapsed_ms() >= API_KEY_HELPER_SLOW_THRESHOLD_MS
     };
+    // The same gated read as the component's (`Notifications.tsx:266-270`).
+    let is_brief_only = (crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    )) && state.is_brief_only;
     let mut count = direct_footer_row_count(
         has_current_notification,
         state.verbose,
-        state.is_brief_only,
+        is_brief_only,
         state.main_loop_model.as_deref(),
         api_key_status,
         token_usage,
@@ -304,8 +310,17 @@ pub fn Notifications(
         state.notifications.current.clone()
     });
     let verbose = crate::state::app_state::use_app_state(&mut hooks, |state| state.verbose);
-    let is_brief_only =
-        crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
+    // Maps to: CC `Notifications.tsx:266-270`: read under the brief build
+    // features only (constant for the process, so the hook order is stable).
+    let is_brief_only = if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    ) {
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only)
+    } else {
+        false
+    };
     let main_loop_model = crate::state::app_state::use_app_state(&mut hooks, |state| {
         state
             .main_loop_model
@@ -760,6 +775,83 @@ mod tests {
                 )
             }
         }
+    }
+
+    #[derive(Default, Props)]
+    struct BriefTokenWarningHarnessProps {
+        brief_only: bool,
+    }
+
+    /// Notifications over a conversation whose last response used most of
+    /// the context window, so TokenWarning has something to say.
+    #[component]
+    fn BriefTokenWarningHarness(
+        props: &BriefTokenWarningHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let brief_only = props.brief_only;
+        let state = hooks.use_state(move || {
+            let mut initial = crate::state::app_state_store::AppState::default();
+            initial.is_brief_only = brief_only;
+            crate::state::store::AppStore::new(initial, None)
+        });
+        let messages = std::sync::Arc::new(vec![crate::types::message::Message::Assistant(
+            crate::types::message::AssistantMessage {
+                uuid: "a1".to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![crate::types::message::AssistantContent::Text(
+                    "response".to_string(),
+                )],
+                model: None,
+                stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                usage: Some(crate::types::message::TokenUsage {
+                    input_tokens: 190_000,
+                    ..Default::default()
+                }),
+            },
+        )]);
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: Some(state.read().clone()),
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        Notifications(messages: messages.clone())
+                    }.into_any()),
+                )
+            }
+        }
+    }
+
+    fn shows_token_warning(text: &str) -> bool {
+        text.contains("until auto-compact") || text.contains("Context low")
+    }
+
+    /// CC `Notifications.tsx:339-341` with KAIROS_BRIEF on, as in the
+    /// production build: the brief-only view has no TokenWarning.
+    #[test]
+    fn the_brief_only_view_hides_the_token_warning() {
+        let shown = element!(BriefTokenWarningHarness(brief_only: false))
+            .render(Some(120))
+            .to_string();
+        assert!(shows_token_warning(&shown), "canvas=\n{shown}");
+        let hidden = element!(BriefTokenWarningHarness(brief_only: true))
+            .render(Some(120))
+            .to_string();
+        assert!(!shows_token_warning(&hidden), "canvas=\n{hidden}");
+    }
+
+    /// Without the brief build features the view is never read. Set before
+    /// mounting.
+    #[test]
+    fn the_token_warning_ignores_the_brief_only_view_without_the_brief_build_features() {
+        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::KairosBrief,
+            false,
+        );
+        let text = element!(BriefTokenWarningHarness(brief_only: true))
+            .render(Some(120))
+            .to_string();
+        assert!(shows_token_warning(&text), "canvas=\n{text}");
     }
 
     #[test]

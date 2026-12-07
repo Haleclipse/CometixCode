@@ -584,10 +584,14 @@ fn repl_render_tool_pool_deps(
     main_thread_agent_definition: Option<
         &crate::tools::agent_tool::load_agents_dir::AgentDefinition,
     >,
+    // CC `REPL.tsx:1057-1067`: `getTools()` re-runs when `isBriefOnly` flips,
+    // the AppState mirror of the opt-in SendUserMessage's `isEnabled()` reads.
+    is_brief_only: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    is_brief_only.hash(&mut hasher);
     for tool in initial_tools {
         tool.name.hash(&mut hasher);
     }
@@ -2768,6 +2772,7 @@ fn messages_memo_key(
         agent_definitions,
         streaming_text,
         None,
+        false,
         Screen::Prompt,
         false,
         in_progress_tool_use_ids,
@@ -2879,6 +2884,7 @@ fn messages_memo_key_for_screen(
     agent_definitions: &Arc<AgentDefinitionsResult>,
     streaming_text: Option<&str>,
     streaming_thinking: Option<&crate::utils::messages::StreamingThinking>,
+    is_brief_only: bool,
     screen: Screen,
     show_all_in_transcript: bool,
     in_progress_tool_use_ids: &std::collections::HashSet<String>,
@@ -2903,7 +2909,7 @@ fn messages_memo_key_for_screen(
     // Not a CC comparator term: React re-renders Messages' themed descendants
     // past the memo when the ThemeProvider value changes; iocraft does not.
     format!(
-        "messages:{:?}:{:p}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{:?}:{}:{:?}:{:?}:{}",
+        "messages:{:?}:{:p}:{}:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{:?}:{}:{}:{:?}:{}:{:?}:{:?}:{:?}:{}:{:?}:{}:{:?}:{:?}:{}",
         theme,
         Arc::as_ptr(messages),
         messages.len(),
@@ -2924,6 +2930,7 @@ fn messages_memo_key_for_screen(
         Arc::as_ptr(agent_definitions),
         streaming_text,
         crate::components::messages_list::streaming_thinking_memo_key(streaming_thinking),
+        is_brief_only,
         screen,
         show_all_in_transcript,
         live_tool_use_ids,
@@ -3071,6 +3078,7 @@ fn memoized_messages(
         agent_definitions,
         streaming_text,
         None,
+        false,
         Screen::Prompt,
         false,
         in_progress_tool_use_ids,
@@ -3106,6 +3114,9 @@ fn memoized_messages_for_screen(
     // CC `REPL.tsx:5836` — the transcript site's `streamingThinking`; the
     // prompt site passes none.
     streaming_thinking: Option<Arc<crate::utils::messages::StreamingThinking>>,
+    // CC `REPL.tsx:6183` `isBriefOnly={viewedAgentTask ? false : isBriefOnly}`
+    // at the prompt site; the transcript site passes none.
+    is_brief_only: bool,
     screen: Screen,
     show_all_in_transcript: bool,
     in_progress_tool_use_ids: Arc<std::collections::HashSet<String>>,
@@ -3136,6 +3147,7 @@ fn memoized_messages_for_screen(
         &agent_definitions,
         streaming_text.as_deref(),
         streaming_thinking.as_deref(),
+        is_brief_only,
         screen,
         show_all_in_transcript,
         &in_progress_tool_use_ids,
@@ -3176,6 +3188,7 @@ fn memoized_messages_for_screen(
                 // thinking.
                 hide_past_thinking: screen == Screen::Transcript,
                 streaming_thinking: streaming_thinking,
+                is_brief_only: is_brief_only,
             )
         }
     }
@@ -10309,7 +10322,12 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         has_running_teammates,
     );
     let pending_worker_request = spinner_app_snapshot.pending_worker_request.is_some();
-    let is_brief_only = spinner_app_snapshot.is_brief_only;
+    // CC `REPL.tsx:1063` `useAppState(s => s.isBriefOnly)`, ungated: the
+    // subscription is what re-renders the REPL when the view flips
+    // (ctrl+shift+b, /config, /brief), re-running the tool pool and
+    // re-passing Messages its `isBriefOnly`.
+    let is_brief_only =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
     let in_progress_tool_use_ids_value = in_progress_tool_use_ids.read().clone();
     let streaming_tool_use_ids_value = streaming_tool_use_ids.read().clone();
     // Maps to: CC `REPL.tsx:5993-6001` — `viewedAgentTask` (teammate OR
@@ -10472,17 +10490,19 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
         visible_streaming_text: streaming_text.is_some(),
         is_brief_only,
     });
-    // CC brief-only mode suppresses streamed assistant text; the spinner is
-    // retained as its feedback instead. Messages gets the preview only while
-    // loading and not viewing an agent (`REPL.tsx:6180-6182`): a query
-    // `onCancel` force-ended may still stream a late delta into it, and the
-    // leader's stream does not belong to an agent's transcript.
-    let streaming_text_for_messages = if is_brief_only || !is_loading || viewed_agent_task.is_some()
-    {
+    // Messages gets the preview only while loading and not viewing an agent
+    // (`REPL.tsx:6180-6182`): a query `onCancel` force-ended may still stream
+    // a late delta into it, and the leader's stream does not belong to an
+    // agent's transcript. A brief-only Messages hides it itself.
+    let streaming_text_for_messages = if !is_loading || viewed_agent_task.is_some() {
         None
     } else {
         streaming_text.clone()
     };
+    // CC `REPL.tsx:6183` `isBriefOnly={viewedAgentTask ? false : isBriefOnly}`
+    // at the prompt site; the transcript site passes none (`:5819-5842`).
+    let messages_is_brief_only =
+        !is_transcript_screen && viewed_agent_task.is_none() && is_brief_only;
     // CC `REPL.tsx:5836` — only the transcript site takes `streamingThinking`.
     let transcript_streaming_thinking = if is_transcript_screen {
         streaming_thinking.read().clone()
@@ -10601,6 +10621,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             &render_tool_pool_mcp_state,
             &initial_tools,
             render_tool_pool_agent_definition.as_deref(),
+            is_brief_only,
         ),
     );
 
@@ -11254,6 +11275,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                     agent_definitions.clone(),
                     None,
                     transcript_streaming_thinking.clone(),
+                    messages_is_brief_only,
                     screen.get(),
                     show_all_in_transcript.get(),
                     Arc::clone(&displayed_in_progress_tool_use_ids),
@@ -11289,6 +11311,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                         streaming_text_for_messages.clone()
                     },
                     transcript_streaming_thinking.clone(),
+                    messages_is_brief_only,
                     screen.get(),
                     show_all_in_transcript.get(),
                     Arc::clone(&displayed_in_progress_tool_use_ids),
@@ -18223,6 +18246,146 @@ mod tests {
         }
     }
 
+    #[component]
+    fn BriefOnlyEcho(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let brief_only =
+            crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
+        element!(Text(content: format!("brief={brief_only}")))
+    }
+
+    #[derive(Default, Props)]
+    struct BriefReplHarnessProps {
+        app_store: Option<crate::state::store::AppStore>,
+        initial_messages: Arc<Vec<Message>>,
+        initial_renderable_messages: Arc<Vec<RenderableMessage>>,
+    }
+
+    /// `Repl` over `app_store` and a resumed history, with an echo of the
+    /// store's `isBriefOnly` above it so a write to it always draws a frame.
+    #[component]
+    fn BriefReplHarness(props: &BriefReplHarnessProps) -> impl Into<AnyElement<'static>> {
+        let current_theme = *theme::current();
+        let runtime =
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
+        let app_store = props.app_store.clone().expect("harness store");
+        let initial_messages = props.initial_messages.clone();
+        let initial_renderable_messages = props.initial_renderable_messages.clone();
+        element! {
+            ContextProvider(value: Context::owned(runtime)) {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(app_store),
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            View(flex_direction: FlexDirection::Column) {
+                                BriefOnlyEcho
+                                Repl(
+                                    initial_messages: Some(initial_messages.clone()),
+                                    initial_renderable_messages: Some(initial_renderable_messages.clone()),
+                                )
+                            }
+                        }.into_any()),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Mounts the REPL over a brief-only store and a history with one
+    /// SendUserMessage turn (`the answer`) and one plain turn
+    /// (`plain answer`); returns the first frame that shows the history and,
+    /// when `flip`, the frame after the store leaves the brief-only view.
+    /// The caller holds `TEST_ENV_LOCK`.
+    fn brief_repl_frames(flip: bool) -> (String, Option<String>) {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        // A brief-only session is an opted-in, entitled one: SendUserMessage
+        // is in the pool, so its result row renders.
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let entries = vec![
+            json!({"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-07-12T00:00:00.000Z",
+                "message":{"role":"user","content":"question"}}),
+            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-07-12T00:00:01.000Z",
+            "message":{"role":"assistant","content":[
+                {"type":"text","text":"working notes"},
+                {"type":"tool_use","id":"toolu_brief","name":"SendUserMessage",
+                    "input":{"message":"the answer"}}
+            ]}}),
+            json!({"type":"user","uuid":"r1","parentUuid":"a1","timestamp":"2026-07-12T00:00:02.000Z",
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_brief",
+                    "content":"Message delivered to user."}]},
+                "toolUseResult":{"message":"the answer"}}),
+            json!({"type":"user","uuid":"u2","parentUuid":"r1","timestamp":"2026-07-12T00:00:03.000Z",
+                "message":{"role":"user","content":"follow-up"}}),
+            json!({"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-07-12T00:00:04.000Z",
+                "message":{"role":"assistant","content":[{"type":"text","text":"plain answer"}]}}),
+        ];
+        let initial_messages = Arc::new(conversation::into_typed_messages(entries.clone()));
+        let initial_renderable_messages = Arc::new(
+            conversation_recovery::renderable_messages_from_entries(&entries),
+        );
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.is_brief_only = true;
+        let store = crate::state::store::AppStore::new(state, None);
+        futures::executor::block_on(async {
+            let mut app = element!(BriefReplHarness(
+                app_store: Some(store.clone()),
+                initial_messages: initial_messages,
+                initial_renderable_messages: initial_renderable_messages,
+            ));
+            let frames =
+                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 40));
+            futures::pin_mut!(frames);
+            let mut mounted = frames.next().await.expect("mount frame").to_string();
+            while !mounted.contains("the answer") {
+                mounted = frames
+                    .next()
+                    .await
+                    .expect("frame with the history")
+                    .to_string();
+            }
+            if !flip {
+                return (mounted, None);
+            }
+            store.replace_with(|state| state.is_brief_only = false);
+            let mut flipped = frames
+                .next()
+                .await
+                .expect("frame after the flip")
+                .to_string();
+            while !flipped.contains("brief=false") {
+                flipped = frames
+                    .next()
+                    .await
+                    .expect("frame showing the flip")
+                    .to_string();
+            }
+            (mounted, Some(flipped))
+        })
+    }
+
+    /// CC `REPL.tsx:6183`: the REPL hands its brief-only view to the
+    /// prompt-screen Messages, which hides the turn without a SendUserMessage
+    /// call.
+    #[test]
+    fn the_repl_hands_its_brief_only_view_to_the_prompt_messages() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (mounted, _) = brief_repl_frames(false);
+        assert!(!mounted.contains("plain answer"), "mount frame:\n{mounted}");
+    }
+
+    /// CC `REPL.tsx:1063`: the REPL subscribes to `isBriefOnly`, so the list
+    /// follows the view when the store leaves it (ctrl+shift+b, /config).
+    #[test]
+    fn the_repl_follows_the_brief_only_view_as_it_flips() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let (_, flipped) = brief_repl_frames(true);
+        let flipped = flipped.expect("the flipped frame");
+        assert!(
+            flipped.contains("plain answer"),
+            "frame after the flip:\n{flipped}"
+        );
+    }
+
     #[test]
     fn repl_initial_messages_render_on_first_frame_like_official_resume_props() {
         // Mirror the process runtime published by the production entrypoint.
@@ -20569,6 +20732,7 @@ mod tests {
                 &agent_definitions,
                 None,
                 None,
+                false,
                 Screen::Prompt,
                 false,
                 &std::collections::HashSet::new(),

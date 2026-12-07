@@ -195,6 +195,8 @@ const MESSAGE_CAP_STEP: usize = 50;
 
 /// True for the `compact_boundary` system row CC slices history at.
 use crate::utils::messages::is_compact_boundary_row;
+// `is_meta`, CC's envelope `isMeta` on a user row.
+use crate::utils::messages::UserMessageCarrier as _;
 
 /// Maps to: CC `Messages.tsx:579-584`.
 ///
@@ -274,7 +276,38 @@ pub(crate) fn normalize_messages(messages: &[RenderableMessage]) -> Vec<Renderab
 /// Maps to the null-rendering/user-message filters in `Messages.tsx`.
 /// Filtering happens before grouping and the 200-message cap so model-only
 /// attachments never consume visible scrollback budget.
+///
+/// [`filter_messages_to_show`], then the port's own drop of the tool_use rows
+/// that render null: the rows that reach the screen outside a brief view.
+/// Messages runs the two steps with the brief tiers between them; tests that
+/// check what renders use this.
+#[cfg(test)]
 pub(crate) fn filter_non_rendering_messages(
+    messages: Vec<RenderableMessage>,
+    is_transcript_mode: bool,
+) -> Vec<RenderableMessage> {
+    drop_nonvisual_tool_use_rows(filter_messages_to_show(messages, is_transcript_mode))
+}
+
+/// Streamed-assistant convergence: whole per-block envelopes enter history
+/// with nonvisual tool_use blocks intact (CC appends every yielded assistant,
+/// REPL.tsx:3496, and AssistantToolUseMessage returns null for tools with an
+/// empty userFacingName). Dropping the rows keeps the row-count/index space
+/// identical to the pre-convergence seam gate
+/// (`assistant_content_to_source_event_kind` → None) and to the recovery
+/// parser's parse-time filter.
+fn drop_nonvisual_tool_use_rows(messages: Vec<RenderableMessage>) -> Vec<RenderableMessage> {
+    messages
+        .into_iter()
+        .filter(|message| !assistant_row_is_nonvisual_tool_use(message))
+        .collect()
+}
+
+/// Maps to: CC `Messages.tsx:586-597`, the filters that build
+/// `messagesToShowNotTruncated` before `reorderMessagesInUI`. CC keeps the
+/// null-rendering tool_use rows in that list — the brief filters need the
+/// SendUserMessage call there (`:157-162`).
+fn filter_messages_to_show(
     messages: Vec<RenderableMessage>,
     is_transcript_mode: bool,
 ) -> Vec<RenderableMessage> {
@@ -321,15 +354,6 @@ pub(crate) fn filter_non_rendering_messages(
                         .and_then(|id| tool_names.get(id))
                         .map(String::as_str),
                 )
-                // Streamed-assistant convergence: whole per-block envelopes
-                // enter history with nonvisual tool_use blocks intact (CC
-                // appends every yielded assistant, REPL.tsx:3496, and
-                // AssistantToolUseMessage returns null for tools with an
-                // empty userFacingName). Dropping the row here keeps the
-                // row-count/index space identical to the pre-convergence
-                // seam gate (`assistant_content_to_source_event_kind` → None)
-                // and to the recovery parser's parse-time filter.
-                && !assistant_row_is_nonvisual_tool_use(message)
         })
         .collect()
 }
@@ -503,14 +527,15 @@ enum HookGroup {
 /// Turns without a Brief call keep their text ("if the model forgets, text
 /// still shows — otherwise the user would see nothing").
 ///
-/// The drop list is `[BRIEF_TOOL_NAME]` alone (`Messages.tsx:607-612`):
-/// `SEND_USER_FILE_TOOL_NAME` is KAIROS-null in the external build, and CC
-/// deliberately excludes it anyway since a file-only turn has no replacement
-/// text. Name matching is exact — the legacy `Brief` alias is not in CC's
-/// nameSet either.
-pub(crate) fn drop_text_in_brief_turns(messages: Vec<RenderableMessage>) -> Vec<RenderableMessage> {
+/// The caller passes the drop list, `[BRIEF_TOOL_NAME]` alone
+/// (`Messages.tsx:607-612`): CC leaves `SEND_USER_FILE_TOOL_NAME` out since
+/// a file-only turn has no replacement text. Name matching is exact — the
+/// legacy `Brief` alias is not in CC's nameSet either.
+pub(crate) fn drop_text_in_brief_turns(
+    messages: Vec<RenderableMessage>,
+    brief_tool_names: &[&str],
+) -> Vec<RenderableMessage> {
     use crate::types::message::{AssistantContent, UserContent};
-    let brief_name = crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME;
     // First pass: number turns at non-meta, non-tool_result user rows and tag
     // each assistant text row with its turn; record turns that called Brief.
     let mut turns_with_brief = std::collections::HashSet::new();
@@ -521,20 +546,7 @@ pub(crate) fn drop_text_in_brief_turns(messages: Vec<RenderableMessage>) -> Vec<
             RenderableMessageKind::User { message } => {
                 let block = message.first_content_block();
                 let is_tool_result = matches!(block, Some(UserContent::ToolResult(_)));
-                // CC reads the envelope `isMeta`; the Rust rows carry the
-                // same fact as the Meta* content variants
-                // (`should_show_user_message` reads it identically).
-                let is_meta = matches!(
-                    block,
-                    Some(
-                        UserContent::MetaText(_)
-                            | UserContent::MetaImage { .. }
-                            | UserContent::RawImage { is_meta: true, .. }
-                            | UserContent::MetaDocument { .. }
-                            | UserContent::RawBlock { is_meta: true, .. }
-                    )
-                );
-                if !is_tool_result && !is_meta {
+                if !is_tool_result && !message.is_meta() {
                     turn += 1;
                 }
             }
@@ -542,7 +554,9 @@ pub(crate) fn drop_text_in_brief_turns(messages: Vec<RenderableMessage>) -> Vec<
                 Some(AssistantContent::Text(_)) => {
                     text_index_to_turn[index] = Some(turn);
                 }
-                Some(AssistantContent::ToolUse(tool_use)) if tool_use.name == brief_name => {
+                Some(AssistantContent::ToolUse(tool_use))
+                    if brief_tool_names.contains(&tool_use.name.as_str()) =>
+                {
                     turns_with_brief.insert(turn);
                 }
                 _ => {}
@@ -562,6 +576,65 @@ pub(crate) fn drop_text_in_brief_turns(messages: Vec<RenderableMessage>) -> Vec<
             None => true,
         })
         .map(|(_, message)| message)
+        .collect()
+}
+
+/// Maps to: CC `components/Messages.tsx:119-195` `filterForBriefTool` — the
+/// brief-only view keeps the Brief tool_use rows, their tool_results, real
+/// user input and the human-typed queued prompts; all assistant text drops.
+/// System rows stay (they are the only feedback) except per-turn
+/// `api_metrics`, and an API error still shows.
+pub(crate) fn filter_for_brief_tool(
+    messages: Vec<RenderableMessage>,
+    brief_tool_names: &[&str],
+) -> Vec<RenderableMessage> {
+    use crate::types::message::{AssistantContent, UserContent};
+    // tool_use always precedes its tool_result, so one pass collects the ids
+    // and matches against them.
+    let mut brief_tool_use_ids = std::collections::HashSet::new();
+    messages
+        .into_iter()
+        .filter(|message| match &message.kind {
+            RenderableMessageKind::System(system) => system.subtype() != "api_metrics",
+            RenderableMessageKind::Assistant { message } => {
+                if message
+                    .identity()
+                    .is_some_and(|identity| identity.is_api_error_message)
+                {
+                    return true;
+                }
+                match message.first_content_block() {
+                    Some(AssistantContent::ToolUse(tool_use))
+                        if brief_tool_names.contains(&tool_use.name.as_str()) =>
+                    {
+                        brief_tool_use_ids.insert(tool_use.id.0.clone());
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            RenderableMessageKind::User { message } => match message.first_content_block() {
+                Some(UserContent::ToolResult(result)) => {
+                    brief_tool_use_ids.contains(&result.tool_use_id.0)
+                }
+                // Real user input only — meta/tick rows drop.
+                _ => !message.is_meta(),
+            },
+            // Input drained mid-turn arrives as a queued_command attachment;
+            // `commandMode === 'prompt'` with no meta flag and no origin is
+            // what the user typed.
+            RenderableMessageKind::Attachment(Attachment::QueuedCommand {
+                command_mode,
+                is_meta,
+                origin,
+                ..
+            }) => {
+                command_mode.as_deref() == Some("prompt")
+                    && *is_meta != Some(true)
+                    && origin.is_none()
+            }
+            _ => false,
+        })
         .collect()
 }
 
@@ -1307,6 +1380,8 @@ struct MessagesImplProps {
     /// Maps to: CC `Messages.tsx:274` `streamingThinking`, which only the
     /// transcript screen receives (`REPL.tsx:5836`).
     pub streaming_thinking: Option<Arc<crate::utils::messages::StreamingThinking>>,
+    /// Maps to: CC `Messages.tsx:278` `isBriefOnly` (default `false`).
+    pub is_brief_only: bool,
 }
 
 fn messages_memo_key(
@@ -1711,6 +1786,8 @@ struct MessagesMemoKey {
     /// [`streaming_thinking_memo_key`].
     hide_past_thinking: bool,
     streaming_thinking: Option<(bool, Option<u64>, usize)>,
+    /// CC prop `isBriefOnly`, which the default comparison covers.
+    is_brief_only: bool,
     /// Not a CC comparator term: React re-renders a context consumer past
     /// `React.memo` (ThemeProvider.tsx:136), which iocraft does not.
     theme: ThemeName,
@@ -1767,22 +1844,55 @@ impl Component for MessagesImpl {
             || {
                 let normalized = normalize_messages(&props.messages);
                 let compact_aware = compact_aware_messages(normalized.clone(), props.verbose);
-                let filtered =
-                    filter_non_rendering_messages(compact_aware, props.is_transcript_mode);
+                // The null-rendering tool_use rows stay through the brief
+                // dispatch, which reads the SendUserMessage call, and leave
+                // right after it (`filter_non_rendering_messages`'s two steps).
+                let filtered = filter_messages_to_show(compact_aware, props.is_transcript_mode);
                 let messages_to_show_not_truncated = reorder_messages_for_ui(filtered);
                 // CC reads `messagesToShowNotTruncated.length` after the brief
                 // dispatch (`Messages.tsx:655-657`); only the length survives
                 // here so the vector can move through that dispatch un-cloned.
-                let not_truncated_len = messages_to_show_not_truncated.len();
+                // It counts the rows that remain once the null-rendering
+                // tool_use rows are gone, as before.
+                let not_truncated_len = messages_to_show_not_truncated
+                    .iter()
+                    .filter(|message| !assistant_row_is_nonvisual_tool_use(message))
+                    .count();
                 // CC's three-tier brief dispatch (`Messages.tsx:600-623`):
-                // transcript mode is unfiltered; the brief-only tier routes to
-                // `filterForBriefTool`, which is KAIROS-gated and unreachable
-                // in the external build projection.
-                let brief_filtered = if props.is_transcript_mode {
-                    messages_to_show_not_truncated
+                // transcript mode is unfiltered; brief-only keeps the
+                // SendUserMessage turns and the user's input; otherwise the
+                // text a SendUserMessage turn duplicates drops. The tool
+                // names are the module constants of `:104-114`, null without
+                // their build features.
+                use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+                let brief_tool_name = (feature_enabled(FeatureFlag::Kairos)
+                    || feature_enabled(FeatureFlag::KairosBrief))
+                .then_some(crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME);
+                // `SendUserFileTool/prompt.ts` is a generated stub in 2.1.88;
+                // the spelling is the port's (as in `utils/conversation.rs`).
+                let send_user_file_tool_name =
+                    feature_enabled(FeatureFlag::Kairos).then_some("SendUserFile");
+                let brief_tool_names = [brief_tool_name, send_user_file_tool_name]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                let drop_text_tool_names =
+                    [brief_tool_name].into_iter().flatten().collect::<Vec<_>>();
+                let brief_filtered = if !brief_tool_names.is_empty() && !props.is_transcript_mode {
+                    if props.is_brief_only {
+                        filter_for_brief_tool(messages_to_show_not_truncated, &brief_tool_names)
+                    } else if !drop_text_tool_names.is_empty() {
+                        drop_text_in_brief_turns(
+                            messages_to_show_not_truncated,
+                            &drop_text_tool_names,
+                        )
+                    } else {
+                        messages_to_show_not_truncated
+                    }
                 } else {
-                    drop_text_in_brief_turns(messages_to_show_not_truncated)
+                    messages_to_show_not_truncated
                 };
+                let brief_filtered = drop_nonvisual_tool_use_rows(brief_filtered);
                 // CC caps the filtered/reordered raw rows before grouping and
                 // collapse. `virtualScrollRuntimeGate` requires a live
                 // scrollRef; the fullscreen env flag alone is not equivalent,
@@ -1815,12 +1925,14 @@ impl Component for MessagesImpl {
                 }
             },
             // `verbose` joins the deps because the compact-boundary slice reads
-            // it (CC `Messages.tsx:579-584`).
+            // it (CC `Messages.tsx:579-584`); `isBriefOnly` is CC's last dep
+            // (`:667`).
             (
                 messages_key.clone(),
                 props.is_transcript_mode,
                 props.show_all_in_transcript,
                 props.verbose,
+                props.is_brief_only,
             ),
         );
         let prepare_elapsed = prepare_start.map(|start| start.elapsed());
@@ -1899,6 +2011,7 @@ impl Component for MessagesImpl {
             tool_pool: tool_pool_memo_key(&props.tools),
             hide_past_thinking: props.hide_past_thinking,
             streaming_thinking: streaming_thinking_memo_key(props.streaming_thinking.as_deref()),
+            is_brief_only: props.is_brief_only,
             theme: theme_name,
         };
 
@@ -2069,7 +2182,12 @@ impl Component for MessagesImpl {
             .into(),
         );
 
-        if let Some(streaming_text) = props.streaming_text.clone() {
+        // Maps to: CC `Messages.tsx:979` `streamingText && !isBriefOnly`.
+        if let Some(streaming_text) = props
+            .streaming_text
+            .clone()
+            .filter(|_| !props.is_brief_only)
+        {
             children.push(
                 element! {
                     // Official Messages.tsx streaming preview uses marginTop={1}.
@@ -2079,14 +2197,13 @@ impl Component for MessagesImpl {
             );
         }
 
-        // Maps to: CC `Messages.tsx:997-1009`. Its `!isBriefOnly` holds
-        // wherever this renders: only the transcript site passes
-        // `streamingThinking`, and it passes no `isBriefOnly`
-        // (`REPL.tsx:5819-5842`), so that stays at its `false` default.
+        // Maps to: CC `Messages.tsx:997-1009`, under `!isBriefOnly`. Only the
+        // transcript site passes `streamingThinking`, and it passes no
+        // `isBriefOnly` (`REPL.tsx:5819-5842`).
         if let Some(streaming_thinking) = props
             .streaming_thinking
             .as_ref()
-            .filter(|_| streaming_thinking_visible)
+            .filter(|_| streaming_thinking_visible && !props.is_brief_only)
         {
             children.push(
                 element! {
@@ -2182,6 +2299,10 @@ pub struct MessagesProps {
     /// Maps to: CC `Messages.tsx:274` `streamingThinking` — passed only from
     /// the transcript site (`REPL.tsx:5836`).
     pub streaming_thinking: Option<Arc<crate::utils::messages::StreamingThinking>>,
+    /// Maps to: CC `Messages.tsx:278` `isBriefOnly` — the prompt site passes
+    /// `viewedAgentTask ? false : isBriefOnly` (`REPL.tsx:6183`), the
+    /// transcript site nothing.
+    pub is_brief_only: bool,
 }
 
 /// Maps to CC `components/Messages.tsx`.
@@ -2215,6 +2336,7 @@ pub fn Messages(props: &MessagesProps) -> impl Into<AnyElement<'static>> {
             tools: Arc::clone(&props.tools),
             hide_past_thinking: props.hide_past_thinking,
             streaming_thinking: props.streaming_thinking.clone(),
+            is_brief_only: props.is_brief_only,
         )
     }
 }
@@ -2279,13 +2401,17 @@ mod tests {
             user("u2", "follow-up"),
             assistant_text("a3", "plain answer"),
         ];
-        let kept = drop_text_in_brief_turns(history);
+        let names = [crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME];
+        let kept = drop_text_in_brief_turns(history, &names);
         let uuids: Vec<&str> = kept.iter().map(|row| row.uuid.as_str()).collect();
         assert_eq!(uuids, vec!["u1", "b1", "r1", "u2", "a3"]);
 
         // No Brief call anywhere: the pass is the identity.
         let untouched = vec![user("u1", "question"), assistant_text("a1", "plain answer")];
-        assert_eq!(drop_text_in_brief_turns(untouched.clone()), untouched);
+        assert_eq!(
+            drop_text_in_brief_turns(untouched.clone(), &names),
+            untouched
+        );
 
         // The legacy `Brief` alias is NOT in CC's nameSet — exact match only.
         let legacy = vec![
@@ -2300,7 +2426,214 @@ mod tests {
                 }),
             ),
         ];
-        assert_eq!(drop_text_in_brief_turns(legacy.clone()), legacy);
+        assert_eq!(drop_text_in_brief_turns(legacy.clone(), &names), legacy);
+    }
+
+    /// A one-turn history that calls SendUserMessage, then a turn that does
+    /// not: user `question`, text `working notes`, the Brief call and its
+    /// result (`the answer`), user `follow-up`, text `plain answer`.
+    fn brief_history() -> Vec<RenderableMessage> {
+        use crate::types::message::{AssistantContent, ToolUseBlock, UserContent};
+        vec![
+            RenderableMessage::user("u1", "question"),
+            RenderableMessage::assistant_block(
+                "a1",
+                AssistantContent::Text("working notes".to_string()),
+            ),
+            RenderableMessage::assistant_block(
+                "b1",
+                AssistantContent::ToolUse(ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("toolu-brief".to_string()),
+                    name: crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME.to_string(),
+                    input: serde_json::json!({"message": "the answer"}),
+                }),
+            ),
+            RenderableMessage::user_block(
+                "r1",
+                UserContent::ToolResult(crate::types::message::ToolResult {
+                    tool_use_id: crate::types::ids::ToolUseId("toolu-brief".to_string()),
+                    content: "Message delivered to user.".to_string(),
+                    is_error: false,
+                    content_blocks: Vec::new(),
+                    tool_use_result: Some(serde_json::json!({"message": "the answer"})),
+                }),
+            ),
+            RenderableMessage::user("u2", "follow-up"),
+            RenderableMessage::assistant_block(
+                "a2",
+                AssistantContent::Text("plain answer".to_string()),
+            ),
+        ]
+    }
+
+    /// Maps to: CC `Messages.tsx:119-195` `filterForBriefTool`: the Brief
+    /// call and its result, real user input and the user's queued prompt
+    /// stay; assistant text, other tools' results, meta rows, per-turn
+    /// `api_metrics` and queued notifications drop; other system rows and an
+    /// API error stay.
+    #[test]
+    fn filter_for_brief_tool_keeps_the_brief_turns_and_the_users_input() {
+        use crate::types::message::{
+            AssistantContent, AssistantMessageIdentity, SystemBase, ToolUseBlock, UserContent,
+        };
+        let queued = |uuid: &str, mode: &str| RenderableMessage {
+            uuid: uuid.to_string(),
+            kind: RenderableMessageKind::Attachment(Attachment::QueuedCommand {
+                prompt: serde_json::json!("typed meanwhile"),
+                source_uuid: None,
+                image_paste_ids: None,
+                command_mode: Some(mode.to_string()),
+                origin: None,
+                is_meta: None,
+            }),
+        };
+        let mut history = brief_history();
+        history.extend([
+            RenderableMessage::assistant_block(
+                "t1",
+                AssistantContent::ToolUse(ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("toolu-read".to_string()),
+                    name: "Read".to_string(),
+                    input: serde_json::json!({"file_path": "a.rs"}),
+                }),
+            ),
+            RenderableMessage::user_block(
+                "t2",
+                UserContent::ToolResult(crate::types::message::ToolResult {
+                    tool_use_id: crate::types::ids::ToolUseId("toolu-read".to_string()),
+                    content: "fn main() {}".to_string(),
+                    is_error: false,
+                    content_blocks: Vec::new(),
+                    tool_use_result: None,
+                }),
+            ),
+            RenderableMessage::user_block("m1", UserContent::MetaText("tick".to_string())),
+            RenderableMessage::system("s1", "compacted"),
+            RenderableMessage {
+                uuid: "s2".to_string(),
+                kind: RenderableMessageKind::System(SystemMessage::ApiMetrics {
+                    base: SystemBase::with_uuid("s2"),
+                    ttft_ms: None,
+                    otps: None,
+                    is_p50: None,
+                    hook_duration_ms: None,
+                    turn_duration_ms: None,
+                    tool_duration_ms: None,
+                    classifier_duration_ms: None,
+                    tool_count: None,
+                    hook_count: None,
+                    classifier_count: None,
+                    config_write_count: None,
+                }),
+            },
+            RenderableMessage::assistant_blocks(
+                "e1",
+                vec![
+                    AssistantContent::Text("API Error: overloaded".to_string()),
+                    AssistantContent::MessageIdentity(AssistantMessageIdentity {
+                        is_api_error_message: true,
+                        ..Default::default()
+                    }),
+                ],
+            ),
+            queued("q1", "prompt"),
+            queued("q2", "task-notification"),
+        ]);
+        let kept = filter_for_brief_tool(
+            history,
+            &[crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME],
+        );
+        let uuids: Vec<&str> = kept.iter().map(|row| row.uuid.as_str()).collect();
+        assert_eq!(uuids, vec!["u1", "b1", "r1", "u2", "s1", "e1", "q1"]);
+    }
+
+    /// Renders `history` through Messages under a default AppState.
+    fn render_brief_messages(
+        history: Vec<RenderableMessage>,
+        screen: Screen,
+        is_brief_only: bool,
+        streaming_text: Option<&str>,
+    ) -> String {
+        let input = Arc::new(history);
+        let tools = Arc::new(crate::tools::get_all_base_tools());
+        let streaming_text = streaming_text.map(str::to_string);
+        let current_theme = *theme::current();
+        element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        Messages(
+                            messages: Arc::clone(&input),
+                            tools: Arc::clone(&tools),
+                            screen: screen,
+                            verbose: screen == Screen::Transcript,
+                            hide_logo: true,
+                            is_loading: streaming_text.is_some(),
+                            streaming_text: streaming_text.clone(),
+                            is_brief_only: is_brief_only,
+                        )
+                    }.into_any()),
+                )
+            }
+        }
+        .render(Some(100))
+        .to_string()
+    }
+
+    /// CC `Messages.tsx:600-623` with KAIROS_BRIEF on, as in the production
+    /// build: brief-only shows the SendUserMessage turn and the user's input;
+    /// the default view drops only the text of the turn that called it; the
+    /// transcript screen is unfiltered.
+    #[test]
+    fn the_production_build_filters_messages_by_the_brief_view() {
+        let brief_only = render_brief_messages(brief_history(), Screen::Prompt, true, None);
+        for shown in ["question", "the answer", "follow-up"] {
+            assert!(brief_only.contains(shown), "{shown}; canvas=\n{brief_only}");
+        }
+        for hidden in ["working notes", "plain answer"] {
+            assert!(
+                !brief_only.contains(hidden),
+                "{hidden}; canvas=\n{brief_only}"
+            );
+        }
+
+        let default = render_brief_messages(brief_history(), Screen::Prompt, false, None);
+        assert!(!default.contains("working notes"), "canvas=\n{default}");
+        assert!(default.contains("plain answer"), "canvas=\n{default}");
+
+        for is_brief_only in [false, true] {
+            let transcript =
+                render_brief_messages(brief_history(), Screen::Transcript, is_brief_only, None);
+            assert!(
+                transcript.contains("working notes") && transcript.contains("plain answer"),
+                "is_brief_only={is_brief_only}; canvas=\n{transcript}"
+            );
+        }
+    }
+
+    /// Without the brief build features there is no filter at all. Set before
+    /// the list mounts.
+    #[test]
+    fn no_brief_filtering_without_the_brief_build_features() {
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let canvas = render_brief_messages(brief_history(), Screen::Prompt, true, None);
+        assert!(canvas.contains("working notes"), "canvas=\n{canvas}");
+        assert!(canvas.contains("plain answer"), "canvas=\n{canvas}");
+    }
+
+    /// CC `Messages.tsx:979`: brief-only hides the streaming preview.
+    #[test]
+    fn the_brief_only_view_hides_the_streaming_text() {
+        let history = vec![RenderableMessage::user("u1", "question")];
+        let shown = render_brief_messages(
+            history.clone(),
+            Screen::Prompt,
+            false,
+            Some("streamed words"),
+        );
+        assert!(shown.contains("streamed words"), "canvas=\n{shown}");
+        let hidden = render_brief_messages(history, Screen::Prompt, true, Some("streamed words"));
+        assert!(!hidden.contains("streamed words"), "canvas=\n{hidden}");
     }
 
     struct TestGlobalConfigGuard(Option<crate::utils::config::GlobalConfig>);
@@ -2929,6 +3262,70 @@ mod tests {
         assert!(
             !answered.contains("Waiting for permission…"),
             "frame after the write:\n{answered}"
+        );
+    }
+
+    /// Messages whose only changing prop is `isBriefOnly`, which the store's
+    /// `verbose` stands in for.
+    #[component]
+    fn BriefFlipMessages(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+        let brief_only = crate::state::app_state::use_app_state(&mut hooks, |state| state.verbose);
+        let messages = hooks.use_const(|| Arc::new(brief_history()));
+        let tools = hooks.use_const(|| Arc::new(crate::tools::get_all_base_tools()));
+        element! {
+            Messages(
+                messages: Arc::clone(&messages),
+                tools: Arc::clone(&tools),
+                hide_logo: true,
+                is_brief_only: brief_only,
+            )
+        }
+    }
+
+    /// CC's Messages comparator re-renders on an `isBriefOnly` change alone,
+    /// so a mounted list follows the view as it flips (ctrl+shift+b, /config).
+    #[test]
+    fn a_mounted_list_follows_the_brief_only_view() {
+        let store = crate::state::store::AppStore::new(Default::default(), None);
+        let (default, brief_only) = futures::executor::block_on(async {
+            let current_theme = *theme::current();
+            let tree_store = store.clone();
+            let mut probe = element! {
+                ContextProvider(value: Context::owned(current_theme)) {
+                    crate::state::app_state::AppStateProvider(
+                        prebuilt_store: Some(tree_store),
+                        children: crate::state::app_state::ProviderChildren::new(|| element! {
+                            View(flex_direction: FlexDirection::Column) {
+                                BriefFlipMessages
+                                VerboseEcho
+                            }
+                        }.into_any()),
+                    )
+                }
+            };
+            let frames =
+                probe.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 30));
+            futures::pin_mut!(frames);
+            let default = frames.next().await.expect("mount frame").to_string();
+            store.replace_with(|state| state.verbose = true);
+            let mut brief_only = frames
+                .next()
+                .await
+                .expect("frame after the write")
+                .to_string();
+            while !brief_only.contains("verbose=true") {
+                brief_only = frames
+                    .next()
+                    .await
+                    .expect("frame showing the write")
+                    .to_string();
+            }
+            (default, brief_only)
+        });
+        assert!(default.contains("plain answer"), "mount frame:\n{default}");
+        assert!(
+            !brief_only.contains("plain answer") && brief_only.contains("the answer"),
+            "frame after the flip:\n{brief_only}"
         );
     }
 

@@ -698,21 +698,11 @@ pub fn should_show_user_message(
     message: &crate::types::message::RenderableMessage,
     is_transcript_mode: bool,
 ) -> bool {
-    use crate::types::message::{RenderableMessageKind, UserContent};
+    use crate::types::message::RenderableMessageKind;
     let RenderableMessageKind::User { message } = &message.kind else {
         return true;
     };
-    let is_meta = matches!(
-        message.first_content_block(),
-        Some(
-            UserContent::MetaText(_)
-                | UserContent::MetaImage { .. }
-                | UserContent::RawImage { is_meta: true, .. }
-                | UserContent::MetaDocument { .. }
-                | UserContent::RawBlock { is_meta: true, .. }
-        )
-    );
-    if is_meta {
+    if message.is_meta() {
         // CC :4666-4672: channel messages stay isMeta but render in the
         // default transcript.
         if (crate::utils::feature_flags::feature_enabled(

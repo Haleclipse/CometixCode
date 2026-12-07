@@ -231,6 +231,15 @@ fn build_interactive_launch_with_system_prompts(
     // (`main.tsx:3701-3725`), whose view is none.
     initial_state.expanded_view =
         initial_expanded_view(&crate::utils::config::load_global_config());
+    // CC `main.tsx:4035-4038`, `:4057`: every startup opt-in (`--tools`,
+    // `--brief`, `defaultView`) has fired; the brief-only view starts from
+    // the result. Interactive only — the headless state has none.
+    initial_state.is_brief_only =
+        (utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::Kairos)
+            || utils::feature_flags::feature_enabled(
+                utils::feature_flags::FeatureFlag::KairosBrief,
+            ))
+            && bootstrap::state::get_user_msg_opt_in();
     // CC `main.tsx:4155-4162`: "Compute teamContext synchronously to avoid
     // useEffect setState during render" — a pane teammate's own team. The
     // KAIROS `assistantTeamContext` that would take precedence is not ported.
@@ -396,6 +405,27 @@ fn build_initial_app_state_with_thinking(
     initial.effort_value =
         crate::utils::ultracode::resolve_initial_effort_setting(cli.effort.as_deref(), settings);
     initial.ultracode = crate::utils::ultracode::consume_ultracode_setting(settings);
+
+    // CC `main.tsx:2566-2589`: listing SendUserMessage (or its legacy name) in
+    // `--tools` opts in when entitled, before the tool permission context is
+    // built so the base-tools filter sees the tool as enabled.
+    if (crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    )) && let Some(base_tools) = cli.tools.as_deref().filter(|tools| !tools.is_empty())
+    {
+        use crate::tools::brief_tool::prompt::{BRIEF_TOOL_NAME, LEGACY_BRIEF_TOOL_NAME};
+        let parsed =
+            crate::utils::permissions::permission_setup::parse_tool_list_from_cli(base_tools);
+        if parsed
+            .iter()
+            .any(|name| name == BRIEF_TOOL_NAME || name == LEGACY_BRIEF_TOOL_NAME)
+            && crate::tools::brief_tool::is_brief_entitled()
+        {
+            bootstrap::state::set_user_msg_opt_in(true);
+        }
+    }
 
     let loaded_permission_rules =
         crate::utils::permissions::permissions_loader::load_all_permission_rules_from_disk();
@@ -1653,10 +1683,11 @@ pub(crate) fn start_oauth_account_info_populate(runtime: &tokio::runtime::Handle
 /// `CLAUDE_CODE_BRIEF` are explicit opt-ins, honored when the session is
 /// entitled; the env var also grants the entitlement. `options.brief` is the
 /// one option it reads, so the flag is what is passed. CC calls it before
-/// setup (`:3162`) and again on each interactive launch after it (`:4279`,
-/// `:5092`, `:5134`), where a `CLAUDE_CODE_BRIEF` from settings applied after
-/// the trust dialog is first visible.
-fn maybe_activate_brief(brief_flag: bool) {
+/// setup (`:3162`, ahead of the headless branch — `cli/print.rs#run` here)
+/// and again on each interactive launch after it (`:4279`, `:5092`,
+/// `:5134`), where a `CLAUDE_CODE_BRIEF` from settings applied after the
+/// trust dialog is first visible.
+pub(crate) fn maybe_activate_brief(brief_flag: bool) {
     if !(utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::Kairos)
         || utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::KairosBrief))
     {
@@ -1770,6 +1801,23 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // CC `main.tsx:3162`, before any `isBriefEnabled()` read; the interactive
     // launches call it again after setup (`Main`).
     maybe_activate_brief(config.brief);
+    // CC `main.tsx:3163-3185`, right after: a persisted `defaultView: 'chat'`
+    // opts an interactive session in when entitled. CC's `--tools` opt-in
+    // (`:2574`) runs before both; here it runs with the permission context
+    // (`build_initial_app_state_with_thinking`), and each only sets the
+    // opt-in, so the result is the same.
+    if (utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::Kairos)
+        || utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::KairosBrief))
+        && !bootstrap::state::get_is_non_interactive_session()
+        && !bootstrap::state::get_user_msg_opt_in()
+        && utils::settings::get_initial_settings()
+            .default_view
+            .as_deref()
+            == Some("chat")
+        && crate::tools::brief_tool::is_brief_entitled()
+    {
+        bootstrap::state::set_user_msg_opt_in(true);
+    }
 
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     // This is the port's stand-in for Node's single process event loop: the
@@ -4045,5 +4093,64 @@ mod tests {
         maybe_activate_brief(true);
         assert!(!bootstrap::state::get_user_msg_opt_in());
         assert!(brief_mode_events().is_empty());
+    }
+
+    fn launch_with_tools(tools: Option<&[&str]>) -> InteractiveLaunch {
+        let cli = crate::cli::CliConfig {
+            tools: tools.map(|tools| tools.iter().map(|tool| tool.to_string()).collect()),
+            ..crate::cli::CliConfig::default()
+        };
+        build_interactive_launch(&SettingsJson::default(), &[], true, &cli).unwrap()
+    }
+
+    /// CC `main.tsx:2566-2589`, `:4035-4038` with KAIROS_BRIEF on, as in the
+    /// production build: SendUserMessage or its legacy name in `--tools` opts
+    /// an entitled session in, and the brief-only view starts on; without
+    /// the entitlement nothing changes.
+    #[test]
+    fn listing_the_brief_tool_in_tools_starts_the_brief_only_view() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        for name in ["SendUserMessage", "Brief"] {
+            let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+            let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+            let launch = launch_with_tools(Some(&["Read", name]));
+            assert!(bootstrap::state::get_user_msg_opt_in(), "{name}");
+            assert!(launch.initial_state.is_brief_only, "{name}");
+        }
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
+        let launch = launch_with_tools(Some(&["SendUserMessage"]));
+        assert!(!bootstrap::state::get_user_msg_opt_in());
+        assert!(!launch.initial_state.is_brief_only);
+    }
+
+    /// The brief-only view starts from the opt-in, whatever made it.
+    #[test]
+    fn the_brief_only_view_starts_from_the_opt_in() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
+        {
+            let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+            assert!(!launch_with_tools(None).initial_state.is_brief_only);
+        }
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        assert!(launch_with_tools(None).initial_state.is_brief_only);
+    }
+
+    /// Without the brief build features neither `--tools` nor the opt-in
+    /// starts the view.
+    #[test]
+    fn no_brief_only_start_without_the_brief_build_features() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        {
+            let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+            let launch = launch_with_tools(Some(&["SendUserMessage"]));
+            assert!(!bootstrap::state::get_user_msg_opt_in());
+            assert!(!launch.initial_state.is_brief_only);
+        }
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        assert!(!launch_with_tools(None).initial_state.is_brief_only);
     }
 }

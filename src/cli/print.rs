@@ -283,6 +283,9 @@ pub fn run(config: &CliConfig) -> i32 {
         &crate::utils::settings::get_initial_settings(),
         config,
     );
+    // CC `main.tsx:3162`, ahead of the headless branch: `--brief` and
+    // `CLAUDE_CODE_BRIEF` opt a print session in too.
+    crate::main::maybe_activate_brief(config.brief);
     crate::bootstrap::state::set_session_persistence_disabled(
         config.session_persistence == Some(false),
     );
