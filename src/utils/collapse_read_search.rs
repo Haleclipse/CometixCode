@@ -521,12 +521,12 @@ pub(crate) fn collapse_read_search_groups(
                         .and_then(|input| input.get("file_path"))
                         .and_then(serde_json::Value::as_str);
                     if let Some(file_path) = file_path {
-                        #[cfg(feature = "anthropic_internal")]
-                        let is_team_memory = crate::utils::team_memory_ops::is_team_mem_file(
+                        // CC `:865`, under `feature('TEAMMEM')`.
+                        let is_team_memory = crate::utils::feature_flags::feature_enabled(
+                            crate::utils::feature_flags::FeatureFlag::TeamMem,
+                        ) && crate::utils::team_memory_ops::is_team_mem_file(
                             std::path::Path::new(file_path),
                         );
-                        #[cfg(not(feature = "anthropic_internal"))]
-                        let is_team_memory = false;
                         if is_team_memory {
                             entry.team_memory_read_paths.insert(file_path.to_string());
                         } else if is_auto_managed_memory_file(file_path) {
@@ -543,11 +543,11 @@ pub(crate) fn collapse_read_search_groups(
                     }
                 }
                 "search" => {
-                    #[cfg(feature = "anthropic_internal")]
+                    // CC `:845`, under `feature('TEAMMEM')`.
                     let is_team_memory =
-                        crate::utils::team_memory_ops::is_team_memory_search(tool_input);
-                    #[cfg(not(feature = "anthropic_internal"))]
-                    let is_team_memory = false;
+                        crate::utils::feature_flags::feature_enabled(
+                            crate::utils::feature_flags::FeatureFlag::TeamMem,
+                        ) && crate::utils::team_memory_ops::is_team_memory_search(tool_input);
                     if is_team_memory {
                         entry.team_memory_search_count += 1;
                     } else if is_memory_search(tool_input) {
@@ -583,16 +583,13 @@ pub(crate) fn collapse_read_search_groups(
                     }
                 }
                 "memory_write" => {
-                    #[cfg(feature = "anthropic_internal")]
-                    let is_team_memory =
-                        crate::utils::team_memory_ops::is_team_memory_write_or_edit(
+                    // CC `:791`, under `feature('TEAMMEM')`.
+                    let is_team_memory = crate::utils::feature_flags::feature_enabled(
+                        crate::utils::feature_flags::FeatureFlag::TeamMem,
+                    )
+                        && crate::utils::team_memory_ops::is_team_memory_write_or_edit(
                             tool_name, tool_input,
                         );
-                    #[cfg(not(feature = "anthropic_internal"))]
-                    let is_team_memory = {
-                        let _ = tool_name;
-                        false
-                    };
                     if is_team_memory {
                         entry.team_memory_write_count += 1;
                     } else {
@@ -789,12 +786,14 @@ pub fn get_search_read_summary_text(
                 plural(count, "memory", "memories")
             ));
         }
-        // CC gates this on `feature('TEAMMEM')` (collapseReadSearch.ts:1017);
-        // this file's other TEAMMEM branches use the same cfg boundary.
-        #[cfg(feature = "anthropic_internal")]
-        crate::utils::team_memory_ops::append_team_memory_summary_parts(
-            counts, is_active, &mut parts,
-        );
+        // CC `collapseReadSearch.ts:1017`, under `feature('TEAMMEM')`.
+        if crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::TeamMem,
+        ) {
+            crate::utils::team_memory_ops::append_team_memory_summary_parts(
+                counts, is_active, &mut parts,
+            );
+        }
     }
 
     if search_count > 0 {
@@ -972,6 +971,34 @@ mod summary_text_tests {
         assert_eq!(
             get_search_read_summary_text(0, 1, false, 0, Some(&counts), 0),
             "Recalled 2 memories, searched memories, wrote 1 memory, read 1 file"
+        );
+    }
+
+    /// CC `:1017`: `TEAMMEM` is on in the production build (SrcRef
+    /// `scripts/build.ts:84`), so team memory joins the summary.
+    #[test]
+    fn team_memory_parts_join_the_summary() {
+        let counts = SearchReadMemoryCounts {
+            team_memory_read_count: 2,
+            ..SearchReadMemoryCounts::default()
+        };
+        assert_eq!(
+            get_search_read_summary_text(0, 1, false, 0, Some(&counts), 0),
+            "Recalled 2 team memories, read 1 file"
+        );
+    }
+
+    /// Without `TEAMMEM` the team parts do not exist.
+    #[test]
+    fn team_memory_parts_are_absent_without_teammem() {
+        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
+        let counts = SearchReadMemoryCounts {
+            team_memory_read_count: 2,
+            ..SearchReadMemoryCounts::default()
+        };
+        assert_eq!(
+            get_search_read_summary_text(0, 1, false, 0, Some(&counts), 0),
+            "Read 1 file"
         );
     }
 

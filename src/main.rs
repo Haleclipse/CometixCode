@@ -570,18 +570,32 @@ fn resolve_mcp_startup_config_with_enterprise(
         ));
     }
 
-    if parsed.servers.iter().any(|(name, config)| {
-        config.transport != crate::services::mcp::types::Transport::Sdk
-            && crate::services::mcp::normalization::normalize_name_for_mcp(name)
-                == "claude-in-chrome"
+    // CC `main.tsx:2282-2302`: SDK hosts own their naming, so only non-SDK
+    // names are reserved; Computer Use's under `feature('CHICAGO_MCP')`.
+    let non_sdk_config_names = parsed
+        .servers
+        .iter()
+        .filter(|(_, config)| config.transport != crate::services::mcp::types::Transport::Sdk)
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    if non_sdk_config_names.iter().any(|name| {
+        crate::services::mcp::normalization::normalize_name_for_mcp(name) == "claude-in-chrome"
     }) {
         return Err(
             "Error: Invalid MCP configuration: \"claude-in-chrome\" is a reserved MCP name."
                 .to_string(),
         );
+    } else if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::ChicagoMcp,
+    ) && non_sdk_config_names
+        .iter()
+        .any(|name| crate::utils::computer_use::common::is_computer_use_mcp_server(name))
+    {
+        return Err(format!(
+            "Error: Invalid MCP configuration: \"{}\" is a reserved MCP name.",
+            crate::utils::computer_use::common::COMPUTER_USE_MCP_SERVER_NAME
+        ));
     }
-    // The gated Computer-Use reserved name remains tied to its unported
-    // CHICAGO_MCP startup branch; policy and enterprise boundaries are live.
     if enterprise_exists && cli.strict_mcp_config {
         return Err(
             "You cannot use --strict-mcp-config when an enterprise MCP config is present"
@@ -2091,7 +2105,10 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+    };
     use futures::{StreamExt, stream};
     use std::fs;
 
@@ -2374,6 +2391,42 @@ mod tests {
             bootstrap::state::get_allowed_setting_sources(),
             vec!["userSettings".to_string(), "localSettings".to_string()]
         );
+    }
+
+    fn mcp_config_cli(server: serde_json::Value) -> crate::cli::CliConfig {
+        crate::cli::CliConfig {
+            mcp_config: vec![serde_json::json!({ "mcpServers": server }).to_string()],
+            ..crate::cli::CliConfig::default()
+        }
+    }
+
+    /// CC `main.tsx:2292-2298`: `CHICAGO_MCP` is on in the production build
+    /// (SrcRef `scripts/build.ts:103`), so "computer-use" is a reserved
+    /// `--mcp-config` name unless an SDK host owns it.
+    #[test]
+    fn computer_use_is_a_reserved_mcp_config_name() {
+        let reserved = mcp_config_cli(serde_json::json!({
+            "computer-use": { "command": "fake" }
+        }));
+        assert_eq!(
+            resolve_mcp_startup_config_with_enterprise(&reserved, false).unwrap_err(),
+            "Error: Invalid MCP configuration: \"computer-use\" is a reserved MCP name."
+        );
+
+        let sdk = mcp_config_cli(serde_json::json!({
+            "computer-use": { "type": "sdk", "name": "host" }
+        }));
+        assert!(resolve_mcp_startup_config_with_enterprise(&sdk, false).is_ok());
+    }
+
+    /// Without the build feature the name is free.
+    #[test]
+    fn computer_use_is_free_without_its_build_feature() {
+        let _chicago = FeatureOverrideGuard::set(FeatureFlag::ChicagoMcp, false);
+        let config = mcp_config_cli(serde_json::json!({
+            "computer-use": { "command": "fake" }
+        }));
+        assert!(resolve_mcp_startup_config_with_enterprise(&config, false).is_ok());
     }
 
     #[test]

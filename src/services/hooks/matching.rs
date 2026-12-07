@@ -241,6 +241,8 @@ mod tests {
     use super::super::HookConfigEntry;
     use super::*;
     use crate::services::hooks::{HookCommand, HooksConfig, test_support::registered_config};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::FeatureOverrideGuard;
 
     /// Test-side shim: fixtures stay in the settings-shaped `HooksConfig` (so
     /// they can be mutated field-by-field) and are folded into the
@@ -312,28 +314,27 @@ mod tests {
         conditional_hook_for_event(HookEvent::PreToolUse, "Bash", condition)
     }
 
-    #[test]
-    fn bash_if_condition_uses_prepared_tool_matcher_and_fails_safe_without_parser() {
-        let config = conditional_hook("Bash(git *)");
-        let git = get_matching_hooks(
-            &config,
+    fn bash_hooks_matching(config: &HooksConfig, command: &str) -> usize {
+        get_matching_hooks(
+            config,
             HookEvent::PreToolUse,
             "Bash",
-            Some(&serde_json::json!({"command": "git push"})),
-        );
-        assert_eq!(git.len(), 1);
+            Some(&serde_json::json!({ "command": command })),
+        )
+        .len()
+    }
 
-        let list = get_matching_hooks(
-            &config,
-            HookEvent::PreToolUse,
-            "Bash",
-            Some(&serde_json::json!({"command": "ls"})),
-        );
-        assert_eq!(
-            list.len(),
-            usize::from(crate::utils::build_profile::build_audience().is_external()),
-            "external CC runs the hook when the AST parse is unavailable"
-        );
+    /// CC `BashTool.tsx:663-681`: `TREE_SITTER_BASH_SHADOW` is on in the
+    /// production build (SrcRef `scripts/build.ts:135`), so `parseForSecurity`
+    /// parses in both audiences and `Bash(git *)` matches only a command with
+    /// a git subcommand; an empty command matches nothing (`ast.ts:387`).
+    #[test]
+    fn bash_if_condition_uses_prepared_tool_matcher_on_the_parsed_subcommands() {
+        let config = conditional_hook("Bash(git *)");
+        assert_eq!(bash_hooks_matching(&config, "git push"), 1);
+        assert_eq!(bash_hooks_matching(&config, "ls && git push"), 1);
+        assert_eq!(bash_hooks_matching(&config, "ls"), 0);
+        assert_eq!(bash_hooks_matching(&config, ""), 0);
 
         let wrong_tool = conditional_hook("Read(**)");
         assert!(
@@ -345,6 +346,21 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// Without the shadow, `parseCommandRaw` parses only under
+    /// TREE_SITTER_BASH (the internal audience); elsewhere the parse is
+    /// unavailable and the hook runs for every non-empty command.
+    #[test]
+    fn bash_if_condition_fails_safe_where_no_parser_runs() {
+        let _shadow = FeatureOverrideGuard::set(FeatureFlag::TreeSitterBashShadow, false);
+        let config = conditional_hook("Bash(git *)");
+        assert_eq!(bash_hooks_matching(&config, "git push"), 1);
+        assert_eq!(
+            bash_hooks_matching(&config, "ls"),
+            usize::from(crate::utils::build_profile::build_audience().is_external())
+        );
+        assert_eq!(bash_hooks_matching(&config, ""), 0);
     }
 
     #[test]

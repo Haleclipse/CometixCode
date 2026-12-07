@@ -636,11 +636,13 @@ fn extra_known_marketplaces_settings_key_check(
 /// - `feature('TRANSCRIPT_CLASSIFIER')` (on) → `skipAutoPermissionPrompt`,
 ///   `useAutoModeDuringPlan`, `autoMode`
 /// - `feature('KAIROS') || feature('KAIROS_BRIEF')` (Brief on) → `defaultView`
-/// - `feature('LODESTONE')` / `feature('PROACTIVE')` / `feature('KAIROS')` /
-///   `feature('VOICE_MODE')` are absent or off here, so
-///   `disableDeepLinkRegistration`, the Sleep bounds, `voiceEnabled`,
-///   `assistant`, and `assistantName` do not enter the shape — same result as
-///   CC with those build features off.
+/// - `feature('LODESTONE')` (on) → `disableDeepLinkRegistration`
+/// - `feature('PROACTIVE')` / `feature('KAIROS')` are off, as in the
+///   production build, so the Sleep bounds, `assistant`, and `assistantName`
+///   do not enter the shape.
+/// - `feature('VOICE_MODE')` is on in the production build, but voice stays
+///   off here until its runtime is ported (a registered deviation), and the
+///   shape has no `voiceEnabled` where CC's does.
 ///
 /// `enabledPlugins`' `z.undefined()` union arm is unreachable from JSON input
 /// (no JSON value parses to undefined) and is not mirrored.
@@ -658,6 +660,7 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
         let transcript_classifier = feature_enabled(FeatureFlag::TranscriptClassifier);
         let kairos_or_brief =
             feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosBrief);
+        let lodestone = feature_enabled(FeatureFlag::Lodestone);
         // USER_TYPE is a build-time define in CC. Keep the same axis for the
         // remaining internal-only schema fields.
         // @cometix: persist `max` as a production effortLevel (CC 2.1.88: ant-only).
@@ -1172,6 +1175,17 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
                     .optional()
                     .describe("Release channel for auto-updates (latest or stable)"),
             ),
+        ]);
+        // CC `types.ts:808-817`, under `feature('LODESTONE')`.
+        if lodestone {
+            shape.push((
+                "disableDeepLinkRegistration",
+                zod::enumeration(vec!["disable"]).optional().describe(
+                    "Prevent claude-cli:// protocol handler registration with the OS",
+                ),
+            ));
+        }
+        shape.extend(vec![
             (
                 "minimumVersion",
                 zod::string().optional().describe(
@@ -1388,6 +1402,8 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
 #[cfg(test)]
 mod zod_schema_tests {
     use super::*;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::FeatureOverrideGuard;
 
     /// Maps to: CC `EnvironmentVariablesSchema` — `z.coerce.string()` values:
     /// JSON authors write numbers/booleans, the schema coerces them through
@@ -1623,6 +1639,39 @@ mod zod_schema_tests {
             )
             .is_err()
         );
+    }
+
+    /// CC `types.ts:808-817`: `LODESTONE` is on in the production build
+    /// (SrcRef `scripts/build.ts:113`), so `disableDeepLinkRegistration`
+    /// takes only "disable".
+    #[test]
+    fn settings_schema_validates_deep_link_registration() {
+        let disabled = crate::utils::zod::safe_parse(
+            settings_schema(),
+            &serde_json::json!({"disableDeepLinkRegistration": "disable"}),
+        )
+        .expect("\"disable\" is the one value");
+        assert_eq!(disabled["disableDeepLinkRegistration"], "disable");
+        assert!(
+            crate::utils::zod::safe_parse(
+                settings_schema(),
+                &serde_json::json!({"disableDeepLinkRegistration": "yes"}),
+            )
+            .is_err()
+        );
+    }
+
+    /// Without `LODESTONE` the key is unknown and passes through. The schema
+    /// is memoized like CC's lazySchema, so the override precedes its build.
+    #[test]
+    fn settings_schema_passes_deep_link_registration_through_without_lodestone() {
+        let _lodestone = FeatureOverrideGuard::set(FeatureFlag::Lodestone, false);
+        let parsed = crate::utils::zod::safe_parse(
+            settings_schema(),
+            &serde_json::json!({"disableDeepLinkRegistration": "yes"}),
+        )
+        .expect("an unknown key passes through");
+        assert_eq!(parsed["disableDeepLinkRegistration"], "yes");
     }
 
     /// Maps to: CC `strictPluginOnlyCustomization` — the preprocess drops

@@ -238,7 +238,14 @@ fn is_async_agent_allowed_tool(name: &str) -> bool {
     )
 }
 
+/// Maps to CC `constants/tools.ts:77-88` `IN_PROCESS_TEAMMATE_ALLOWED_TOOLS`:
+/// the task and messaging tools, and under `feature('AGENT_TRIGGERS')` (on in
+/// the production build) the cron tools, whose jobs are tagged with the
+/// creating teammate and routed back to it.
 fn is_in_process_teammate_allowed_tool(name: &str) -> bool {
+    use crate::tools::schedule_cron_tool::prompt::{
+        CRON_CREATE_TOOL_NAME, CRON_DELETE_TOOL_NAME, CRON_LIST_TOOL_NAME,
+    };
     matches!(
         name,
         crate::tools::task_create_tool::prompt::TASK_CREATE_TOOL_NAME
@@ -246,7 +253,12 @@ fn is_in_process_teammate_allowed_tool(name: &str) -> bool {
             | crate::tools::task_list_tool::prompt::TASK_LIST_TOOL_NAME
             | crate::tools::task_update_tool::prompt::TASK_UPDATE_TOOL_NAME
             | crate::tools::send_message_tool::prompt::SEND_MESSAGE_TOOL_NAME
-    )
+    ) || (crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::AgentTriggers,
+    ) && matches!(
+        name,
+        CRON_CREATE_TOOL_NAME | CRON_DELETE_TOOL_NAME | CRON_LIST_TOOL_NAME
+    ))
 }
 
 /// Maps to: CC `agentToolUtils.ts#countToolUses`.
@@ -532,7 +544,8 @@ mod tests {
     use super::*;
     use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
     use crate::types::message::StopReason;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     fn tool(name: &str) -> Tool {
         Tool {
@@ -633,10 +646,18 @@ mod tests {
         assert_eq!(names, vec!["ExitPlanMode", "Read"]);
     }
 
-    #[tokio::test]
-    async fn filter_allows_in_process_teammate_task_tools_when_async() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+    const TEAMMATE_PROBE_POOL: [&str; 5] = [
+        "TaskCreate",
+        "SendMessage",
+        "CronCreate",
+        "Agent",
+        "TaskOutput",
+    ];
+
+    /// The async filter's verdict on [`TEAMMATE_PROBE_POOL`], outside and
+    /// inside an in-process teammate's scope (CC's ALS, a task-local here).
+    async fn async_filter_outside_and_inside_a_teammate() -> (Vec<String>, Vec<String>) {
+        let _agent_teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
         let teammate_context = crate::utils::teammate_context::create_teammate_context(
             crate::utils::teammate_context::CreateTeammateContextConfig {
                 agent_id: "worker@team".to_string(),
@@ -648,33 +669,47 @@ mod tests {
                 abort_controller: crate::tool::AbortController::default(),
             },
         );
-        let pool = [
-            tool("TaskCreate"),
-            tool("SendMessage"),
-            tool("Agent"),
-            tool("TaskOutput"),
-        ];
-        // Outside the teammate scope the async whitelist rejects them all.
-        assert!(filter_tools_for_agent(&pool, false, true, None).is_empty());
-        // Agent is outside ALL_AGENT_DISALLOWED only in the internal build;
-        // the async teammate exception then re-allows it for teammates.
-        // The probe reads the teammate task-local scope (CC ALS).
-        let filtered =
+        let pool = TEAMMATE_PROBE_POOL.map(tool);
+        let names = |filtered: Vec<Tool>| -> Vec<String> {
+            filtered.into_iter().map(|tool| tool.name).collect()
+        };
+        let outside = names(filter_tools_for_agent(&pool, false, true, None));
+        let inside = names(
             crate::utils::teammate_context::run_with_teammate_context(teammate_context, async {
                 filter_tools_for_agent(&pool, false, true, None)
             })
-            .await;
-        crate::utils::process_env::remove("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS");
-        let names = filtered
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>();
+            .await,
+        );
+        (outside, inside)
+    }
+
+    /// CC `constants/tools.ts:77-88` with `AGENT_TRIGGERS` on, as in the
+    /// production build (SrcRef `scripts/build.ts:81`): an in-process teammate
+    /// keeps the task, messaging and cron tools the async whitelist rejects.
+    #[tokio::test]
+    async fn filter_allows_in_process_teammate_task_tools_when_async() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let (outside, inside) = async_filter_outside_and_inside_a_teammate().await;
+        // Outside the teammate scope the async whitelist rejects them all.
+        assert!(outside.is_empty());
+        // Agent is outside ALL_AGENT_DISALLOWED only in the internal build;
+        // the async teammate exception then re-allows it for teammates.
         let expected = if crate::utils::build_profile::build_audience().is_internal() {
-            vec!["TaskCreate", "SendMessage", "Agent"]
+            vec!["TaskCreate", "SendMessage", "CronCreate", "Agent"]
         } else {
-            vec!["TaskCreate", "SendMessage"]
+            vec!["TaskCreate", "SendMessage", "CronCreate"]
         };
-        assert_eq!(names, expected);
+        assert_eq!(inside, expected);
+    }
+
+    /// Without `AGENT_TRIGGERS` the cron tools are not a teammate's.
+    #[tokio::test]
+    async fn in_process_teammates_get_no_cron_tools_without_agent_triggers() {
+        let _env = TEST_ENV_LOCK.lock().unwrap();
+        let _agent_triggers = FeatureOverrideGuard::set(FeatureFlag::AgentTriggers, false);
+        let (_, inside) = async_filter_outside_and_inside_a_teammate().await;
+        assert!(!inside.iter().any(|name| name == "CronCreate"));
+        assert!(inside.iter().any(|name| name == "TaskCreate"));
     }
 
     #[test]

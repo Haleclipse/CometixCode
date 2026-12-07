@@ -293,7 +293,9 @@ fn should_exclude_from_post_compact_restore(
     {
         return true;
     }
-    ["Managed", "User", "Project", "Local", "AutoMem", "TeamMem"]
+    // CC `compact.ts:1693-1695`: every `MEMORY_TYPE_VALUES` path, TeamMem's
+    // among them under `feature('TEAMMEM')`.
+    crate::utils::memory::types::memory_type_values()
         .into_iter()
         .map(crate::utils::config::get_memory_path)
         .map(|path| normalized_compact_path(&path.display().to_string()))
@@ -1412,7 +1414,35 @@ fn finalize_compaction_result(
 mod tests {
     use super::*;
     use crate::types::message::{AssistantMessage, UserMessage};
-    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, IsolatedProjectSettings, TEST_ENV_LOCK,
+    };
+
+    /// CC `compact.ts:1693-1698`: `TEAMMEM` is on in the production build
+    /// (SrcRef `scripts/build.ts:84`), so the team memory entrypoint is a
+    /// memory file the post-compact restore leaves out.
+    #[test]
+    fn post_compact_restore_leaves_out_the_team_memory_entrypoint() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let team = crate::memdir::team_mem_paths::get_team_mem_entrypoint();
+        assert!(should_exclude_from_post_compact_restore(
+            &team.display().to_string(),
+            &crate::tool::ToolUseContext::default()
+        ));
+    }
+
+    /// Without the build feature TeamMem is no memory type.
+    #[test]
+    fn post_compact_restore_keeps_the_team_memory_entrypoint_without_teammem() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
+        let team = crate::memdir::team_mem_paths::get_team_mem_entrypoint();
+        assert!(!should_exclude_from_post_compact_restore(
+            &team.display().to_string(),
+            &crate::tool::ToolUseContext::default()
+        ));
+    }
 
     /// What a compaction reports through the three context callbacks CC's
     /// REPL installs (`REPL.tsx:3257`, `:3272-3295`).

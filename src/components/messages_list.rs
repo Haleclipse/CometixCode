@@ -2224,7 +2224,10 @@ mod tests {
     use super::*;
     use crate::types::message::{SystemMessageLevel, ToolResultStatus, ToolUseStatus};
     use crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, TempProjectDir,
+    };
     use crate::utils::theme;
     use futures::StreamExt;
 
@@ -2300,10 +2303,8 @@ mod tests {
         assert_eq!(drop_text_in_brief_turns(legacy.clone()), legacy);
     }
 
-    #[cfg(feature = "anthropic_internal")]
     struct TestGlobalConfigGuard(Option<crate::utils::config::GlobalConfig>);
 
-    #[cfg(feature = "anthropic_internal")]
     impl Drop for TestGlobalConfigGuard {
         fn drop(&mut self) {
             crate::utils::config::replace_test_global_config(self.0.take());
@@ -5333,7 +5334,89 @@ mod tests {
         assert_eq!(collapsed[1].uuid, "u1");
     }
 
-    #[cfg(feature = "anthropic_internal")]
+    /// Collapses a read, a search and a write of team memory under a fresh
+    /// auto-memory root into one group.
+    fn collapse_team_memory_ops() -> CollapsedReadSearchGroup {
+        let root = std::env::temp_dir().join(format!(
+            "cometix-collapse-team-memory-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root_text = root.display().to_string();
+        let _override = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", &root_text);
+        let _enabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
+        let team_file = root.join("team/MEMORY.md").display().to_string();
+        let team_search_dir = root.join("team/topics").display().to_string();
+        let input = vec![
+            tool_use_named("team-read", "toolu_team_read", "Read", &team_file),
+            tool_result(
+                "result-team-read",
+                "toolu_team_read",
+                ToolResultStatus::Success,
+            ),
+            tool_use_named_with_input(
+                "team-search",
+                "toolu_team_search",
+                "Grep",
+                Some(serde_json::json!({ "pattern": "todo", "path": team_search_dir })),
+                "pattern: \"todo\"",
+            ),
+            tool_result(
+                "result-team-search",
+                "toolu_team_search",
+                ToolResultStatus::Success,
+            ),
+            tool_use_named("team-write", "toolu_team_write", "Write", &team_file),
+            tool_result(
+                "result-team-write",
+                "toolu_team_write",
+                ToolResultStatus::Success,
+            ),
+            RenderableMessage::user("u1", "next prompt"),
+        ];
+        let collapsed = collapse_read_search_groups(input);
+        assert_eq!(collapsed.len(), 2);
+        let RenderableMessageKind::CollapsedReadSearch(group) = &collapsed[0].kind else {
+            panic!("the team memory ops collapse into one group")
+        };
+        group.clone()
+    }
+
+    /// CC `collapseReadSearch.ts:791/:845/:865` with `TEAMMEM` on (the
+    /// production build) and the team-memory cohort gate open: team memory
+    /// counts as team memory.
+    #[test]
+    fn collapse_read_search_counts_team_memory_where_the_cohort_gate_opens() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _team_memory = FeatureOverrideGuard::set(FeatureFlag::TeamMemory, true);
+        let group = collapse_team_memory_ops();
+        assert_eq!(
+            (
+                group.team_memory_read_count,
+                group.team_memory_search_count,
+                group.team_memory_write_count
+            ),
+            (1, 1, 1)
+        );
+    }
+
+    /// Without `TEAMMEM` the same ops are the user's own memory.
+    #[test]
+    fn collapse_read_search_counts_team_memory_as_memory_without_teammem() {
+        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
+        let _team_memory = FeatureOverrideGuard::set(FeatureFlag::TeamMemory, true);
+        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
+        let group = collapse_team_memory_ops();
+        assert_eq!(
+            (
+                group.team_memory_read_count,
+                group.team_memory_search_count,
+                group.team_memory_write_count
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!((group.memory_read_count, group.memory_write_count), (1, 1));
+    }
+
     #[test]
     fn collapse_read_search_team_memory_tracking_ignores_growthbook_delivery() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();

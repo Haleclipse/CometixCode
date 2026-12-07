@@ -87,8 +87,13 @@ pub fn is_auto_managed_memory_file(file_path: &str) -> bool {
     if is_auto_mem_file(file_path) {
         return true;
     }
-    #[cfg(feature = "anthropic_internal")]
-    if crate::memdir::team_mem_paths::is_team_mem_file(file_path) {
+    // CC `:137`, under `feature('TEAMMEM')`. No test can see the gate: the team
+    // directory sits under the auto-memory directory, so `is_auto_mem_file`
+    // above has already answered for any team file.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TeamMem,
+    ) && crate::memdir::team_mem_paths::is_team_mem_file(file_path)
+    {
         return true;
     }
     if detect_session_file_type(&file_path.display().to_string()).is_some() {
@@ -126,8 +131,11 @@ pub fn is_memory_directory(dir_path: &str) -> bool {
     {
         return true;
     }
-    #[cfg(feature = "anthropic_internal")]
-    if crate::memdir::team_mem_paths::is_team_memory_enabled()
+    // CC `:169-175`, under `feature('TEAMMEM')`. Like `:137`, unobservable: a
+    // team path is an auto-memory path, which the check below accepts.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TeamMem,
+    ) && crate::memdir::team_mem_paths::is_team_memory_enabled()
         && crate::memdir::team_mem_paths::is_team_mem_path(&normalized_path)
     {
         return true;

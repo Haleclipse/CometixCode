@@ -167,10 +167,16 @@ pub fn get_memory_path(memory_type: &str) -> PathBuf {
         }
         "AutoMem" | "autoMem" | "automem" => crate::memdir::paths::get_auto_mem_entrypoint(),
         "Project" | "project" => crate::bootstrap::state::get_original_cwd().join("CLAUDE.md"),
-        // `TeamMem` only joins `MemoryType` under CC's `feature('TEAMMEM')`
-        // (`utils/memory/types.ts:9`); the provider itself is unconditional.
+        // CC `config.ts:1794-1798`: TeamMem's entrypoint under
+        // `feature('TEAMMEM')` (on in the production build), else `''`.
         "TeamMem" | "teamMem" | "teammem" => {
-            crate::memdir::team_mem_paths::get_team_mem_entrypoint()
+            if crate::utils::feature_flags::feature_enabled(
+                crate::utils::feature_flags::FeatureFlag::TeamMem,
+            ) {
+                crate::memdir::team_mem_paths::get_team_mem_entrypoint()
+            } else {
+                PathBuf::new()
+            }
         }
         _ => crate::bootstrap::state::get_original_cwd().join("CLAUDE.md"),
     }
@@ -2296,7 +2302,8 @@ pub fn check_has_trust_dialog_accepted() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
     use std::fs;
 
     fn unique_temp_dir(name: &str) -> PathBuf {
@@ -2310,6 +2317,13 @@ mod tests {
             crate::memdir::team_mem_paths::get_team_mem_entrypoint()
         );
         assert_ne!(get_memory_path("TeamMem"), get_memory_path("Project"));
+    }
+
+    /// CC `config.ts:1794-1799`: without `feature('TEAMMEM')` the path is `''`.
+    #[test]
+    fn memory_path_has_no_team_mem_entrypoint_without_its_build_feature() {
+        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
+        assert_eq!(get_memory_path("TeamMem"), PathBuf::new());
     }
 
     /// CC `utils/managedEnv.ts#applyConfigEnvironmentVariables` feeds

@@ -1769,6 +1769,14 @@ pub fn bash_tool_has_permission(
     // `parseForSecurityFromAst`; no tree (an empty or over-long command) is
     // `parse-unavailable`, the legacy path. The tree also feeds the operator
     // check below (`astRoot`, `:1981`).
+    //
+    // CC: under TREE_SITTER_BASH_SHADOW (on in the production build) the
+    // shadow block (`:1683-1740`) also parses here, records
+    // `tengu_tree_sitter_shadow`, then forces `parse-unavailable` — joins
+    // with analytics; the decision is the legacy path the external audience
+    // takes. The internal audience is CC with TREE_SITTER_BASH and without
+    // the shadow (the corpus oracle's build), so the shadow override does
+    // not reach this path.
     use crate::utils::bash::parser::{ParseCommandRawResult, parse_command_raw};
     let ast_root = if crate::utils::build_profile::build_audience().is_internal()
         && !injection_check_disabled

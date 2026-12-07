@@ -1578,4 +1578,31 @@ mod tests {
         assert!(output.original_file.is_none());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// CC `FileWriteTool.ts:157`, under `feature('TEAMMEM')` (on in the
+    /// production build): a secret bound for team memory fails validation
+    /// before any other check.
+    #[test]
+    fn validation_blocks_secrets_bound_for_team_memory() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = crate::memdir::team_mem_paths::get_team_mem_path().join("shared.md");
+        let input = serde_json::json!({
+            "file_path": path,
+            "content": format!("token: ghp_{}", "a".repeat(36)),
+        });
+        let ValidationResult::Error {
+            message,
+            error_code,
+        } = FileWriteTool.validate_input(&input, &ToolUseContext::default())
+        else {
+            panic!("a secret bound for team memory must fail validation")
+        };
+        assert_eq!(error_code, 0);
+        assert_eq!(
+            message,
+            "Content contains potential secrets (GitHub PAT) and cannot be written to team memory. Team memory is shared with all repository collaborators. Remove the sensitive content and try again."
+        );
+    }
 }

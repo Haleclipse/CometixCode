@@ -1193,13 +1193,14 @@ pub fn get_mcp_config_by_name_readonly(name: &str) -> Option<ScopedMcpServerConf
         .cloned()
 }
 
-/// Maps to: CC `services/mcp/config.ts#isDefaultDisabledBuiltin`.
-///
-/// The only official default-disabled built-in is behind a bundled feature that
-/// Cometix does not compile yet, so this safe projection returns false until the
-/// corresponding built-in MCP source is ported.
-fn is_default_disabled_builtin(_name: &str) -> bool {
-    false
+/// Maps to: CC `services/mcp/config.ts:1512-1522` `isDefaultDisabledBuiltin`:
+/// under `feature('CHICAGO_MCP')` (on in the production build) the Computer
+/// Use server is a built-in that stays disabled until `enabledMcpServers`
+/// lists it. An exact name match, not a normalized one.
+fn is_default_disabled_builtin(name: &str) -> bool {
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::ChicagoMcp,
+    ) && name == crate::utils::computer_use::common::COMPUTER_USE_MCP_SERVER_NAME
 }
 
 /// Maps to: CC `services/mcp/config.ts#isMcpServerDisabled`.
@@ -1250,6 +1251,10 @@ fn toggle_membership(list: &[String], name: &str, should_contain: bool) -> Vec<S
 /// the repository write gate (`COMETIX_WRITE_ENABLED`), so production-safe dry
 /// runs keep the same no-write behavior as other config updates.
 pub fn set_mcp_server_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
+    // CC `config.ts:1554-1555`: read before the save.
+    let is_builtin_state_change =
+        is_default_disabled_builtin(name) && is_mcp_server_disabled(name) == enabled;
+
     crate::utils::config::save_current_project_config(|current| {
         if is_default_disabled_builtin(name) {
             let prev = current.enabled_mcp_servers.clone().unwrap_or_default();
@@ -1264,14 +1269,64 @@ pub fn set_mcp_server_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
                 current.disabled_mcp_servers = Some(next);
             }
         }
-    })
+    })?;
+
+    // CC `config.ts:1571-1577`.
+    if is_builtin_state_change {
+        crate::services::analytics::log_event(
+            "tengu_builtin_mcp_toggle",
+            serde_json::json!({ "serverName": name, "enabled": enabled }),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::config::{GlobalConfig, McpServerConfig};
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+    };
+
+    /// CC `config.ts:1512-1533`: `CHICAGO_MCP` is on in the production build
+    /// (SrcRef `scripts/build.ts:103`), so a "computer-use" server stays
+    /// disabled until `enabledMcpServers` lists it, and `disabledMcpServers`
+    /// does not speak for it.
+    #[test]
+    fn computer_use_is_a_default_disabled_builtin() {
+        let mut project = ProjectConfig::default();
+        assert!(is_mcp_server_disabled_in_project_config(
+            "computer-use",
+            &project
+        ));
+        assert!(!is_mcp_server_disabled_in_project_config("docs", &project));
+
+        // Listed in both: only enabledMcpServers speaks for the built-in.
+        project.disabled_mcp_servers = Some(vec!["computer-use".to_string()]);
+        project.enabled_mcp_servers = Some(vec!["computer-use".to_string()]);
+        assert!(!is_mcp_server_disabled_in_project_config(
+            "computer-use",
+            &project
+        ));
+        // An exact name, not a normalized one.
+        assert!(!is_mcp_server_disabled_in_project_config(
+            "computer_use",
+            &ProjectConfig::default()
+        ));
+    }
+
+    /// Without the build feature "computer-use" is an ordinary server.
+    #[test]
+    fn computer_use_is_ordinary_without_its_build_feature() {
+        let _chicago = FeatureOverrideGuard::set(FeatureFlag::ChicagoMcp, false);
+        let project = ProjectConfig::default();
+        assert!(!is_mcp_server_disabled_in_project_config(
+            "computer-use",
+            &project
+        ));
+    }
 
     /// Installs `global`, with `project` as the current project's entry, as
     /// the global config `getGlobalConfig()` and `getCurrentProjectConfig()`

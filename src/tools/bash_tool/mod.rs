@@ -302,27 +302,31 @@ fn is_auto_backgrounding_allowed(command: &str) -> bool {
 }
 
 /// Prepare Bash hook `if` matching once per invocation. Maps to CC
-/// `BashTool.preparePermissionMatcher` (`BashTool.tsx:663-681`). External CC
-/// builds parse no Bash AST (`TREE_SITTER_BASH` is off), so `parse-unavailable` deliberately
-/// fails safe by running every Bash-content hook. The internal projection uses
-/// the statically recoverable argv subset and likewise fails safe for any shell
-/// construct it cannot prove simple.
+/// `BashTool.preparePermissionMatcher` (`BashTool.tsx:663-681`).
+/// `parseForSecurity` parses through `parseCommandRaw`, which runs under
+/// `feature('TREE_SITTER_BASH') || feature('TREE_SITTER_BASH_SHADOW')`
+/// (`parser.ts:108`); the shadow is on in the production build, so both
+/// audiences match on the command's real subcommands. `parse-unavailable` and
+/// `too-complex` fail safe by running the hook; an empty command is simple
+/// with no subcommands (`ast.ts:387`) and matches nothing.
 fn prepare_bash_permission_matcher(command: &str) -> crate::tool::PermissionPatternMatcher {
-    if crate::utils::build_profile::build_audience().is_external() {
+    // `parseCommandRaw`'s gate, decided here as its other callers decide
+    // TREE_SITTER_BASH: by the build audience. `parseForSecurity` answers an
+    // empty command before it would parse (`ast.ts:387`).
+    let parses = crate::utils::build_profile::build_audience().is_internal()
+        || crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::TreeSitterBashShadow,
+        );
+    if !parses && !command.is_empty() {
         return Box::new(|_| true);
     }
 
     let commands = match crate::utils::bash::ast::parse_for_security(command) {
-        crate::utils::bash::ast::ParseForSecurityResult::Simple { commands }
-            if !commands.is_empty() =>
-        {
-            commands
-                .into_iter()
-                .map(|command| command.argv.join(" "))
-                .collect::<Vec<_>>()
-        }
-        crate::utils::bash::ast::ParseForSecurityResult::Simple { .. }
-        | crate::utils::bash::ast::ParseForSecurityResult::ParseUnavailable
+        crate::utils::bash::ast::ParseForSecurityResult::Simple { commands } => commands
+            .into_iter()
+            .map(|command| command.argv.join(" "))
+            .collect::<Vec<_>>(),
+        crate::utils::bash::ast::ParseForSecurityResult::ParseUnavailable
         | crate::utils::bash::ast::ParseForSecurityResult::TooComplex { .. } => {
             return Box::new(|_| true);
         }

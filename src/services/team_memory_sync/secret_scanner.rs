@@ -1,12 +1,10 @@
 //! Curated team-memory secret scanner.
 //!
-//! Maps to: CC `services/teamMemorySync/secretScanner.ts`.
-//! The rules are internal-build-only, matching Bun's `feature('TEAMMEM')`
-//! elimination boundary.
+//! Maps to: CC `services/teamMemorySync/secretScanner.ts`. The module is not
+//! gated itself; its callers are, under `feature('TEAMMEM')`, which is on in
+//! the production build.
 
-#[cfg(feature = "anthropic_internal")]
 use regex::{Captures, Regex, RegexBuilder};
-#[cfg(feature = "anthropic_internal")]
 use std::sync::LazyLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,13 +13,11 @@ pub struct SecretMatch {
     pub label: String,
 }
 
-#[cfg(feature = "anthropic_internal")]
 struct SecretRule {
     id: &'static str,
     regex: Regex,
 }
 
-#[cfg(feature = "anthropic_internal")]
 fn rule(id: &'static str, source: &str, case_insensitive: bool) -> SecretRule {
     SecretRule {
         id,
@@ -36,7 +32,6 @@ fn rule(id: &'static str, source: &str, case_insensitive: bool) -> SecretRule {
     }
 }
 
-#[cfg(feature = "anthropic_internal")]
 static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
     let ant_key_prefix = ["sk", "ant", "api"].join("-");
     vec![
@@ -219,7 +214,6 @@ pub fn get_secret_label(rule_id: &str) -> String {
 
 /// Maps to CC `scanForSecrets(content)` — one match per rule, with no secret
 /// value returned.
-#[cfg(feature = "anthropic_internal")]
 pub fn scan_for_secrets(content: &str) -> Vec<SecretMatch> {
     SECRET_RULES
         .iter()
@@ -231,14 +225,8 @@ pub fn scan_for_secrets(content: &str) -> Vec<SecretMatch> {
         .collect()
 }
 
-#[cfg(not(feature = "anthropic_internal"))]
-pub fn scan_for_secrets(_content: &str) -> Vec<SecretMatch> {
-    Vec::new()
-}
-
 /// Maps to CC `redactSecrets(content)`. Only capture group 1 is replaced when
 /// present so boundary characters survive.
-#[cfg(feature = "anthropic_internal")]
 pub fn redact_secrets(content: &str) -> String {
     let mut redacted = content.to_string();
     for rule in SECRET_RULES.iter() {
@@ -259,12 +247,7 @@ pub fn redact_secrets(content: &str) -> String {
     redacted
 }
 
-#[cfg(not(feature = "anthropic_internal"))]
-pub fn redact_secrets(content: &str) -> String {
-    content.to_string()
-}
-
-#[cfg(all(test, feature = "anthropic_internal"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

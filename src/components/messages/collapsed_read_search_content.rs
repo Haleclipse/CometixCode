@@ -319,7 +319,10 @@ pub fn CollapsedReadSearchContent(
     let has_memory_ops = message.memory_search_count > 0
         || message.memory_read_count > 0
         || message.memory_write_count > 0;
-    let has_team_memory_ops = super::team_mem_collapsed::check_has_team_mem_ops(&message);
+    // CC `:145-147`, under `feature('TEAMMEM')`.
+    let has_team_memory_ops = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TeamMem,
+    ) && super::team_mem_collapsed::check_has_team_mem_ops(&message);
 
     // CC `:150-172`.
     let mut max_counts = hooks.use_ref(MaxCounts::default);
@@ -595,12 +598,17 @@ pub fn CollapsedReadSearchContent(
         let verb = parts.verb(is_active_group, "Writing", "writing", "Wrote", "wrote");
         parts.push_count(verb, message.memory_write_count, "memory", "memories");
     }
-    for part in super::team_mem_collapsed::team_mem_count_parts(
-        &message,
-        is_active_group,
-        !parts.is_empty(),
+    // CC `:582-588`, under `feature('TEAMMEM')`.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::TeamMem,
     ) {
-        parts.push(part);
+        for part in super::team_mem_collapsed::team_mem_count_parts(
+            &message,
+            is_active_group,
+            !parts.is_empty(),
+        ) {
+            parts.push(part);
+        }
     }
     let mut summary = parts.segments;
     if is_active_group {
@@ -705,7 +713,8 @@ fn relevant_memories(
 mod tests {
     use super::*;
     use crate::types::message::RenderableMessage;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     fn group(
         read_count: usize,
@@ -964,6 +973,33 @@ mod tests {
         assert!(rendered_summary(message).contains(
             "Recalled 1 memory, recalled 2 team memories, searched team memories, wrote 1 team memory (ctrl+o to expand)"
         ));
+    }
+
+    /// CC `:145-147`, `:292`: with `TEAMMEM` on (the production build) a group
+    /// of team memory alone still renders.
+    #[test]
+    fn collapsed_summary_renders_a_team_memory_only_group() {
+        let mut team_only = group(0, 0, 0);
+        team_only.team_memory_write_count = 1;
+        assert!(rendered_summary(team_only).contains("Wrote 1 team memory"));
+    }
+
+    /// Without `TEAMMEM` the team parts do not exist (CC `:145-147`,
+    /// `:582-588`), and a group of team memory alone renders nothing
+    /// (`:292-294`). Set before the component mounts.
+    #[test]
+    fn collapsed_summary_has_no_team_memory_parts_without_teammem() {
+        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
+        let mut message = group(0, 0, 0);
+        message.memory_read_count = 1;
+        message.team_memory_read_count = 2;
+        let summary = rendered_summary(message);
+        assert!(summary.contains("Recalled 1 memory (ctrl+o to expand)"));
+        assert!(!summary.contains("team"));
+
+        let mut team_only = group(0, 0, 0);
+        team_only.team_memory_write_count = 1;
+        assert_eq!(rendered_summary(team_only).trim(), "");
     }
 
     #[test]

@@ -5,10 +5,14 @@ pub const CRON_CREATE_TOOL_NAME: &str = "CronCreate";
 pub const CRON_DELETE_TOOL_NAME: &str = "CronDelete";
 pub const CRON_LIST_TOOL_NAME: &str = "CronList";
 
-/// Maps to: CC `isKairosCronEnabled()` GrowthBook gate.
-/// Cometix reads the hardcoded feature-switch collection instead of GrowthBook.
+/// Maps to: CC `isKairosCronEnabled()` (`prompt.ts:36-46`): under
+/// `feature('AGENT_TRIGGERS')` (on in the production build), the local
+/// `CLAUDE_CODE_DISABLE_CRON` override, then the `tengu_kairos_cron` gate,
+/// which Cometix reads from the hardcoded feature-switch collection.
 pub fn is_kairos_cron_enabled() -> bool {
-    !crate::utils::env_utils::is_env_truthy(
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::AgentTriggers,
+    ) && !crate::utils::env_utils::is_env_truthy(
         crate::utils::process_env::var("CLAUDE_CODE_DISABLE_CRON").as_deref(),
     ) && crate::utils::feature_flags::feature_enabled(
         crate::utils::feature_flags::FeatureFlag::KairosCron,
@@ -75,5 +79,34 @@ pub fn build_cron_list_prompt(durable_enabled: bool) -> String {
         )
     } else {
         format!("List all cron jobs scheduled via {CRON_CREATE_TOOL_NAME} in this session.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+
+    /// CC `prompt.ts:36-46` in the production build: `AGENT_TRIGGERS` on
+    /// (SrcRef `scripts/build.ts:81`) and `tengu_kairos_cron` at its fallback
+    /// true, so cron is on unless `CLAUDE_CODE_DISABLE_CRON` says otherwise.
+    #[test]
+    fn cron_is_enabled_in_the_production_build_unless_disabled_locally() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let disable = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_CRON");
+        assert!(is_kairos_cron_enabled());
+        drop(disable);
+        let _disable = EnvVarGuard::set("CLAUDE_CODE_DISABLE_CRON", "1");
+        assert!(!is_kairos_cron_enabled());
+    }
+
+    /// Without `AGENT_TRIGGERS` the cron code does not exist.
+    #[test]
+    fn cron_is_off_without_agent_triggers() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _disable = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_CRON");
+        let _agent_triggers = FeatureOverrideGuard::set(FeatureFlag::AgentTriggers, false);
+        assert!(!is_kairos_cron_enabled());
     }
 }

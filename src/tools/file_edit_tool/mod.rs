@@ -1313,7 +1313,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[cfg(feature = "anthropic_internal")]
+    /// CC `FileEditTool.ts:144`, under `feature('TEAMMEM')` (on in the
+    /// production build).
     #[test]
     fn validation_blocks_secrets_introduced_into_team_memory() {
         let _guard = TEST_ENV_LOCK

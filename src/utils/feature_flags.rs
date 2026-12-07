@@ -105,6 +105,22 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('HISTORY_SNIP')` build feature (`query.ts:401`,
     /// `utils/collapseReadSearch.ts:37/:181`).
     HistorySnip,
+    /// Maps to CC `feature('TREE_SITTER_BASH_SHADOW')` build feature
+    /// (`utils/bash/parser.ts:51/:108`, `tools/BashTool/bashPermissions.ts:1683`).
+    TreeSitterBashShadow,
+    /// Maps to CC `feature('TEAMMEM')` build feature: which team-memory code
+    /// exists. Distinct from `TeamMemory`, the GrowthBook gate behind
+    /// `isTeamMemoryEnabled()`.
+    TeamMem,
+    /// Maps to CC `feature('CHICAGO_MCP')` build feature (Computer Use:
+    /// `main.tsx:2292`, `services/mcp/config.ts:1512`).
+    ChicagoMcp,
+    /// Maps to CC `feature('AGENT_TRIGGERS')` build feature (cron tools:
+    /// `tools/ScheduleCronTool/prompt.ts:37`, `constants/tools.ts:85`).
+    AgentTriggers,
+    /// Maps to CC `feature('LODESTONE')` build feature (deep links:
+    /// `utils/settings/types.ts:808`, `main.tsx:945/:5151`).
+    Lodestone,
     /// Maps to CC GrowthBook `tengu_hive_evidence` (TodoWrite verification nudge).
     HiveEvidence,
     /// Maps to CC GrowthBook `tengu_destructive_command_warning`.
@@ -472,6 +488,46 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         note: "Build feature: SrcRef scripts/build.ts:51, off in the official 2.1.88 build. Where on, the query loop runs snipCompactIfNeeded before microcompact (query.ts:401-409) and a collapsed read/search group absorbs the Snip tool silently (collapseReadSearch.ts:181). snipCompact.ts and the Snip tool are generated stubs in 2.1.88, and the port's snip compaction is a no-op.",
     },
     FeatureSwitch {
+        flag: FeatureFlag::TreeSitterBashShadow,
+        cc_growthbook_name: "TREE_SITTER_BASH_SHADOW",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:135`
+        // `TREE_SITTER_BASH_SHADOW: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:135, on in the official 2.1.88 build. With it, parseCommandRaw parses even where TREE_SITTER_BASH is off (parser.ts:108), so a Bash hook's `if` condition matches the command's real subcommands (BashTool.tsx:663-681). The permission check only shadows the parse and keeps the legacy path authoritative (bashPermissions.ts:1683-1740), which the external audience already takes; the internal audience is CC with TREE_SITTER_BASH and without the shadow, as the corpus oracle was built.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::TeamMem,
+        cc_growthbook_name: "TEAMMEM",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:84`
+        // `TEAMMEM: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:84, on in the official 2.1.88 build. It decides which team-memory code exists; most of it still waits on isTeamMemoryEnabled() (GrowthBook tengu_herring_clock, frozen false), but the write-time secret guard checks only the path (teamMemSecretGuard.ts:19-41), so Write and Edit refuse secrets bound for <autoMem>/team/ in every build.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::ChicagoMcp,
+        cc_growthbook_name: "CHICAGO_MCP",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:103`
+        // `CHICAGO_MCP: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:103, on in the official 2.1.88 build. With it, \"computer-use\" is a reserved --mcp-config name (main.tsx:2292-2298) and a configured server of that name is a default-disabled built-in that needs enabledMcpServers (config.ts:1512-1533). Not ported: the startup injection of the server, which waits on getChicagoEnabled() (GrowthBook tengu_malort_pedway, off; main.tsx:2436-2450); the in-process Computer Use server that replaces a stdio \"computer-use\" server's command once a user enables it (client.ts:926-944, tool overrides :1983-1987), so the port runs the configured command there; addMcpConfig's reserved-name check (config.ts:641-648, its host unported); the --computer-use-mcp fast path (cli.tsx:92-101).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::AgentTriggers,
+        cc_growthbook_name: "AGENT_TRIGGERS",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:81`
+        // `AGENT_TRIGGERS: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:81, on in the official 2.1.88 build. It is the outer layer of isKairosCronEnabled() (ScheduleCronTool/prompt.ts:36-46), which every cron reader asks (tool registration, REPL's useScheduledTasks, print's scheduler), and it lets in-process teammates use the cron tools (constants/tools.ts:85-87). The /loop bundled skill (skills/bundled/index.ts:47) waits on the bundled-skill registry, not yet ported.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::Lodestone,
+        cc_growthbook_name: "LODESTONE",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:113`
+        // `LODESTONE: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:113, on in the official 2.1.88 build. The settings schema takes disableDeepLinkRegistration (settings/types.ts:808-817). The deep-link subsystem it also gates is not ported: --handle-uri (main.tsx:945) and the macOS URL branch (:962-972), the deep-link banner (:5151-5175), the terminal preference written to the global config on every interactive macOS start (interactiveHelpers.tsx:244-246, terminalPreference.ts:38-56; no GrowthBook gate), and protocol registration (backgroundHousekeeping.ts:39, behind GrowthBook tengu_lodestone_enabled, off). --prefill and the --deep-link-* options (main.tsx:1564-1592) are not LODESTONE's.",
+    },
+    FeatureSwitch {
         flag: FeatureFlag::HiveEvidence,
         cc_growthbook_name: "tengu_hive_evidence",
         enabled: false,
@@ -741,6 +797,11 @@ mod tests {
             "CONTEXT_COLLAPSE",
             "SKIP_DETECTION_WHEN_AUTOUPDATES_DISABLED",
             "HISTORY_SNIP",
+            "TREE_SITTER_BASH_SHADOW",
+            "TEAMMEM",
+            "CHICAGO_MCP",
+            "AGENT_TRIGGERS",
+            "LODESTONE",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }
