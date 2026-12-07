@@ -3828,22 +3828,35 @@ pub fn PromptInput<'a>(
         })
         .cloned()
         .collect::<Vec<_>>();
+    // Each queued row sits inside its `QueuedMessageProvider`'s paddingX
+    // (`QueuedMessageContext.tsx:34`, `:42`), none in the brief-only view.
+    // The queue hides for a viewed agent, so `use_brief_layout` (brief-only
+    // and no agent in view) is that view wherever the queue shows. There, a
+    // prompt row that takes the brief layout (`UserPromptMessage.tsx:67-79`,
+    // which is `isBriefEnabled()` inlined) is a `You` label line over its
+    // text indented by two (`HighlightedThinkingText.tsx:34-42`).
+    let queue_row_columns = text_input_columns
+        .saturating_sub(if use_brief_layout { 0 } else { 4 })
+        .max(1);
+    let brief_prompt_rows = use_brief_layout && crate::tools::brief_tool::is_brief_enabled();
     let queue_height = if queued_commands_viewing_agent || queue_preview_commands.is_empty() {
         0
     } else {
         1 + prompt_input_queued_commands::process_queued_commands(&queue_preview_commands)
             .iter()
             .map(|command| {
-                command
-                    .value
-                    .lines()
-                    .map(|line| {
-                        UnicodeWidthStr::width(line)
-                            .div_ceil(text_input_columns.max(1))
-                            .max(1)
-                    })
-                    .sum::<usize>()
-                    .max(1)
+                let (label_rows, columns) = if brief_prompt_rows && command.mode != "bash" {
+                    (1, text_input_columns + 1)
+                } else {
+                    (0, queue_row_columns)
+                };
+                label_rows
+                    + command
+                        .value
+                        .lines()
+                        .map(|line| UnicodeWidthStr::width(line).div_ceil(columns).max(1))
+                        .sum::<usize>()
+                        .max(1)
             })
             .sum::<usize>()
     };
@@ -3999,7 +4012,6 @@ pub fn PromptInput<'a>(
             PromptInputQueuedCommands(
                 commands: Some(queued_commands.clone()),
                 viewing_agent: queued_commands_viewing_agent,
-                use_brief_layout: use_brief_layout,
             )
             // Maps to: CC PromptInput.tsx:2981-2985, between the queued
             // commands and the stash notice.
@@ -7131,6 +7143,83 @@ mod tests {
             text.contains('/'),
             "the prompt input should still render the typed suggestion trigger; canvas=\n{text}"
         );
+    }
+
+    /// PromptInput over a store whose view is `brief_only`, with `queued` in
+    /// the command queue (cleared after); the canvas's last non-blank line.
+    /// The caller holds `TEST_QUEUE_LOCK`.
+    fn last_prompt_line_with_queue(queued: &[String], brief_only: bool) -> String {
+        crate::utils::message_queue_manager::clear_command_queue();
+        for value in queued {
+            crate::utils::message_queue_manager::enqueue(
+                crate::utils::message_queue_manager::QueuedCommand::new(value.clone(), "prompt"),
+            );
+        }
+        let mut initial = crate::state::app_state_store::AppState::default();
+        initial.is_brief_only = brief_only;
+        let mut app = element! {
+            ContextProvider(value: Context::owned(
+                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
+            )) {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    crate::state::app_state::AppStateProvider(
+                        initial_state: Some(initial),
+                        children: crate::state::app_state::ProviderChildren::new(move || element! {
+                            View(width: 80u32) {
+                                PromptInput(on_submit: move |_| {}, on_exit: move |_| {})
+                            }
+                        }.into_any()),
+                    )
+                }
+            }
+        };
+        // A terminal of 80 columns: the height estimate reads the terminal's
+        // width, which a bare render does not have.
+        let canvas = futures::executor::block_on(async {
+            use futures::StreamExt as _;
+            let mut frames = Box::pin(
+                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(80, 120)),
+            );
+            frames.next().await.expect("the first frame").to_string()
+        });
+        crate::utils::message_queue_manager::clear_command_queue();
+        canvas
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The prompt's height counts each queued row as it lays out, inside its
+    /// two-column paddingX (`QueuedMessageContext.tsx:34`, `:42`). Counted
+    /// short by more than the footer's spare rows, the fixed-height prompt
+    /// clips its last line.
+    #[test]
+    fn the_prompt_height_counts_a_queued_rows_padding() {
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        // Each 75-column prompt fits the 77-column input, but behind its `❯ `
+        // in a padded row it wraps: ten prompts, ten rows the padding adds.
+        let unqueued = last_prompt_line_with_queue(&[], false);
+        let padded = last_prompt_line_with_queue(&vec!["x".repeat(75); 10], false);
+        assert_eq!(padded, unqueued);
+    }
+
+    /// In a brief-only view whose prompts take the brief layout, a queued
+    /// prompt is a `You` label over its text, and the height counts both.
+    #[test]
+    fn the_prompt_height_counts_a_queued_prompts_brief_label() {
+        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
+            .lock()
+            .unwrap();
+        // Entitled through `kairosActive`, apart from either other source.
+        let _kairos = crate::utils::test_env::KairosActiveGuard::set(true);
+        let unqueued = last_prompt_line_with_queue(&[], true);
+        // Five prompts, five label rows.
+        let labelled = last_prompt_line_with_queue(&vec!["short".to_string(); 5], true);
+        assert_eq!(labelled, unqueued);
     }
 
     /// CC `PromptInputQueuedCommands.tsx:96,132`: any viewed agent — a local

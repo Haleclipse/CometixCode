@@ -41,7 +41,9 @@ pub struct UserTextMessageProps {
     pub add_margin: bool,
     pub verbose: bool,
     pub is_transcript_mode: bool,
-    pub use_brief_layout: bool,
+    /// CC `UserTextMessage.tsx:37` `timestamp?: string`: the message's ISO
+    /// timestamp, which the plain prompt branch hands on (`:194`).
+    pub timestamp: Option<String>,
 }
 
 #[component]
@@ -170,7 +172,6 @@ pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'st
             UserPromptMessage(
                 content: collapse_fork_boilerplate(text),
                 add_margin: props.add_margin,
-                use_brief_layout: props.use_brief_layout,
                 is_transcript_mode: props.is_transcript_mode,
             )
         }
@@ -202,8 +203,8 @@ pub fn UserTextMessage(props: &UserTextMessageProps) -> impl Into<AnyElement<'st
         UserPromptMessage(
             content: props.content.clone(),
             add_margin: props.add_margin,
-            use_brief_layout: props.use_brief_layout,
             is_transcript_mode: props.is_transcript_mode,
+            timestamp: props.timestamp.clone(),
         )
     }
     .into_any()
@@ -267,12 +268,20 @@ mod tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
 
     fn render_user_text(content: &str, is_transcript_mode: bool) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+        // The prompt rows read AppState (UserPromptMessage's brief layout).
+        let content = content.to_string();
+        let row = crate::state::app_state::test_app_state_root(move || {
+            element! {
                 UserTextMessage(
-                    content: content.to_string(),
+                    content: content.clone(),
                     is_transcript_mode: is_transcript_mode,
                 )
+            }
+            .into_any()
+        });
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(row))
             }
         }
         .render(None)

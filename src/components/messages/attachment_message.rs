@@ -717,8 +717,9 @@ mod tests {
 
     #[test]
     fn skill_listing_does_not_add_margin_after_slash_command() {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+        // The prompt row reads AppState (its brief layout).
+        let rows = crate::state::app_state::test_app_state_root(|| {
+            element! {
                 View(flex_direction: FlexDirection::Column) {
                     UserPromptMessage(content: "/fetch-cc".to_string(), add_margin: false)
                     AttachmentMessage(
@@ -732,6 +733,12 @@ mod tests {
                         is_transcript_mode: false,
                     )
                 }
+            }
+            .into_any()
+        });
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(rows))
             }
         }
         .render(None);

@@ -195,6 +195,28 @@ impl Drop for UserMsgOptInGuard {
     }
 }
 
+/// Sets `kairosActive` (`bootstrap::state::set_kairos_active`), restoring the
+/// previous value on drop. It entitles the brief layout and tool on its own,
+/// apart from `CLAUDE_CODE_BRIEF` and GrowthBook `tengu_kairos_brief`.
+#[must_use = "the value lasts only while the guard is held"]
+pub struct KairosActiveGuard {
+    previous: bool,
+}
+
+impl KairosActiveGuard {
+    pub fn set(active: bool) -> Self {
+        let previous = crate::bootstrap::state::get_kairos_active();
+        crate::bootstrap::state::set_kairos_active(active);
+        Self { previous }
+    }
+}
+
+impl Drop for KairosActiveGuard {
+    fn drop(&mut self) {
+        crate::bootstrap::state::set_kairos_active(self.previous);
+    }
+}
+
 /// For [`in_child_process`]: an SSH session outside tmux, where iocraft's
 /// clipboard sends OSC 52 only and never runs the system clipboard tool.
 pub const CLIPBOARD_OFF_SYSTEM: &[(&str, Option<&str>)] =

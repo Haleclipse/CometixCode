@@ -209,6 +209,13 @@ fn render_user(
                     add_margin: add_margin,
                     verbose: verbose,
                     is_transcript_mode: is_transcript_mode,
+                    // CC `Message.tsx:323` `timestamp={message.timestamp}`,
+                    // the envelope's ISO string.
+                    timestamp: Some(
+                        message
+                            .timestamp
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    ),
                 )
             }
             .into_any(),
@@ -664,6 +671,10 @@ mod tests {
                 crate::types::message::UserContent::Text(text.to_string())
             },
         );
+        // A prompt row reads AppState (UserPromptMessage's brief layout).
+        let row = crate::state::app_state::test_app_state_root(move || {
+            element!(Message(message: message.clone())).into_any()
+        });
         futures::executor::block_on(async move {
             element! {
                 ContextProvider(
@@ -671,7 +682,7 @@ mod tests {
                         crate::utils::theme::ThemeName::Dark,
                     )),
                 ) {
-                    Message(message: message)
+                    #(Some(row))
                 }
             }
             .mock_terminal_render_loop(MockTerminalConfig::default())
@@ -715,6 +726,45 @@ mod tests {
             assert_eq!(canvas.height(), 2, "the margin line and the placeholder");
             assert!(canvas.to_string().contains("✻ Thinking…"));
         }
+    }
+
+    /// CC `Message.tsx:323` → `UserTextMessage.tsx:194` →
+    /// `HighlightedThinkingText.tsx:32-38`: in an opted-in brief-only view a
+    /// prompt row's `You` label carries its message's time.
+    #[test]
+    fn a_brief_prompt_row_labels_itself_with_its_messages_time() {
+        // Entitled through `kairosActive`, apart from either other source.
+        let _kairos = crate::utils::test_env::KairosActiveGuard::set(true);
+        let message = RenderableMessage::user_block(
+            "prompt",
+            crate::types::message::UserContent::Text("hello".to_string()),
+        );
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.is_brief_only = true;
+        let row = element! {
+            crate::state::app_state::AppStateProvider(
+                initial_state: Some(state),
+                children: crate::state::app_state::ProviderChildren::new(move || {
+                    element!(Message(message: message.clone())).into_any()
+                }),
+            )
+        }
+        .into_any();
+        let text = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(row))
+            }
+        }
+        .render(Some(80))
+        .to_string();
+        let label = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("You"))
+            .unwrap_or_else(|| panic!("no label; canvas=\n{text}"));
+        assert!(
+            label.trim().len() > "You".len(),
+            "the label has no time; canvas=\n{text}"
+        );
     }
 
     #[test]

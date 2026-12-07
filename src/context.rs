@@ -8,6 +8,7 @@
 pub mod modal_context;
 pub mod notifications;
 pub mod overlay_context;
+pub mod queued_message_context;
 
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, RwLock};

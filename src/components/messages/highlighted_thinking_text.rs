@@ -9,11 +9,6 @@ use crate::utils::thinking::{
 use chrono::Local;
 use iocraft::prelude::*;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QueuedMessageContext {
-    pub is_queued: bool,
-}
-
 #[derive(Default, Props)]
 pub struct HighlightedThinkingTextProps {
     pub text: String,
@@ -63,8 +58,8 @@ pub fn HighlightedThinkingText(
     hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
-    let is_queued = hooks
-        .try_use_context::<QueuedMessageContext>()
+    // CC `:28` `useQueuedMessage()?.isQueued ?? false`.
+    let is_queued = crate::context::queued_message_context::use_queued_message(&hooks)
         .is_some_and(|context| context.is_queued);
     let is_selected = hooks
         .try_use_context::<MessageActionsSelectedContext>()
@@ -188,7 +183,7 @@ mod tests {
         let theme = *crate::utils::theme::current();
         let canvas = element! {
             ContextProvider(value: Context::owned(theme)) {
-                ContextProvider(value: Context::owned(QueuedMessageContext { is_queued: true })) {
+                crate::context::queued_message_context::QueuedMessageProvider(use_brief_layout: true) {
                     HighlightedThinkingText(
                         text: "hello".to_string(),
                         use_brief_layout: true,
