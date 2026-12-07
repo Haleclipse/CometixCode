@@ -3,22 +3,12 @@
 
 use crate::types::permissions::PermissionRuleValue;
 
-/// Maps legacy tool names to current canonical names.
-/// Maps to CC `LEGACY_TOOL_NAME_ALIASES`.
-pub fn normalize_legacy_tool_name(name: &str) -> String {
-    match name {
-        "Task" => crate::tools::agent_tool::constants::AGENT_TOOL_NAME.to_string(),
-        "KillShell" => crate::tools::task_stop_tool::prompt::TASK_STOP_TOOL_NAME.to_string(),
-        "AgentOutputTool" | "BashOutputTool" => {
-            crate::tools::task_output_tool::constants::TASK_OUTPUT_TOOL_NAME.to_string()
-        }
-        "Brief" => "Brief".to_string(),
-        _ => name.to_string(),
-    }
-}
-
-pub fn get_legacy_tool_names(canonical_name: &str) -> Vec<String> {
-    [
+/// Maps to CC `LEGACY_TOOL_NAME_ALIASES` (`permissionRuleParser.ts:21-29`):
+/// legacy tool name → canonical name. `Brief` → `SendUserMessage` only under
+/// `feature('KAIROS') || feature('KAIROS_BRIEF')` (`:10-15`, `:26-28`), the
+/// latter on in the production build.
+fn legacy_tool_name_aliases() -> Vec<(&'static str, &'static str)> {
+    let mut aliases = vec![
         ("Task", crate::tools::agent_tool::constants::AGENT_TOOL_NAME),
         (
             "KillShell",
@@ -32,11 +22,37 @@ pub fn get_legacy_tool_names(canonical_name: &str) -> Vec<String> {
             "BashOutputTool",
             crate::tools::task_output_tool::constants::TASK_OUTPUT_TOOL_NAME,
         ),
-        ("Brief", "Brief"),
-    ]
-    .into_iter()
-    .filter_map(|(legacy, canonical)| (canonical == canonical_name).then_some(legacy.to_string()))
-    .collect()
+    ];
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    ) {
+        aliases.push((
+            crate::tools::brief_tool::prompt::LEGACY_BRIEF_TOOL_NAME,
+            crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME,
+        ));
+    }
+    aliases
+}
+
+/// Maps to CC `normalizeLegacyToolName` (`:31-33`).
+pub fn normalize_legacy_tool_name(name: &str) -> String {
+    legacy_tool_name_aliases()
+        .into_iter()
+        .find(|(legacy, _)| *legacy == name)
+        .map_or(name, |(_, canonical)| canonical)
+        .to_string()
+}
+
+/// Maps to CC `getLegacyToolNames` (`:35-41`).
+pub fn get_legacy_tool_names(canonical_name: &str) -> Vec<String> {
+    legacy_tool_name_aliases()
+        .into_iter()
+        .filter_map(|(legacy, canonical)| {
+            (canonical == canonical_name).then_some(legacy.to_string())
+        })
+        .collect()
 }
 
 /// Maps to CC `escapeRuleContent(...)`.
@@ -148,5 +164,27 @@ mod tests {
             permission_rule_value_from_string("Task").tool_name,
             crate::tools::agent_tool::constants::AGENT_TOOL_NAME
         );
+    }
+
+    /// CC `:26-28`: `KAIROS_BRIEF` is on in the production build (SrcRef
+    /// `scripts/build.ts:108`), so a `Brief` rule names SendUserMessage.
+    #[test]
+    fn a_brief_rule_names_send_user_message() {
+        assert_eq!(
+            permission_rule_value_from_string("Brief").tool_name,
+            "SendUserMessage"
+        );
+        assert_eq!(get_legacy_tool_names("SendUserMessage"), ["Brief"]);
+    }
+
+    /// Without the brief build features `Brief` is no alias.
+    #[test]
+    fn brief_is_no_alias_without_the_brief_build_features() {
+        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::KairosBrief,
+            false,
+        );
+        assert_eq!(normalize_legacy_tool_name("Brief"), "Brief");
+        assert!(get_legacy_tool_names("SendUserMessage").is_empty());
     }
 }

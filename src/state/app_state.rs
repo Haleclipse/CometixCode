@@ -561,6 +561,19 @@ where
     Some(value)
 }
 
+/// Test harness provider: `build`'s element under an `AppStateProvider` over
+/// a default state, as the REPL mounts every message row. A row that reads
+/// AppState needs it, as in CC, where `useAppState` throws without one.
+#[cfg(test)]
+pub fn test_app_state_root(
+    build: impl Fn() -> AnyElement<'static> + Send + Sync + 'static,
+) -> AnyElement<'static> {
+    element! {
+        AppStateProvider(children: ProviderChildren::new(build))
+    }
+    .into_any()
+}
+
 // `useNotifications()` lives with its source owner,
 // `crate::context::notifications` ≙ CC `context/notifications.tsx:46`. It was
 // here only because the whole notifications family had been absorbed into

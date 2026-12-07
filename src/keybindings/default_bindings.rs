@@ -10,10 +10,10 @@
 //!   processing on Windows, so Cometix uses `shift+tab` unconditionally
 //!   (documented divergence — the fallback path cannot occur here).
 //!
-//! Feature gates: CC's `KAIROS`, `TERMINAL_PANEL`, and `MESSAGE_ACTIONS`
-//! blocks remain external-only exclusions. QUICK_SEARCH's file navigation
-//! follows its build feature (off, as in SrcRef's build). `VOICE_MODE` maps
-//! to the `voice_mode` cargo feature.
+//! Feature gates: the brief toggle (`KAIROS || KAIROS_BRIEF`, on) and
+//! QUICK_SEARCH's file navigation (off) follow the feature table, as in
+//! SrcRef's build; `TERMINAL_PANEL` and `MESSAGE_ACTIONS` blocks are absent
+//! (off there too). `VOICE_MODE` maps to the `voice_mode` cargo feature.
 
 use super::parser::parse_bindings;
 use super::types::{ContextName, KeybindingBlock, ParsedBinding};
@@ -67,9 +67,21 @@ pub fn default_binding_blocks() -> Vec<KeybindingBlock> {
         ("ctrl+l", "app:redraw"),
         ("ctrl+t", "app:toggleTodos"),
         ("ctrl+o", "app:toggleTranscript"),
+    ];
+    // CC `defaultBindings.ts:45-47`: the brief-view toggle under
+    // `feature('KAIROS') || feature('KAIROS_BRIEF')` (the latter on in the
+    // production build).
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    ) {
+        global_entries.push(("ctrl+shift+b", "app:toggleBrief"));
+    }
+    global_entries.extend([
         ("ctrl+shift+o", "app:toggleTeammatePreview"),
         ("ctrl+r", "history:search"),
-    ];
+    ]);
     // CC `defaultBindings.ts:50-59`: file navigation under
     // `feature('QUICK_SEARCH')`, off in the production build.
     if crate::utils::feature_flags::feature_enabled(
@@ -402,6 +414,44 @@ mod tests {
         let actions = global_actions();
         assert!(!actions.iter().any(|action| action == "app:globalSearch"));
         assert!(!actions.iter().any(|action| action == "app:quickOpen"));
+    }
+
+    /// The global binding of `chord`, if any.
+    fn global_action_for(chord: &str) -> Option<String> {
+        let contexts: HashSet<_> = [ContextName::Global].into();
+        match resolve_key_with_chord_state(
+            Some(&parse_keystroke(chord)),
+            true,
+            &contexts,
+            &default_bindings(),
+            None,
+        ) {
+            ChordResolveResult::Match { action } => Some(action),
+            _ => None,
+        }
+    }
+
+    /// CC `defaultBindings.ts:45-47` with KAIROS_BRIEF on, as in the
+    /// production build (SrcRef `scripts/build.ts`): ctrl+shift+b toggles the
+    /// brief view.
+    #[test]
+    fn the_production_build_binds_the_brief_toggle() {
+        assert_eq!(
+            global_action_for("ctrl+shift+b").as_deref(),
+            Some("app:toggleBrief")
+        );
+    }
+
+    /// Without KAIROS and KAIROS_BRIEF the key is unbound.
+    #[test]
+    fn no_brief_toggle_binding_without_the_brief_build_features() {
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        assert_eq!(global_action_for("ctrl+shift+b"), None);
+        assert!(
+            !global_actions()
+                .iter()
+                .any(|action| action == "app:toggleBrief")
+        );
     }
 
     /// CC `defaultBindings.ts:50-59` under `feature('QUICK_SEARCH')`.

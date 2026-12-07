@@ -645,32 +645,13 @@ mod tests {
         crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
     }
 
-    /// Reproduces the startup step CC performs in `maybeActivateBrief`.
-    ///
-    /// `USER_MSG_OPT_IN` seeds itself from `CLAUDE_CODE_BRIEF` on its first read
-    /// and never re-reads it (`bootstrap/state.rs:86-90`), so setting the
-    /// variable inside a test body only takes effect when that test happens to
-    /// be the process's first reader. The opt-in has to be driven directly.
-    struct BriefOptInGuard(bool);
-
-    impl BriefOptInGuard {
-        fn capture() -> Self {
-            Self(crate::bootstrap::state::get_user_msg_opt_in())
-        }
-    }
-
-    impl Drop for BriefOptInGuard {
-        fn drop(&mut self) {
-            crate::bootstrap::state::set_user_msg_opt_in(self.0);
-        }
-    }
-
+    /// The opt-in is the startup step CC's `maybeActivateBrief` performs,
+    /// driven directly.
     #[test]
     fn brief_tool_is_always_registered_and_enabled_only_when_override_is_set() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _opt_in = BriefOptInGuard::capture();
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
         crate::utils::process_env::remove("CLAUDE_CODE_BRIEF");
-        crate::bootstrap::state::set_user_msg_opt_in(false);
         assert!(
             get_all_base_tools()
                 .iter()

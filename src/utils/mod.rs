@@ -231,6 +231,7 @@ pub mod tool_search;
 pub mod treeify;
 pub mod truncate;
 pub mod ultracode;
+pub mod ultraplan;
 pub mod undici;
 pub mod user_agent;
 pub mod which;

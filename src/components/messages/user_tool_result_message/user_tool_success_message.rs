@@ -42,11 +42,6 @@ pub struct UserToolSuccessMessageProps {
 /// `components/messages/UserToolResultMessage/UserToolSuccessMessage.tsx:38-149`
 /// `UserToolSuccessMessage`; the success renderer options correspond to
 /// `Tool.ts:566-579` `renderToolResultMessage`.
-///
-/// Partial seam: CC's compile-time `KAIROS_BRIEF` capability has no faithful
-/// local build-feature projection. The canonical `FeatureFlag::Kairos` branch
-/// is preserved; the unrelated `anthropic_internal` build and runtime
-/// `CLAUDE_CODE_BRIEF` opt-in are deliberately not substituted.
 #[component]
 pub fn UserToolSuccessMessage(
     props: &UserToolSuccessMessageProps,
@@ -54,21 +49,24 @@ pub fn UserToolSuccessMessage(
 ) -> impl Into<AnyElement<'static>> {
     let theme = hooks.use_context::<Theme>();
     let (terminal_width, _) = hooks.use_terminal_size();
-    // Mirrors the upstream compile-time ternary: external builds do not read
-    // AppState for every scrollback row. If KAIROS becomes available, this is
-    // intentionally the canonical `useAppState`, not the provider-optional hook.
+    // Maps to: CC `:54-58`, the compile-time ternary
+    // `feature('KAIROS') || feature('KAIROS_BRIEF') ? useAppState(s =>
+    // s.isBriefOnly) : false` — KAIROS_BRIEF is on in the production build, so
+    // every row reads it there. The canonical `useAppState`, not the
+    // provider-optional hook.
     //
     // Not a conditional-hook violation, despite the shape: `feature_enabled`
     // resolves against the `FEATURE_SWITCHES` constant table, so the branch is
     // fixed for the life of the process. iocraft only requires the hook
     // SEQUENCE to be identical across renders of a component — a branch that is
     // always taken, or never, satisfies that. The source relies on the same
-    // property, where `feature('KAIROS')` is eliminated at bundle time.
-    let is_brief_only = if feature_enabled(FeatureFlag::Kairos) {
-        use_app_state(&mut hooks, |state| state.is_brief_only)
-    } else {
-        false
-    };
+    // property, where `feature(...)` is eliminated at bundle time.
+    let is_brief_only =
+        if feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosBrief) {
+            use_app_state(&mut hooks, |state| state.is_brief_only)
+        } else {
+            false
+        };
     // Maps to CC OutputLine `shouldShowFull = verbose || expandShellOutput`.
     let expand_shell_output = use_expand_shell_output(&mut hooks);
     // The per-tool result elements CC renders here call these hooks in their
@@ -305,13 +303,16 @@ mod tests {
             action: Some("app:toggleTranscript".to_string()),
             context: ContextName::Global,
         }]);
-        let row = element! {
-            UserToolSuccessMessage(
-                tool_name: tool_name.to_string(),
-                tool_use_result: Some(raw),
-            )
-        }
-        .into_any();
+        let tool_name = tool_name.to_string();
+        let row = crate::state::app_state::test_app_state_root(move || {
+            element! {
+                UserToolSuccessMessage(
+                    tool_name: tool_name.clone(),
+                    tool_use_result: Some(raw.clone()),
+                )
+            }
+            .into_any()
+        });
         let body = if in_sub_agent {
             element! {
                 crate::components::ctrl_o_to_expand::SubAgentProvider { #(Some(row)) }
@@ -377,8 +378,8 @@ mod tests {
     fn bash_fold_line_draws_dim_in_the_output_colour_like_official() {
         let previous_level = chalk::stdout_level();
         chalk::set_stdout_level(3);
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+        let row = crate::state::app_state::test_app_state_root(|| {
+            element! {
                 UserToolSuccessMessage(
                     tool_name: "Bash".to_string(),
                     tool_use_result: Some(serde_json::json!({
@@ -387,6 +388,12 @@ mod tests {
                         "interrupted": false,
                     })),
                 )
+            }
+            .into_any()
+        });
+        let canvas = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(row))
             }
         }
         .render(Some(80));
@@ -407,12 +414,22 @@ mod tests {
         }
     }
 
+    /// CC `:54-58`: KAIROS_BRIEF is on in the production build (SrcRef
+    /// `scripts/build.ts:108`), so a brief-only view lays SendUserMessage out
+    /// as brief-only, with its label.
     #[test]
-    fn user_tool_success_kairos_brief_seam_matches_official_available_build_projection() {
-        assert!(
-            !feature_enabled(FeatureFlag::Kairos),
-            "this seam oracle assumes the current external KAIROS build projection"
-        );
+    fn user_tool_success_reads_the_brief_only_view_in_the_production_build() {
+        let canvas = render_with_provider(true, false);
+        assert!(canvas.contains("Hello there"), "canvas=\n{canvas}");
+        assert!(canvas.contains("Claude"), "canvas=\n{canvas}");
+    }
+
+    /// Without the brief build features the view is never read. Set before
+    /// the row mounts.
+    #[test]
+    fn user_tool_success_ignores_the_brief_only_view_without_the_brief_build_features() {
+        let _brief =
+            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
         let canvas = render_with_provider(true, false);
         assert!(canvas.contains("Hello there"), "canvas=\n{canvas}");
         assert!(!canvas.contains("Claude"), "canvas=\n{canvas}");

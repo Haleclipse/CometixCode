@@ -14,10 +14,6 @@ pub struct QueuedMessageContext {
     pub is_queued: bool,
 }
 
-/// Deterministic rendering seam for the build-time ULTRATHINK feature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UltrathinkHighlightOverride(pub bool);
-
 #[derive(Default, Props)]
 pub struct HighlightedThinkingTextProps {
     pub text: String,
@@ -103,10 +99,8 @@ pub fn HighlightedThinkingText(
         .into_any();
     }
 
-    let highlight_enabled = hooks
-        .try_use_context::<UltrathinkHighlightOverride>()
-        .map(|override_| override_.0)
-        .unwrap_or_else(is_ultrathink_enabled);
+    // CC `:44-46`.
+    let highlight_enabled = is_ultrathink_enabled();
     let pointer = if is_selected {
         theme.suggestion
     } else {
@@ -139,19 +133,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn selected_pointer_and_static_rainbow_match_official_segments() {
+    fn render_selected(text: &str) -> Canvas {
         let theme = *crate::utils::theme::current();
-        let canvas = element! {
+        element! {
             ContextProvider(value: Context::owned(theme)) {
                 ContextProvider(value: Context::owned(MessageActionsSelectedContext(true))) {
-                    ContextProvider(value: Context::owned(UltrathinkHighlightOverride(true))) {
-                        HighlightedThinkingText(text: "try ultrathink now".to_string())
-                    }
+                    HighlightedThinkingText(text: text.to_string())
                 }
             }
         }
-        .render(Some(80));
+        .render(Some(80))
+    }
+
+    /// CC `:44-46`: ULTRATHINK is on in the production build (SrcRef
+    /// `scripts/build.ts:87`, `tengu_turtle_carbon` falling back to true).
+    #[test]
+    fn selected_pointer_and_static_rainbow_match_official_segments() {
+        let theme = *crate::utils::theme::current();
+        let canvas = render_selected("try ultrathink now");
         assert_eq!(
             canvas.resolved_text_style(0, 0).unwrap().color,
             Some(theme.suggestion)
@@ -164,6 +163,23 @@ mod tests {
         assert_eq!(
             canvas.resolved_text_style(start + 7, 0).unwrap().color,
             Some(theme.rainbow_red)
+        );
+    }
+
+    /// Without the build feature the keyword is plain text. Set before the
+    /// row renders.
+    #[test]
+    fn the_keyword_is_plain_without_ultrathink() {
+        let _ultrathink = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::Ultrathink,
+            false,
+        );
+        let theme = *crate::utils::theme::current();
+        let canvas = render_selected("try ultrathink now");
+        let start = "❯ try ".chars().count();
+        assert_eq!(
+            canvas.resolved_text_style(start, 0).unwrap().color,
+            Some(theme.text)
         );
     }
 

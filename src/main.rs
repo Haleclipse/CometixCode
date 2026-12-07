@@ -943,6 +943,9 @@ struct MainProps {
     session_launch: commands::resume::CliSessionLaunch,
     resume_filter_by_pr: Option<crate::screens::resume_conversation::ResumeFilterByPr>,
     mcp_startup: Arc<McpStartupConfig>,
+    /// CC `options.brief`, read again by the post-setup `maybeActivateBrief`
+    /// calls (`main.tsx:4279`, `:5092`, `:5134`).
+    brief: bool,
     /// Rust process adapter for CC `exitWithError(..., exitCode: 1)`.
     exit_code: Arc<AtomicI32>,
 }
@@ -963,6 +966,7 @@ impl Default for MainProps {
             session_launch: commands::resume::CliSessionLaunch::None,
             resume_filter_by_pr: None,
             mcp_startup: Arc::new(McpStartupConfig::default()),
+            brief: false,
             exit_code: Arc::new(AtomicI32::new(0)),
         }
     }
@@ -1063,6 +1067,8 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         hooks.use_state(|| Option::<Arc<Vec<crate::types::tools::Tool>>>::None);
     let mut resume_started = hooks.use_state(|| false);
     let mut resume_caches_cleared = hooks.use_state(|| false);
+    // The post-setup `maybeActivateBrief` runs once, as CC's awaited tail does.
+    let mut brief_activated = hooks.use_state(|| false);
     let mut resume_worktree_paths = hooks.use_state(|| Option::<Vec<String>>::None);
     let mut resume_picker_requested = hooks.use_state(|| false);
     let mut resumed_repl_props = hooks.use_state(|| Option::<ReplProps>::None);
@@ -1353,6 +1359,12 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         } else {
             match &props.session_launch {
                 commands::resume::CliSessionLaunch::None => {
+                    // CC `main.tsx:5134`, just before the fresh session's
+                    // `launchRepl`.
+                    if !brief_activated.get() {
+                        brief_activated.set(true);
+                        maybe_activate_brief(props.brief);
+                    }
                     let mut repl_props = launch_repl_props.clone();
                     repl_props.pending_hook_messages = session_start_hooks.read().clone().flatten();
                     launch_repl(props.app_store.clone(), repl_props)
@@ -1360,6 +1372,13 @@ fn Main(props: &MainProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 commands::resume::CliSessionLaunch::Continue
                 | commands::resume::CliSessionLaunch::Resume { .. } => {
                     if let Some(mut repl_props) = resumed_repl_props.read().clone() {
+                        // CC `main.tsx:4279` (`--continue`) and `:5092`
+                        // (`--resume <id>`): once the conversation has loaded.
+                        // The picker's launch does not call it.
+                        if !brief_activated.get() {
+                            brief_activated.set(true);
+                            maybe_activate_brief(props.brief);
+                        }
                         repl_props.commands = commands.clone();
                         repl_props.initial_tools = initial_tools.clone();
                         // CC main.tsx → launchRepl retains the same dynamic MCP
@@ -1630,6 +1649,38 @@ pub(crate) fn start_oauth_account_info_populate(runtime: &tokio::runtime::Handle
     );
 }
 
+/// Maps to: CC `main.tsx:6524-6553` `maybeActivateBrief`. `--brief` and
+/// `CLAUDE_CODE_BRIEF` are explicit opt-ins, honored when the session is
+/// entitled; the env var also grants the entitlement. `options.brief` is the
+/// one option it reads, so the flag is what is passed. CC calls it before
+/// setup (`:3162`) and again on each interactive launch after it (`:4279`,
+/// `:5092`, `:5134`), where a `CLAUDE_CODE_BRIEF` from settings applied after
+/// the trust dialog is first visible.
+fn maybe_activate_brief(brief_flag: bool) {
+    if !(utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::Kairos)
+        || utils::feature_flags::feature_enabled(utils::feature_flags::FeatureFlag::KairosBrief))
+    {
+        return;
+    }
+    let brief_env =
+        utils::env_utils::is_env_truthy(utils::process_env::var("CLAUDE_CODE_BRIEF").as_deref());
+    if !brief_flag && !brief_env {
+        return;
+    }
+    let entitled = crate::tools::brief_tool::is_brief_entitled();
+    if entitled {
+        bootstrap::state::set_user_msg_opt_in(true);
+    }
+    crate::services::analytics::log_event(
+        "tengu_brief_mode_enabled",
+        serde_json::json!({
+            "enabled": entitled,
+            "gated": !entitled,
+            "source": if brief_env { "env" } else { "flag" },
+        }),
+    );
+}
+
 pub fn run(config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
@@ -1716,6 +1767,9 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
         );
         utils::cleanup_registry::exit_process(1);
     }
+    // CC `main.tsx:3162`, before any `isBriefEnabled()` read; the interactive
+    // launches call it again after setup (`Main`).
+    maybe_activate_brief(config.brief);
 
     let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
     // This is the port's stand-in for Node's single process event loop: the
@@ -1939,6 +1993,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
                 session_launch: session_launch.clone(),
                 resume_filter_by_pr: resume_filter_by_pr.clone(),
                 mcp_startup: mcp_startup.clone(),
+                brief: config.brief,
                 exit_code: exit_code.clone(),
             )
         }
@@ -3942,5 +3997,53 @@ mod tests {
         let program_only = vec!["--print".to_string()];
         let scanned: Vec<String> = program_only.iter().skip(1).cloned().collect();
         assert!(!compute_is_non_interactive(&scanned, true));
+    }
+
+    /// The `tengu_brief_mode_enabled` events logged so far.
+    fn brief_mode_events() -> Vec<serde_json::Value> {
+        crate::services::analytics::queued_events_for_test()
+            .into_iter()
+            .filter(|(name, _)| name == "tengu_brief_mode_enabled")
+            .map(|(_, metadata)| metadata)
+            .collect()
+    }
+
+    /// CC `main.tsx:6524-6553` with KAIROS_BRIEF on, as in the production
+    /// build: `--brief` without the entitlement is logged as gated and opts
+    /// nothing in; `CLAUDE_CODE_BRIEF` entitles, so it opts in.
+    #[test]
+    fn maybe_activate_brief_opts_in_only_under_the_entitlement() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+        {
+            let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
+            maybe_activate_brief(false);
+            assert!(brief_mode_events().is_empty());
+            maybe_activate_brief(true);
+            assert!(!bootstrap::state::get_user_msg_opt_in());
+            assert_eq!(
+                brief_mode_events(),
+                vec![serde_json::json!({ "enabled": false, "gated": true, "source": "flag" })]
+            );
+        }
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        maybe_activate_brief(false);
+        assert!(bootstrap::state::get_user_msg_opt_in());
+        assert_eq!(
+            brief_mode_events()[1],
+            serde_json::json!({ "enabled": true, "gated": false, "source": "env" })
+        );
+    }
+
+    /// Without the brief build features neither opt-in is read.
+    #[test]
+    fn maybe_activate_brief_does_nothing_without_the_brief_build_features() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        maybe_activate_brief(true);
+        assert!(!bootstrap::state::get_user_msg_opt_in());
+        assert!(brief_mode_events().is_empty());
     }
 }

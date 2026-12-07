@@ -278,25 +278,38 @@ fn combined_highlights(
             ThemeColorKey::RainbowVioletShimmer,
         ),
     ];
-    let lower = value.to_lowercase();
-    for keyword in ["ultrathink", "ultrareview"] {
-        let mut search_byte = 0usize;
-        while let Some(relative) = lower[search_byte..].find(keyword) {
-            let start_byte = search_byte + relative;
-            let start = value[..start_byte].encode_utf16().count();
-            for (index, _) in keyword.chars().enumerate() {
-                let (color, shimmer) = rainbow[index % rainbow.len()];
-                highlights.push(shimmered_input::TextHighlight {
-                    start: start + index,
-                    end: start + index + 1,
-                    color: Some(color),
-                    dim_color: false,
-                    inverse: false,
-                    shimmer_color: Some(shimmer),
-                    priority: 10,
-                });
-            }
-            search_byte = start_byte + keyword.len();
+    // Keyword ranges in UTF-16 units, each rainbow-coloured by its offset in
+    // the word (`getRainbowColor(i - trigger.start)`).
+    let mut keyword_ranges: Vec<(usize, usize)> = Vec::new();
+    // CC `:735-738`, `:953-967`: ultrathink (`\bultrathink\b`) under
+    // `isUltrathinkEnabled()`.
+    if crate::utils::thinking::is_ultrathink_enabled() {
+        for trigger in crate::utils::thinking::find_thinking_trigger_positions(value) {
+            let start = value[..trigger.start].encode_utf16().count();
+            let end = start + value[trigger.start..trigger.end].encode_utf16().count();
+            keyword_ranges.push((start, end));
+        }
+    }
+    // CC `:969-981` (ultraplan) sits under `feature('ULTRAPLAN')`, off in the
+    // production build and not ported. CC `:750-755`, `:984-994`:
+    // ultrareview under `isUltrareviewEnabled()`.
+    if crate::commands::review::ultrareview_enabled::is_ultrareview_enabled() {
+        for trigger in crate::utils::ultraplan::keyword::find_ultrareview_trigger_positions(value) {
+            keyword_ranges.push((trigger.start, trigger.end));
+        }
+    }
+    for (start, end) in keyword_ranges {
+        for index in start..end {
+            let (color, shimmer) = rainbow[(index - start) % rainbow.len()];
+            highlights.push(shimmered_input::TextHighlight {
+                start: index,
+                end: index + 1,
+                color: Some(color),
+                dim_color: false,
+                inverse: false,
+                shimmer_color: Some(shimmer),
+                priority: 10,
+            });
         }
     }
     // Maps to: CC PromptInput.tsx:904-912 — only the validated triggers.
@@ -3342,6 +3355,53 @@ pub fn PromptInput<'a>(
         cursor_offset.get(),
         &slash_command_triggers,
     );
+    // Maps to: CC `PromptInput.tsx:1033-1045`, keyed on the trigger count.
+    let think_trigger_count =
+        crate::utils::thinking::find_thinking_trigger_positions(&displayed_value).len();
+    let mut notifications_for_ultrathink = notifications_context.clone();
+    hooks.use_effect(
+        move || {
+            if think_trigger_count > 0 && crate::utils::thinking::is_ultrathink_enabled() {
+                notifications_for_ultrathink.add_notification(
+                    crate::context::notifications::Notification::text(
+                        "ultrathink-active",
+                        "Effort set to high for this turn",
+                        crate::context::notifications::NotificationPriority::Immediate,
+                    )
+                    .with_timeout_ms(5000),
+                );
+            } else {
+                notifications_for_ultrathink.remove_notification("ultrathink-active");
+            }
+        },
+        think_trigger_count,
+    );
+    // Maps to: CC `:750-755`, `:1060-1069`.
+    let ultrareview_trigger_count =
+        if crate::commands::review::ultrareview_enabled::is_ultrareview_enabled() {
+            crate::utils::ultraplan::keyword::find_ultrareview_trigger_positions(&displayed_value)
+                .len()
+        } else {
+            0
+        };
+    let mut notifications_for_ultrareview = notifications_context.clone();
+    hooks.use_effect(
+        move || {
+            if crate::commands::review::ultrareview_enabled::is_ultrareview_enabled()
+                && ultrareview_trigger_count > 0
+            {
+                notifications_for_ultrareview.add_notification(
+                    crate::context::notifications::Notification::text(
+                        "ultrareview-active",
+                        "Run /ultrareview after Claude finishes to review these changes in the cloud",
+                        crate::context::notifications::NotificationPriority::Immediate,
+                    )
+                    .with_timeout_ms(5000),
+                );
+            }
+        },
+        ultrareview_trigger_count,
+    );
     let history_query = history_search.query;
     let history_failed_match = history_search.failed_match.get();
     let input_row_height = rendered_lines.len().max(1);
@@ -6096,6 +6156,150 @@ mod tests {
             canvas.resolved_text_style(0, 0).unwrap().color,
             Some(current_theme.color(ThemeColorKey::Warning))
         );
+    }
+
+    fn rainbow_count(value: &str) -> usize {
+        combined_highlights(value, 0, &[])
+            .iter()
+            .filter(|highlight| highlight.shimmer_color.is_some())
+            .count()
+    }
+
+    /// CC `:735-738`, `:953-994` in the production build: ultrathink is a
+    /// whole word (`\bultrathink\b`), and ultrareview is not highlighted
+    /// (`isUltrareviewEnabled()` is off).
+    #[test]
+    fn prompt_highlights_whole_ultrathink_words_only() {
+        assert_eq!(rainbow_count("go ultrathink"), "ultrathink".len());
+        assert_eq!(rainbow_count("UltraThink, then"), "ultrathink".len());
+        assert_eq!(rainbow_count("ultrathinking"), 0);
+        assert_eq!(rainbow_count("please ultrareview this"), 0);
+    }
+
+    /// The ultrathink trigger's byte offsets become the UTF-16 indices
+    /// ShimmeredInput takes: after an astral emoji and a space it starts at 3.
+    #[test]
+    fn prompt_highlights_place_ultrathink_in_utf16_units() {
+        let rainbow: Vec<(usize, usize)> = combined_highlights("😀 ultrathink", 0, &[])
+            .into_iter()
+            .filter(|highlight| highlight.shimmer_color.is_some())
+            .map(|highlight| (highlight.start, highlight.end))
+            .collect();
+        assert_eq!(rainbow.first(), Some(&(3, 4)));
+        assert_eq!(rainbow.last(), Some(&(12, 13)));
+        assert_eq!(rainbow.len(), "ultrathink".len());
+    }
+
+    /// Without the build feature nothing is highlighted.
+    #[test]
+    fn prompt_highlights_no_ultrathink_without_its_build_feature() {
+        let _ultrathink = FeatureOverrideGuard::set(FeatureFlag::Ultrathink, false);
+        assert_eq!(rainbow_count("go ultrathink"), 0);
+    }
+
+    /// `(key, text, priority, timeout)` of the notification under `key`,
+    /// current or queued.
+    fn notification_keyed(
+        store: &crate::state::store::AppStore,
+        key: &str,
+    ) -> Option<(String, NotificationPriority, Option<u64>)> {
+        let notifications = store.get().notifications.clone();
+        notifications
+            .current
+            .iter()
+            .chain(notifications.queue.iter())
+            .find(|notification| notification.key == key)
+            .map(|notification| {
+                (
+                    notification.text.clone(),
+                    notification.priority,
+                    notification.timeout_ms,
+                )
+            })
+    }
+
+    fn typed(text: &str) -> Vec<TerminalEvent> {
+        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
+    }
+
+    fn fresh_store() -> crate::state::store::AppStore {
+        crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None)
+    }
+
+    /// CC `PromptInput.tsx:1033-1045` with ULTRATHINK on, as in the
+    /// production build: the keyword raises an immediate five-second notice,
+    /// and deleting it takes the notice away.
+    #[test]
+    fn typing_ultrathink_notifies_that_effort_is_high_for_the_turn() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = fresh_store();
+        drive_prompt_with_store(store.clone(), typed("ultrathink"));
+        assert_eq!(
+            notification_keyed(&store, "ultrathink-active"),
+            Some((
+                "Effort set to high for this turn".to_string(),
+                NotificationPriority::Immediate,
+                Some(5000)
+            ))
+        );
+
+        let store = fresh_store();
+        let mut events = typed("ultrathink");
+        events.push(key(KeyCode::Backspace));
+        drive_prompt_with_store(store.clone(), events);
+        assert_eq!(notification_keyed(&store, "ultrathink-active"), None);
+    }
+
+    /// Without the build feature the keyword raises nothing. Set before
+    /// mounting.
+    #[test]
+    fn no_effort_notification_without_ultrathink() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _ultrathink = FeatureOverrideGuard::set(FeatureFlag::Ultrathink, false);
+        let store = fresh_store();
+        drive_prompt_with_store(store.clone(), typed("ultrathink"));
+        assert_eq!(notification_keyed(&store, "ultrathink-active"), None);
+    }
+
+    /// CC `:1060-1069`: in the production build `isUltrareviewEnabled()` is
+    /// off, so the keyword raises nothing.
+    #[test]
+    fn the_production_build_raises_no_ultrareview_notification() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let store = fresh_store();
+        drive_prompt_with_store(store.clone(), typed("ultrareview"));
+        assert_eq!(notification_keyed(&store, "ultrareview-active"), None);
+    }
+
+    /// Where `/ultrareview` is enabled the keyword points at it. Set before
+    /// mounting.
+    #[test]
+    fn typing_ultrareview_points_at_the_command_where_it_is_enabled() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _ultrareview = FeatureOverrideGuard::set(FeatureFlag::UltrareviewConfig, true);
+        let store = fresh_store();
+        drive_prompt_with_store(store.clone(), typed("ultrareview"));
+        assert_eq!(
+            notification_keyed(&store, "ultrareview-active"),
+            Some((
+                "Run /ultrareview after Claude finishes to review these changes in the cloud"
+                    .to_string(),
+                NotificationPriority::Immediate,
+                Some(5000)
+            ))
+        );
+    }
+
+    /// Where `/ultrareview` is enabled, its keyword is highlighted as CC's
+    /// trigger finder places it.
+    #[test]
+    fn prompt_highlights_ultrareview_where_it_is_enabled() {
+        let _ultrareview = FeatureOverrideGuard::set(FeatureFlag::UltrareviewConfig, true);
+        assert_eq!(
+            rainbow_count("please ultrareview this"),
+            "ultrareview".len()
+        );
+        assert_eq!(rainbow_count("what is ultrareview?"), 0);
     }
 
     #[test]

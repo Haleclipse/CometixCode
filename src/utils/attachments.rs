@@ -712,6 +712,9 @@ pub struct GetAttachmentMessagesParams<'a> {
     /// pass an empty vec — "queuedCommands - handled by query.ts for mid-turn
     /// attachments" (processUserInput.ts:508, processSlashCommand.tsx:1230).
     pub queued_commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
+    /// Maps to: CC `getAttachments` 1st param `input`: the submitted prompt
+    /// on the turn-zero pass, `null` on the post-tool pass (query.ts).
+    pub input: Option<&'a str>,
 }
 
 /// Maps to CC `utils/attachments.ts#generateFileAttachment` `mode`.
@@ -1389,6 +1392,23 @@ fn announced_agent_types(messages: &[Message]) -> std::collections::HashSet<Stri
     announced
 }
 
+/// Maps to: CC `utils/attachments.ts:1446-1452`
+/// `getUltrathinkEffortAttachment`: a prompt with the ultrathink keyword asks
+/// for high effort this turn, under `isUltrathinkEnabled()`.
+pub(crate) fn get_ultrathink_effort_attachment(input: Option<&str>) -> Option<AttachmentMessage> {
+    let input = input.filter(|input| !input.is_empty())?;
+    if !crate::utils::thinking::is_ultrathink_enabled()
+        || !crate::utils::thinking::has_ultrathink_keyword(input)
+    {
+        return None;
+    }
+    crate::services::analytics::log_event("tengu_ultrathink", serde_json::json!({}));
+    Some(AttachmentMessage::new(serde_json::json!({
+        "type": "ultrathink_effort",
+        "level": "high",
+    })))
+}
+
 /// Maps to CC `utils/attachments.ts:1455-1481`
 /// `getDeferredToolsDeltaAttachment(...)`.
 /// Maps to: CC `utils/attachments.ts:1455-1489`
@@ -1807,6 +1827,7 @@ pub async fn get_attachments(
         messages,
         query_source,
         queued_commands,
+        input,
     } = params;
 
     // Maps to: CC `utils/attachments.ts:752-761` — bare/simple mode skips the
@@ -1885,6 +1906,12 @@ pub async fn get_attachments(
 
     let mut attachments = Vec::new();
     attachments.extend(get_queued_command_attachments(&queued_commands));
+    // CC `:833-835`, after date_change (not ported).
+    attachments.extend(
+        get_ultrathink_effort_attachment(input)
+            .into_iter()
+            .map(attachment_continuation),
+    );
     let model = tool_use_context
         .main_loop_model
         .clone()
@@ -2917,6 +2944,85 @@ mod tests {
     use crate::utils::test_env::{
         EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir,
     };
+
+    /// CC `attachments.ts:1446-1452` with ULTRATHINK on, as in the production
+    /// build: a prompt naming the keyword asks for high effort; the post-tool
+    /// pass (no input) and a prompt without it ask for nothing.
+    #[test]
+    fn an_ultrathink_prompt_asks_for_high_effort() {
+        let attachment = get_ultrathink_effort_attachment(Some("please ultrathink this"))
+            .expect("an attachment");
+        assert_eq!(
+            attachment.attachment,
+            Attachment::UltrathinkEffort {
+                level: "high".to_string()
+            }
+        );
+        assert!(get_ultrathink_effort_attachment(Some("ultrathinking")).is_none());
+        assert!(get_ultrathink_effort_attachment(None).is_none());
+    }
+
+    /// Without the build feature the keyword asks for nothing.
+    #[test]
+    fn no_ultrathink_effort_without_its_build_feature() {
+        let _ultrathink =
+            FeatureOverrideGuard::set(crate::utils::feature_flags::FeatureFlag::Ultrathink, false);
+        assert!(get_ultrathink_effort_attachment(Some("please ultrathink this")).is_none());
+    }
+
+    /// The attachment types `get_attachments` returns, in order.
+    async fn attachment_types_for(
+        input: Option<&str>,
+        queued_commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
+    ) -> Vec<String> {
+        get_attachments(GetAttachmentMessagesParams {
+            tool_use_context: &mut ToolUseContext::default(),
+            messages: &[],
+            query_source: &QuerySource::Prompt,
+            queued_commands,
+            input,
+        })
+        .await
+        .into_iter()
+        .filter_map(|attachment| match attachment.model_message {
+            Message::Attachment(attachment) => Some(attachment.attachment_type().to_string()),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// CC `attachments.ts:833-835`: the effort attachment is part of the
+    /// shared attachment pass, right after the queued commands, and only for
+    /// the pass that carries the user's input.
+    #[tokio::test]
+    async fn get_attachments_adds_the_effort_after_the_queued_commands() {
+        let queued = crate::utils::message_queue_manager::QueuedCommand {
+            value: "<task-notification><status>completed</status></task-notification>".to_string(),
+            value_blocks: None,
+            pre_expansion_value: None,
+            pasted_contents: Default::default(),
+            mode: "task-notification".to_string(),
+            priority: crate::utils::message_queue_manager::QueuePriority::Later,
+            agent_id: None,
+            is_meta: true,
+            origin: None,
+            uuid: Some("queued-1".to_string()),
+            skip_slash_commands: true,
+            workload: None,
+            orphaned_permission: None,
+        };
+        let types = attachment_types_for(Some("please ultrathink this"), vec![queued]).await;
+        let queued_at = types.iter().position(|kind| kind == "queued_command");
+        let effort_at = types.iter().position(|kind| kind == "ultrathink_effort");
+        assert!(queued_at.is_some() && effort_at.is_some(), "{types:?}");
+        assert!(queued_at < effort_at, "{types:?}");
+
+        let without_input = attachment_types_for(None, Vec::new()).await;
+        assert!(
+            !without_input.iter().any(|kind| kind == "ultrathink_effort"),
+            "{without_input:?}"
+        );
+    }
 
     /// The main thread after a `cd dir`: user input (and its `@`-mentions) is
     /// processed there (CC `processUserInput`), where `getCwd()` is the cwd
@@ -4040,6 +4146,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Prompt,
             queued_commands: snapshot,
+            input: None,
         })
         .await;
 
@@ -4101,6 +4208,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Prompt,
             queued_commands: snapshot,
+            input: None,
         })
         .await;
         let queued = attachments
@@ -4151,6 +4259,7 @@ mod tests {
                 "hello there",
                 "prompt",
             )],
+            input: None,
         })
         .await;
         let queued = attachments
@@ -4190,6 +4299,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
         assert!(
@@ -4333,6 +4443,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
         let dynamic_index = attachments
@@ -4367,6 +4478,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Agent,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
 
@@ -4437,6 +4549,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Agent,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
         let queued = attachments
@@ -4497,6 +4610,7 @@ mod tests {
             messages: &[],
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
         assert!(!attachments.iter().any(|attachment| matches!(
@@ -4526,6 +4640,7 @@ mod tests {
             messages: &messages,
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
 
@@ -4553,6 +4668,7 @@ mod tests {
             messages: &messages,
             query_source: &QuerySource::Prompt,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
 
@@ -4726,6 +4842,7 @@ mod tests {
             messages: &messages,
             query_source: &QuerySource::Agent,
             queued_commands: Vec::new(),
+            input: None,
         })
         .await;
 
@@ -4989,6 +5106,7 @@ mod tests {
                 messages: &messages,
                 query_source: &source,
                 queued_commands: Vec::new(),
+                input: None,
             })
             .await;
             assert_eq!(mailbox_texts(&attachments), expected, "{source:?}");
@@ -5089,6 +5207,7 @@ mod tests {
                     messages: &messages,
                     query_source: &source,
                     queued_commands: Vec::new(),
+                    input: None,
                 })
                 .await;
                 let has_team_context = attachments.iter().any(|attachment| {

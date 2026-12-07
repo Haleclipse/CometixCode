@@ -47,11 +47,25 @@ use std::collections::HashSet;
 
 pub const CONTINUATION_MESSAGE: &str = "Continue from where you left off.";
 
-pub const TERMINAL_TOOL_NAMES: &[&str] = &[
-    "SendUserMessage",   // BRIEF_TOOL_NAME (current)
-    "send_user_message", // LEGACY_BRIEF_TOOL_NAME (legacy snake_case)
-    "SendUserFile",      // SEND_USER_FILE_TOOL_NAME
-];
+/// Maps to: CC `conversationRecovery.ts:52-71` and `:364-366`: a turn that
+/// ends on a result of these tools is complete. `BRIEF_TOOL_NAME` and
+/// `LEGACY_BRIEF_TOOL_NAME` exist under `feature('KAIROS') ||
+/// feature('KAIROS_BRIEF')` (the latter on in the production build),
+/// `SEND_USER_FILE_TOOL_NAME` under `feature('KAIROS')` alone (off).
+fn terminal_tool_names() -> Vec<&'static str> {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let mut names = Vec::new();
+    if feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosBrief) {
+        names.push(crate::tools::brief_tool::prompt::BRIEF_TOOL_NAME);
+        names.push(crate::tools::brief_tool::prompt::LEGACY_BRIEF_TOOL_NAME);
+    }
+    if feature_enabled(FeatureFlag::Kairos) {
+        // CC `tools/SendUserFileTool/prompt.ts` is a generated stub in
+        // 2.1.88; this spelling is the port's, not one SrcRef confirms.
+        names.push("SendUserFile");
+    }
+    names
+}
 
 // ════════════════════════════════════════════════════════════
 // ════════════════════════════════════════════════════════════
@@ -487,7 +501,7 @@ fn is_terminal_tool_result(
             }
             if block.get("id").and_then(|v| v.as_str()) == Some(tool_use_id) {
                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                return TERMINAL_TOOL_NAMES.contains(&name);
+                return terminal_tool_names().contains(&name);
             }
         }
     }
@@ -1552,6 +1566,48 @@ mod tests {
             assistant_text_value(&result.messages[2]),
             Some(NO_RESPONSE_REQUESTED)
         );
+    }
+
+    fn ends_complete(tool_name: &str) -> bool {
+        let result = deserialize_messages_with_interrupt_detection(vec![
+            assistant_tool("assistant-1", "msg-1", "toolu_1", tool_name),
+            user_tool_result("result-1", "toolu_1"),
+        ]);
+        matches!(result.turn_interruption_state, TurnInterruptionState::None)
+    }
+
+    /// CC `conversationRecovery.ts:52-71`, `:364-366` in the production build
+    /// (KAIROS_BRIEF on, KAIROS off): SendUserMessage and its legacy name
+    /// `Brief` end a turn; SendUserFile is no tool there.
+    #[test]
+    fn the_brief_tool_and_its_legacy_name_end_a_turn() {
+        assert!(ends_complete("SendUserMessage"));
+        assert!(ends_complete("Brief"));
+        assert!(!ends_complete("send_user_message"));
+        assert!(!ends_complete("SendUserFile"));
+    }
+
+    /// Without the brief build features no tool result ends a turn.
+    #[test]
+    fn no_tool_ends_a_turn_without_the_brief_build_features() {
+        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::KairosBrief,
+            false,
+        );
+        assert!(!ends_complete("SendUserMessage"));
+    }
+
+    /// Under KAIROS alone the brief names end a turn, and so does the file
+    /// sender (CC `:62-66`).
+    #[test]
+    fn kairos_adds_the_file_sender_to_the_tools_that_end_a_turn() {
+        use crate::utils::feature_flags::FeatureFlag;
+        use crate::utils::test_env::FeatureOverrideGuard;
+        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let _kairos = FeatureOverrideGuard::set(FeatureFlag::Kairos, true);
+        assert!(ends_complete("SendUserMessage"));
+        assert!(ends_complete("Brief"));
+        assert!(ends_complete("SendUserFile"));
     }
 
     #[test]

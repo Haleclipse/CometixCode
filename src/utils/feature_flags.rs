@@ -130,6 +130,15 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('TEMPLATES')` build feature
     /// (`utils/markdownConfigLoader.ts:35`, `utils/permissions/filesystem.ts:1520`).
     Templates,
+    /// Maps to CC `feature('ULTRATHINK')` build feature
+    /// (`utils/thinking.ts:20`).
+    Ultrathink,
+    /// Maps to CC GrowthBook `tengu_turtle_carbon`, the ultrathink rollout
+    /// (`utils/thinking.ts:23`, fallback true).
+    UltrathinkRollout,
+    /// Maps to CC GrowthBook `tengu_review_bughunter_config`'s `enabled`
+    /// (`commands/review/ultrareviewEnabled.ts:8-14`, fallback `null`).
+    UltrareviewConfig,
     /// Maps to CC GrowthBook `tengu_hive_evidence` (TodoWrite verification nudge).
     HiveEvidence,
     /// Maps to CC GrowthBook `tengu_destructive_command_warning`.
@@ -561,6 +570,26 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         note: "Build feature: SrcRef scripts/build.ts:44, off in the official 2.1.88 build. On, templates/ joins the Claude config directories (markdownConfigLoader.ts:29-36), so @ suggestions list its files, and a CLAUDE_JOB_DIR under ~/.claude/jobs/ is writable without a prompt (permissions/filesystem.ts:1520-1551). The job classifier (query.ts:69, stopHooks.ts:45/:109) is not ported. The new/list/reply fast paths (cli.tsx:219) do not exist off, yet cli/parse.rs still reserves those words as subcommands (registered for the CLI-words batch).",
     },
     FeatureSwitch {
+        flag: FeatureFlag::Ultrathink,
+        cc_growthbook_name: "ULTRATHINK",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:87`
+        // `ULTRATHINK: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:87, on in the official 2.1.88 build. With the tengu_turtle_carbon rollout, isUltrathinkEnabled() (thinking.ts:19-24): the ultrathink keyword is rainbow-highlighted in the prompt (PromptInput.tsx:954-967) and transcript (HighlightedThinkingText.tsx:44), raises a notification (PromptInput.tsx:1033-1045), and adds an ultrathink_effort attachment asking for high effort (attachments.ts:1446-1452). Its effort.ts:322 medium default is covered by the registered 2.1.198 effort policy.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::UltrathinkRollout,
+        cc_growthbook_name: "tengu_turtle_carbon",
+        enabled: true,
+        note: "CC's own fallback is true (thinking.ts:23 getFeatureValue_CACHED_MAY_BE_STALE('tengu_turtle_carbon', true)).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::UltrareviewConfig,
+        cc_growthbook_name: "tengu_review_bughunter_config",
+        enabled: false,
+        note: "CC's own fallback is null, so cfg?.enabled === true is false (ultrareviewEnabled.ts:8-14): /ultrareview is hidden and the prompt neither highlights the ultrareview keyword nor announces it (PromptInput.tsx:750-755, :984-994, :1060-1069).",
+    },
+    FeatureSwitch {
         flag: FeatureFlag::HiveEvidence,
         cc_growthbook_name: "tengu_hive_evidence",
         enabled: false,
@@ -838,6 +867,9 @@ mod tests {
             "MCP_RICH_OUTPUT",
             "QUICK_SEARCH",
             "TEMPLATES",
+            "ULTRATHINK",
+            "tengu_turtle_carbon",
+            "tengu_review_bughunter_config",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }

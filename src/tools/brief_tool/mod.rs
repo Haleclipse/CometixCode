@@ -24,7 +24,7 @@ pub fn is_brief_entitled() -> bool {
 /// Activation needs an explicit opt-in; assistant mode bypasses it because its
 /// system prompt hard-codes the tool. No opt-in means false regardless of the
 /// entitlement gate.
-pub fn is_brief_tool_enabled() -> bool {
+pub fn is_brief_enabled() -> bool {
     if !brief_build_feature_enabled() {
         return false;
     }
@@ -230,7 +230,7 @@ impl crate::tool::ToolCall for BriefTool {
     }
 
     fn is_enabled(&self) -> bool {
-        is_brief_tool_enabled()
+        is_brief_enabled()
     }
 
     /// Maps to: CC `BriefTool.isConcurrencySafe()` (BriefTool.ts:154) — true.

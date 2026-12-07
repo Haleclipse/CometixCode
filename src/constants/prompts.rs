@@ -567,7 +567,7 @@ fn get_brief_section() -> Option<String> {
     )) {
         return None;
     }
-    if !crate::tools::brief_tool::is_brief_tool_enabled() {
+    if !crate::tools::brief_tool::is_brief_enabled() {
         return None;
     }
     Some(crate::tools::brief_tool::prompt::brief_proactive_section())

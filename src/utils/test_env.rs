@@ -172,6 +172,29 @@ impl Drop for EnvVarGuard {
     }
 }
 
+/// Sets `userMsgOptIn` (`bootstrap::state::set_user_msg_opt_in`) the way a
+/// startup opt-in would, restoring the previous value on drop. It starts
+/// `false` as CC's does; `CLAUDE_CODE_BRIEF` alone grants the entitlement but
+/// opts in only through `maybeActivateBrief`, which a test does not run.
+#[must_use = "the opt-in lasts only while the guard is held"]
+pub struct UserMsgOptInGuard {
+    previous: bool,
+}
+
+impl UserMsgOptInGuard {
+    pub fn set(opted_in: bool) -> Self {
+        let previous = crate::bootstrap::state::get_user_msg_opt_in();
+        crate::bootstrap::state::set_user_msg_opt_in(opted_in);
+        Self { previous }
+    }
+}
+
+impl Drop for UserMsgOptInGuard {
+    fn drop(&mut self) {
+        crate::bootstrap::state::set_user_msg_opt_in(self.previous);
+    }
+}
+
 /// For [`in_child_process`]: an SSH session outside tmux, where iocraft's
 /// clipboard sends OSC 52 only and never runs the system clipboard tool.
 pub const CLIPBOARD_OFF_SYSTEM: &[(&str, Option<&str>)] =

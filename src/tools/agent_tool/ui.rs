@@ -3501,6 +3501,8 @@ mod tests {
     fn user_tool_result_renders_agent_transcript_prompt_response_as_markdown_blocks() {
         let canvas = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
                 UserToolResultMessage(
                     tool_name: "Agent".to_string(),
                     is_error: false,
@@ -3526,6 +3528,8 @@ mod tests {
                     verbose: true,
                     is_transcript_mode: true,
                 )
+                    }.into_any()),
+                )
             }
         }
         .render(None);
@@ -3550,6 +3554,8 @@ mod tests {
     fn user_tool_result_renders_agent_verbose_progress_between_prompt_and_response() {
         let canvas = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
                 UserToolResultMessage(
                     tool_name: "Agent".to_string(),
                     is_error: false,
@@ -3624,6 +3630,8 @@ mod tests {
                         ],
                     verbose: true,
                     is_transcript_mode: true,
+                )
+                    }.into_any()),
                 )
             }
         }
@@ -3999,16 +4007,23 @@ mod tests {
     #[test]
     fn nested_completed_done_line_suppresses_expand_hint() {
         let raw = agent_completed_raw(2, 2_000, 1_000);
-        let top_level = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+        let top_level_raw = raw.clone();
+        let top_level_row = crate::state::app_state::test_app_state_root(move || {
+            element! {
                 UserToolResultMessage(
                     tool_name: "Agent".to_string(),
                     is_error: false,
                     content: String::new(),
-                    tool_use_result: Some(raw.clone()),
+                    tool_use_result: Some(top_level_raw.clone()),
                     verbose: false,
                     is_transcript_mode: false,
                 )
+            }
+            .into_any()
+        });
+        let top_level = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(top_level_row))
             }
         }
         .render(None)
@@ -4022,18 +4037,24 @@ mod tests {
             "canvas=\n{top_level}"
         );
 
-        let nested = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+        let nested_row = crate::state::app_state::test_app_state_root(move || {
+            element! {
                 SubAgentProvider {
                     UserToolResultMessage(
                         tool_name: "Agent".to_string(),
                         is_error: false,
                         content: String::new(),
-                        tool_use_result: Some(raw),
+                        tool_use_result: Some(raw.clone()),
                         verbose: false,
                         is_transcript_mode: false,
                     )
                 }
+            }
+            .into_any()
+        });
+        let nested = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(nested_row))
             }
         }
         .render(None)
@@ -4065,19 +4086,25 @@ mod tests {
             "prompt": "Run tests",
             "outputFile": "/tmp/agent-2.jsonl",
         });
+        let nested_row = crate::state::app_state::test_app_state_root(move || {
+            element! {
+                SubAgentProvider {
+                    UserToolResultMessage(
+                        tool_name: "Agent".to_string(),
+                        is_error: false,
+                        content: String::new(),
+                        tool_use_result: Some(raw.clone()),
+                        verbose: false,
+                        is_transcript_mode: false,
+                    )
+                }
+            }
+            .into_any()
+        });
         let nested = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
                 ContextProvider(value: Context::owned(runtime)) {
-                    SubAgentProvider {
-                        UserToolResultMessage(
-                            tool_name: "Agent".to_string(),
-                            is_error: false,
-                            content: String::new(),
-                            tool_use_result: Some(raw),
-                            verbose: false,
-                            is_transcript_mode: false,
-                        )
-                    }
+                    #(Some(nested_row))
                 }
             }
         }

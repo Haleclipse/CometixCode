@@ -23,11 +23,10 @@ path = "src/bin/cometix.rs"
 # The default build is the external distribution; this feature compiles the
 # Anthropic-internal capability profile and cannot be enabled at runtime.
 anthropic_internal = []
-# Maps to CC build-time `feature('VOICE_MODE')` guard. Runtime voice streaming
-# remains unimplemented; this only enables UI/gate parity for read-only seams.
+# Maps to CC build-time `feature('VOICE_MODE')` guard. SrcRef's build has it
+# on; it stays off by default here until voice streaming is ported (a
+# registered deviation). This only enables UI/gate parity for read-only seams.
 voice_mode = []
-# Maps to CC build-time `feature('ULTRATHINK')` transcript highlighting.
-ultrathink = []
 
 [dependencies]
 # Source strip-ansi import used by staticRender/exportRenderer.

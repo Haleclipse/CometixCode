@@ -23,13 +23,18 @@ pub struct ThinkingTriggerPosition {
     pub end: usize,
 }
 
+/// CC `/\bultrathink\b/i` (`:30`, `:45`): without the `u` flag both `\b` and
+/// the case folding are ASCII (the Kelvin sign is no `k`).
 static ULTRATHINK_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bultrathink\b").expect("valid ultrathink regex"));
+    LazyLock::new(|| Regex::new(r"(?i-u)\bultrathink\b").expect("valid ultrathink regex"));
 
-/// Maps to CC build-time `feature('ULTRATHINK')` plus its default-true
-/// rollout. No telemetry or remote feature service is consulted.
+/// Maps to CC `utils/thinking.ts:19-24` `isUltrathinkEnabled`: the
+/// `feature('ULTRATHINK')` build feature (on in the production build), then
+/// GrowthBook `tengu_turtle_carbon` (fallback true), read from the feature
+/// table.
 pub fn is_ultrathink_enabled() -> bool {
-    cfg!(feature = "ultrathink")
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    feature_enabled(FeatureFlag::Ultrathink) && feature_enabled(FeatureFlag::UltrathinkRollout)
 }
 
 pub fn has_ultrathink_keyword(text: &str) -> bool {
@@ -216,6 +221,36 @@ mod tests {
         assert_eq!(positions[1].word, "ultrathink");
         assert!(has_ultrathink_keyword("please UltraThink now"));
         assert!(!has_ultrathink_keyword("ultrathinker"));
+    }
+
+    /// JS without the `u` flag: a non-ASCII letter is no word character, so
+    /// it borders a match, and only ASCII letters fold (U+212A KELVIN SIGN
+    /// is no `k`).
+    #[test]
+    fn ultrathink_matching_is_ascii_like_a_js_regex_without_the_u_flag() {
+        assert!(has_ultrathink_keyword("éultrathink"));
+        assert!(has_ultrathink_keyword("ultrathinké"));
+        assert!(!has_ultrathink_keyword("ultrathin\u{212A}"));
+    }
+
+    /// CC `:19-24` in the production build: ULTRATHINK on, and
+    /// `tengu_turtle_carbon` (fallback true) on.
+    #[test]
+    fn ultrathink_is_enabled_in_the_production_build() {
+        assert!(is_ultrathink_enabled());
+    }
+
+    /// Either half off turns it off.
+    #[test]
+    fn ultrathink_needs_its_build_feature_and_its_rollout() {
+        use crate::utils::feature_flags::FeatureFlag;
+        use crate::utils::test_env::FeatureOverrideGuard;
+        {
+            let _feature = FeatureOverrideGuard::set(FeatureFlag::Ultrathink, false);
+            assert!(!is_ultrathink_enabled());
+        }
+        let _rollout = FeatureOverrideGuard::set(FeatureFlag::UltrathinkRollout, false);
+        assert!(!is_ultrathink_enabled());
     }
 
     #[test]

@@ -785,6 +785,7 @@ where
                 // query.ts for mid-turn attachments" (processUserInput.ts:508,
                 // processSlashCommand.tsx:1230).
                 queued_commands: Vec::new(),
+                input: Some(&attachment_input),
             },
         )
         .await;
@@ -3249,6 +3250,8 @@ where
                 messages: &attachment_history,
                 query_source: &params.query_source,
                 queued_commands: queued_commands_snapshot,
+                // CC query.ts's post-tool pass: `getAttachmentMessages(null, …)`.
+                input: None,
             },
         )
         .await
@@ -6991,6 +6994,57 @@ mod tests {
         });
         assert_eq!(terminal.reason, "aborted_streaming");
         assert_eq!(assistant_texts(&events), vec!["first block".to_string()]);
+    }
+
+    /// CC `query.ts:1581` hands the turn's first attachment pass the prompt
+    /// (`attachments.ts:833-835`), so an ultrathink prompt asks for high
+    /// effort once, before the model answers.
+    #[test]
+    fn an_ultrathink_prompt_asks_for_high_effort_on_the_first_pass() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let deps = ScriptedCallsDeps {
+            calls: Default::default(),
+            script: std::sync::Arc::new(|_, tx| {
+                Box::pin(async move {
+                    tx.send(
+                        crate::services::api::claude::QueryModelStreamItem::Assistant(
+                            crate::types::message::AssistantMessage {
+                                uuid: "answer".to_string(),
+                                timestamp: chrono::Utc::now(),
+                                content: vec![crate::types::message::AssistantContent::Text(
+                                    "done".to_string(),
+                                )],
+                                model: Some("claude-primary".to_string()),
+                                stop_reason: Some(crate::types::message::StopReason::EndTurn),
+                                usage: None,
+                            },
+                        ),
+                    )
+                    .await
+                    .ok();
+                })
+            }),
+        };
+        let mut params = unstopped_text_params("turn-ultrathink");
+        params.input = "please ultrathink this".to_string();
+        params.messages = vec![RenderableMessage::user("u1", "please ultrathink this")];
+        let (event_tx, event_rx) = async_channel::unbounded();
+        let (_command_tx, command_rx) = async_channel::unbounded();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run_query_actor(params, deps, event_tx, command_rx));
+        let efforts = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    QueryEvent::Message(Message::Attachment(attachment))
+                        if attachment.attachment_type() == "ultrathink_effort"
+                )
+            })
+            .count();
+        assert_eq!(efforts, 1);
     }
 
     /// A thinking block cut before `content_block_stop` is not kept either
@@ -15493,21 +15547,10 @@ mod tests {
     #[test]
     fn query_actor_brief_tool_continuation_uses_official_model_ack_without_permission_prompt() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        // `USER_MSG_OPT_IN` seeds itself from `CLAUDE_CODE_BRIEF` on its first
-        // read and never re-reads it (`bootstrap/state.rs:86-90`), so setting
-        // the variable here only activated the tool while this test happened to
-        // be the process's first reader. Drive the opt-in the way CC's
-        // `maybeActivateBrief` does at startup.
-        struct BriefOptInGuard(bool);
-        impl Drop for BriefOptInGuard {
-            fn drop(&mut self) {
-                crate::bootstrap::state::set_user_msg_opt_in(self.0);
-            }
-        }
-
-        let _opt_in = BriefOptInGuard(crate::bootstrap::state::get_user_msg_opt_in());
+        // The variable entitles; the opt-in is the startup step CC's
+        // `maybeActivateBrief` performs, driven directly.
         crate::utils::process_env::set("CLAUDE_CODE_BRIEF", "1");
-        crate::bootstrap::state::set_user_msg_opt_in(true);
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
 
         #[derive(Clone, Debug)]
         struct BriefContinuationDeps {

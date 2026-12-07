@@ -155,17 +155,14 @@ static AGENT_COLOR_MAP: LazyLock<
     RwLock<HashMap<String, crate::tools::agent_tool::agent_color_manager::AgentColorName>>,
 > = LazyLock::new(|| RwLock::new(HashMap::new()));
 static HAS_DEV_CHANNELS: LazyLock<RwLock<bool>> = LazyLock::new(|| RwLock::new(false));
-/// Maps to: CC `bootstrap/state.ts:79` `STATE.userMsgOptIn`.
+/// Maps to: CC `bootstrap/state.ts:79` `STATE.userMsgOptIn`, `false` at
+/// `:304`.
 ///
 /// CC's opt-in actions live in `main.tsx` (`--brief`, `defaultView: 'chat'`,
-/// `/brief`, `--tools`, `CLAUDE_CODE_BRIEF`). Only the env-var path exists in
-/// Cometix, and `maybeActivateBrief` (`main.tsx:6524-6553`) sets the flag from
-/// it, so the initial value is derived here.
-static USER_MSG_OPT_IN: LazyLock<RwLock<bool>> = LazyLock::new(|| {
-    RwLock::new(crate::utils::env_utils::is_env_truthy(
-        crate::utils::process_env::var("CLAUDE_CODE_BRIEF").as_deref(),
-    ))
-});
+/// `/brief`, `--tools`, `CLAUDE_CODE_BRIEF`) and set it through
+/// `setUserMsgOptIn`; `CLAUDE_CODE_BRIEF` reaches it only through
+/// `maybeActivateBrief` (`main.rs#maybe_activate_brief`).
+static USER_MSG_OPT_IN: RwLock<bool> = RwLock::new(false);
 /// Maps to: CC `bootstrap/state.ts:82` `STATE.questionPreviewFormat`.
 ///
 /// CC seeds this in `main.tsx:1153-1165`: the env override wins, otherwise

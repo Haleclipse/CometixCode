@@ -1,5 +1,7 @@
 //! Maps to: CC `commands/review.ts` (local review descriptor and prompt).
 use crate::types::message::UserContent;
+
+pub mod ultrareview_enabled;
 /// Maps to CC `LOCAL_REVIEW_PROMPT`.
 pub fn local_review_prompt(args: &str) -> String {
     format!(

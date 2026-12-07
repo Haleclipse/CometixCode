@@ -125,6 +125,17 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
                 }
             }
             "--verbose" => config.verbose = true,
+            // CC `main.tsx:5278-5285`: Commander knows `--brief` only under
+            // `feature('KAIROS') || feature('KAIROS_BRIEF')`.
+            "--brief"
+                if crate::utils::feature_flags::feature_enabled(
+                    crate::utils::feature_flags::FeatureFlag::Kairos,
+                ) || crate::utils::feature_flags::feature_enabled(
+                    crate::utils::feature_flags::FeatureFlag::KairosBrief,
+                ) =>
+            {
+                config.brief = true
+            }
             "--bare" => config.bare = true,
             "-p" | "--print" => config.print = true,
             "--stream-json" => {
@@ -683,5 +694,26 @@ mod tests {
     fn parse_unknown_flag() {
         let c = parse_cli_config(&argv(&["--not-a-real-flag"]));
         assert_eq!(c.unknown_flags, vec!["--not-a-real-flag".to_string()]);
+    }
+
+    /// CC `main.tsx:5278-5285` with KAIROS_BRIEF on, as in the production
+    /// build: `--brief` is a known option.
+    #[test]
+    fn the_production_build_accepts_brief() {
+        let c = parse_cli_config(&argv(&["--brief"]));
+        assert!(c.brief);
+        assert!(c.unknown_flags.is_empty(), "{:?}", c.unknown_flags);
+    }
+
+    /// Without KAIROS and KAIROS_BRIEF Commander does not know it.
+    #[test]
+    fn brief_is_unknown_without_the_brief_build_features() {
+        let _brief = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::KairosBrief,
+            false,
+        );
+        let c = parse_cli_config(&argv(&["--brief"]));
+        assert!(!c.brief);
+        assert_eq!(c.unknown_flags, vec!["--brief".to_string()]);
     }
 }

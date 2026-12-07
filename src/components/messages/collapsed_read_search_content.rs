@@ -744,25 +744,46 @@ mod tests {
     }
 
     fn render(message: CollapsedReadSearchGroup, options: Render) -> Canvas {
-        let tools = options
-            .tools
-            .unwrap_or_else(crate::tools::get_all_base_tools);
+        let tools = Arc::new(
+            options
+                .tools
+                .unwrap_or_else(crate::tools::get_all_base_tools),
+        );
+        let in_progress = Arc::new(
+            options
+                .in_progress
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<HashSet<_>>(),
+        );
+        let lookups = Arc::new(options.lookups);
+        let (verbose, transcript, expanded, active) = (
+            options.verbose,
+            options.transcript,
+            options.expanded,
+            options.active,
+        );
+        // The expanded rows mount UserToolSuccessMessage, which reads AppState.
+        let content = crate::state::app_state::test_app_state_root(move || {
+            element! {
+                CollapsedReadSearchContent(
+                    message: Some(message.clone()),
+                    add_margin: false,
+                    in_progress_tool_use_ids: in_progress.clone(),
+                    should_animate: true,
+                    verbose: verbose,
+                    is_transcript_mode: transcript,
+                    expand_by_default: expanded,
+                    tools: tools.clone(),
+                    lookups: Some(lookups.clone()),
+                    is_active_group: active,
+                )
+            }
+            .into_any()
+        });
         element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                CollapsedReadSearchContent(
-                    message: Some(message),
-                    add_margin: false,
-                    in_progress_tool_use_ids: Arc::new(
-                        options.in_progress.iter().map(|id| id.to_string()).collect::<HashSet<_>>(),
-                    ),
-                    should_animate: true,
-                    verbose: options.verbose,
-                    is_transcript_mode: options.transcript,
-                    expand_by_default: options.expanded,
-                    tools: Arc::new(tools),
-                    lookups: Some(Arc::new(options.lookups)),
-                    is_active_group: options.active,
-                )
+                #(Some(content))
             }
         }
         .render(Some(options.width.unwrap_or(200)))

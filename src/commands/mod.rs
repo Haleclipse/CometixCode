@@ -637,8 +637,10 @@ fn passes_hidden() -> bool {
     !cached.eligible || !cached.has_cache
 }
 
+/// Maps to: CC `commands/review.ts` `/ultrareview`'s `isEnabled`, which is
+/// `isUltrareviewEnabled()` (`commands/review/ultrareviewEnabled.ts`).
 fn ultrareview_enabled() -> bool {
-    false
+    review::ultrareview_enabled::is_ultrareview_enabled()
 }
 
 fn extra_usage_enabled() -> bool {

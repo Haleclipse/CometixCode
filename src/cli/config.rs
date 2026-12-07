@@ -32,6 +32,9 @@ pub struct CliConfig {
     /// Optional category filter from `-d [filter]` / `--debug=filter`.
     pub debug_filter: Option<String>,
     pub verbose: bool,
+    /// CC `--brief` (`main.tsx:5278-5285`), an option only under
+    /// `feature('KAIROS') || feature('KAIROS_BRIEF')`.
+    pub brief: bool,
 
     // --- Bare ---
     pub bare: bool,
@@ -262,6 +265,16 @@ impl CliConfig {
     }
 
     pub fn print_help() {
+        // CC `main.tsx:5278-5285`: `--brief` is listed where Commander knows it.
+        let brief = if crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::Kairos,
+        ) || crate::utils::feature_flags::feature_enabled(
+            crate::utils::feature_flags::FeatureFlag::KairosBrief,
+        ) {
+            "      --brief                Enable SendUserMessage tool for agent-to-user communication\n"
+        } else {
+            ""
+        };
         println!(
             "\
 Usage: cometix [options] [prompt]
@@ -298,7 +311,7 @@ Live:
       --agent <name>         Main-thread agent type (--agent / settings.agent)
       --plugin-dir <path>    Inline plugin directory (repeatable)
       --chrome / --no-chrome Claude in Chrome onboarding
-  -p, --print                Headless/print path
+{brief}  -p, --print                Headless/print path
       --output-format / --input-format / --json-schema / --stream-json
       --include-partial-messages / --replay-user-messages
       --no-session-persistence  Disable transcript persistence in print mode

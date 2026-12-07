@@ -2968,15 +2968,22 @@ mod tests {
             "filenames": ["src/private-detail.rs"],
             "truncated": false
         });
-        let success = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+        let row = crate::state::app_state::test_app_state_root(move || {
+            element! {
                 UserToolResultMessage(
                     tool_name: "Glob".to_string(),
                     is_error: false,
-                    content: "src/private-detail.rs".to_string(),                    tool_use_result: Some(raw),
+                    content: "src/private-detail.rs".to_string(),
+                    tool_use_result: Some(raw.clone()),
                     verbose: false,
                     is_transcript_mode: true,
                 )
+            }
+            .into_any()
+        });
+        let success = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                #(Some(row))
             }
         }
         .render(None)
@@ -3155,12 +3162,17 @@ mod tests {
         // plain assistant text, with no ⎿ gutter or tool chrome.
         let text = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                UserToolResultMessage(
-                    tool_name: "SendUserMessage".to_string(),
-                    is_error: false,
-                    content: "Message delivered to user.".to_string(),                    tool_use_result: Some(serde_json::json!({"message": "Hello **there**"})),
-                    verbose: true,
-                    is_transcript_mode: false,
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        UserToolResultMessage(
+                            tool_name: "SendUserMessage".to_string(),
+                            is_error: false,
+                            content: "Message delivered to user.".to_string(),
+                            tool_use_result: Some(serde_json::json!({"message": "Hello **there**"})),
+                            verbose: true,
+                            is_transcript_mode: false,
+                        )
+                    }.into_any()),
                 )
             }
         }
@@ -3176,17 +3188,22 @@ mod tests {
     fn user_tool_result_renders_bash_output_through_ansi_boundary() {
         let canvas = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                UserToolResultMessage(
-                    tool_name: "Bash".to_string(),
-                    is_error: false,
-                    content: String::new(),                    tool_use_result: Some(serde_json::json!({
-                        "stdout": "\x1b[31mred\x1b[0m plain",
-                        "stderr": "",
-                        "interrupted": false,
-                        "noOutputExpected": false
-                    })),
-                    verbose: true,
-                    is_transcript_mode: false,
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(|| element! {
+                        UserToolResultMessage(
+                            tool_name: "Bash".to_string(),
+                            is_error: false,
+                            content: String::new(),
+                            tool_use_result: Some(serde_json::json!({
+                                "stdout": "\x1b[31mred\x1b[0m plain",
+                                "stderr": "",
+                                "interrupted": false,
+                                "noOutputExpected": false
+                            })),
+                            verbose: true,
+                            is_transcript_mode: false,
+                        )
+                    }.into_any()),
                 )
             }
         }
@@ -3250,23 +3267,28 @@ mod tests {
         let path = crate::utils::plans::get_plans_directory().join("plan.md");
         let canvas = element! {
             ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                UserToolResultMessage(
-                    tool_name: "Edit".to_string(),
-                    is_error: false,
-                    content: String::new(),                    tool_use_result: Some(serde_json::json!({
-                        "filePath": path.display().to_string(),
-                        "oldString": "old",
-                        "newString": "new",
-                        "originalFile": "old",
-                        "structuredPatch": [{
-                            "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
-                            "lines": ["-old", "+new"]
-                        }],
-                        "userModified": false,
-                        "replaceAll": false
-                    })),
-                    verbose: false,
-                    is_transcript_mode: false,
+                crate::state::app_state::AppStateProvider(
+                    children: crate::state::app_state::ProviderChildren::new(move || element! {
+                        UserToolResultMessage(
+                            tool_name: "Edit".to_string(),
+                            is_error: false,
+                            content: String::new(),
+                            tool_use_result: Some(serde_json::json!({
+                                "filePath": path.display().to_string(),
+                                "oldString": "old",
+                                "newString": "new",
+                                "originalFile": "old",
+                                "structuredPatch": [{
+                                    "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                                    "lines": ["-old", "+new"]
+                                }],
+                                "userModified": false,
+                                "replaceAll": false
+                            })),
+                            verbose: false,
+                            is_transcript_mode: false,
+                        )
+                    }.into_any()),
                 )
             }
         }

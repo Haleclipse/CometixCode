@@ -3806,15 +3806,16 @@ Read the team config to discover your teammates' names. Check the task list peri
             message.origin = origin;
             wrap_messages_in_system_reminder(vec![message])
         }
+        // CC `messages.ts:4162-4176`: both inside a system reminder.
         Attachment::DateChange { new_date } => {
-            vec![meta_message(format!(
+            wrap_messages_in_system_reminder(vec![meta_message(format!(
                 "The date has changed. Today's date is now {new_date}. DO NOT mention this to the user explicitly because they are already aware."
-            ))]
+            ))])
         }
         Attachment::UltrathinkEffort { level } => {
-            vec![meta_message(format!(
+            wrap_messages_in_system_reminder(vec![meta_message(format!(
                 "The user has requested reasoning effort level: {level}. Apply this to the current turn."
-            ))]
+            ))])
         }
         Attachment::SelectedLinesInIde { line_start, line_end, filename, content, .. } => {
             // JS substring counts UTF-16 code units. Lossy conversion only handles
@@ -5704,6 +5705,28 @@ mod message_merge_tests {
     use crate::utils::messages::create_user_message;
     use crate::utils::test_env::TEST_ENV_LOCK;
     use serde_json::json;
+
+    /// CC `messages.ts:4162-4176`: the effort request and the date change
+    /// reach the model inside a system reminder.
+    #[test]
+    fn effort_and_date_attachments_reach_the_model_as_system_reminders() {
+        for (raw, text) in [
+            (
+                json!({"type": "ultrathink_effort", "level": "high"}),
+                "The user has requested reasoning effort level: high.",
+            ),
+            (
+                json!({"type": "date_change", "newDate": "2026-12-08"}),
+                "Today's date is now 2026-12-08.",
+            ),
+        ] {
+            let users = normalize_attachment_for_api(&AttachmentMessage::new(raw), None);
+            let rendered = format!("{users:?}");
+            assert_eq!(users.len(), 1, "{rendered}");
+            assert!(rendered.contains("<system-reminder>"), "{rendered}");
+            assert!(rendered.contains(text), "{rendered}");
+        }
+    }
 
     fn result(content: &str) -> ToolResult {
         ToolResult {
