@@ -44,7 +44,7 @@ pub fn try_format_json(line: &str) -> String {
 
 /// Maps to: CC `components/shell/OutputLine.tsx:37` `tryJsonFormatContent`.
 /// Named `_public` because the declaring copy lives in `bash_tool/ui.rs` (see
-/// the placement seam above); consumed by `tools/mcp_tool/ui.rs:243`, which is
+/// the placement seam above); consumed by `tools/mcp_tool/ui.rs#output_line`, which is
 /// CC's own consumer relationship (`MCPTool/UI.tsx` imports it from here).
 pub fn try_json_format_content_public(content: &str) -> String {
     try_json_format_content(content)

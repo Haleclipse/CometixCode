@@ -121,6 +121,15 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('LODESTONE')` build feature (deep links:
     /// `utils/settings/types.ts:808`, `main.tsx:945/:5151`).
     Lodestone,
+    /// Maps to CC `feature('MCP_RICH_OUTPUT')` build feature
+    /// (`tools/MCPTool/UI.tsx:58/:167/:189`).
+    McpRichOutput,
+    /// Maps to CC `feature('QUICK_SEARCH')` build feature
+    /// (`keybindings/defaultBindings.ts:52`, `PromptInput.tsx:2202/:2806`).
+    QuickSearch,
+    /// Maps to CC `feature('TEMPLATES')` build feature
+    /// (`utils/markdownConfigLoader.ts:35`, `utils/permissions/filesystem.ts:1520`).
+    Templates,
     /// Maps to CC GrowthBook `tengu_hive_evidence` (TodoWrite verification nudge).
     HiveEvidence,
     /// Maps to CC GrowthBook `tengu_destructive_command_warning`.
@@ -528,6 +537,30 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         note: "Build feature: SrcRef scripts/build.ts:113, on in the official 2.1.88 build. The settings schema takes disableDeepLinkRegistration (settings/types.ts:808-817). The deep-link subsystem it also gates is not ported: --handle-uri (main.tsx:945) and the macOS URL branch (:962-972), the deep-link banner (:5151-5175), the terminal preference written to the global config on every interactive macOS start (interactiveHelpers.tsx:244-246, terminalPreference.ts:38-56; no GrowthBook gate), and protocol registration (backgroundHousekeeping.ts:39, behind GrowthBook tengu_lodestone_enabled, off). --prefill and the --deep-link-* options (main.tsx:1564-1592) are not LODESTONE's.",
     },
     FeatureSwitch {
+        flag: FeatureFlag::McpRichOutput,
+        cc_growthbook_name: "MCP_RICH_OUTPUT",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:60`
+        // `MCP_RICH_OUTPUT: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:60, off in the official 2.1.88 build. Off, an MCP tool's input values show whole (MCPTool/UI.tsx:57-62) and its result goes through a plain OutputLine (:167-171, :189-193). On, inputs shorten to 80 characters outside verbose and MCPTextOutput unwraps dominant text payloads, flattens small JSON into key/value rows and linkifies URLs (:217-256).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::QuickSearch,
+        cc_growthbook_name: "QUICK_SEARCH",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:71`
+        // `QUICK_SEARCH: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:71, off in the official 2.1.88 build. On, ctrl/cmd+shift+f and ctrl/cmd+shift+p are default bindings (defaultBindings.ts:50-59) and PromptInput opens the Global Search and Quick Open dialogs on them (PromptInput.tsx:2199-2224, :2806-2827).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::Templates,
+        cc_growthbook_name: "TEMPLATES",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:44`
+        // `TEMPLATES: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:44, off in the official 2.1.88 build. On, templates/ joins the Claude config directories (markdownConfigLoader.ts:29-36), so @ suggestions list its files, and a CLAUDE_JOB_DIR under ~/.claude/jobs/ is writable without a prompt (permissions/filesystem.ts:1520-1551). The job classifier (query.ts:69, stopHooks.ts:45/:109) is not ported. The new/list/reply fast paths (cli.tsx:219) do not exist off, yet cli/parse.rs still reserves those words as subcommands (registered for the CLI-words batch).",
+    },
+    FeatureSwitch {
         flag: FeatureFlag::HiveEvidence,
         cc_growthbook_name: "tengu_hive_evidence",
         enabled: false,
@@ -802,6 +835,9 @@ mod tests {
             "CHICAGO_MCP",
             "AGENT_TRIGGERS",
             "LODESTONE",
+            "MCP_RICH_OUTPUT",
+            "QUICK_SEARCH",
+            "TEMPLATES",
         ] {
             assert!(names.contains(expected), "missing {expected}");
         }

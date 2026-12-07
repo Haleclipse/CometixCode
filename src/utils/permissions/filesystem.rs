@@ -808,15 +808,13 @@ pub(crate) fn check_editable_internal_path(
             reason: "Scratchpad files for current session are allowed for writing".to_string(),
         });
     }
-    // DEVIATION(BUILD): CC gates template-job carve-outs with its TEMPLATES
-    // bundle feature. Cometix projects internal bundle features onto the
-    // compile-time `anthropic_internal` Cargo feature so the env key and
-    // policy are absent from external binaries.
-    #[cfg(feature = "anthropic_internal")]
-    if let Some(job_dir) = crate::utils::process_env::var_os("CLAUDE_JOB_DIR")
-        .as_deref()
-        .truthy()
-        .map(PathBuf::from)
+    // CC `filesystem.ts:1520-1551`: the template-job carve-out exists under
+    // `feature('TEMPLATES')`, off in the production build.
+    if feature_enabled(FeatureFlag::Templates)
+        && let Some(job_dir) = crate::utils::process_env::var_os("CLAUDE_JOB_DIR")
+            .as_deref()
+            .truthy()
+            .map(PathBuf::from)
     {
         let jobs_root = crate::utils::env_utils::get_claude_config_home_dir().join("jobs");
         let job_forms = paths_to_check(&job_dir.display().to_string(), cwd);
@@ -1724,7 +1722,9 @@ fn is_session_plan_file_for_session_with_settings(
 mod tests {
     use super::*;
     use crate::types::permissions::PermissionRuleValue;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir,
+    };
 
     fn session_deny(tool: &str, pattern: &str) -> ToolPermissionContext {
         let mut context = ToolPermissionContext::default();
@@ -2661,11 +2661,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[cfg(all(feature = "anthropic_internal", unix))]
+    /// `TEMPLATES` is off in the production build (SrcRef
+    /// `scripts/build.ts:44`): a job directory gets no write carve-out.
     #[test]
-    fn internal_template_job_carve_out_rejects_hijack_and_symlink_escape() {
+    fn the_production_build_has_no_template_job_carve_out() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cometix-template-job-production-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let config = root.join("config");
+        let job = config.join("jobs/current");
+        std::fs::create_dir_all(&job).unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config);
+        let _job = EnvVarGuard::set("CLAUDE_JOB_DIR", &job);
+        let inside = job.join("result.txt");
+        assert!(!matches!(
+            check_write_permission_for_tool(
+                &inside.display().to_string(),
+                &serde_json::json!({"file_path": inside}),
+                &ToolPermissionContext::default(),
+                &root,
+            ),
+            PermissionResult::Allow {
+                decision_reason: Some(PermissionDecisionReason::Other { ref reason }),
+                ..
+            } if reason == "Job directory files for current job are allowed for writing"
+        ));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `filesystem.ts:1520-1551` under `feature('TEMPLATES')`.
+    #[cfg(unix)]
+    #[test]
+    fn template_job_carve_out_rejects_hijack_and_symlink_escape() {
         use std::os::unix::fs::symlink;
         let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _templates = FeatureOverrideGuard::set(FeatureFlag::Templates, true);
         let root = std::env::temp_dir().join(format!(
             "cometix-template-job-permission-{}",
             uuid::Uuid::new_v4().simple()

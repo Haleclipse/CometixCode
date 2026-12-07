@@ -337,15 +337,9 @@ async fn indexed_paths() -> Vec<String> {
     // Maps to CC `getClaudeConfigFiles` in `getPathsForSuggestions`. These
     // markdown files are outside the project git index but are still valid
     // `@` targets. The canonical loader remains the owner of source/policy
-    // and worktree precedence.
-    for subdir in [
-        "commands",
-        "agents",
-        "output-styles",
-        "skills",
-        "workflows",
-        "templates",
-    ] {
+    // and worktree precedence. CC `fileSuggestions.ts:447` walks
+    // `CLAUDE_CONFIG_DIRECTORIES`.
+    for subdir in crate::utils::markdown_config_loader::claude_config_directories() {
         all_files.extend(
             crate::utils::markdown_config_loader::load_markdown_files_for_subdir(subdir, &cwd)
                 .into_iter()

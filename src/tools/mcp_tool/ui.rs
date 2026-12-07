@@ -1,9 +1,9 @@
 //! Maps to: CC `tools/MCPTool/UI.tsx` (complete file).
 //!
-//! `feature('MCP_RICH_OUTPUT')` is `true` in the shipped build
-//! (`rebuild/scripts/build.ts:59`), so the rich path is unconditional here and
-//! CC's `:170` / `:192` plain-`OutputLine` alternatives are dead code. Do not
-//! "restore" them.
+//! `feature('MCP_RICH_OUTPUT')` is off in the production build (SrcRef
+//! `scripts/build.ts:60`): there an input value is never shortened (`:58`)
+//! and a result goes through a plain `OutputLine` (`:167-171`, `:189-193`).
+//! The rich path (`MCPTextOutput`, `:217-256`) runs only under the feature.
 
 use crate::components::messages::user_tool_result_message::utils::{
     ToolRenderLine, ToolRenderOptions, ToolRenderSegment, ToolRenderTone,
@@ -26,6 +26,23 @@ const UNWRAP_MIN_STRING_LEN: usize = 200;
 
 fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
+}
+
+/// `feature('MCP_RICH_OUTPUT')`.
+fn is_mcp_rich_output() -> bool {
+    crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::McpRichOutput,
+    )
+}
+
+/// CC `:167-171`, `:189-193`: `MCPTextOutput` under the feature, else a plain
+/// `OutputLine` (no URL linkifying).
+fn content_lines(content: &str, options: &ToolRenderOptions) -> Vec<ToolRenderLine> {
+    if is_mcp_rich_output() {
+        mcp_text_output(content, options)
+    } else {
+        output_line(content, options, false)
+    }
 }
 
 /// Maps to: the property order `Object.entries` yields (ES `OrdinaryOwnPropertyKeys`)
@@ -87,8 +104,10 @@ pub fn render_tool_use_message(input: &Value, verbose: bool) -> Option<String> {
         js_object_entries(input)
             .into_iter()
             .map(|(key, value)| {
-                let mut rendered = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
-                if !verbose && utf16_len(&rendered) > MAX_INPUT_VALUE_CHARS {
+                // CC `:56` `jsonStringify(value)`: JS number and key order.
+                let mut rendered = crate::utils::slow_operations::json_stringify(value, 0);
+                if is_mcp_rich_output() && !verbose && utf16_len(&rendered) > MAX_INPUT_VALUE_CHARS
+                {
                     rendered = format!(
                         "{}…",
                         take_utf16(&rendered, MAX_INPUT_VALUE_CHARS).trim_end()
@@ -151,7 +170,7 @@ pub fn render_tool_result_message(
                 } else {
                     String::new()
                 };
-                lines.extend(mcp_text_output(&text, &options));
+                lines.extend(content_lines(&text, &options));
             }
         }
         // CC `:180 else if (!mcpOutput)` is JS truthiness, not a null/empty
@@ -163,8 +182,8 @@ pub fn render_tool_result_message(
             "(No content)",
             ToolRenderTone::Inactive,
         )),
-        Value::String(content) => lines.extend(mcp_text_output(content, &options)),
-        other => lines.extend(mcp_text_output(&js_string(other), &options)),
+        Value::String(content) => lines.extend(content_lines(content, &options)),
+        other => lines.extend(content_lines(&js_string(other), &options)),
     }
 
     lines
@@ -185,7 +204,7 @@ fn mcp_text_output(content: &str, options: &ToolRenderOptions) -> Vec<ToolRender
                 ToolRenderTone::Inactive,
             ));
         }
-        lines.extend(output_line(&unwrapped.body, options));
+        lines.extend(output_line(&unwrapped.body, options, true));
         return lines;
     }
 
@@ -215,21 +234,29 @@ fn mcp_text_output(content: &str, options: &ToolRenderOptions) -> Vec<ToolRender
             .collect();
     }
 
-    output_line(content, options)
+    output_line(content, options, true)
 }
 
 /// L1 (`React/Ink -> iocraft`) line projection of the shared
-/// `components/shell/OutputLine.tsx#OutputLine` child used by MCP UI. Both MCP
-/// mount points pass `linkifyUrls` (CC `:234`, `:255`), so the linkify pass is
-/// unconditional here.
+/// `components/shell/OutputLine.tsx#OutputLine` child used by MCP UI.
+/// `MCPTextOutput` passes `linkifyUrls` (CC `:234`, `:255`); the plain
+/// `OutputLine` of the production build (`:170`, `:192`) does not.
 ///
 /// CC `OutputLine.tsx:74-85` order: format → linkify → truncate →
 /// `stripUnderlineAnsi`, with the strip on BOTH branches (`:80`, `:82-84`).
 /// It is the leak defense documented at `:98-104`, and MCP servers are exactly
 /// the untrusted ANSI source it hardens against.
-fn output_line(content: &str, options: &ToolRenderOptions) -> Vec<ToolRenderLine> {
+fn output_line(
+    content: &str,
+    options: &ToolRenderOptions,
+    linkify_urls: bool,
+) -> Vec<ToolRenderLine> {
     let formatted = crate::components::shell::output_line::try_json_format_content_public(content);
-    let formatted = linkify_urls_in_text(&formatted);
+    let formatted = if linkify_urls {
+        linkify_urls_in_text(&formatted)
+    } else {
+        formatted
+    };
     if options.verbose {
         return vec![ToolRenderLine::new(
             crate::tools::bash_tool::ui::strip_underline_ansi(&formatted),
@@ -292,7 +319,8 @@ pub fn try_flatten_json(content: &str) -> Option<Vec<(String, String)>> {
             // number path is `Number::toString`, so `1` not serde's `1.0`.
             Value::Null | Value::Bool(_) | Value::Number(_) => js_string(&value),
             Value::Object(_) | Value::Array(_) => {
-                let compact = serde_json::to_string(&value).ok()?;
+                // CC `:308` `jsonStringify(value)`.
+                let compact = crate::utils::slow_operations::json_stringify(&value, 0);
                 if utf16_len(&compact) > 120 {
                     return None;
                 }
@@ -401,6 +429,8 @@ fn slack_archives_regex() -> &'static Regex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::FeatureOverrideGuard;
     use serde_json::json;
 
     fn options(verbose: bool) -> ToolRenderOptions {
@@ -409,6 +439,50 @@ mod tests {
             terminal_width: 200,
             ..ToolRenderOptions::default()
         }
+    }
+
+    fn rich_output() -> FeatureOverrideGuard {
+        FeatureOverrideGuard::set(FeatureFlag::McpRichOutput, true)
+    }
+
+    /// `MCP_RICH_OUTPUT` is off in the production build (SrcRef
+    /// `scripts/build.ts:60`): JSON goes through a plain `OutputLine`
+    /// (`:189-193`), pretty-printed, neither flattened nor unwrapped.
+    #[test]
+    fn the_production_build_renders_mcp_json_through_a_plain_output_line() {
+        let flat = render_tool_result_message(
+            &json!(r#"{"ok":true,"meta":{"page":1}}"#),
+            None,
+            options(true),
+        );
+        assert_eq!(flat.len(), 1);
+        assert!(flat[0].text.contains("\"ok\": true"), "{:?}", flat[0].text);
+
+        let body = format!("{}\nsecond line", "a".repeat(60));
+        let content = json!({"cursor": "next page", "messages": body}).to_string();
+        let lines = render_tool_result_message(&Value::String(content), None, options(true));
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].text.contains("\"cursor\": \"next page\""),
+            "{:?}",
+            lines[0].text
+        );
+    }
+
+    /// `:57-62` under the feature only: the production build shows an input
+    /// value whole, stringified as JS does (`jsonStringify`, `:56`).
+    #[test]
+    fn the_production_build_shows_mcp_input_values_whole() {
+        let value = "x".repeat(100);
+        let input = json!({ "query": value });
+        assert_eq!(
+            render_tool_use_message(&input, false).as_deref(),
+            Some(format!("query: \"{value}\"").as_str())
+        );
+        assert_eq!(
+            render_tool_use_message(&json!({ "page": {"b": 1.0, "2": 2} }), false).as_deref(),
+            Some(r#"page: {"2":2,"b":1}"#)
+        );
     }
 
     #[test]
@@ -445,6 +519,7 @@ mod tests {
 
     #[test]
     fn mcp_rich_output_flattens_small_json_like_official_ui() {
+        let _rich = rich_output();
         let lines = render_tool_result_message(
             &json!(r#"{"ok":true,"url":"https://example.test","meta":{"page":1}}"#),
             None,
@@ -464,6 +539,7 @@ mod tests {
 
     #[test]
     fn mcp_rich_output_unwraps_dominant_text_payload_like_official_ui() {
+        let _rich = rich_output();
         let body = format!("{}\nsecond line", "a".repeat(60));
         let content = json!({"cursor": "next page", "messages": body}).to_string();
         let lines = render_tool_result_message(&Value::String(content), None, options(true));
@@ -584,6 +660,7 @@ mod tests {
         // CC `:241` measures with `stringWidth` but `:247` pads with
         // `padEnd` (UTF-16 units): a CJK key gets `maxKeyWidth - key.length`
         // spaces, which over-pads by its display-width surplus. Replicated.
+        let _rich = rich_output();
         let lines =
             render_tool_result_message(&json!(r#"{"日本":"a","ab":"b"}"#), None, options(false));
         assert_eq!(lines[0].text, "日本  : a");
@@ -593,6 +670,7 @@ mod tests {
     #[test]
     fn mcp_object_entries_hoist_integer_like_keys_like_js() {
         // `Object.entries({b:1,"2":2,"1":3})` is `[["1",3],["2",2],["b",1]]`.
+        let _rich = rich_output();
         let lines = render_tool_result_message(
             &json!(r#"{"b":"one","2":"two","1":"three","01":"kept"}"#),
             None,
@@ -640,6 +718,7 @@ mod tests {
 
     #[test]
     fn mcp_tool_use_message_matches_official_compact_and_verbose_values() {
+        let _rich = rich_output();
         let input = json!({"query": "x".repeat(100)});
         let compact = render_tool_use_message(&input, false).expect("summary");
         assert!(compact.ends_with('…'));

@@ -14,6 +14,20 @@ use crate::utils::string_utils::JsTrim;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Maps to CC `CLAUDE_CONFIG_DIRECTORIES` (`:29-36`): the Claude
+/// configuration directory names, `templates` only under `feature('TEMPLATES')`
+/// (off in the production build). A function, not a constant, because the
+/// build feature is read from the feature table.
+pub fn claude_config_directories() -> Vec<&'static str> {
+    let mut directories = vec!["commands", "agents", "output-styles", "skills", "workflows"];
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Templates,
+    ) {
+        directories.push("templates");
+    }
+    directories
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MarkdownConfigSource {
     PolicySettings,
@@ -402,7 +416,25 @@ pub fn parse_slash_command_tools_from_frontmatter(
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+
+    /// `TEMPLATES` is off in the production build (SrcRef
+    /// `scripts/build.ts:44`).
+    #[test]
+    fn the_production_build_has_no_templates_config_directory() {
+        assert_eq!(
+            claude_config_directories(),
+            ["commands", "agents", "output-styles", "skills", "workflows"]
+        );
+    }
+
+    /// CC `markdownConfigLoader.ts:35` under `feature('TEMPLATES')`.
+    #[test]
+    fn templates_is_a_config_directory_under_its_build_feature() {
+        let _templates = FeatureOverrideGuard::set(FeatureFlag::Templates, true);
+        assert_eq!(claude_config_directories().last(), Some(&"templates"));
+    }
 
     #[test]
     fn description_fallback_uses_first_non_empty_line_and_truncates() {

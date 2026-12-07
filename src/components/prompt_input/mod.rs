@@ -1411,15 +1411,25 @@ pub fn PromptInput<'a>(
         .try_use_context::<crate::keybindings::keybinding_context::KeybindingRuntime>()
         .map(|runtime| runtime.clone());
     let prompt_actions_active = !local_command_ui_active && !prompt_dialog_active;
+    // Maps to: CC `PromptInput.tsx:2199-2224`. The hooks are unconditional;
+    // under QUICK_SEARCH (off in the production build) they are active and
+    // their handlers open the dialogs. (`prompt_actions_active` stands in
+    // for CC's `!isModalOverlayActive`, a known seam.)
+    let quick_search = crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::QuickSearch,
+    );
+    let quick_search_active = quick_search && prompt_actions_active;
     use_keybinding(
         &mut hooks,
         keybinding_runtime.clone(),
         "app:quickOpen",
         ContextName::Global,
-        move || prompt_actions_active,
+        move || quick_search_active,
         move || {
-            show_quick_open.set(true);
-            help_open.set(false);
+            if quick_search {
+                show_quick_open.set(true);
+                help_open.set(false);
+            }
             true
         },
     );
@@ -1428,10 +1438,12 @@ pub fn PromptInput<'a>(
         keybinding_runtime.clone(),
         "app:globalSearch",
         ContextName::Global,
-        move || prompt_actions_active,
+        move || quick_search_active,
         move || {
-            show_global_search.set(true);
-            help_open.set(false);
+            if quick_search {
+                show_global_search.set(true);
+                help_open.set(false);
+            }
             true
         },
     );
@@ -3413,7 +3425,8 @@ pub fn PromptInput<'a>(
         .into_any();
     }
 
-    if show_quick_open.get() {
+    // Maps to: CC `PromptInput.tsx:2806-2827`, under QUICK_SEARCH.
+    if quick_search && show_quick_open.get() {
         let mut show_quick_open_for_done = show_quick_open;
         let input_for_insert = input;
         let cursor_for_insert = cursor_offset;
@@ -3435,7 +3448,7 @@ pub fn PromptInput<'a>(
         .into_any();
     }
 
-    if show_global_search.get() {
+    if quick_search && show_global_search.get() {
         let mut show_global_search_for_done = show_global_search;
         let input_for_insert = input;
         let cursor_for_insert = cursor_offset;
@@ -4013,7 +4026,10 @@ mod tests {
     use super::*;
     use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
     use crate::utils::cursor::Cursor;
-    use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK};
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::{
+        EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions, TEST_ENV_LOCK,
+    };
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use futures::{StreamExt, stream};
@@ -4680,11 +4696,31 @@ mod tests {
         is_local_command_ui_active: bool,
         batches: Vec<KeyBatch>,
     ) -> String {
+        prompt_with_keybindings_after_batches(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
+            initial_input,
+            controlled_input,
+            insert_text,
+            vim_enabled_override,
+            is_local_command_ui_active,
+            batches,
+        )
+    }
+
+    /// `prompt_with_initial_after_batches` under a given keybinding runtime,
+    /// for a test that binds keys the defaults do not.
+    fn prompt_with_keybindings_after_batches(
+        keybindings: crate::keybindings::keybinding_context::KeybindingRuntime,
+        initial_input: Option<String>,
+        controlled_input: Option<PromptInputTextUpdate>,
+        insert_text: Option<PromptInputTextUpdate>,
+        vim_enabled_override: Option<bool>,
+        is_local_command_ui_active: bool,
+        batches: Vec<KeyBatch>,
+    ) -> String {
         let current_theme = *theme::current();
         let app = element! {
-            ContextProvider(value: Context::owned(
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-            )) {
+            ContextProvider(value: Context::owned(keybindings)) {
                 ContextProvider(value: Context::owned(current_theme)) {
                     // PromptInput reads AppState and raises notifications, both
                     // of which are strict at the source. A harness that skips
@@ -5834,8 +5870,63 @@ mod tests {
         assert!(!restored.contains(STASHED), "canvas=\n{restored}");
     }
 
+    /// `QUICK_SEARCH` is off in the production build (SrcRef
+    /// `scripts/build.ts:71`): ctrl+shift+p and ctrl+shift+f are no default
+    /// bindings and open nothing (`defaultBindings.ts:50-59`).
+    #[test]
+    fn the_production_build_has_no_quick_search_keybindings() {
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        for key in ['p', 'f'] {
+            let text = prompt_after_events(
+                false,
+                vec![key_with_modifiers(KeyCode::Char(key), ctrl_shift)],
+            );
+            assert!(!text.contains("Quick Open"), "canvas=\n{text}");
+            assert!(!text.contains("Global Search"), "canvas=\n{text}");
+            assert!(text.contains(PROMPT_CHAR), "canvas=\n{text}");
+        }
+    }
+
+    /// Off, a key the user binds to the actions still opens nothing: the
+    /// keybindings are inactive and the dialogs unmounted
+    /// (`PromptInput.tsx:2202-2224`, `:2806`).
+    #[test]
+    fn the_production_build_opens_no_quick_search_dialog_on_a_user_binding() {
+        use crate::keybindings::types::{ContextName, ParsedBinding};
+        let mut bindings = crate::keybindings::default_bindings::default_bindings();
+        for (key, action) in [
+            ("ctrl+shift+p", "app:quickOpen"),
+            ("ctrl+shift+f", "app:globalSearch"),
+        ] {
+            bindings.push(ParsedBinding {
+                chord: crate::keybindings::parser::parse_chord(key),
+                action: Some(action.to_string()),
+                context: ContextName::Global,
+            });
+        }
+        let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        for key in ['p', 'f'] {
+            let text = prompt_with_keybindings_after_batches(
+                crate::keybindings::keybinding_context::KeybindingRuntime::new(bindings.clone()),
+                None,
+                None,
+                None,
+                None,
+                false,
+                KeyBatch::each(vec![key_with_modifiers(KeyCode::Char(key), ctrl_shift)]),
+            );
+            assert!(!text.contains("Quick Open"), "canvas=\n{text}");
+            assert!(!text.contains("Global Search"), "canvas=\n{text}");
+        }
+    }
+
+    /// Under QUICK_SEARCH (`PromptInput.tsx:2199-2224`, `:2806-2827`). Set
+    /// before the first prompt mounts and held for the whole test: a mounted
+    /// prompt's keybinding activity and render branches must not change under
+    /// it (PORTING's build-feature test rule 4).
     #[test]
     fn prompt_input_search_keybindings_open_live_local_dialogs() {
+        let _quick_search = FeatureOverrideGuard::set(FeatureFlag::QuickSearch, true);
         let ctrl_shift = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
 
         let quick = prompt_after_events(
@@ -5870,10 +5961,7 @@ mod tests {
 
         // A build with it on: the picker (`PromptInput.tsx:2226-2238`). Set
         // before the prompt mounts.
-        let _feature = crate::utils::test_env::FeatureOverrideGuard::set(
-            crate::utils::feature_flags::FeatureFlag::HistoryPicker,
-            true,
-        );
+        let _feature = FeatureOverrideGuard::set(FeatureFlag::HistoryPicker, true);
         let history = ctrl_r();
         assert!(history.contains("Search prompts"), "canvas=\n{history}");
         if prompt_history::get_history().is_empty() {
@@ -5883,8 +5971,10 @@ mod tests {
         }
     }
 
+    /// Under QUICK_SEARCH, so the suppression is what keeps the dialog shut.
     #[test]
     fn prompt_input_search_keybindings_are_suppressed_for_local_command_ui() {
+        let _quick_search = FeatureOverrideGuard::set(FeatureFlag::QuickSearch, true);
         let text = prompt_after_events(
             true,
             vec![key_with_modifiers(

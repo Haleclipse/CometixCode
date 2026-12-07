@@ -11,9 +11,9 @@
 //!   (documented divergence — the fallback path cannot occur here).
 //!
 //! Feature gates: CC's `KAIROS`, `TERMINAL_PANEL`, and `MESSAGE_ACTIONS`
-//! blocks remain external-only exclusions. QUICK_SEARCH is available in this
-//! tree and keeps its official cross-platform defaults. `VOICE_MODE` maps to
-//! the `voice_mode` cargo feature.
+//! blocks remain external-only exclusions. QUICK_SEARCH's file navigation
+//! follows its build feature (off, as in SrcRef's build). `VOICE_MODE` maps
+//! to the `voice_mode` cargo feature.
 
 use super::parser::parse_bindings;
 use super::types::{ContextName, KeybindingBlock, ParsedBinding};
@@ -53,31 +53,36 @@ pub fn default_binding_blocks() -> Vec<KeybindingBlock> {
 
     let mut bindings = Vec::new();
 
-    block(
-        ContextName::Global,
-        &[
-            // ctrl+c / ctrl+d use special double-press handling; defined so
-            // the resolver can find them but non-rebindable (reserved_shortcuts.rs).
-            // Cometix-specific deviation (product requirement — skip in parity
-            // audits): CC 2.1.88 binds Ctrl+C to app:interrupt, which cancels
-            // a running turn and rejects a permission dialog. Cometix keeps
-            // 2.0.x's Ctrl+C: it only exits, on a double press, and Esc is
-            // what interrupts. app:interrupt keeps its consumers for a key a
-            // user binds to it.
-            ("ctrl+c", "app:exit"),
-            ("ctrl+d", "app:exit"),
-            ("ctrl+l", "app:redraw"),
-            ("ctrl+t", "app:toggleTodos"),
-            ("ctrl+o", "app:toggleTranscript"),
-            ("ctrl+shift+o", "app:toggleTeammatePreview"),
-            ("ctrl+r", "history:search"),
+    let mut global_entries: Vec<(&str, &str)> = vec![
+        // ctrl+c / ctrl+d use special double-press handling; defined so
+        // the resolver can find them but non-rebindable (reserved_shortcuts.rs).
+        // Cometix-specific deviation (product requirement — skip in parity
+        // audits): CC 2.1.88 binds Ctrl+C to app:interrupt, which cancels
+        // a running turn and rejects a permission dialog. Cometix keeps
+        // 2.0.x's Ctrl+C: it only exits, on a double press, and Esc is
+        // what interrupts. app:interrupt keeps its consumers for a key a
+        // user binds to it.
+        ("ctrl+c", "app:exit"),
+        ("ctrl+d", "app:exit"),
+        ("ctrl+l", "app:redraw"),
+        ("ctrl+t", "app:toggleTodos"),
+        ("ctrl+o", "app:toggleTranscript"),
+        ("ctrl+shift+o", "app:toggleTeammatePreview"),
+        ("ctrl+r", "history:search"),
+    ];
+    // CC `defaultBindings.ts:50-59`: file navigation under
+    // `feature('QUICK_SEARCH')`, off in the production build.
+    if crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::QuickSearch,
+    ) {
+        global_entries.extend([
             ("ctrl+shift+f", "app:globalSearch"),
             ("cmd+shift+f", "app:globalSearch"),
             ("ctrl+shift+p", "app:quickOpen"),
             ("cmd+shift+p", "app:quickOpen"),
-        ],
-        &mut bindings,
-    );
+        ]);
+    }
+    block(ContextName::Global, &global_entries, &mut bindings);
 
     let chat_entries: Vec<(&str, &str)> = vec![
         ("escape", "chat:cancel"),
@@ -359,6 +364,8 @@ mod tests {
     use crate::keybindings::parser::parse_keystroke;
     use crate::keybindings::resolver::resolve_key_with_chord_state;
     use crate::keybindings::types::ChordResolveResult;
+    use crate::utils::feature_flags::FeatureFlag;
+    use crate::utils::test_env::FeatureOverrideGuard;
     use std::collections::HashSet;
 
     #[test]
@@ -377,6 +384,37 @@ mod tests {
             ChordResolveResult::Match {
                 action: "chat:cancel".into()
             }
+        );
+    }
+
+    fn global_actions() -> Vec<String> {
+        default_bindings()
+            .into_iter()
+            .filter(|binding| binding.context == ContextName::Global)
+            .filter_map(|binding| binding.action)
+            .collect()
+    }
+
+    /// `QUICK_SEARCH` is off in the production build (SrcRef
+    /// `scripts/build.ts:71`): no file-navigation bindings.
+    #[test]
+    fn the_production_build_binds_no_quick_search_keys() {
+        let actions = global_actions();
+        assert!(!actions.iter().any(|action| action == "app:globalSearch"));
+        assert!(!actions.iter().any(|action| action == "app:quickOpen"));
+    }
+
+    /// CC `defaultBindings.ts:50-59` under `feature('QUICK_SEARCH')`.
+    #[test]
+    fn quick_search_binds_its_keys_under_its_build_feature() {
+        let _quick_search = FeatureOverrideGuard::set(FeatureFlag::QuickSearch, true);
+        let actions = global_actions();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "app:globalSearch" || *action == "app:quickOpen")
+                .count(),
+            4
         );
     }
 
