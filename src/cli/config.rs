@@ -321,7 +321,7 @@ Unimplemented (parsed, then exit 1):
       --session-id / --fork-session
       Subcommands: mcp, auth, plugin, doctor, update, …
       --init / --init-only / --maintenance
-      --worktree / --tmux / --remote / --bg / daemon
+      --worktree / --tmux / --remote
 "
         );
     }

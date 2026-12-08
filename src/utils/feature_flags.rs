@@ -130,6 +130,18 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('TEMPLATES')` build feature
     /// (`utils/markdownConfigLoader.ts:35`, `utils/permissions/filesystem.ts:1520`).
     Templates,
+    /// Maps to CC `feature('BG_SESSIONS')` build feature
+    /// (`entrypoints/cli.tsx:185-215`: `ps`/`logs`/`attach`/`kill`, `--bg`).
+    BgSessions,
+    /// Maps to CC `feature('DAEMON')` build feature
+    /// (`entrypoints/cli.tsx:109`, `:171`: `--daemon-worker`, `daemon`).
+    Daemon,
+    /// Maps to CC `feature('BYOC_ENVIRONMENT_RUNNER')` build feature
+    /// (`entrypoints/cli.tsx:233`: `environment-runner`).
+    ByocEnvironmentRunner,
+    /// Maps to CC `feature('SELF_HOSTED_RUNNER')` build feature
+    /// (`entrypoints/cli.tsx:245`: `self-hosted-runner`).
+    SelfHostedRunner,
     /// Maps to CC `feature('ULTRATHINK')` build feature
     /// (`utils/thinking.ts:20`).
     Ultrathink,
@@ -570,7 +582,39 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         // Build feature, not GrowthBook: SrcRef `scripts/build.ts:44`
         // `TEMPLATES: false`.
         enabled: false,
-        note: "Build feature: SrcRef scripts/build.ts:44, off in the official 2.1.88 build. On, templates/ joins the Claude config directories (markdownConfigLoader.ts:29-36), so @ suggestions list its files, and a CLAUDE_JOB_DIR under ~/.claude/jobs/ is writable without a prompt (permissions/filesystem.ts:1520-1551). The job classifier (query.ts:69, stopHooks.ts:45/:109) is not ported. The new/list/reply fast paths (cli.tsx:219) do not exist off, yet cli/parse.rs still reserves those words as subcommands (registered for the CLI-words batch).",
+        note: "Build feature: SrcRef scripts/build.ts:44, off in the official 2.1.88 build. On, templates/ joins the Claude config directories (markdownConfigLoader.ts:29-36), so @ suggestions list its files, and a CLAUDE_JOB_DIR under ~/.claude/jobs/ is writable without a prompt (permissions/filesystem.ts:1520-1551). The job classifier (query.ts:69, stopHooks.ts:45/:109) is not ported. cli/parse.rs reserves new/list/reply as a first argument only under it (cli.tsx:218-229); off, they are the prompt.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::BgSessions,
+        cc_growthbook_name: "BG_SESSIONS",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:43`
+        // `BG_SESSIONS: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:43, off in the official 2.1.88 build. On, cli.tsx:185-215 takes ps/logs/attach/kill as a first argument and --bg/--background anywhere (cli/parse.rs reserves them; the session registry handlers are unported). Off, the words are the prompt and the flags unknown options.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::Daemon,
+        cc_growthbook_name: "DAEMON",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:100`
+        // `DAEMON: isDev`, off in production.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:100 (isDev), off in production. On, cli.tsx:109 and :171 take --daemon-worker and daemon as a first argument (cli/parse.rs reserves them; the supervisor is unported). Off, daemon is the prompt and --daemon-worker an unknown option.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::ByocEnvironmentRunner,
+        cc_growthbook_name: "BYOC_ENVIRONMENT_RUNNER",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:102`
+        // `BYOC_ENVIRONMENT_RUNNER: isDev`, off in production.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:102 (isDev), off in production. On, cli.tsx:233 takes environment-runner as a first argument (cli/parse.rs reserves it; the runner is unported). Off, it is the prompt.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::SelfHostedRunner,
+        cc_growthbook_name: "SELF_HOSTED_RUNNER",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:101`
+        // `SELF_HOSTED_RUNNER: isDev`, off in production.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:101 (isDev), off in production. On, cli.tsx:245 takes self-hosted-runner as a first argument (cli/parse.rs reserves it; the runner is unported). Off, it is the prompt.",
     },
     FeatureSwitch {
         flag: FeatureFlag::Ultrathink,
@@ -876,6 +920,10 @@ mod tests {
             "MCP_RICH_OUTPUT",
             "QUICK_SEARCH",
             "TEMPLATES",
+            "BG_SESSIONS",
+            "DAEMON",
+            "BYOC_ENVIRONMENT_RUNNER",
+            "SELF_HOSTED_RUNNER",
             "ULTRATHINK",
             "tengu_turtle_carbon",
             "tengu_review_bughunter_config",

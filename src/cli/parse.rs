@@ -19,23 +19,39 @@ const SUBCOMMANDS: &[&str] = &[
     "auto-mode",
     "install",
     "setup-token",
-    "migrate",
     "remote-control",
     "rc",
     "remote",
     "sync",
     "bridge",
-    "ps",
-    "logs",
-    "attach",
-    "kill",
-    "new",
-    "list",
-    "reply",
-    "environment-runner",
-    "self-hosted-runner",
-    "daemon",
 ];
+
+/// Maps to CC `entrypoints/cli.tsx:171-252`: the words a build feature's fast
+/// path takes, and only as the first argument. Without the feature CC never
+/// sees them, and the word is the prompt: all are off in SrcRef's build
+/// (`scripts/build.ts:43-44`, `:100-102`).
+fn fast_path_word(first: &str) -> Option<&'static str> {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let (word, flag) = match first {
+        // `:171`.
+        "daemon" => ("daemon", FeatureFlag::Daemon),
+        // `:185-191`.
+        "ps" => ("ps", FeatureFlag::BgSessions),
+        "logs" => ("logs", FeatureFlag::BgSessions),
+        "attach" => ("attach", FeatureFlag::BgSessions),
+        "kill" => ("kill", FeatureFlag::BgSessions),
+        // `:218-221`.
+        "new" => ("new", FeatureFlag::Templates),
+        "list" => ("list", FeatureFlag::Templates),
+        "reply" => ("reply", FeatureFlag::Templates),
+        // `:233`.
+        "environment-runner" => ("environment-runner", FeatureFlag::ByocEnvironmentRunner),
+        // `:245`.
+        "self-hosted-runner" => ("self-hosted-runner", FeatureFlag::SelfHostedRunner),
+        _ => return None,
+    };
+    feature_enabled(flag).then_some(word)
+}
 
 fn take_value(args: &[String], index: &mut usize) -> Option<String> {
     if *index + 1 < args.len() {
@@ -94,16 +110,22 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
     while index < args.len() {
         let arg = args[index].clone();
 
-        if let Some(sub) = SUBCOMMANDS.iter().find(|s| **s == arg) {
-            config.subcommand = Some((*sub).to_string());
-            if *sub == "daemon" {
+        if let Some(sub) = (index == 0).then(|| fast_path_word(&arg)).flatten() {
+            config.subcommand = Some(sub.to_string());
+            if sub == "daemon" {
                 config.daemon = true;
             }
+            if matches!(sub, "ps" | "logs" | "attach" | "kill") {
+                config.background = true;
+            }
+            // The fast path's own arguments are left unparsed for now.
+            break;
+        }
+
+        if let Some(sub) = SUBCOMMANDS.iter().find(|s| **s == arg) {
+            config.subcommand = Some((*sub).to_string());
             if matches!(*sub, "remote-control" | "rc" | "remote" | "sync" | "bridge") {
                 config.remote = true;
-            }
-            if matches!(*sub, "ps" | "logs" | "attach" | "kill") {
-                config.background = true;
             }
             // The subcommand's own arguments are left unparsed for now.
             break;
@@ -169,11 +191,28 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
             "--worktree" => config.worktree = true,
             "--tmux" => config.tmux = true,
             "--remote" => config.remote = true,
-            "--bg" | "--background" => config.background = true,
+            // CC `cli.tsx:185-192`: BG_SESSIONS's fast path takes these
+            // anywhere in argv; without it they are unknown options.
+            "--bg" | "--background"
+                if crate::utils::feature_flags::feature_enabled(
+                    crate::utils::feature_flags::FeatureFlag::BgSessions,
+                ) =>
+            {
+                config.background = true
+            }
             "--init" => config.init = true,
             "--init-only" => config.init_only = true,
             "--maintenance" => config.maintenance = true,
-            "--daemon-worker" => config.daemon = true,
+            // CC `cli.tsx:109`: DAEMON's fast path takes it as the first
+            // argument only; otherwise it is an unknown option.
+            "--daemon-worker"
+                if index == 0
+                    && crate::utils::feature_flags::feature_enabled(
+                        crate::utils::feature_flags::FeatureFlag::Daemon,
+                    ) =>
+            {
+                config.daemon = true
+            }
 
             other if other.starts_with("--debug-file") => {
                 config.debug = true;
@@ -437,6 +476,7 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::feature_flags::FeatureFlag;
 
     fn argv(args: &[&str]) -> Vec<String> {
         std::iter::once("cometix".to_string())
@@ -715,5 +755,110 @@ mod tests {
         let c = parse_cli_config(&argv(&["--brief"]));
         assert!(!c.brief);
         assert_eq!(c.unknown_flags, vec!["--brief".to_string()]);
+    }
+
+    /// Each fast-path word with its build feature (`cli.tsx:171-252`).
+    const FAST_PATH_WORDS: &[(&str, FeatureFlag)] = &[
+        ("daemon", FeatureFlag::Daemon),
+        ("ps", FeatureFlag::BgSessions),
+        ("logs", FeatureFlag::BgSessions),
+        ("attach", FeatureFlag::BgSessions),
+        ("kill", FeatureFlag::BgSessions),
+        ("new", FeatureFlag::Templates),
+        ("list", FeatureFlag::Templates),
+        ("reply", FeatureFlag::Templates),
+        ("environment-runner", FeatureFlag::ByocEnvironmentRunner),
+        ("self-hosted-runner", FeatureFlag::SelfHostedRunner),
+    ];
+
+    /// SrcRef's build has none of the fast paths' features (`build.ts:43-44`,
+    /// `:100-102`), and `migrate` is no 2.1.88 command: the word is the
+    /// prompt, as Commander's `[prompt]` argument.
+    /// Each word is checked, and every miss listed.
+    #[test]
+    fn the_production_build_takes_the_fast_path_words_as_the_prompt() {
+        let mut missed = Vec::new();
+        for word in FAST_PATH_WORDS
+            .iter()
+            .map(|(word, _)| *word)
+            .chain(["migrate"])
+        {
+            let c = parse_cli_config(&argv(&[word]));
+            if c.subcommand.is_some() || c.prompt.as_deref() != Some(word) {
+                missed.push(format!("{word}: not the prompt"));
+            }
+            if !c.unimplemented_reasons().is_empty() {
+                missed.push(format!("{word}: unimplemented"));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    /// With its feature, each word is the fast path's, as the first argument
+    /// only. Every miss is listed.
+    #[test]
+    fn a_fast_path_word_is_reserved_under_its_build_feature() {
+        let mut missed = Vec::new();
+        for (word, flag) in FAST_PATH_WORDS {
+            let _on = crate::utils::test_env::FeatureOverrideGuard::set(*flag, true);
+            let c = parse_cli_config(&argv(&[word, "x"]));
+            if c.subcommand.as_deref() != Some(*word) {
+                missed.push(format!("{word}: not reserved"));
+            }
+            if c.daemon != (*word == "daemon") {
+                missed.push(format!("{word}: daemon"));
+            }
+            if c.background != matches!(*word, "ps" | "logs" | "attach" | "kill") {
+                missed.push(format!("{word}: background"));
+            }
+            if c.unimplemented_reasons().is_empty() {
+                missed.push(format!("{word}: implemented"));
+            }
+            let later = parse_cli_config(&argv(&["--verbose", word]));
+            if later.subcommand.is_some() || later.prompt.as_deref() != Some(*word) {
+                missed.push(format!("{word}: reserved after a flag"));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    /// CC `cli.tsx:185-192`, `:109`: `--bg`/`--background` belong to
+    /// BG_SESSIONS (anywhere) and `--daemon-worker` to DAEMON (first only);
+    /// the production build knows none of them. Every miss is listed.
+    #[test]
+    fn the_production_build_knows_no_background_or_daemon_worker_flag() {
+        let mut missed = Vec::new();
+        for flag in ["--bg", "--background", "--daemon-worker"] {
+            let c = parse_cli_config(&argv(&[flag]));
+            if c.background || c.daemon || c.unknown_flags != vec![flag.to_string()] {
+                missed.push(flag);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn the_background_flags_need_bg_sessions() {
+        let _on = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::BgSessions,
+            true,
+        );
+        for flag in ["--bg", "--background"] {
+            let c = parse_cli_config(&argv(&["--verbose", flag]));
+            assert!(c.background, "{flag}");
+            assert!(c.unknown_flags.is_empty(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn the_daemon_worker_flag_needs_daemon_and_the_first_place() {
+        let _on = crate::utils::test_env::FeatureOverrideGuard::set(
+            crate::utils::feature_flags::FeatureFlag::Daemon,
+            true,
+        );
+        assert!(parse_cli_config(&argv(&["--daemon-worker", "kind"])).daemon);
+        let later = parse_cli_config(&argv(&["--verbose", "--daemon-worker"]));
+        assert!(!later.daemon);
+        assert_eq!(later.unknown_flags, vec!["--daemon-worker".to_string()]);
     }
 }
