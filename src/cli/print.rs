@@ -13538,6 +13538,69 @@ mod tests {
         assert!(requests[0].to_string().contains(" cc_workload=cron;"));
     }
 
+    /// `cometix -p /simplify`, the launch as a whole, against the scripted
+    /// API.
+    fn print_slash_simplify(name: &str) -> (i32, Vec<serde_json::Value>) {
+        use crate::utils::message_queue_manager as queue;
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let fixture = PrintResumeFixture::new(name);
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let server_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&server_runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ApiReply::Text("Done.".to_string())
+        });
+        let code = run(&CliConfig {
+            print: true,
+            prompt: Some("/simplify the parser".to_string()),
+            ..CliConfig::default()
+        });
+        server.abort();
+        let requests = requests.lock().unwrap().clone();
+        (code, requests)
+    }
+
+    /// CC `main.tsx:2818-2825`: the launch registers the bundled skills
+    /// before the first `getCommands()`, so `-p /simplify` runs the skill.
+    #[test]
+    fn print_runs_a_bundled_skill_registered_at_launch() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (code, requests) = print_slash_simplify("bundled-skill-at-launch");
+        assert_eq!(code, 0);
+        assert_eq!(requests.len(), 1, "{requests:#?}");
+        let text = last_user_text(&requests[0]);
+        assert!(
+            text.starts_with("# Simplify: Code Review and Cleanup")
+                && text.ends_with("## Additional Focus\n\nthe parser"),
+            "{text}"
+        );
+    }
+
+    /// CC `main.tsx:2818-2825`: under the `local-agent` entrypoint no bundled
+    /// skill is registered, so `/simplify` is an unknown skill and nothing
+    /// is asked.
+    #[test]
+    fn print_under_the_local_agent_entrypoint_registers_no_bundled_skill() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _entrypoint = EnvVarGuard::set("CLAUDE_CODE_ENTRYPOINT", "local-agent");
+        let (code, requests) = print_slash_simplify("bundled-skill-local-agent");
+        assert_eq!(code, 0);
+        assert!(requests.is_empty(), "{requests:#?}");
+        assert!(crate::skills::bundled_skills::get_bundled_skills().is_empty());
+    }
+
     /// CC `print.ts:1924`, `:1935`: `run()` takes only the main thread's
     /// commands; one addressed to a subagent stays for its own query.
     #[test]

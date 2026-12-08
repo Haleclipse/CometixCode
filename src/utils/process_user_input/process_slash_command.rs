@@ -2627,6 +2627,26 @@ mod tests {
         );
     }
 
+    /// The same refusal for the bundled keybindings-help, which only the
+    /// model invokes (`skills/bundled/keybindings.ts:298`).
+    #[test]
+    fn process_slash_command_refuses_keybindings_help_like_official() {
+        crate::skills::bundled::keybindings::register_keybindings_skill();
+        let commands = crate::skills::bundled_skills::get_bundled_skills();
+
+        let result = process_slash_command("/keybindings-help", Some("u1".to_string()), &commands);
+
+        assert!(!result.should_query);
+        assert_eq!(result.result_text, None);
+        let rows = rows_after_caveat(&result);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(user_text(&rows[0]), "/keybindings-help");
+        assert_eq!(
+            user_text(&rows[1]),
+            "This skill can only be invoked by Claude, not directly by users. Ask Claude to use the \"keybindings-help\" skill for you."
+        );
+    }
+
     /// `:443-490`: without args there is no warning; a name that is not
     /// command-shaped, or that names a path under `/`, is a prompt.
     #[test]
