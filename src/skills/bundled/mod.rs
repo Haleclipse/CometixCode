@@ -8,12 +8,13 @@ pub mod batch;
 pub mod keybindings;
 pub mod r#loop;
 pub mod simplify;
+pub mod update_config;
 
 use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 
 /// Maps to CC `initBundledSkills` (`index.ts:24-79`).
 pub fn init_bundled_skills() {
-    // `:25`: update-config.
+    update_config::register_update_config_skill();
     keybindings::register_keybindings_skill();
     // `:27-31`: verify (ant), debug, lorem-ipsum (ant), skillify (ant),
     // remember (ant).
@@ -60,6 +61,20 @@ mod tests {
 
     fn oracle() -> Vec<Value> {
         ORACLE
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// CC 2.1.88's update-config command and prompts, from
+    /// `tests/fixtures/oracles/generators/bs2_update_config_prompt_oracle.mjs`,
+    /// with the embedded settings schema replaced by [`SETTINGS_SCHEMA`].
+    const UPDATE_CONFIG_ORACLE: &str =
+        include_str!("../../../tests/fixtures/oracles/update-config-prompt-2.1.88/cases.jsonl");
+    const SETTINGS_SCHEMA: &str = "<<SETTINGS_JSON_SCHEMA>>";
+
+    fn update_config_oracle() -> Vec<Value> {
+        UPDATE_CONFIG_ORACLE
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -168,7 +183,8 @@ mod tests {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         init_bundled_skills();
         let skills = get_bundled_skills();
-        let oracle = oracle();
+        // update-config (`index.ts:25`) ahead of the BS-1 skills.
+        let oracle: Vec<Value> = update_config_oracle().into_iter().chain(oracle()).collect();
         let expected: Vec<&Value> = oracle.iter().filter_map(|row| row.get("command")).collect();
         let names = skills
             .iter()
@@ -252,6 +268,55 @@ mod tests {
         let (cases, missed) = prompt_misses("git");
         assert!(missed.is_empty(), "{missed:#?}");
         assert_eq!(cases, 13);
+    }
+
+    /// CC `updateConfig.ts:452-472`: each prompt is CC's text for the same
+    /// arguments. The full path embeds the settings schema projected with
+    /// `{ io: 'input' }`: it must occur exactly once, byte for byte that
+    /// projection, before it gives way to the oracle's placeholder — the
+    /// projection itself is CC's per
+    /// `settings_schema_projects_its_input_side_as_cc_s`.
+    #[test]
+    fn update_config_prompt_is_cc_s_text() {
+        use crate::utils::zod::{Io, ToJsonSchemaParams, to_json_schema};
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let _xaa = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_XAA");
+        init_bundled_skills();
+        let skills = get_bundled_skills();
+        let command = find_command("update-config", &skills).expect("update-config");
+        let schema = crate::utils::slow_operations::json_stringify(
+            &to_json_schema(
+                crate::utils::settings::types::settings_schema(),
+                Some(ToJsonSchemaParams {
+                    io: Io::Input,
+                    ..ToJsonSchemaParams::default()
+                }),
+            ),
+            2,
+        );
+        let oracle = update_config_oracle();
+        let mut missed = Vec::new();
+        let mut cases = 0;
+        for case in oracle.iter().filter(|row| row.get("args").is_some()) {
+            cases += 1;
+            let args = case["args"].as_str().unwrap();
+            let actual = prompt(command, args);
+            let pieces: Vec<&str> = actual.split(schema.as_str()).collect();
+            if pieces.len() > 2 {
+                missed.push(format!("{args:?}: the schema occurs more than once"));
+                continue;
+            }
+            let actual = pieces.join(SETTINGS_SCHEMA);
+            let expected = case["text"].as_str().unwrap();
+            if actual != expected {
+                missed.push(format!(
+                    "{args:?}: {:#?}",
+                    differing_lines(&actual, expected)
+                ));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:#?}");
+        assert_eq!(cases, 10);
     }
 
     /// CC `batch.ts:111-119`: outside a git repository /batch still answers

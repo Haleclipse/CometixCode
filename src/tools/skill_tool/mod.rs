@@ -858,6 +858,60 @@ mod tests {
         );
     }
 
+    /// The new `/init`'s hook step (`commands/init.ts:207`): the model calls
+    /// `Skill('update-config', '[hooks-only] …')`. The bundled skill resolves,
+    /// asks first — `allowedTools: ['Read']` is not a safe property
+    /// (`SkillTool.ts:875-930`) — and runs with its arguments as given.
+    #[test]
+    fn update_config_hooks_only_resolves_and_asks_like_official() {
+        use crate::tool::ToolCall;
+        use crate::types::message::{Message, UserContent};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
+        crate::skills::bundled::init_bundled_skills();
+        let mut context = crate::tool::ToolUseContext::default();
+        context.agent_id = Some(format!("skill-update-config-{}", uuid::Uuid::new_v4()));
+        let args = serde_json::json!({"skill": "update-config", "args": "[hooks-only] x"});
+        assert!(SkillTool.validate_input(&args, &context).is_ok());
+        assert!(matches!(
+            SkillTool.check_permissions(&args, &context),
+            crate::utils::permissions::permission_result::PermissionResult::Ask { .. }
+        ));
+        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
+            "perm-update-config",
+            "toolu_update_config",
+            "Skill",
+            "update-config",
+            args.clone(),
+            crate::types::permissions::PermissionMode::Default,
+        );
+        let result = futures::executor::block_on(
+            SkillTool.call(&args, &request, &context, None, None, None),
+        );
+        assert!(matches!(
+            &result.data,
+            crate::tool::ToolOutput::Skill(Output::Inline { success: true, command_name, .. })
+                if command_name == "update-config"
+        ));
+        let skills = crate::skills::bundled_skills::get_bundled_skills();
+        let command = crate::commands::find_command("update-config", &skills).unwrap();
+        let expected = (command.get_prompt_for_command.unwrap())(
+            command,
+            "[hooks-only] x",
+            &crate::tool::ToolUseContext::default(),
+        )
+        .unwrap();
+        let [UserContent::Text(expected)] = expected.as_slice() else {
+            panic!("{expected:?}");
+        };
+        assert!(expected.ends_with("\n\n## Task\n\nx"));
+        assert!(matches!(&result.new_messages[0], Message::User(user)
+            if matches!(user.content.as_slice(), [UserContent::MetaText(text)] if text == expected)));
+        crate::bootstrap::state::clear_invoked_skills_for_agent(
+            context.agent_id.as_deref().unwrap(),
+        );
+    }
+
     #[test]
     fn skill_execution_matches_official_catalog_validation_boundaries() {
         use crate::tool::{ToolCall, ValidationResult};

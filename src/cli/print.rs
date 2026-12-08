@@ -9109,6 +9109,9 @@ mod tests {
         let _lock = TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The launch registers the bundled skills before anything reads the
+        // command table (`main.tsx:2818-2825`), as it had for CC's oracle.
+        crate::skills::bundled::init_bundled_skills();
         let fixture = PrintResumeFixture::new("headless-compact");
         let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
@@ -9204,8 +9207,11 @@ mod tests {
         // audience also re-announces the deferred tools after the compaction
         // (`compact.ts:563-571`, a delta gated on the ant user type). CC's
         // external oracle gives 7: its first turn also holds a
-        // `skill_listing` attachment for the bundled `update-config` skill,
-        // and the port has no bundled skills.
+        // `skill_listing` attachment for the bundled `update-config` skill.
+        // The port collects no first-turn attachments for a QueryEngine turn
+        // (`query.rs` gathers them under `QuerySource::Prompt` only; the
+        // engine queries as `Sdk`), a gap docs/TODO.md already records; once
+        // closed, the external count becomes CC's 7.
         let deferred_tools_delta = history_after_compact.iter().any(|message| {
             matches!(
                 message,
