@@ -28,7 +28,7 @@ use crate::components::prompt_input::{PromptInput, PromptSubmission};
 use crate::components::remote_callout::{RemoteCallout, RemoteCalloutSelection};
 use crate::components::sandbox::SandboxSettings;
 use crate::components::settings::{Settings, SettingsTab};
-use crate::components::spinner::{SpinnerMode, SpinnerWithVerb};
+use crate::components::spinner::{BriefIdleStatus, SpinnerMode, SpinnerWithVerb};
 use crate::components::stats::Stats;
 use crate::hooks::use_api_key_verification::use_api_key_verification;
 use crate::hooks::use_ide_selection::IdeSelection;
@@ -5129,7 +5129,7 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
                 }
             }
         },
-        (viewing_agent_task_id, needs_bootstrap),
+        (viewing_agent_task_id.clone(), needs_bootstrap),
     );
     let _apply_initial_launch_state = hooks.use_const({
         let app_store = app_store.clone();
@@ -10328,6 +10328,17 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     // re-passing Messages its `isBriefOnly`.
     let is_brief_only =
         crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
+    // PromptInput's `briefOwnsGap` (`PromptInput.tsx:449-458`), for the
+    // spacer under the spinner.
+    let brief_owns_gap = (crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::Kairos,
+    ) || crate::utils::feature_flags::feature_enabled(
+        crate::utils::feature_flags::FeatureFlag::KairosBrief,
+    )) && is_brief_only
+        && {
+            use crate::utils::process_env::JsTruthy;
+            viewing_agent_task_id.as_deref().truthy().is_none()
+        };
     let in_progress_tool_use_ids_value = in_progress_tool_use_ids.read().clone();
     let streaming_tool_use_ids_value = streaming_tool_use_ids.read().clone();
     // Maps to: CC `REPL.tsx:5993-6001` — `viewedAgentTask` (teammate OR
@@ -11561,9 +11572,26 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             } else {
                 None
             })
+            // Maps to: CC `REPL.tsx:6236-6241`: the brief-only view's idle
+            // placeholder, holding the brief spinner's two rows.
+            #(if !show_spinner
+                && !is_loading
+                && !user_input_on_processing_active
+                && !has_running_teammates
+                && is_brief_only
+                && viewed_agent_task.is_none()
+                && screen.get() == Screen::Prompt
+            {
+                Some(element! { BriefIdleStatus })
+            } else {
+                None
+            })
             // Preserve the inline-mode gap that followed the old spinner row;
             // this is an iocraft transport spacer, not Messages ownership.
-            #(if show_spinner && screen.get() == Screen::Prompt {
+            // None where the brief view owns the gap above the input
+            // (PromptInput's `briefOwnsGap`, `PromptInput.tsx:449-458`): the
+            // brief spinner sits flush against it.
+            #(if show_spinner && screen.get() == Screen::Prompt && !brief_owns_gap {
                 Some(element! { View(height: 1u32) {} })
             } else {
                 None
@@ -18192,6 +18220,217 @@ mod tests {
                 IsolatedRepl(app_store: Some(app_store.clone()))
             }
         }
+    }
+
+    #[derive(Default, Props)]
+    struct ReplBriefFooterHarnessProps {
+        app_store: Option<crate::state::store::AppStore>,
+    }
+
+    /// `IsolatedRepl` over `app_store`.
+    #[component]
+    fn ReplBriefFooterHarness(
+        props: &ReplBriefFooterHarnessProps,
+    ) -> impl Into<AnyElement<'static>> {
+        let current_theme = *theme::current();
+        let app_store = props.app_store.clone().expect("harness store");
+        element! {
+            ContextProvider(value: Context::owned(current_theme)) {
+                IsolatedRepl(app_store: Some(app_store))
+            }
+        }
+    }
+
+    /// [`ReplSpinnerOwnerHarness`]'s store, in the brief-only view or not,
+    /// then `tweak`ed.
+    fn brief_footer_store(
+        brief_only: bool,
+        tweak: impl FnOnce(&mut crate::state::app_state_store::AppState),
+    ) -> crate::state::store::AppStore {
+        let mut settings = crate::utils::settings::types::SettingsJson::default();
+        settings.spinner_verbs = Some(crate::utils::settings::types::SpinnerVerbsSettings {
+            mode: "replace".to_string(),
+            verbs: vec!["Repl-owned-spinner".to_string()],
+        });
+        settings.prefers_reduced_motion = Some(true);
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.settings = Arc::new(settings);
+        state.is_brief_only = brief_only;
+        tweak(&mut state);
+        crate::state::store::AppStore::new(state, None)
+    }
+
+    /// The idle REPL over `store`, its remote connection down: the last
+    /// frame showing the prompt's `? for shortcuts`.
+    fn disconnected_idle_frame(
+        brief_only: bool,
+        tweak: impl FnOnce(&mut crate::state::app_state_store::AppState),
+    ) -> String {
+        let store = brief_footer_store(brief_only, |state| {
+            state.remote_connection_status =
+                crate::state::app_state_store::RemoteConnectionStatus::Disconnected;
+            tweak(state);
+        });
+        script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplBriefFooterHarness(app_store: Some(store))).into_any(),
+            vec![script_step(&["? for shortcuts"], Vec::new())],
+        ))
+        .into_iter()
+        .rfind(|text| text.contains("? for shortcuts"))
+        .expect("an idle frame")
+    }
+
+    /// CC `REPL.tsx:6236-6241`: idle in the brief-only view, the REPL holds
+    /// the brief footprint with BriefIdleStatus, which shows the connection
+    /// trouble; outside that view, nothing.
+    #[test]
+    fn the_brief_only_view_shows_its_idle_status() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let brief = disconnected_idle_frame(true, |_| {});
+        assert!(brief.contains("  Disconnected"), "canvas=\n{brief}");
+        let plain = disconnected_idle_frame(false, |_| {});
+        assert!(!plain.contains("Disconnected"), "canvas=\n{plain}");
+    }
+
+    /// Views a task that exists but is neither a teammate nor a local agent:
+    /// the view stays (the auto-exit only leaves a missing task or a failed
+    /// teammate, `useTeammateViewAutoExit.ts:36-58`), yet no agent task
+    /// resolves from it.
+    fn view_a_non_agent_task(state: &mut crate::state::app_state_store::AppState) {
+        let task = crate::tasks::types::TaskState::Other(crate::tasks::types::TaskStateOther {
+            id: "task-remote".to_string(),
+            task_type: "remote_agent".to_string(),
+            status: "completed".to_string(),
+            description: String::new(),
+            is_backgrounded: Some(true),
+            notified: false,
+        });
+        Arc::make_mut(&mut state.tasks).insert("task-remote".to_string(), Arc::new(task));
+        state.viewing_agent_task_id = Some("task-remote".to_string());
+    }
+
+    /// CC `:6240` reads `viewedAgentTask`, the resolved teammate or local
+    /// agent: viewing one hides the idle status, while viewing another task
+    /// does not.
+    #[test]
+    fn a_viewed_agent_hides_the_brief_idle_status() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let viewed = disconnected_idle_frame(true, |state| {
+            // Finished, so no running teammate hides the status instead.
+            let mut task =
+                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+                    "task-reviewer",
+                    "reviewer",
+                    "team",
+                );
+            task.status = "completed".to_string();
+            Arc::make_mut(&mut state.tasks).insert(
+                task.task_id.clone(),
+                Arc::new(crate::tasks::types::TaskState::InProcessTeammate(task)),
+            );
+            state.viewing_agent_task_id = Some("task-reviewer".to_string());
+        });
+        assert!(!viewed.contains("Disconnected"), "canvas=\n{viewed}");
+        let unresolved = disconnected_idle_frame(true, view_a_non_agent_task);
+        assert!(
+            unresolved.contains("  Disconnected"),
+            "canvas=\n{unresolved}"
+        );
+    }
+
+    /// The REPL over `store`, loading a submitted prompt: the spinner's row,
+    /// the two rows under it, and the frame.
+    fn spinner_and_next_rows(
+        store: crate::state::store::AppStore,
+    ) -> (String, [String; 2], String) {
+        let frames = script_frame_texts(&run_repl_script_to_exit(
+            element!(ReplBriefFooterHarness(app_store: Some(store))).into_any(),
+            vec![
+                script_step(&[], text_input_events("hello during query")),
+                script_step(&["Repl-owned-spinner…"], Vec::new()),
+            ],
+        ));
+        let frame = frames
+            .iter()
+            .find(|text| text.contains("Repl-owned-spinner…"))
+            .expect("a loading frame")
+            .clone();
+        let lines = frame.lines().collect::<Vec<_>>();
+        let spinner = lines
+            .iter()
+            .position(|line| line.contains("Repl-owned-spinner…"))
+            .expect("the spinner row");
+        let row = |index: usize| lines.get(index).copied().unwrap_or_default().to_string();
+        (row(spinner), [row(spinner + 1), row(spinner + 2)], frame)
+    }
+
+    /// PromptInput's `briefOwnsGap` (`PromptInput.tsx:449-458`) with the
+    /// brief spinner (`Spinner.tsx:437-447`), KAIROS_BRIEF on as in the
+    /// production build: in the brief-only view the spinner's status sits
+    /// flush against the input. Otherwise two blank rows follow the spinner,
+    /// the REPL's spacer and the prompt's margin, one more than CC
+    /// (UI_DISPLAY_DIFFS UI-003).
+    #[test]
+    fn the_brief_spinner_sits_flush_against_the_input() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let (row, [next, _], frame) = spinner_and_next_rows(brief_footer_store(true, |_| {}));
+        assert!(!row.contains('●'), "the brief spinner; canvas=\n{frame}");
+        assert!(next.trim_start().starts_with('─'), "canvas=\n{frame}");
+        let (row, next, frame) = spinner_and_next_rows(brief_footer_store(false, |_| {}));
+        assert!(row.contains('●'), "the inner spinner; canvas=\n{frame}");
+        assert!(
+            next.iter().all(|line| line.trim().is_empty()),
+            "canvas=\n{frame}"
+        );
+    }
+
+    /// A viewed task id keeps the gap, as PromptInput's `briefOwnsGap`
+    /// reads it (`PromptInput.tsx:456-458`, by JS truthiness, whatever task
+    /// it names): the inner spinner, the spacer and the prompt's margin.
+    #[test]
+    fn a_viewed_agent_keeps_the_spinner_gap() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let (row, next, frame) =
+            spinner_and_next_rows(brief_footer_store(true, view_a_non_agent_task));
+        assert!(row.contains('●'), "the inner spinner; canvas=\n{frame}");
+        assert!(
+            next.iter().all(|line| line.trim().is_empty()),
+            "canvas=\n{frame}"
+        );
+    }
+
+    /// Without the brief build features the view never owns the gap: the
+    /// inner spinner keeps the spacer and the prompt its margin. Set before
+    /// mounting.
+    #[test]
+    fn the_spinner_keeps_its_gap_without_the_brief_build_features() {
+        use crate::utils::feature_flags::FeatureFlag;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _settings = IsolatedProjectSettings::pin();
+        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let _kairos = crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::Kairos, false);
+        let _brief_feature =
+            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        let (row, next, frame) = spinner_and_next_rows(brief_footer_store(true, |_| {}));
+        assert!(row.contains('●'), "the inner spinner; canvas=\n{frame}");
+        assert!(
+            next.iter().all(|line| line.trim().is_empty()),
+            "canvas=\n{frame}"
+        );
     }
 
     #[component]

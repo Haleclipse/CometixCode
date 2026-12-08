@@ -89,7 +89,7 @@ impl Default for SpinnerMode {
     }
 }
 
-#[derive(Default, Props)]
+#[derive(Clone, Default, Props)]
 pub struct SpinnerWithVerbProps {
     pub mode: SpinnerMode,
     pub message: String,
@@ -606,11 +606,73 @@ fn spinner_tasks_snapshot_from_tasks(
 }
 
 /// Row-level spinner used while a turn is in flight.
-/// Maps to CC `SpinnerWithVerb` + `SpinnerAnimationRow` for the main-screen
-/// path: props plus the AppState reads CC's spinner makes (settings, tasks,
-/// teammate view and selection); it writes nothing.
+/// Maps to CC `SpinnerWithVerb` (`Spinner.tsx:77-112`): a thin wrapper that
+/// branches on the brief-only view, so the two variants keep independent
+/// hook chains — the inner one calls many more hooks, and flipping `/brief`
+/// mid-render would change the hook order.
 #[component]
 pub fn SpinnerWithVerb(
+    props: &SpinnerWithVerbProps,
+    mut hooks: Hooks,
+) -> impl Into<AnyElement<'static>> {
+    use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
+    let is_brief_only =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
+    // REPL overrides isBriefOnly to false while a teammate transcript is in
+    // view; that prop is not threaded here, so the gate reads the store.
+    let viewing_agent_task = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        use crate::utils::process_env::JsTruthy;
+        state.viewing_agent_task_id.as_deref().truthy().is_some()
+    });
+    let brief_feature =
+        feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosBrief);
+    // Hoisted to mount time — this component re-renders at animation rate.
+    let brief_env_enabled = if brief_feature {
+        hooks.use_memo(
+            || {
+                crate::utils::env_utils::is_env_truthy(
+                    crate::utils::process_env::var("CLAUDE_CODE_BRIEF").as_deref(),
+                )
+            },
+            (),
+        )
+    } else {
+        false
+    };
+
+    // The runtime gate is `isBriefEnabled()` inlined.
+    if brief_feature
+        && (crate::bootstrap::state::get_kairos_active()
+            || (crate::bootstrap::state::get_user_msg_opt_in()
+                && (brief_env_enabled || feature_enabled(FeatureFlag::KairosBriefEntitlement))))
+        && is_brief_only
+        && !viewing_agent_task
+    {
+        // CC passes `mode` and `overrideMessage`; here an empty `message` is
+        // the latter's absence, as for the inner spinner. The Rust-only
+        // `reduced_motion`, `disable_animation` and `time_ms_override` props
+        // (no CC counterpart, not passed by the REPL) do not reach it: it
+        // reads reduced motion from the settings, as CC's does.
+        let override_message = (!props.message.trim().is_empty()).then(|| props.message.clone());
+        return element! {
+            BriefSpinner(mode: props.mode, override_message: override_message)
+        }
+        .into_any();
+    }
+
+    Element::<SpinnerWithVerbInner> {
+        key: ElementKey::new("inner"),
+        props: props.clone(),
+    }
+    .into_any()
+}
+
+/// Maps to CC `SpinnerWithVerbInner` (`Spinner.tsx:114-436`) +
+/// `SpinnerAnimationRow` for the main-screen path: props plus the AppState
+/// reads CC's spinner makes (settings, tasks, teammate view and selection);
+/// it writes nothing.
+#[component]
+pub fn SpinnerWithVerbInner(
     props: &SpinnerWithVerbProps,
     mut hooks: Hooks,
 ) -> impl Into<AnyElement<'static>> {
@@ -1155,6 +1217,196 @@ pub fn SpinnerWithVerb(
         budget.into_iter().chain(next_or_tip).collect()
     };
     spinner_root(first_row, teammate_tree, below)
+}
+
+#[derive(Default, Props)]
+pub struct BriefSpinnerProps {
+    pub mode: SpinnerMode,
+    pub override_message: Option<String>,
+}
+
+/// Maps to CC `BriefSpinner` (`Spinner.tsx:437-535`): the brief/assistant
+/// mode spinner, one status line. PromptInput drops its own top margin in the
+/// brief-only view, so this owns the two rows between the messages and the
+/// input: a blank row, then the status flush against the input.
+///
+/// Not ported: the `activityManager` CLI-activity effect (`:463-470`) — the
+/// tracker is unported, and the inner spinner (`:219-226`) lacks it too.
+#[component]
+fn BriefSpinner(props: &BriefSpinnerProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let theme = hooks.use_context::<Theme>();
+    let settings =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.settings.clone());
+    let reduced_motion = settings.prefers_reduced_motion.unwrap_or(false);
+    let random_verb = hooks.use_state(move || {
+        crate::utils::lodash::sample(&crate::constants::spinner_verbs::get_spinner_verbs(Some(
+            &settings,
+        )))
+        .cloned()
+        .unwrap_or_else(|| "Working".to_string())
+    });
+    let verb = props
+        .override_message
+        .clone()
+        .unwrap_or_else(|| random_verb.read().clone());
+    let conn_status =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.remote_connection_status);
+
+    // Dot cycle and shimmer run off the shared clock; the spinner unmounts at
+    // turn end, so no viewport pausing.
+    let frame = hooks.use_animation_frame(if reduced_motion {
+        None
+    } else {
+        Some(Duration::from_millis(120))
+    });
+    let time = frame.time_ms as u64;
+
+    // Local and remote tasks are mutually exclusive (a viewer has no local
+    // tasks; local mode has no remote count), so they sum.
+    let running_count = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state
+            .tasks
+            .values()
+            .filter(|task| crate::tasks::types::is_background_task(task))
+            .count()
+            + state.remote_background_task_count
+    });
+
+    // Connection trouble overrides the verb.
+    use crate::state::app_state_store::RemoteConnectionStatus;
+    let show_conn_warning = matches!(
+        conn_status,
+        RemoteConnectionStatus::Reconnecting | RemoteConnectionStatus::Disconnected
+    );
+    let conn_text = if conn_status == RemoteConnectionStatus::Reconnecting {
+        "Reconnecting"
+    } else {
+        "Disconnected"
+    };
+
+    // Dots padded to three columns so the right-aligned count does not
+    // jitter.
+    let dots = if reduced_motion {
+        "…  ".to_string()
+    } else {
+        format!("{:<3}", ".".repeat((time / 300 % 3) as usize + 1))
+    };
+
+    // The shimmer sweeps the verb backwards; none for a connection warning.
+    let verb_width = hooks.use_memo(|| verb.width(), verb.clone());
+    let glimmer_index = if reduced_motion || show_conn_warning {
+        -100
+    } else {
+        crate::bridge::bridge_status_util::compute_glimmer_index(
+            time / crate::bridge::bridge_status_util::SHIMMER_INTERVAL_MS,
+            verb_width,
+        )
+    };
+    let (before, shimmer, after) =
+        crate::bridge::bridge_status_util::compute_shimmer_segments(&verb, glimmer_index);
+
+    let (columns, _) = hooks.use_terminal_size();
+    let right_text = if running_count > 0 {
+        format!("{running_count} in background")
+    } else {
+        String::new()
+    };
+    // Right-aligned by space padding, as CC does.
+    let left_width = if show_conn_warning {
+        conn_text.width()
+    } else {
+        verb_width
+    } + 3;
+    let pad = (columns as isize - 2 - left_width as isize - right_text.width() as isize).max(1);
+
+    let mut row: Vec<AnyElement<'static>> = Vec::new();
+    if show_conn_warning {
+        row.push(
+            element! { Text(content: format!("{conn_text}{dots}"), color: theme.error) }.into_any(),
+        );
+    } else {
+        if !before.is_empty() {
+            row.push(element! { Text(content: before, color: theme.inactive) }.into_any());
+        }
+        if !shimmer.is_empty() {
+            row.push(element! { Text(content: shimmer) }.into_any());
+        }
+        if !after.is_empty() {
+            row.push(element! { Text(content: after, color: theme.inactive) }.into_any());
+        }
+        row.push(element! { Text(content: dots, color: theme.inactive) }.into_any());
+    }
+    if !right_text.is_empty() {
+        row.push(element! { Text(content: " ".repeat(pad as usize)) }.into_any());
+        row.push(element! { Text(content: right_text, color: theme.subtle) }.into_any());
+    }
+    element! {
+        View(flex_direction: FlexDirection::Row, width: 100pct, margin_top: 1u32, padding_left: 2u32) {
+            #(row)
+        }
+    }
+}
+
+/// Maps to CC `BriefIdleStatus` (`Spinner.tsx:537-576`): the brief-mode idle
+/// placeholder, with BriefSpinner's two-row footprint so the input never
+/// jumps between working, idle and disconnected.
+#[component]
+pub fn BriefIdleStatus(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    use crate::state::app_state_store::RemoteConnectionStatus;
+    let theme = hooks.use_context::<Theme>();
+    let conn_status =
+        crate::state::app_state::use_app_state(&mut hooks, |state| state.remote_connection_status);
+    let running_count = crate::state::app_state::use_app_state(&mut hooks, |state| {
+        state
+            .tasks
+            .values()
+            .filter(|task| crate::tasks::types::is_background_task(task))
+            .count()
+            + state.remote_background_task_count
+    });
+    let (columns, _) = hooks.use_terminal_size();
+
+    let show_conn_warning = matches!(
+        conn_status,
+        RemoteConnectionStatus::Reconnecting | RemoteConnectionStatus::Disconnected
+    );
+    let conn_text = if conn_status == RemoteConnectionStatus::Reconnecting {
+        "Reconnecting…"
+    } else {
+        "Disconnected"
+    };
+    let left_text = if show_conn_warning { conn_text } else { "" };
+    let right_text = if running_count > 0 {
+        format!("{running_count} in background")
+    } else {
+        String::new()
+    };
+
+    if left_text.is_empty() && right_text.is_empty() {
+        return element! { View(height: 2u32) }.into_any();
+    }
+
+    let pad =
+        (columns as isize - 2 - left_text.width() as isize - right_text.width() as isize).max(1);
+    // One text flow of nested spans, as CC's `<Text>` around them.
+    let mut contents = Vec::new();
+    if !left_text.is_empty() {
+        let mut left = MixedTextContent::new(left_text);
+        left.color = Some(theme.error);
+        contents.push(left);
+    }
+    if !right_text.is_empty() {
+        contents.push(MixedTextContent::new(" ".repeat(pad as usize)));
+        let mut right = MixedTextContent::new(right_text);
+        right.color = Some(theme.subtle);
+        contents.push(right);
+    }
+    element! {
+        View(margin_top: 1u32, padding_left: 2u32) {
+            MixedText(contents: contents)
+        }
+    }
+    .into_any()
 }
 
 #[cfg(test)]
@@ -2360,5 +2612,344 @@ mod tests {
             compute_stalled_intensity(state, 6_001, 10, has_stall_reset_activity),
             0.0
         );
+    }
+
+    /// A store in the brief-only view with reduced motion (dots `…  `, no
+    /// shimmer), then `tweak`ed.
+    fn brief_store(
+        tweak: impl FnOnce(&mut crate::state::app_state_store::AppState),
+    ) -> crate::state::store::AppStore {
+        let mut settings = crate::utils::settings::SettingsJson::default();
+        settings.prefers_reduced_motion = Some(true);
+        let mut state = crate::state::app_state_store::AppState::default();
+        state.settings = std::sync::Arc::new(settings);
+        state.is_brief_only = true;
+        tweak(&mut state);
+        crate::state::store::AppStore::new(state, None)
+    }
+
+    /// `count` background tasks, running.
+    fn background_tasks(
+        count: usize,
+    ) -> std::sync::Arc<
+        std::collections::BTreeMap<String, std::sync::Arc<crate::tasks::types::TaskState>>,
+    > {
+        std::sync::Arc::new(
+            (0..count)
+                .map(|index| {
+                    let id = format!("t{index}");
+                    let task = crate::tasks::types::TaskState::Other(
+                        crate::tasks::types::TaskStateOther {
+                            id: id.clone(),
+                            task_type: "remote_agent".to_string(),
+                            status: "running".to_string(),
+                            description: String::new(),
+                            is_backgrounded: Some(true),
+                            notified: false,
+                        },
+                    );
+                    (id, std::sync::Arc::new(task))
+                })
+                .collect(),
+        )
+    }
+
+    #[derive(Default, Props)]
+    struct BriefHarnessProps {
+        store: Option<crate::state::store::AppStore>,
+        idle: bool,
+    }
+
+    /// SpinnerWithVerb with `Pondering` as its message, or BriefIdleStatus
+    /// when `idle`, over `store`.
+    #[component]
+    fn BriefHarness(props: &BriefHarnessProps) -> impl Into<AnyElement<'static>> {
+        let idle = props.idle;
+        element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                crate::state::app_state::AppStateProvider(
+                    prebuilt_store: props.store.clone(),
+                    children: crate::state::app_state::ProviderChildren::new(move || {
+                        if idle {
+                            element!(BriefIdleStatus).into_any()
+                        } else {
+                            element! {
+                                SpinnerWithVerb(message: "Pondering".to_string())
+                            }
+                            .into_any()
+                        }
+                    }),
+                )
+            }
+        }
+    }
+
+    /// The harness's rows once mounted in a 60-column terminal, above the
+    /// `keys=0` echo `play_keys` draws under it.
+    fn brief_rows(store: crate::state::store::AppStore, idle: bool) -> Vec<String> {
+        let played = crate::utils::test_render::play_keys(
+            element!(BriefHarness(store: Some(store), idle: idle)).into_any(),
+            (60, 10),
+            Vec::new(),
+        );
+        let frame = played
+            .settled
+            .last()
+            .expect("the mounted frame")
+            .to_string();
+        frame
+            .lines()
+            .take_while(|line| !line.starts_with("keys="))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// [`brief_rows`], joined.
+    fn brief_frame(store: crate::state::store::AppStore, idle: bool) -> String {
+        brief_rows(store, idle).join("\n")
+    }
+
+    /// The spinner row: the brief spinner's `Pondering…`, or the inner
+    /// spinner's `● Pondering…`.
+    fn spinner_row(store: crate::state::store::AppStore) -> String {
+        let frame = brief_frame(store, false);
+        frame
+            .lines()
+            .find(|line| line.contains("Pondering"))
+            .unwrap_or_else(|| panic!("no spinner row; frame=\n{frame}"))
+            .trim_end()
+            .to_string()
+    }
+
+    const BRIEF_ROW: &str = "  Pondering…";
+
+    /// CC `Spinner.tsx:97-108` with KAIROS_BRIEF on, as in the production
+    /// build: an opted-in, entitled brief-only view gets the brief spinner,
+    /// a blank row over its status; otherwise the inner spinner.
+    #[test]
+    fn the_brief_only_view_gets_the_brief_spinner() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let frame = brief_frame(brief_store(|_| {}), false);
+        let lines = frame.lines().collect::<Vec<_>>();
+        assert!(lines[0].trim().is_empty(), "frame=\n{frame}");
+        assert_eq!(lines[1].trim_end(), BRIEF_ROW, "frame=\n{frame}");
+    }
+
+    /// Each condition of the gate, set before mounting: without it the
+    /// inner spinner shows.
+    #[test]
+    fn the_brief_spinner_needs_the_opt_in() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+        assert!(spinner_row(brief_store(|_| {})).contains("● Pondering…"));
+    }
+
+    #[test]
+    fn the_brief_spinner_needs_an_entitlement() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        assert!(spinner_row(brief_store(|_| {})).contains("● Pondering…"));
+    }
+
+    /// GrowthBook `tengu_kairos_brief` entitles as the env does.
+    #[test]
+    fn the_brief_spinner_takes_the_growthbook_entitlement() {
+        use crate::utils::feature_flags::FeatureFlag;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let _entitled = crate::utils::test_env::FeatureOverrideGuard::set(
+            FeatureFlag::KairosBriefEntitlement,
+            true,
+        );
+        assert_eq!(spinner_row(brief_store(|_| {})), BRIEF_ROW);
+    }
+
+    /// Kairos needs neither the opt-in nor the entitlement.
+    #[test]
+    fn kairos_gets_the_brief_spinner() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(false);
+        let _kairos = crate::utils::test_env::KairosActiveGuard::set(true);
+        assert_eq!(spinner_row(brief_store(|_| {})), BRIEF_ROW);
+    }
+
+    #[test]
+    fn the_brief_spinner_needs_the_brief_only_view() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let row = spinner_row(brief_store(|state| state.is_brief_only = false));
+        assert!(row.contains("● Pondering…"), "{row:?}");
+    }
+
+    /// A viewed agent gets the real spinner; an empty task id is none, by JS
+    /// truthiness.
+    #[test]
+    fn a_viewed_agent_gets_the_inner_spinner() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let viewing = |id: &str| {
+            let id = id.to_string();
+            spinner_row(brief_store(move |state| {
+                state.viewing_agent_task_id = Some(id)
+            }))
+        };
+        assert!(viewing("a").contains("● Pondering…"), "{:?}", viewing("a"));
+        assert_eq!(viewing(""), BRIEF_ROW);
+    }
+
+    #[test]
+    fn no_brief_spinner_without_the_brief_build_features() {
+        use crate::utils::feature_flags::FeatureFlag;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let _kairos = crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::Kairos, false);
+        let _brief =
+            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        assert!(spinner_row(brief_store(|_| {})).contains("● Pondering…"));
+    }
+
+    /// KAIROS alone is the other arm of the build gate.
+    #[test]
+    fn kairos_alone_gets_the_brief_spinner() {
+        use crate::utils::feature_flags::FeatureFlag;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let _kairos = crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::Kairos, true);
+        let _brief =
+            crate::utils::test_env::FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
+        assert_eq!(spinner_row(brief_store(|_| {})), BRIEF_ROW);
+    }
+
+    /// CC `:477-484`, `:508`: the background tasks, local and remote, are
+    /// counted.
+    #[test]
+    fn the_brief_spinner_counts_local_and_remote_background_tasks() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let row = spinner_row(brief_store(|state| {
+            state.tasks = background_tasks(2);
+            state.remote_background_task_count = 1;
+        }));
+        assert!(row.ends_with(" 3 in background"), "{row:?}");
+    }
+
+    /// CC `:507-532`: the count sits at the right edge, padded out after
+    /// the verb and its three dot columns. (A pad one column too wide is
+    /// absorbed: the row's spaces shrink to fit.)
+    #[test]
+    fn the_brief_spinner_right_aligns_its_count() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        let row = spinner_row(brief_store(|state| state.remote_background_task_count = 1));
+        assert!(row.starts_with(BRIEF_ROW), "{row:?}");
+        assert_eq!(row.width(), 60, "{row:?}");
+    }
+
+    /// The brief spinner's status row, under its blank row, for `status`.
+    fn brief_status_row(status: crate::state::app_state_store::RemoteConnectionStatus) -> String {
+        let rows = brief_rows(
+            brief_store(|state| state.remote_connection_status = status),
+            false,
+        );
+        rows.get(1)
+            .map(|row| row.trim_end().to_string())
+            .unwrap_or_default()
+    }
+
+    /// CC `:486-491`, `:517-518`: connection trouble replaces the verb.
+    #[test]
+    fn the_brief_spinner_shows_connection_trouble_instead_of_the_verb() {
+        use crate::state::app_state_store::RemoteConnectionStatus;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        assert_eq!(
+            brief_status_row(RemoteConnectionStatus::Reconnecting),
+            "  Reconnecting…"
+        );
+        assert_eq!(
+            brief_status_row(RemoteConnectionStatus::Disconnected),
+            "  Disconnected…"
+        );
+    }
+
+    /// A live connection is no trouble: the verb shows.
+    #[test]
+    fn a_live_connection_keeps_the_verb() {
+        use crate::state::app_state_store::RemoteConnectionStatus;
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        let _env = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
+        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
+        assert_eq!(
+            brief_status_row(RemoteConnectionStatus::Connected),
+            BRIEF_ROW
+        );
+    }
+
+    /// CC `AppStateStore.ts:485-486`.
+    #[test]
+    fn the_remote_session_state_starts_connecting_with_no_tasks() {
+        let state = crate::state::app_state_store::AppState::default();
+        assert_eq!(
+            state.remote_connection_status,
+            crate::state::app_state_store::RemoteConnectionStatus::Connecting
+        );
+        assert_eq!(state.remote_background_task_count, 0);
+    }
+
+    /// CC `:537-557`: idle with nothing to say, two blank rows.
+    #[test]
+    fn the_brief_idle_status_holds_two_rows() {
+        let rows = brief_rows(brief_store(|_| {}), true);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|row| row.trim().is_empty()), "{rows:?}");
+    }
+
+    /// CC `:550-566`: idle, the status shows connection trouble, under a
+    /// blank row.
+    #[test]
+    fn the_brief_idle_status_shows_connection_trouble() {
+        use crate::state::app_state_store::RemoteConnectionStatus;
+        let rows = |status| {
+            brief_rows(
+                brief_store(|state| state.remote_connection_status = status),
+                true,
+            )
+        };
+        let reconnecting = rows(RemoteConnectionStatus::Reconnecting);
+        assert!(reconnecting[0].trim().is_empty(), "{reconnecting:?}");
+        assert_eq!(reconnecting[1].trim_end(), "  Reconnecting…");
+        assert_eq!(
+            rows(RemoteConnectionStatus::Disconnected)[1].trim_end(),
+            "  Disconnected"
+        );
+    }
+
+    /// CC `:543-547`, `:555-572`: idle, the background tasks, local and
+    /// remote, are counted at the right edge.
+    #[test]
+    fn the_brief_idle_status_counts_background_tasks_at_the_right_edge() {
+        let rows = brief_rows(
+            brief_store(|state| {
+                state.tasks = background_tasks(1);
+                state.remote_background_task_count = 1;
+            }),
+            true,
+        );
+        let row = rows[1].trim_end();
+        assert!(row.ends_with(" 2 in background"), "{row:?}");
+        assert_eq!(row.width(), 60, "{row:?}");
     }
 }

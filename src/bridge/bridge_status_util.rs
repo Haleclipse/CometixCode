@@ -17,6 +17,50 @@ pub enum StatusState {
     Failed,
 }
 
+/// Maps to: CC `bridge/bridgeStatusUtil.ts:20-21` `SHIMMER_INTERVAL_MS`, the
+/// shimmer animation's tick.
+pub const SHIMMER_INTERVAL_MS: u64 = 150;
+
+/// Maps to: CC `bridge/bridgeStatusUtil.ts:61-67` `computeGlimmerIndex`: the
+/// reverse sweep's column for `tick`, from ten past the end to ten before the
+/// start.
+pub fn compute_glimmer_index(tick: u64, message_width: usize) -> isize {
+    let cycle_length = message_width as u64 + 20;
+    message_width as isize + 10 - (tick % cycle_length) as isize
+}
+
+/// Maps to: CC `bridge/bridgeStatusUtil.ts:79-112` `computeShimmerSegments`:
+/// `text` split by display column around `glimmer_index` into
+/// `(before, shimmer, after)`, grapheme by grapheme. `stringWidth` is
+/// `unicode_width` here (the text carries no ANSI).
+pub fn compute_shimmer_segments(text: &str, glimmer_index: isize) -> (String, String, String) {
+    use unicode_width::UnicodeWidthStr as _;
+    let message_width = text.width() as isize;
+    let shimmer_start = glimmer_index - 1;
+    let shimmer_end = glimmer_index + 1;
+
+    // When the shimmer is offscreen, all the text is "before".
+    if shimmer_start >= message_width || shimmer_end < 0 {
+        return (text.to_string(), String::new(), String::new());
+    }
+
+    let clamped_start = shimmer_start.max(0);
+    let mut col_pos = 0isize;
+    let (mut before, mut shimmer, mut after) = (String::new(), String::new(), String::new());
+    for segment in crate::utils::intl::get_grapheme_segmenter().segment(text) {
+        let seg_width = segment.segment.width() as isize;
+        if col_pos + seg_width <= clamped_start {
+            before.push_str(segment.segment);
+        } else if col_pos > shimmer_end {
+            after.push_str(segment.segment);
+        } else {
+            shimmer.push_str(segment.segment);
+        }
+        col_pos += seg_width;
+    }
+    (before, shimmer, after)
+}
+
 /// Maps to: CC `bridge/bridgeStatusUtil.ts` `BridgeStatusInfo.color`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeStatusColor {
@@ -215,5 +259,41 @@ mod tests {
             "Continue coding in the Claude app or https://claude.ai/code/session?bridge=env"
         );
         assert_eq!(FAILED_FOOTER_TEXT, "Something went wrong, please try again");
+    }
+
+    /// CC `:61-67`: the index sweeps from `width + 10` down, a cycle of
+    /// `width + 20` ticks.
+    #[test]
+    fn the_glimmer_sweeps_back_across_the_text() {
+        assert_eq!(compute_glimmer_index(0, 7), 17);
+        assert_eq!(compute_glimmer_index(5, 7), 12);
+        assert_eq!(compute_glimmer_index(26, 7), -9);
+        assert_eq!(compute_glimmer_index(27, 7), 17);
+    }
+
+    fn segments(text: &str, glimmer_index: isize) -> (String, String, String) {
+        compute_shimmer_segments(text, glimmer_index)
+    }
+
+    fn owned(before: &str, shimmer: &str, after: &str) -> (String, String, String) {
+        (before.to_string(), shimmer.to_string(), after.to_string())
+    }
+
+    /// CC `:79-112`: three columns around the index shimmer; off the text,
+    /// it all reads as before.
+    #[test]
+    fn the_shimmer_covers_three_columns_around_the_index() {
+        assert_eq!(segments("Working", 3), owned("Wo", "rki", "ng"));
+        assert_eq!(segments("Working", 0), owned("", "Wo", "rking"));
+        assert_eq!(segments("Working", 7), owned("Workin", "g", ""));
+        assert_eq!(segments("Working", 8), owned("Working", "", ""));
+        assert_eq!(segments("Working", -2), owned("Working", "", ""));
+    }
+
+    /// Columns are display columns, a wide glyph two of them.
+    #[test]
+    fn the_shimmer_splits_by_display_column() {
+        assert_eq!(segments("你好吗", 2), owned("", "你好", "吗"));
+        assert_eq!(segments("你好吗", 4), owned("你", "好吗", ""));
     }
 }

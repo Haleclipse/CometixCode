@@ -9,5 +9,5 @@
 //! not hold — CC keeps that state in the row as well.
 
 pub use super::{
-    SpinnerWithVerb as SpinnerAnimationRow, SpinnerWithVerbProps as SpinnerAnimationRowProps,
+    SpinnerWithVerbInner as SpinnerAnimationRow, SpinnerWithVerbProps as SpinnerAnimationRowProps,
 };

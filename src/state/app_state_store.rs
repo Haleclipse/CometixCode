@@ -20,6 +20,15 @@ use std::sync::Arc;
 use crate::services::mcp::types::{McpServerConnection, ServerResource};
 use crate::tool::ToolPermissionContext;
 
+/// Maps to: CC `AppState.remoteConnectionStatus` (AppStateStore.ts:122-126).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteConnectionStatus {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Disconnected,
+}
+
 /// Maps to: CC `AppState.expandedView: 'none' | 'tasks' | 'teammates'`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExpandedView {
@@ -422,6 +431,14 @@ pub struct AppState {
     /// Maps to: CC `AppState.footerSelection` — focused footer pill, or
     /// `None` when the prompt owns focus.
     pub footer_selection: Option<FooterItem>,
+    /// Maps to: CC AppStateStore.ts:119-126 `remoteConnectionStatus`, the
+    /// `claude assistant` viewer's WebSocket state. Its writer,
+    /// `useRemoteSession`, is unported, so it stays `Connecting`.
+    pub remote_connection_status: RemoteConnectionStatus,
+    /// Maps to: CC AppStateStore.ts:127-132 `remoteBackgroundTaskCount`,
+    /// the background tasks running in the remote daemon child, written by
+    /// the unported `useRemoteSession`.
+    pub remote_background_task_count: usize,
     // -- Always-on bridge (CC AppStateStore.ts:134-155) --
     // The CC `feature('BRIDGE_MODE')` build gate and `isBridgeEnabled()`
     // entitlement are NOT AppState (CC evaluates them at the read sites:
@@ -599,6 +616,9 @@ impl Default for AppState {
             speculation: SpeculationState::Idle,
             speculation_session_time_saved_ms: 0,
             footer_selection: None,
+            // Maps to: CC AppStateStore.ts:485-486.
+            remote_connection_status: RemoteConnectionStatus::Connecting,
+            remote_background_task_count: 0,
             // Maps to: CC AppStateStore.ts:487-499 replBridge* /
             // showRemoteCallout defaults (all false / undefined).
             repl_bridge_enabled: false,
