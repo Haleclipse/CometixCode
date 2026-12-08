@@ -7,6 +7,14 @@
     "json_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
     }
   },
   {
@@ -22,6 +30,14 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
     }
@@ -41,6 +57,14 @@
     "json_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
     }
   },
   {
@@ -51,6 +75,30 @@
       "a": "d"
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "d",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "d",
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -94,6 +142,30 @@
         "a"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "d",
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "d",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -110,6 +182,18 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "integer",
       "minimum": -9007199254740991,
@@ -135,6 +219,18 @@
       "type": "integer",
       "minimum": -9007199254740991,
       "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
     }
   },
   {
@@ -152,6 +248,18 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "integer",
       "minimum": -9007199254740991,
@@ -176,6 +284,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "minimum": 0
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 0
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 0
     }
   },
   {
@@ -196,6 +314,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "exclusiveMinimum": 0
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "exclusiveMinimum": 0
     }
   },
   {
@@ -204,6 +332,22 @@
     "success": true,
     "data": "a",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "enum": [
+        "a",
+        "b"
+      ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "enum": [
+        "a",
+        "b"
+      ]
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "enum": [
@@ -234,6 +378,22 @@
         "a",
         "b"
       ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "enum": [
+        "a",
+        "b"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "enum": [
+        "a",
+        "b"
+      ]
     }
   },
   {
@@ -242,6 +402,16 @@
     "success": true,
     "data": "x",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "const": "x"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "const": "x"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "const": "x"
@@ -265,6 +435,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "const": "x"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "const": "x"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "const": "x"
     }
   },
   {
@@ -285,6 +465,32 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -320,6 +526,31 @@
         "a"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -337,6 +568,31 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -397,6 +653,54 @@
         "a"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "object",
+          "properties": {
+            "b": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "b"
+          ]
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "object",
+          "properties": {
+            "b": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "b"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -416,6 +720,20 @@
       "items": {
         "type": "number"
       }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "array",
+      "items": {
+        "type": "number"
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "array",
+      "items": {
+        "type": "number"
+      }
     }
   },
   {
@@ -428,6 +746,26 @@
       "k": 1
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "number"
+      }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {
+        "type": "number"
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "propertyNames": {
@@ -477,6 +815,28 @@
           "type": "number"
         }
       ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        }
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        }
+      ]
     }
   },
   {
@@ -495,6 +855,116 @@
       }
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "text"
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "filePath": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "filePath"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "file"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "image"
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "originalSize": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "originalSize"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "type",
+            "file"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "text"
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "filePath": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "filePath"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "file"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "image"
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "originalSize": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "originalSize"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "file"
+          ]
+        }
+      ]
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -599,6 +1069,66 @@
           "additionalProperties": false
         }
       ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "a"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "b"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "a"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "b"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        }
+      ]
     }
   },
   {
@@ -613,6 +1143,58 @@
       "offset": 30
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "description": "The absolute path to the file to read",
+          "type": "string"
+        },
+        "offset": {
+          "description": "The line number to start reading from",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "limit": {
+          "description": "The number of lines to read",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "file_path"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "description": "The absolute path to the file to read",
+          "type": "string"
+        },
+        "offset": {
+          "description": "The line number to start reading from",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "limit": {
+          "description": "The number of lines to read",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "file_path"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -658,6 +1240,12 @@
     },
     "json_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
     }
   },
   {
@@ -666,6 +1254,14 @@
     "success": true,
     "data": "abcd",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
     }
@@ -684,6 +1280,14 @@
     "json_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
     }
   },
   {
@@ -693,6 +1297,13 @@
     "data": 5,
     "json_schema": {
       "__error__": "Transforms cannot be represented in JSON Schema"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
     }
   },
   {
@@ -701,6 +1312,28 @@
     "success": true,
     "data": null,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
         {
@@ -734,6 +1367,28 @@
           "type": "null"
         }
       ]
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   {
@@ -744,6 +1399,27 @@
       "r": false
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "r": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "r": {
+          "default": false,
+          "type": "boolean"
+        }
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -803,6 +1479,40 @@
         "b"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -837,6 +1547,20 @@
       "items": {
         "type": "number"
       }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "array",
+      "items": {
+        "type": "number"
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "array",
+      "items": {
+        "type": "number"
+      }
     }
   },
   {
@@ -857,6 +1581,32 @@
       }
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": {}
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": {}
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -898,6 +1648,32 @@
         "a"
       ],
       "additionalProperties": {}
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": {}
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": {}
     }
   },
   {
@@ -910,6 +1686,18 @@
       "any": "thing"
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {}
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {},
+      "additionalProperties": {}
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {},
@@ -934,6 +1722,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "minLength": 2
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 2
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 2
     }
   },
   {
@@ -942,6 +1740,16 @@
     "success": true,
     "data": "ab",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 2
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 2
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "minLength": 2
@@ -965,6 +1773,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "pattern": "^[\\w-]+$"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^[\\w-]+$"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^[\\w-]+$"
     }
   },
   {
@@ -973,6 +1791,16 @@
     "success": true,
     "data": "ok-id_1",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^[\\w-]+$"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^[\\w-]+$"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "pattern": "^[\\w-]+$"
@@ -994,6 +1822,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "format": "uri"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri"
     }
   },
   {
@@ -1002,6 +1840,16 @@
     "success": true,
     "data": "https://example.com/x?y=1",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "format": "uri"
@@ -1022,6 +1870,22 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "minItems": 1,
       "type": "array",
@@ -1055,6 +1919,22 @@
       "items": {
         "type": "string"
       }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "maxItems": 2,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "maxItems": 2,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   {
@@ -1067,6 +1947,24 @@
       "a"
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "minItems": 1,
+      "maxItems": 2,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "minItems": 1,
+      "maxItems": 2,
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "minItems": 1,
       "maxItems": 2,
@@ -1094,6 +1992,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "minimum": 0
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 0
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 0
     }
   },
   {
@@ -1114,6 +2022,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "maximum": 600000
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "maximum": 600000
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "maximum": 600000
     }
   },
   {
@@ -1122,6 +2040,20 @@
     "success": true,
     "data": 5,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": 30000,
+      "type": "number",
+      "minimum": 0,
+      "maximum": 600000
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": 30000,
+      "type": "number",
+      "minimum": 0,
+      "maximum": 600000
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "default": 30000,
       "type": "number",
@@ -1147,6 +2079,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "minLength": 1
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 1
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 1
     }
   },
   {
@@ -1165,6 +2107,18 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "minLength": 40,
@@ -1191,6 +2145,18 @@
       "type": "string",
       "minLength": 40,
       "maxLength": 40
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40
     }
   },
   {
@@ -1199,6 +2165,18 @@
     "success": true,
     "data": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "minLength": 40,
@@ -1223,6 +2201,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "pattern": "^\\.\\/.*"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^\\.\\/.*"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^\\.\\/.*"
     }
   },
   {
@@ -1231,6 +2219,16 @@
     "success": true,
     "data": "./foo",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^\\.\\/.*"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^\\.\\/.*"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "pattern": "^\\.\\/.*"
@@ -1265,6 +2263,20 @@
       "minLength": 40,
       "maxLength": 40,
       "pattern": "^[a-f0-9]{40}$"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[a-f0-9]{40}$"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[a-f0-9]{40}$"
     }
   },
   {
@@ -1284,6 +2296,14 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
     }
@@ -1311,6 +2331,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "minLength": 5
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 5
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 5
     }
   },
   {
@@ -1326,6 +2356,14 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
     }
@@ -1361,6 +2399,33 @@
         "a"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string",
+          "minLength": 3
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string",
+          "minLength": 3
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -1377,6 +2442,54 @@
       ]
     },
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          {
+            "not": {}
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          {
+            "not": {}
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "propertyNames": {
@@ -1470,6 +2583,54 @@
           "type": "string"
         }
       }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          {
+            "not": {}
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          {
+            "not": {}
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
     }
   },
   {
@@ -1514,6 +2675,54 @@
           "type": "string"
         }
       }
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          {
+            "not": {}
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "propertyNames": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "A",
+              "B"
+            ]
+          },
+          {
+            "not": {}
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
     }
   },
   {
@@ -1533,6 +2742,14 @@
     "json_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
     }
   },
   {
@@ -1541,6 +2758,35 @@
     "success": true,
     "data": {},
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "description": "d",
+          "type": "string"
+        },
+        "b": {
+          "description": "e",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "description": "d",
+          "type": "string"
+        },
+        "b": {
+          "description": "e",
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -1590,6 +2836,55 @@
         "b"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "x",
+          "description": "d",
+          "type": "string"
+        },
+        "b": {
+          "description": "d",
+          "default": "x",
+          "type": "string"
+        },
+        "c": {
+          "description": "n",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "x",
+          "description": "d",
+          "type": "string"
+        },
+        "b": {
+          "description": "d",
+          "default": "x",
+          "type": "string"
+        },
+        "c": {
+          "description": "n",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -1601,6 +2896,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "b",
       "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "b",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "b",
+      "type": "string"
     }
   },
   {
@@ -1609,6 +2914,16 @@
     "success": true,
     "data": "x",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "b",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "b",
+      "type": "string"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "default": "b",
       "type": "string"
@@ -1642,6 +2957,42 @@
         "b"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "default": "x",
+          "description": "d",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "default": "x",
+          "description": "d",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -1650,6 +3001,14 @@
     "success": true,
     "data": "x",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
     }
@@ -1661,6 +3020,12 @@
     "data": "x",
     "json_schema": {
       "__error__": "Dynamic catch values are not supported in JSON Schema"
+    },
+    "json_schema_input": {
+      "__error__": "Dynamic catch values are not supported in JSON Schema"
+    },
+    "json_schema_any": {
+      "__error__": "Dynamic catch values are not supported in JSON Schema"
     }
   },
   {
@@ -1669,6 +3034,18 @@
     "success": true,
     "data": 1,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "integer",
       "minimum": -9007199254740991,
@@ -1685,6 +3062,18 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
     }
   },
   {
@@ -1693,6 +3082,18 @@
     "success": true,
     "data": 6,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "integer",
       "minimum": -9007199254740991,
@@ -1709,6 +3110,18 @@
       "type": "integer",
       "minimum": 5,
       "maximum": 10
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 10
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 10
     }
   },
   {
@@ -1717,6 +3130,18 @@
     "success": true,
     "data": 6,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "integer",
       "minimum": -9007199254740991,
@@ -1733,6 +3158,18 @@
       "type": "integer",
       "exclusiveMinimum": 0,
       "maximum": 9007199254740991
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
     }
   },
   {
@@ -1741,6 +3178,16 @@
     "success": true,
     "data": 6,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 5
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 5
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "minimum": 5
@@ -1755,6 +3202,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "maximum": 3
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "maximum": 3
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "maximum": 3
     }
   },
   {
@@ -1763,6 +3220,16 @@
     "success": true,
     "data": 1,
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "exclusiveMinimum": 0
@@ -1777,6 +3244,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "number",
       "minimum": 5
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 5
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 5
     }
   },
   {
@@ -1788,6 +3265,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "pattern": "^https:"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^https:"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^https:"
     }
   },
   {
@@ -1796,6 +3283,18 @@
     "success": true,
     "data": "https://x.y",
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https:"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https:"
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string",
       "format": "uri",
@@ -1812,6 +3311,18 @@
       "type": "string",
       "minLength": 4,
       "maxLength": 4
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 4
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 4
     }
   },
   {
@@ -1823,6 +3334,16 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "null",
       "const": null
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "null",
+      "const": null
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "null",
+      "const": null
     }
   },
   {
@@ -1831,6 +3352,25 @@
     "success": true,
     "data": {},
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "not": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "not": {}
+        }
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -1858,6 +3398,25 @@
       }
     ],
     "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "not": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "not": {}
+        }
+      }
+    },
+    "json_schema_any": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
@@ -1943,6 +3502,69 @@
         "a"
       ],
       "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "not": {}
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "not": {}
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
     }
   },
   {
@@ -1965,6 +3587,510 @@
           ]
         }
       },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "not": {}
+            }
+          ]
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "not": {}
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "preprocess_optional_field",
+    "input": {},
+    "success": true,
+    "data": {},
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "transform_optional_field",
+    "input": {
+      "a": "x"
+    },
+    "success": true,
+    "data": {
+      "a": "x"
+    },
+    "json_schema": {
+      "__error__": "Transforms cannot be represented in JSON Schema"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {}
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "default_over_transform",
+    "input": {
+      "a": "abc"
+    },
+    "success": true,
+    "data": {
+      "a": 3
+    },
+    "json_schema": {
+      "__error__": "Transforms cannot be represented in JSON Schema"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": 3
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "default_over_preprocess",
+    "input": "y",
+    "success": true,
+    "data": "y",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "x",
+      "type": "string"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "x",
+      "type": "string"
+    }
+  },
+  {
+    "name": "default_over_object_transform",
+    "input": {
+      "b": "y"
+    },
+    "success": true,
+    "data": {
+      "b": "y"
+    },
+    "json_schema": {
+      "__error__": "Transforms cannot be represented in JSON Schema"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "b": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "b"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": {
+        "b": "x"
+      },
+      "type": "object",
+      "properties": {
+        "b": {}
+      },
+      "required": [
+        "b"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "default_over_catch_transform",
+    "input": "y",
+    "success": true,
+    "data": "y",
+    "json_schema": {
+      "__error__": "Transforms cannot be represented in JSON Schema"
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "x",
+      "type": "string"
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "x"
+    }
+  },
+  {
+    "name": "coerce_default",
+    "input": {
+      "a": 5
+    },
+    "success": true,
+    "data": {
+      "a": "5"
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "x",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "x",
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "x",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "catch_field",
+    "input": {
+      "a": "x"
+    },
+    "success": true,
+    "data": {
+      "a": "x"
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "nullable_optional_field",
+    "input": {
+      "a": null
+    },
+    "success": true,
+    "data": {
+      "a": null
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "catch_dynamic_over_transform",
+    "input": "y",
+    "success": true,
+    "data": "y",
+    "json_schema": {
+      "__error__": "Transforms cannot be represented in JSON Schema"
+    },
+    "json_schema_input": {
+      "__error__": "Dynamic catch values are not supported in JSON Schema"
+    },
+    "json_schema_any": {
+      "__error__": "Dynamic catch values are not supported in JSON Schema"
+    }
+  },
+  {
+    "name": "dollar_error_key",
+    "input": {
+      "$error": "x"
+    },
+    "success": true,
+    "data": {
+      "$error": "x"
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "$error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "$error"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "$error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "$error"
+      ]
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "$error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "$error"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "dollar_error_default",
+    "input": {},
+    "success": true,
+    "data": {
+      "a": {
+        "$error": "x"
+      }
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": {
+            "$error": "x"
+          },
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    },
+    "json_schema_input": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": {
+            "$error": "x"
+          },
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "json_schema_any": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": {
+            "$error": "x"
+          },
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "a"
+      ],
       "additionalProperties": false
     }
   }

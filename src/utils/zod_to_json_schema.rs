@@ -38,7 +38,7 @@ pub fn zod_to_json_schema(schema: &'static crate::utils::zod::Schema) -> JsonSch
     if let Some(hit) = cache().lock().unwrap().get(&key) {
         return hit.clone();
     }
-    let result = crate::utils::zod::to_json_schema(schema);
+    let result = crate::utils::zod::to_json_schema(schema, None);
     cache().lock().unwrap().insert(key, result.clone());
     result
 }

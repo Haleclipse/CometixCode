@@ -15,19 +15,23 @@
 //   env -u USER_TYPE -u CLAUDE_CODE_ENABLE_XAA CC_FEATURES=$F node --import <abs>/harness/register.mjs --experimental-transform-types <abs>/z_settings_json_schema_oracle.mjs output > external-output.json
 //   env -u CLAUDE_CODE_ENABLE_XAA USER_TYPE=ant CC_FEATURES=$F node … output > ant-output.json
 //   bun $(printf -- '--feature=%s ' ${F//,/ }) <abs>/z_settings_json_schema_oracle.mjs output   (same env)
-// `input` instead of `output` passes `{ io: 'input' }`. Node 24.12 and Bun
-// 1.4.2 print the same bytes; the files are `../settings-json-schema-2.1.88/`.
+// `input` instead of `output` passes `{ io: 'input' }` (updateConfig.ts);
+// `any` passes `{ unrepresentable: 'any' }` (schemaOutput.ts), whose output
+// is the same bytes as `output`'s — the schema holds nothing unrepresentable.
+// Node 24.12 and Bun 1.4.2 print the same bytes; the files are
+// `../settings-json-schema-2.1.88/<audience>-<mode>.json`.
 import { pathToFileURL } from 'node:url'
 import { rebuildRoot } from './harness/patches.mjs'
 
-const io = process.argv[2]
-if (io !== 'output' && io !== 'input') {
-  throw new Error('usage: z_settings_json_schema_oracle.mjs output|input')
+const params = { output: undefined, input: { io: 'input' }, any: { unrepresentable: 'any' } }
+const mode = process.argv[2]
+if (!(mode in params)) {
+  throw new Error('usage: z_settings_json_schema_oracle.mjs output|input|any')
 }
 const root = rebuildRoot()
 const { SettingsSchema } = await import(pathToFileURL(root + '/src/utils/settings/types.ts').href)
 const { jsonStringify } = await import(pathToFileURL(root + '/src/utils/slowOperations.ts').href)
 const { toJSONSchema } = await import(pathToFileURL(root + '/node_modules/zod/v4/index.js').href)
 
-const schema = io === 'input' ? toJSONSchema(SettingsSchema(), { io: 'input' }) : toJSONSchema(SettingsSchema())
+const schema = toJSONSchema(SettingsSchema(), params[mode])
 process.stdout.write(jsonStringify(schema, null, 2) + '\n')

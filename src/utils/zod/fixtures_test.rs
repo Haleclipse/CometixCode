@@ -93,24 +93,26 @@ fn schema_for(name: &str) -> Schema {
         "array_ok" => array(number()),
         "record_ok" => record(number()),
         "union_fail" => union(vec![string(), number()]),
+        // `z.object`, as the fixtures build them: input mode tells it from a
+        // strict object.
         "disc_union_ok" => discriminated_union(
             "type",
             vec![
-                strict_object(vec![
+                object(vec![
                     ("type", literal(json!("text"))),
-                    ("file", strict_object(vec![("filePath", string())])),
+                    ("file", object(vec![("filePath", string())])),
                 ]),
-                strict_object(vec![
+                object(vec![
                     ("type", literal(json!("image"))),
-                    ("file", strict_object(vec![("originalSize", number())])),
+                    ("file", object(vec![("originalSize", number())])),
                 ]),
             ],
         ),
         "disc_union_bad_tag" => discriminated_union(
             "type",
             vec![
-                strict_object(vec![("type", literal(json!("a")))]),
-                strict_object(vec![("type", literal(json!("b")))]),
+                object(vec![("type", literal(json!("a")))]),
+                object(vec![("type", literal(json!("b")))]),
             ],
         ),
         "read_input_projection" => strict_object(vec![
@@ -184,6 +186,33 @@ fn schema_for(name: &str) -> Schema {
             record(union(vec![array(string()), boolean(), undefined()])),
         )]),
         "union_with_undefined_field" => object(vec![("a", union(vec![string(), undefined()]))]),
+        "preprocess_optional_field" => {
+            object(vec![("a", preprocess(|v| v.clone(), string().optional()))])
+        }
+        "transform_optional_field" => object(vec![("a", string().optional().transform(|v| v))]),
+        "default_over_transform" => object(vec![(
+            "a",
+            string()
+                .transform(|v| json!(v.as_str().unwrap().len()))
+                .default(json!(3)),
+        )]),
+        "default_over_preprocess" => preprocess(|v| v.clone(), string()).default(json!("x")),
+        "default_over_object_transform" => {
+            object(vec![("b", string().transform(|v| v))]).default(json!({"b": "x"}))
+        }
+        "default_over_catch_transform" => string()
+            .transform(|v| v)
+            .catch_undefined()
+            .default(json!("x")),
+        "coerce_default" => object(vec![("a", coerce_string().default(json!("x")))]),
+        "catch_field" => object(vec![("a", string().catch_undefined())]),
+        "nullable_optional_field" => object(vec![("a", string().optional().nullable())]),
+        "catch_dynamic_over_transform" => string().transform(|v| v).catch_undefined_with(|_| {}),
+        "dollar_error_key" => object(vec![("$error", string())]),
+        "dollar_error_default" => object(vec![(
+            "a",
+            record(string()).default(json!({"$error": "x"})),
+        )]),
         "any_passthrough" => any(),
         "refine_ok" | "refine_fail" => {
             string().refine(|v| v.as_str().map_or(false, |s| s.len() > 3), "too short")
@@ -211,28 +240,51 @@ fn fixture_input(fx: &Value) -> Value {
 /// Every fixture's `toJSONSchema` must be reproduced by the carrier, key order
 /// included: CC embeds the projected text in prompts (`updateConfig.ts:10-13`),
 /// so both sides are compared as `JSON.stringify` writes them. Where zod
-/// refuses to project, the carrier's `$error` carries zod's message. Every
-/// mismatch is listed.
+/// refuses to project, the carrier's `$error` carries zod's message. Each
+/// fixture is projected three ways: with no params, with `{ io: 'input' }`
+/// (`json_schema_input`) and with `{ unrepresentable: 'any' }`
+/// (`json_schema_any`). Every mismatch is listed.
 #[test]
 fn json_schema_matches_zod_v4_for_every_fixture() {
+    use super::{Io, ToJsonSchemaParams, Unrepresentable};
     use crate::utils::slow_operations::json_stringify;
     let all: Value = serde_json::from_str(FIXTURES).expect("fixtures parse");
+    let modes = [
+        ("json_schema", None),
+        (
+            "json_schema_input",
+            Some(ToJsonSchemaParams {
+                io: Io::Input,
+                ..ToJsonSchemaParams::default()
+            }),
+        ),
+        (
+            "json_schema_any",
+            Some(ToJsonSchemaParams {
+                unrepresentable: Unrepresentable::Any,
+                ..ToJsonSchemaParams::default()
+            }),
+        ),
+    ];
     let mut missed = Vec::new();
     for case in all.as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
-        let expected = &case["json_schema"];
-        let projected = to_json_schema(&schema_for(name));
-        if let Some(error) = expected.get("__error__") {
-            if projected.get("$error") != Some(error) {
-                missed.push(format!("{name}: {projected} refuses as {error}"));
+        for (field, params) in modes {
+            let expected = &case[field];
+            let projected = to_json_schema(&schema_for(name), params);
+            if let Some(error) = expected.get("__error__") {
+                if projected.get("$error") != Some(error) {
+                    missed.push(format!("{name} {field}: {projected} refuses as {error}"));
+                }
+                continue;
             }
-            continue;
-        }
-        // The draft marker is part of the projection, `$schema` included: no
-        // caller attaches it, and `api.ts:160` ships this object verbatim.
-        let (got, want) = (json_stringify(&projected, 0), json_stringify(expected, 0));
-        if got != want {
-            missed.push(format!("{name}\n  got:  {got}\n  want: {want}"));
+            // The draft marker is part of the projection, `$schema` included:
+            // no caller attaches it, and `api.ts:160` ships this object
+            // verbatim.
+            let (got, want) = (json_stringify(&projected, 0), json_stringify(expected, 0));
+            if got != want {
+                missed.push(format!("{name} {field}\n  got:  {got}\n  want: {want}"));
+            }
         }
     }
     assert!(
@@ -362,7 +414,7 @@ fn refine_fails_with_a_custom_issue_like_official() {
     // and passes through when the predicate holds
     assert_eq!(safe_parse(&schema, &json!("abcd")).unwrap(), json!("abcd"));
     // refine is invisible in the projection (oracle: refine.schema → inner string)
-    assert_eq!(to_json_schema(&schema)["type"], json!("string"));
+    assert_eq!(to_json_schema(&schema, None)["type"], json!("string"));
 }
 
 #[test]
@@ -371,7 +423,7 @@ fn transform_changes_the_data_and_refuses_projection_like_official() {
     let schema = string().transform(|v| json!(v.as_str().unwrap().len()));
     assert_eq!(safe_parse(&schema, &json!("hello")).unwrap(), json!(5));
     assert_eq!(
-        to_json_schema(&schema)["$error"],
+        to_json_schema(&schema, None)["$error"],
         json!("Transforms cannot be represented in JSON Schema")
     );
 }
@@ -385,7 +437,7 @@ fn nullable_accepts_null_and_rejects_absent_inner_type_mismatch() {
     let err = safe_parse(&schema, &json!(5)).unwrap_err();
     assert_eq!(err.issues[0].code, IssueCode::InvalidType);
     assert_eq!(err.issues[0].expected, Some("string"));
-    let projected = to_json_schema(&schema);
+    let projected = to_json_schema(&schema, None);
     assert_eq!(projected["anyOf"][0]["type"], json!("string"));
     assert_eq!(projected["anyOf"][1]["type"], json!("null"));
 }

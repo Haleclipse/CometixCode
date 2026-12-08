@@ -33,7 +33,7 @@ mod parse;
 mod schema;
 
 pub use error::{Issue, IssueCode, PathSegment, ZodError};
-pub use json_schema::{JSON_SCHEMA_DRAFT, to_json_schema};
+pub use json_schema::{Io, JSON_SCHEMA_DRAFT, ToJsonSchemaParams, Unrepresentable, to_json_schema};
 pub use number_to_string::javascript_number_to_string;
 pub use parse::safe_parse;
 pub use schema::{

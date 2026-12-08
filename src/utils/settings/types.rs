@@ -1408,20 +1408,85 @@ mod zod_schema_tests {
     use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::FeatureOverrideGuard;
 
-    /// CC 2.1.88's `toJSONSchema(SettingsSchema())` for this build's audience,
-    /// written by `jsonStringify(…, null, 2)`: the output of
+    /// CC 2.1.88's `toJSONSchema(SettingsSchema(), params)` for this build's
+    /// audience, written by `jsonStringify(…, null, 2)`: the output of
     /// `tests/fixtures/oracles/generators/z_settings_json_schema_oracle.mjs`
-    /// under the production build's features (Node and Bun agree).
-    fn cc_settings_json_schema() -> &'static str {
-        if crate::utils::build_profile::build_audience().is_internal() {
-            include_str!(
+    /// under the production build's features (Node and Bun agree). `input` is
+    /// `{ io: 'input' }`'s; `output` serves both no params and
+    /// `{ unrepresentable: 'any' }`, which print the same bytes.
+    fn cc_settings_json_schema(io: crate::utils::zod::Io) -> &'static str {
+        use crate::utils::zod::Io;
+        let internal = crate::utils::build_profile::build_audience().is_internal();
+        match (internal, io) {
+            (true, Io::Output) => include_str!(
                 "../../../tests/fixtures/oracles/settings-json-schema-2.1.88/ant-output.json"
-            )
-        } else {
-            include_str!(
+            ),
+            (true, Io::Input) => include_str!(
+                "../../../tests/fixtures/oracles/settings-json-schema-2.1.88/ant-input.json"
+            ),
+            (false, Io::Output) => include_str!(
                 "../../../tests/fixtures/oracles/settings-json-schema-2.1.88/external-output.json"
-            )
+            ),
+            (false, Io::Input) => include_str!(
+                "../../../tests/fixtures/oracles/settings-json-schema-2.1.88/external-input.json"
+            ),
         }
+    }
+
+    /// `toJSONSchema(SettingsSchema())` — what `zodToJsonSchema` would give.
+    #[test]
+    fn settings_schema_projects_as_cc_s() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _xaa = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_ENABLE_XAA");
+        assert_projects_as_cc_s(
+            crate::utils::zod::to_json_schema(settings_schema(), None),
+            cc_settings_json_schema(crate::utils::zod::Io::Output),
+        );
+    }
+
+    /// `toJSONSchema(SettingsSchema(), { io: 'input' })`, the text
+    /// update-config embeds (`skills/bundled/updateConfig.ts:10-13`).
+    #[test]
+    fn settings_schema_projects_its_input_side_as_cc_s() {
+        use crate::utils::zod::{Io, ToJsonSchemaParams};
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _xaa = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_ENABLE_XAA");
+        assert_projects_as_cc_s(
+            crate::utils::zod::to_json_schema(
+                settings_schema(),
+                Some(ToJsonSchemaParams {
+                    io: Io::Input,
+                    ..ToJsonSchemaParams::default()
+                }),
+            ),
+            cc_settings_json_schema(Io::Input),
+        );
+    }
+
+    /// `generateSettingsJSONSchema()` (`schemaOutput.ts:5-8`), the text a
+    /// failed settings edit shows the model: CC's bytes.
+    #[test]
+    fn generated_settings_json_schema_is_cc_s() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _xaa = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_ENABLE_XAA");
+        let generated = super::super::schema_output::generate_settings_json_schema();
+        // The text itself is `json_stringify`'s; parsing it back must lose
+        // nothing for the comparison below to stand for it.
+        let parsed: serde_json::Value = serde_json::from_str(&generated).unwrap();
+        assert_eq!(
+            crate::utils::slow_operations::json_stringify(&parsed, 2),
+            generated
+        );
+        assert_projects_as_cc_s(
+            parsed,
+            cc_settings_json_schema(crate::utils::zod::Io::Output),
+        );
     }
 
     /// The projection is CC's, byte for byte and in key order, but for the
@@ -1429,20 +1494,13 @@ mod zod_schema_tests {
     /// aside: CC's `voiceEnabled` (VOICE_MODE kept off), this port's
     /// `promptCache1h` (`@cometix offset`) and `ultracode`, and `effortLevel`'s
     /// 2.1.198 levels.
-    #[test]
-    fn settings_schema_projects_as_cc_s() {
+    fn assert_projects_as_cc_s(mut actual: serde_json::Value, oracle: &str) {
         use crate::utils::slow_operations::json_stringify;
-        let _lock = crate::utils::test_env::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _xaa = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_ENABLE_XAA");
-        let oracle = cc_settings_json_schema();
         let mut expected: serde_json::Value = serde_json::from_str(oracle).unwrap();
         // The comparison below goes through `json_stringify`; it must write
         // CC's own text back unchanged.
         assert_eq!(json_stringify(&expected, 2), oracle.trim_end());
 
-        let mut actual = crate::utils::zod::to_json_schema(settings_schema());
         let properties =
             |value: &mut serde_json::Value| value["properties"].as_object_mut().unwrap().clone();
         let mut cc_properties = properties(&mut expected);
@@ -1618,7 +1676,7 @@ mod zod_schema_tests {
     #[test]
     fn new_combinators_are_invisible_in_the_projection() {
         use crate::utils::zod;
-        let projected = zod::to_json_schema(environment_variables_schema());
+        let projected = zod::to_json_schema(environment_variables_schema(), None);
         assert_eq!(
             projected["additionalProperties"]["type"], "string",
             "coerce projects the inner string: {projected}"

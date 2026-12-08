@@ -584,7 +584,7 @@ mod tests {
         assert!(schema.description.contains("Before Using This Tool"));
 
         // `_sdkInputSchema` is the separate export that adds them back.
-        let sdk = crate::utils::zod::to_json_schema(sdk_input_schema());
+        let sdk = crate::utils::zod::to_json_schema(sdk_input_schema(), None);
         assert!(sdk["properties"].get("plan").is_some());
         assert!(sdk["properties"].get("planFilePath").is_some());
         assert!(sdk.get("required").is_none());

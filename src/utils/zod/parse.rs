@@ -206,7 +206,17 @@ fn parse_at(
             pattern,
             pattern_message,
             format,
+            coerce,
         } => {
+            // `z.coerce.string()`: `String(value)` first (`schemas.js:105-109`).
+            let coerced;
+            let input = match input {
+                Some(value) if *coerce => {
+                    coerced = Value::String(super::schema::js_string(value));
+                    Some(&coerced)
+                }
+                _ => input,
+            };
             let Some(s) = input.and_then(Value::as_str) else {
                 issues.push(type_error(path, "string", input));
                 return Err(());
@@ -1192,7 +1202,11 @@ mod plugin_validation_carrier_tests {
                 }
             };
             assert_eq!(result, case["result"], "parse {name}");
-            assert_eq!(to_json_schema(&schema), case["schema"], "projection {name}");
+            assert_eq!(
+                to_json_schema(&schema, None),
+                case["schema"],
+                "projection {name}"
+            );
         }
     }
 

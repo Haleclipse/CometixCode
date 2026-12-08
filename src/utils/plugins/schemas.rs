@@ -1650,7 +1650,7 @@ mod tests {
 
     #[test]
     fn marketplace_source_projects_nine_arms_with_described_settings_arm() {
-        let projected = to_json_schema(marketplace_source_schema());
+        let projected = to_json_schema(marketplace_source_schema(), None);
         let arms = projected["anyOf"].as_array().expect("anyOf");
         assert_eq!(arms.len(), 9);
         // The settings arm keeps its `.describe` in the projection; the
@@ -1667,7 +1667,7 @@ mod tests {
         );
         // RelativePath's startsWith projects as an anchored escaped prefix in
         // PluginSourceSchema's first arm (oracle shape: `^\.\/.*`).
-        let plugin_projected = to_json_schema(plugin_source_schema());
+        let plugin_projected = to_json_schema(plugin_source_schema(), None);
         assert_eq!(plugin_projected["anyOf"][0]["pattern"], json!("^\\.\\/.*"));
     }
     #[test]

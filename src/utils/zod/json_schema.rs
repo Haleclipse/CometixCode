@@ -16,6 +16,37 @@
 use super::schema::{NumberCheck, Schema, js_number_to_json};
 use serde_json::{Map, Value, json};
 
+/// Maps to: zod/v4 `toJSONSchema`'s `io` param (`:10`): whether the
+/// projection describes what a schema accepts (`input`) or what it produces
+/// (`output`, the default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Io {
+    #[default]
+    Output,
+    Input,
+}
+
+/// Maps to: zod/v4 `toJSONSchema`'s `unrepresentable` param (`:8`): what a
+/// construct JSON Schema cannot express does — throw (the default), or
+/// project as `{}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unrepresentable {
+    #[default]
+    Throw,
+    Any,
+}
+
+/// Maps to: zod/v4 `toJSONSchema`'s params, the two CC passes:
+/// `{ io: 'input' }` (`skills/bundled/updateConfig.ts:11`) and
+/// `{ unrepresentable: 'any' }` (`utils/settings/schemaOutput.ts:6`). `target`,
+/// `metadata`, `cycles`, `reused`, `override` and `uri` keep zod's defaults;
+/// CC never sets them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ToJsonSchemaParams {
+    pub io: Io,
+    pub unrepresentable: Unrepresentable,
+}
+
 /// zod's `flattenRef` merge (`to-json-schema.js:640-641`):
 /// `Object.assign(schema, refSchema); Object.assign(schema, _cached)`. The
 /// node keeps its own keys where they are, with its own values, and takes the
@@ -33,37 +64,51 @@ fn flatten_ref(mut own: Map<String, Value>, referred: Value) -> Value {
 /// projection (`target: 'draft-2020-12'` is `toJSONSchema`'s default).
 pub const JSON_SCHEMA_DRAFT: &str = "https://json-schema.org/draft/2020-12/schema";
 
-/// Maps to: zod/v4 `toJSONSchema(schema)`.
+/// Maps to: zod/v4 `toJSONSchema(schema, params?)`.
 ///
 /// The draft marker is attached at the top level ONLY — nested subschemas carry
 /// no `$schema`, and it leads the key order. `api.ts:160` hands this object
 /// straight to the API as a tool's `input_schema`, so the envelope is on the
 /// wire, not decoration: `z.any()` projects to `{}` and still ships
-/// `{"$schema": …}`.
-pub fn to_json_schema(schema: &Schema) -> Value {
+/// `{"$schema": …}`. Where zod throws — for a node anywhere in the schema —
+/// the call yields nothing, so the carrier answers with that message alone
+/// under `$error` (fixtures: transform_data, default_over_transform).
+pub fn to_json_schema(schema: &Schema, params: Option<ToJsonSchemaParams>) -> Value {
+    let params = params.unwrap_or_default();
     let mut out = Map::new();
     out.insert("$schema".to_string(), json!(JSON_SCHEMA_DRAFT));
-    if let Value::Object(inner) = project(schema) {
-        out.extend(inner);
+    match project(schema, &params) {
+        Ok(Value::Object(inner)) => out.extend(inner),
+        Ok(_) => {}
+        Err(message) => {
+            out.insert("$error".to_string(), json!(message));
+        }
     }
     Value::Object(out)
 }
 
-fn project(schema: &Schema) -> Value {
-    match schema {
+/// A node's projection, or the message zod's `process` throws at it. The
+/// recursion visits nodes in `process`'s order — a clone's parent and a
+/// wrapper's inner type first, object properties and union options in turn —
+/// so the first refusal returned is the one zod throws.
+type Projection = Result<Value, &'static str>;
+
+fn project(schema: &Schema, params: &ToJsonSchemaParams) -> Projection {
+    Ok(match schema {
         // `.describe()` is a clone that refers to its receiver; the registered
         // description is its only own key, so it leads (fixture:
         // describe_after_optional).
         Schema::Describe(inner, text) => {
             let mut own = Map::new();
             own.insert("description".to_string(), json!(text));
-            flatten_ref(own, project(inner))
+            flatten_ref(own, project(inner, params)?)
         }
         // preprocess is `pipe(transform, inner)`; the pipe refers to its
-        // output side (`:458-462`), so it is invisible in the projection
-        // (fixture: read_input_semantic_number — offset shows the inner
-        // integer schema).
-        Schema::Preprocess(_, inner) => project(inner),
+        // output side, and in input mode to its input side unless that is a
+        // transform (`:458-462`) — the inner schema either way, so it is
+        // invisible in the projection (fixture: read_input_semantic_number —
+        // offset shows the inner integer schema).
+        Schema::Preprocess(_, inner) => project(inner, params)?,
         // refine, superRefine and check clone the receiver with a new def
         // (`classic/schemas.js` `inst.check`), and such a clone keeps no
         // parent (`core/util.js` `clone`): the checks never show (oracle:
@@ -76,47 +121,59 @@ fn project(schema: &Schema) -> Value {
             while let Schema::Describe(described, _) = receiver {
                 receiver = described;
             }
-            project(receiver)
+            project(receiver, params)?
         }
         // `.catch(undefined)` refers to its inner type with an own
         // `default: undefined` (`:429-442`), which JSON drops — taking the
         // inner `default` with it (fixture: catch_over_default).
         Schema::CatchUndefined(inner) => {
-            let mut out = project(inner);
+            let mut out = project(inner, params)?;
             if let Some(obj) = out.as_object_mut() {
                 obj.shift_remove("default");
             }
             out
         }
-        // zod evaluates the catch value with no context (`:433-439`); CC's
-        // callback reads `ctx.error`, so zod refuses the projection
-        // (fixture: catch_dynamic).
-        Schema::CatchUndefinedWith(_, _) => {
-            json!({"$error": "Dynamic catch values are not supported in JSON Schema"})
+        // zod projects the inner type, then evaluates the catch value with no
+        // context (`:429-439`); CC's callback reads `ctx.error`, so zod
+        // refuses the projection whatever `unrepresentable` says — after any
+        // refusal of the inner type's own (fixtures: catch_dynamic,
+        // catch_dynamic_over_transform).
+        Schema::CatchUndefinedWith(_, inner) => {
+            project(inner, params)?;
+            return Err("Dynamic catch values are not supported in JSON Schema");
         }
-        // `.transform(f)` is `pipe(receiver, transform(f))`, which refers to
-        // the transform (`:458-462`), and zod/v4 throws "Transforms cannot be
-        // represented in JSON Schema" there (`:395-400`); the carrier
-        // surfaces that refusal rather than inventing a shape. Callers that
-        // need a schema must not put a transform in the projected path.
-        Schema::Transform(_, _) => {
-            json!({"$error": "Transforms cannot be represented in JSON Schema"})
-        }
+        // `.transform(f)` is `pipe(receiver, transform(f))` (`:458-462`). In
+        // input mode the pipe refers to the receiver. In output mode it refers
+        // to the transform, which zod/v4 refuses — "Transforms cannot be
+        // represented in JSON Schema" — unless `unrepresentable` is `any`,
+        // when it is `{}` (`:395-400`); the carrier surfaces the refusal
+        // rather than inventing a shape (fixture: transform_data).
+        Schema::Transform(_, inner) => match (params.io, params.unrepresentable) {
+            (Io::Input, _) => project(inner, params)?,
+            (Io::Output, Unrepresentable::Any) => json!({}),
+            (Io::Output, Unrepresentable::Throw) => {
+                return Err("Transforms cannot be represented in JSON Schema");
+            }
+        },
         // optional refers to its inner type and has no own keys (fixture:
         // read_input_semantic_number — offset is integer, not a union).
-        Schema::Optional(inner) => project(inner),
+        Schema::Optional(inner) => project(inner, params)?,
         // nullable projects as `anyOf: [inner, {"type":"null"}]` (oracle:
         // nullable.schema).
         Schema::Nullable(inner) => {
-            json!({"anyOf": [project(inner), {"type": "null"}]})
+            json!({"anyOf": [project(inner, params)?, {"type": "null"}]})
         }
         // `.default()` refers to its inner type with an own `default`, so the
         // default leads (`:416-421`; fixture: default_absent —
-        // `{"default":"d","type":"string"}`); the field stays required.
+        // `{"default":"d","type":"string"}`); the field stays required in
+        // output mode. In input mode a default over something that
+        // transforms is dropped: it applies to the output side (`:503-507`).
         Schema::Default(inner, fill) => {
             let mut own = Map::new();
-            own.insert("default".to_string(), fill.clone());
-            flatten_ref(own, project(inner))
+            if params.io == Io::Output || !is_transforming(inner) {
+                own.insert("default".to_string(), fill.clone());
+            }
+            flatten_ref(own, project(inner, params)?)
         }
         // `z.undefined()` (`:150-154`).
         Schema::Undefined => json!({"not": {}}),
@@ -300,7 +357,7 @@ fn project(schema: &Schema) -> Value {
                 obj.insert("maxItems".into(), json!(n));
             }
             obj.insert("type".into(), json!("array"));
-            obj.insert("items".into(), project(items));
+            obj.insert("items".into(), project(items, params)?);
             Value::Object(obj)
         }
         Schema::Record(inner) => {
@@ -308,11 +365,13 @@ fn project(schema: &Schema) -> Value {
             json!({
                 "type": "object",
                 "propertyNames": {"type": "string"},
-                "additionalProperties": project(inner),
+                "additionalProperties": project(inner, params)?,
             })
         }
         Schema::RecordWithKey { key, value } => json!({
-            "type": "object", "propertyNames": project(key), "additionalProperties": project(value),
+            "type": "object",
+            "propertyNames": project(key, params)?,
+            "additionalProperties": project(value, params)?,
         }),
         Schema::PartialRecord { keys, value } => {
             // zod spells "enum keys, all optional" as an anyOf of the enum
@@ -322,30 +381,37 @@ fn project(schema: &Schema) -> Value {
                 "propertyNames": {
                     "anyOf": [{"type": "string", "enum": keys}, {"not": {}}]
                 },
-                "additionalProperties": project(value),
+                "additionalProperties": project(value, params)?,
             })
         }
-        // zod v4 projects BOTH `object` and `strictObject` with
-        // `additionalProperties: false` (oracle: `z.toJSONSchema(z.object(...))`).
-        // The difference is only in `safe_parse`: object strips stray keys from
-        // the data, strictObject reports them. Loose objects are a separate
+        // zod v4 projects `strictObject` with `additionalProperties: false`,
+        // and a plain `object` the same in output mode only — in input mode it
+        // writes none, since unknown keys are accepted and stripped
+        // (`:203-220`; oracle: `z.toJSONSchema(z.object(...))`). The other
+        // difference is `safe_parse`'s: object strips stray keys from the
+        // data, strictObject reports them. Loose objects are a separate
         // constructor (`z.looseObject`), which CC does not use here.
-        Schema::Object(shape) => object_schema(shape, json!(false)),
-        Schema::StrictObject(shape) => object_schema(shape, json!(false)),
+        Schema::Object(shape) => object_schema(
+            shape,
+            (params.io == Io::Output).then(|| json!(false)),
+            params,
+        )?,
+        Schema::StrictObject(shape) => object_schema(shape, Some(json!(false)), params)?,
         // `.passthrough()` admits unknown keys, which JSON Schema spells as an
         // empty subschema — `{}`, not `false` (oracle: MCPTool, which is
         // `z.object({}).passthrough()`).
-        Schema::PassthroughObject(shape) => object_schema(shape, json!({})),
-        Schema::Union(variants) => {
-            json!({"anyOf": variants.iter().map(project).collect::<Vec<_>>()})
-        }
+        Schema::PassthroughObject(shape) => object_schema(shape, Some(json!({})), params)?,
         // zod projects a discriminated union as a plain `anyOf` of its object
         // variants (fixture: disc_union_ok) — the discriminator is implicit in
         // each variant's `const` tag.
-        Schema::DiscriminatedUnion { variants, .. } => {
-            json!({"anyOf": variants.iter().map(project).collect::<Vec<_>>()})
+        Schema::Union(variants) | Schema::DiscriminatedUnion { variants, .. } => {
+            let options = variants
+                .iter()
+                .map(|v| project(v, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            json!({ "anyOf": options })
         }
-    }
+    })
 }
 
 /// zod's own `escapeRegex` (core util), applied to a `.startsWith` prefix
@@ -378,14 +444,23 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
-fn object_schema(shape: &super::Shape, additional_properties: Value) -> Value {
+fn object_schema(
+    shape: &super::Shape,
+    additional_properties: Option<Value>,
+    params: &ToJsonSchemaParams,
+) -> Projection {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for (key, field) in shape.iter() {
-        properties.insert((*key).to_string(), project(field));
-        // A field is required unless it is optional or defaulted (fixtures:
-        // read_input_semantic_number requires only file_path).
-        if !is_optional(field) {
+        properties.insert((*key).to_string(), project(field, params)?);
+        // A field is required unless the side the projection describes may
+        // leave it out (fixtures: read_input_semantic_number requires only
+        // file_path; default_absent's input mode requires nothing).
+        let optional = match params.io {
+            Io::Output => is_optional(field),
+            Io::Input => is_optional_in(field),
+        };
+        if !optional {
             required.push(json!(key));
         }
     }
@@ -397,11 +472,13 @@ fn object_schema(shape: &super::Shape, additional_properties: Value) -> Value {
     if !required.is_empty() {
         obj.insert("required".into(), Value::Array(required));
     }
-    obj.insert("additionalProperties".into(), additional_properties);
-    Value::Object(obj)
+    if let Some(additional_properties) = additional_properties {
+        obj.insert("additionalProperties".into(), additional_properties);
+    }
+    Ok(Value::Object(obj))
 }
 
-/// Whether a field is absent from `required`: zod's `optout`
+/// Whether a field is absent from `required` in output mode: zod's `optout`
 /// (`to-json-schema.js:192-200`, `schemas.js`). `optional` and `undefined` are
 /// optional; `nullable`, `catch` and a clone take their inner type's; a pipe
 /// takes its output side's — the inner type for preprocess, the transform
@@ -425,5 +502,68 @@ fn is_optional(schema: &Schema) -> bool {
             variants: options, ..
         } => options.iter().any(is_optional),
         _ => false,
+    }
+}
+
+/// Whether a field is absent from `required` in input mode: zod's `optin`
+/// (`schemas.js`). `optional`, `undefined`, `default` and `catch` may be
+/// left out; `nullable` and a clone take their inner type's; a pipe takes its
+/// input side's — the transform (never optional) for preprocess, the receiver
+/// for `.transform()`; a union is optional when any option is (fixtures:
+/// default_absent, union_with_undefined_field).
+fn is_optional_in(schema: &Schema) -> bool {
+    match schema {
+        Schema::Optional(_)
+        | Schema::Undefined
+        | Schema::Default(_, _)
+        | Schema::CatchUndefined(_)
+        | Schema::CatchUndefinedWith(_, _) => true,
+        Schema::Describe(inner, _)
+        | Schema::Refine(_, _, inner)
+        | Schema::SuperRefine(_, inner)
+        | Schema::Check(_, inner)
+        | Schema::Transform(_, inner)
+        | Schema::Nullable(inner) => is_optional_in(inner),
+        Schema::Union(options)
+        | Schema::DiscriminatedUnion {
+            variants: options, ..
+        } => options.iter().any(is_optional_in),
+        _ => false,
+    }
+}
+
+/// Maps to: zod's `isTransforming` (`to-json-schema.js:727-825`): whether the
+/// schema, or anything it holds, runs a transform — a preprocess or
+/// `.transform()` pipe. A catch stops the search.
+fn is_transforming(schema: &Schema) -> bool {
+    match schema {
+        Schema::Transform(_, _) | Schema::Preprocess(_, _) => true,
+        Schema::Array { items: inner, .. }
+        | Schema::Record(inner)
+        | Schema::PartialRecord { value: inner, .. }
+        | Schema::Optional(inner)
+        | Schema::Nullable(inner)
+        | Schema::Default(inner, _)
+        | Schema::Describe(inner, _)
+        | Schema::Refine(_, _, inner)
+        | Schema::SuperRefine(_, inner)
+        | Schema::Check(_, inner) => is_transforming(inner),
+        Schema::RecordWithKey { key, value } => is_transforming(key) || is_transforming(value),
+        Schema::Object(shape) | Schema::StrictObject(shape) | Schema::PassthroughObject(shape) => {
+            shape.iter().any(|(_, field)| is_transforming(field))
+        }
+        Schema::Union(options)
+        | Schema::DiscriminatedUnion {
+            variants: options, ..
+        } => options.iter().any(is_transforming),
+        Schema::CatchUndefined(_)
+        | Schema::CatchUndefinedWith(_, _)
+        | Schema::String { .. }
+        | Schema::Number { .. }
+        | Schema::Boolean
+        | Schema::Literal(_)
+        | Schema::Enum(_)
+        | Schema::Any
+        | Schema::Undefined => false,
     }
 }

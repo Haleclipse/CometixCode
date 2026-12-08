@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn sandbox_projection_keeps_every_field_optional() {
-        let projected = to_json_schema(sandbox_settings_schema());
+        let projected = to_json_schema(sandbox_settings_schema(), None);
         assert!(
             projected.get("required").is_none(),
             "no required keys: {projected}"

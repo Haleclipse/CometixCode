@@ -47,6 +47,10 @@ pub enum Schema {
         /// "Server name can only contain…"). The projection is unaffected.
         pattern_message: Option<&'static str>,
         format: Option<StringFormat>,
+        /// zod's `def.coerce` (`z.coerce.string()`): `String(value)` before
+        /// the type check (`schemas.js:105-109`). Still a string schema, so it
+        /// projects and counts as one — no pipe, nothing transforming.
+        coerce: bool,
     },
     /// Maps to: zod/v4 `z.number()` — a JS double; `.int()` sets `int`, which
     /// carries zod's safe-integer bounds, NOT a hand-added `maximum`.
@@ -136,10 +140,12 @@ pub enum Schema {
     /// (`EnterWorktreeTool.ts:27`) reports the thrown validator's own text, so
     /// a static string cannot stand in for it.
     SuperRefine(SuperRefineFn, Box<Schema>),
-    /// Maps to: zod/v4 `.transform(f)`. Transforms the data after validation.
-    /// zod/v4 throws on `toJSONSchema` ("Transforms cannot be represented in
-    /// JSON Schema"); `to_json_schema` mirrors that by returning an error
-    /// marker rather than a schema.
+    /// Maps to: zod/v4 `.transform(f)`, i.e. `pipe(receiver, transform(f))`.
+    /// Transforms the data after validation. `toJSONSchema` throws on it
+    /// ("Transforms cannot be represented in JSON Schema") by default, projects
+    /// the receiver under `{ io: 'input' }` and `{}` under
+    /// `{ unrepresentable: 'any' }`; `to_json_schema` mirrors all three, the
+    /// throw as an `$error` answer for the whole call.
     Transform(TransformFn, Box<Schema>),
     /// Maps to: zod/v4 `.catch(undefined)` — a failing parse resolves to
     /// `undefined` (the key vanishes) instead of reporting issues. CC's two
@@ -541,6 +547,7 @@ pub fn string() -> Schema {
         pattern: None,
         pattern_message: None,
         format: None,
+        coerce: false,
     }
 }
 
@@ -647,14 +654,16 @@ pub fn preprocess(f: PreprocessFn, inner: Schema) -> Schema {
 /// validation. The ECMAScript `String()` conversion: numbers through the
 /// carrier's `Number::toString` port, booleans/null to their literals, arrays
 /// joined by comma with null/undefined elements empty, objects to
-/// `[object Object]`. Projection is the inner string schema, exactly as zod
-/// projects coerce.
+/// `[object Object]`. Projection is the string schema's, exactly as zod
+/// projects coerce. zod also coerces an absent value (`String(undefined)` is
+/// `"undefined"`); the carrier leaves it absent, as before — CC's one use is a
+/// record's values, which are always present.
 pub fn coerce_string() -> Schema {
-    preprocess(js_string_conversion, string())
-}
-
-fn js_string_conversion(value: &serde_json::Value) -> serde_json::Value {
-    serde_json::Value::String(js_string(value))
+    let mut schema = string();
+    if let Schema::String { coerce, .. } = &mut schema {
+        *coerce = true;
+    }
+    schema
 }
 
 /// Maps to: the ECMAScript `String(value)` / `` `${value}` `` conversion.

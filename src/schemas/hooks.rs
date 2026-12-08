@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn hooks_projection_names_every_event_key() {
-        let projected = to_json_schema(hooks_schema());
+        let projected = to_json_schema(hooks_schema(), None);
         let keys = projected["propertyNames"]["anyOf"][0]["enum"]
             .as_array()
             .expect("enum keys");

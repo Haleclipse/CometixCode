@@ -141,7 +141,7 @@ mod tests {
         // the projection passes through to the inner schema: the model still
         // sees a number, the string tolerance invisible (CC doc).
         assert_eq!(
-            to_json_schema(&schema)["type"],
+            to_json_schema(&schema, None)["type"],
             serde_json::json!("integer")
         );
     }
