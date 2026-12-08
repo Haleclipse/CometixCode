@@ -1085,13 +1085,17 @@ fn claude_temp_dir() -> PathBuf {
 }
 
 /// Maps to CC `getBundledSkillsRoot()` (:365-369). The process-random nonce
-/// is the load-bearing defense against pre-created shared-temp symlink trees.
+/// is the load-bearing defense against pre-created shared-temp symlink trees:
+/// `randomBytes(16).toString('hex')`, 128 random bits as 32 hex chars.
 pub fn get_bundled_skills_root() -> PathBuf {
     static ROOT: LazyLock<PathBuf> = LazyLock::new(|| {
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).expect("crypto.randomBytes failed");
+        let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
         get_claude_temp_dir()
             .join("bundled-skills")
             .join(env!("CARGO_PKG_VERSION"))
-            .join(uuid::Uuid::new_v4().simple().to_string())
+            .join(nonce)
     });
     ROOT.clone()
 }
@@ -3181,5 +3185,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&project);
         crate::bootstrap::state::set_session_id(previous_session);
         crate::utils::plans::clear_plan_slug(Some(&session_id));
+    }
+
+    /// CC `:365-369`: `<claude temp dir>/bundled-skills/<version>/<nonce>`,
+    /// the nonce 16 random bytes in hex, fixed for the process.
+    #[test]
+    fn the_bundled_skills_root_ends_in_a_process_nonce() {
+        let root = get_bundled_skills_root();
+        assert_eq!(get_bundled_skills_root(), root);
+        let nonce = root.file_name().unwrap().to_str().unwrap();
+        assert_eq!(nonce.len(), 32, "{nonce}");
+        assert!(
+            nonce
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{nonce}"
+        );
+        let version = root.parent().unwrap();
+        assert_eq!(version.file_name().unwrap(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            version.parent().unwrap().file_name().unwrap(),
+            "bundled-skills"
+        );
+        assert_eq!(
+            version.parent().unwrap().parent().unwrap(),
+            get_claude_temp_dir().as_path()
+        );
+    }
+
+    /// CC `:1759-1773`: files under the root are readable without asking;
+    /// the root itself and a sibling nonce directory are not.
+    #[test]
+    fn bundled_skill_reference_files_are_readable() {
+        let root = get_bundled_skills_root();
+        let cwd = std::env::temp_dir();
+        let readable = |path: &Path| {
+            matches!(
+                check_readable_internal_path(&path.display().to_string(), &cwd),
+                Some(PermissionDecisionReason::Other { reason })
+                    if reason == "Bundled skill reference files are allowed for reading"
+            )
+        };
+        assert!(readable(&root.join("verify").join("SKILL.md")));
+        assert!(!readable(&root));
+        assert!(!readable(
+            &root.parent().unwrap().join("0".repeat(32)).join("SKILL.md")
+        ));
     }
 }

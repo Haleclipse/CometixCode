@@ -118,6 +118,21 @@ pub enum FeatureFlag {
     /// Maps to CC `feature('AGENT_TRIGGERS')` build feature (cron tools:
     /// `tools/ScheduleCronTool/prompt.ts:37`, `constants/tools.ts:85`).
     AgentTriggers,
+    /// Maps to CC `feature('AGENT_TRIGGERS_REMOTE')` build feature (the
+    /// schedule bundled skill: `skills/bundled/index.ts:56-63`).
+    AgentTriggersRemote,
+    /// Maps to CC `feature('BUILDING_CLAUDE_APPS')` build feature (the
+    /// claude-api bundled skill: `skills/bundled/index.ts:64-69`).
+    BuildingClaudeApps,
+    /// Maps to CC `feature('KAIROS_DREAM')` build feature (the dream bundled
+    /// skill, OR-ed with KAIROS: `skills/bundled/index.ts:35-40`).
+    KairosDream,
+    /// Maps to CC `feature('REVIEW_ARTIFACT')` build feature (the hunter
+    /// bundled skill: `skills/bundled/index.ts:41-46`).
+    ReviewArtifact,
+    /// Maps to CC `feature('RUN_SKILL_GENERATOR')` build feature (the
+    /// run-skill-generator bundled skill: `skills/bundled/index.ts:73-78`).
+    RunSkillGenerator,
     /// Maps to CC `feature('LODESTONE')` build feature (deep links:
     /// `utils/settings/types.ts:808`, `main.tsx:945/:5151`).
     Lodestone,
@@ -550,7 +565,47 @@ pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
         // Build feature, not GrowthBook: SrcRef `scripts/build.ts:81`
         // `AGENT_TRIGGERS: true`.
         enabled: true,
-        note: "Build feature: SrcRef scripts/build.ts:81, on in the official 2.1.88 build. It is the outer layer of isKairosCronEnabled() (ScheduleCronTool/prompt.ts:36-46), which every cron reader asks (tool registration, REPL's useScheduledTasks, print's scheduler), and it lets in-process teammates use the cron tools (constants/tools.ts:85-87). The /loop bundled skill (skills/bundled/index.ts:47) waits on the bundled-skill registry, not yet ported.",
+        note: "Build feature: SrcRef scripts/build.ts:81, on in the official 2.1.88 build. It is the outer layer of isKairosCronEnabled() (ScheduleCronTool/prompt.ts:36-46), which every cron reader asks (tool registration, REPL's useScheduledTasks, print's scheduler), and it lets in-process teammates use the cron tools (constants/tools.ts:85-87). It also registers the /loop bundled skill (skills/bundled/index.ts:47-55), which is not yet ported.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::AgentTriggersRemote,
+        cc_growthbook_name: "AGENT_TRIGGERS_REMOTE",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:82`
+        // `AGENT_TRIGGERS_REMOTE: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:82, on in the official 2.1.88 build. It registers the schedule bundled skill (skills/bundled/index.ts:56-63), whose own isEnabled reads GrowthBook tengu_surreal_dali (table entry RemoteTrigger, off). The skill is left for the remote-trigger series.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::BuildingClaudeApps,
+        cc_growthbook_name: "BUILDING_CLAUDE_APPS",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:64`
+        // `BUILDING_CLAUDE_APPS: true`.
+        enabled: true,
+        note: "Build feature: SrcRef scripts/build.ts:64, on in the official 2.1.88 build. It registers the claude-api bundled skill (skills/bundled/index.ts:64-69).",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::KairosDream,
+        cc_growthbook_name: "KAIROS_DREAM",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:110`
+        // `KAIROS_DREAM: isDev`, off in production.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:110 (isDev), off in production. With KAIROS it would register the dream bundled skill (skills/bundled/index.ts:35-40), a generated stub in 2.1.88.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::ReviewArtifact,
+        cc_growthbook_name: "REVIEW_ARTIFACT",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:85`
+        // `REVIEW_ARTIFACT: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:85, off in the official 2.1.88 build. It would register the hunter bundled skill (skills/bundled/index.ts:41-46), a generated stub in 2.1.88.",
+    },
+    FeatureSwitch {
+        flag: FeatureFlag::RunSkillGenerator,
+        cc_growthbook_name: "RUN_SKILL_GENERATOR",
+        // Build feature, not GrowthBook: SrcRef `scripts/build.ts:75`
+        // `RUN_SKILL_GENERATOR: false`.
+        enabled: false,
+        note: "Build feature: SrcRef scripts/build.ts:75, off in the official 2.1.88 build. It would register the run-skill-generator bundled skill (skills/bundled/index.ts:73-78), a generated stub in 2.1.88.",
     },
     FeatureSwitch {
         flag: FeatureFlag::Lodestone,
@@ -916,6 +971,11 @@ mod tests {
             "TEAMMEM",
             "CHICAGO_MCP",
             "AGENT_TRIGGERS",
+            "AGENT_TRIGGERS_REMOTE",
+            "BUILDING_CLAUDE_APPS",
+            "KAIROS_DREAM",
+            "REVIEW_ARTIFACT",
+            "RUN_SKILL_GENERATOR",
             "LODESTONE",
             "MCP_RICH_OUTPUT",
             "QUICK_SEARCH",

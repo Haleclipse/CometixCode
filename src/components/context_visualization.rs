@@ -26,13 +26,14 @@ pub struct ContextVisualizationProps {
 }
 
 pub trait ContextSourceItem: Clone {
-    fn source(&self) -> ContextSource;
+    /// The source `getSourceDisplayName` names; `None` where it has no case.
+    fn source(&self) -> Option<ContextSource>;
     fn tokens(&self) -> u64;
 }
 
 impl ContextSourceItem for ContextAgentInfo {
-    fn source(&self) -> ContextSource {
-        self.source
+    fn source(&self) -> Option<ContextSource> {
+        Some(self.source)
     }
 
     fn tokens(&self) -> u64 {
@@ -41,8 +42,8 @@ impl ContextSourceItem for ContextAgentInfo {
 }
 
 impl ContextSourceItem for ContextSkillFrontmatterInfo {
-    fn source(&self) -> ContextSource {
-        self.source
+    fn source(&self) -> Option<ContextSource> {
+        crate::utils::analyze_context::command_source(self.source)
     }
 
     fn tokens(&self) -> u64 {
@@ -53,9 +54,14 @@ impl ContextSourceItem for ContextSkillFrontmatterInfo {
 /// Maps to: CC `ContextVisualization.tsx#groupBySource`.
 pub fn group_by_source<T: ContextSourceItem>(items: &[T]) -> Vec<(String, Vec<T>)> {
     let mut groups: BTreeMap<String, Vec<T>> = BTreeMap::new();
+    // An item without a display name lands in CC's `undefined` group, which
+    // `SOURCE_DISPLAY_ORDER` never lists.
     for item in items {
+        let Some(source) = item.source() else {
+            continue;
+        };
         groups
-            .entry(item.source().display_name().to_string())
+            .entry(source.display_name().to_string())
             .or_default()
             .push(item.clone());
     }
@@ -543,7 +549,7 @@ mod tests {
                 included_skills: 1,
                 tokens: 80,
                 skill_frontmatter: vec![ContextSkillFrontmatterInfo {
-                    source: ContextSource::User,
+                    source: crate::commands::CommandSource::UserSettings,
                     name: "rust".to_string(),
                     tokens: 80,
                 }],
@@ -629,5 +635,48 @@ mod tests {
             "canvas=\n{text}"
         );
         assert_eq!(rows[2], "└ /repo/CLAUDE.md: 6k tokens", "canvas=\n{text}");
+    }
+
+    /// CC `:85-111` with `getSourceDisplayName` (`settings/constants.ts:46-65`):
+    /// a bundled, MCP or builtin skill has no display name, so its group
+    /// never shows; the named sources keep CC's order.
+    #[test]
+    fn skills_without_a_display_name_are_left_out_of_the_groups() {
+        use crate::commands::CommandSource;
+        let skill = |name: &str, source| ContextSkillFrontmatterInfo {
+            source,
+            name: name.to_string(),
+            tokens: 10,
+        };
+        let groups = group_by_source(&[
+            skill("simplify", CommandSource::Bundled),
+            skill("mine", CommandSource::UserSettings),
+            skill("server:prompt", CommandSource::Mcp),
+            skill("team", CommandSource::ProjectSettings),
+            skill("plugin:skill", CommandSource::Plugin),
+            skill("init", CommandSource::Builtin),
+            skill("policy", CommandSource::PolicySettings),
+        ]);
+        let shown = groups
+            .iter()
+            .map(|(source, items)| {
+                (
+                    source.as_str(),
+                    items
+                        .iter()
+                        .map(|item| item.name.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [
+                ("Project", vec!["team"]),
+                ("User", vec!["mine"]),
+                ("Managed", vec!["policy"]),
+                ("Plugin", vec!["plugin:skill"]),
+            ]
+        );
     }
 }

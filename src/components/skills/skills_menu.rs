@@ -21,7 +21,6 @@ pub enum SkillMenuSource {
     LocalSettings,
     FlagSettings,
     Plugin,
-    Bundled,
     Mcp,
 }
 
@@ -83,7 +82,6 @@ fn source_title(source: SkillMenuSource) -> &'static str {
         SkillMenuSource::LocalSettings => "Project, gitignored skills",
         SkillMenuSource::FlagSettings => "Cli flag skills",
         SkillMenuSource::Plugin => "Plugin skills",
-        SkillMenuSource::Bundled => "Built-in skills",
         SkillMenuSource::Mcp => "MCP skills",
     }
 }
@@ -92,7 +90,7 @@ fn source_title(source: SkillMenuSource) -> &'static str {
 ///
 /// `getSkillsPath` itself is the loader's, imported here exactly as CC imports
 /// it from `loadSkillsDir.js`. Only the UI-enum → `SettingSource` projection is
-/// local, plus the port-only `Bundled` group, which CC's switch has no arm for.
+/// local. Bundled skills have no group (`SkillsMenu.tsx:80-101`).
 fn skills_path(source: SkillMenuSource, directory: &str) -> String {
     use crate::utils::settings::constants::SettingSource;
 
@@ -113,7 +111,6 @@ fn skills_path(source: SkillMenuSource, directory: &str) -> String {
             get_skills_path(SkillsPathSource::Setting(SettingSource::Flag), directory)
         }
         SkillMenuSource::Plugin => get_skills_path(SkillsPathSource::Plugin, directory),
-        SkillMenuSource::Bundled => PathBuf::from("bundled"),
         SkillMenuSource::Mcp => PathBuf::new(),
     };
     get_display_path(&path.display().to_string())
@@ -228,7 +225,6 @@ pub fn SkillsMenu<'a>(
         SkillMenuSource::UserSettings,
         SkillMenuSource::PolicySettings,
         SkillMenuSource::Plugin,
-        SkillMenuSource::Bundled,
         SkillMenuSource::Mcp,
     ];
     let rows = order.into_iter().filter_map(|source| {

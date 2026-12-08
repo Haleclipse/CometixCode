@@ -1743,7 +1743,6 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     // the remaining startup work so they run in parallel, then join before
     // settings/auth initialization below. This must never run from TUI update.
     utils::secure_storage::keychain_prefetch::start_keychain_prefetch();
-    plugins::bundled::init_builtin_plugins();
     if let Err(error) = apply_live_startup_flags(&argv) {
         eprintln!("{error}");
         utils::cleanup_registry::exit_process(1);
@@ -1829,6 +1828,15 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     start_oauth_account_info_populate(rt.handle());
     if let Some(exit_code) = commands::mcp::xaa_idp_command::maybe_run_mcp_xaa_cli(&argv, &rt) {
         utils::cleanup_registry::exit_process(exit_code);
+    }
+
+    // Maps to: CC `main.tsx:2818-2825`: built-in plugins and bundled skills
+    // register before `setup()` and the first `getCommands()`, which
+    // memoizes the command table per cwd — except under the `local-agent`
+    // entrypoint, which an outside launcher sets.
+    if crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() != Some("local-agent") {
+        plugins::bundled::init_builtin_plugins();
+        crate::skills::bundled::init_bundled_skills();
     }
 
     // Maps to: CC main.tsx `[STARTUP] Running setup()...`

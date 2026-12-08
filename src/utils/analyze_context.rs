@@ -93,9 +93,12 @@ pub struct ContextMemoryFileInfo {
     pub tokens: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextSkillFrontmatterInfo {
-    pub source: ContextSource,
+    /// CC `skill.source` (`analyzeContext.ts:589-594`): the command's own
+    /// source, which `getSourceDisplayName` may have no name for
+    /// ([`command_source`]).
+    pub source: CommandSource,
     pub name: String,
     pub tokens: u64,
 }
@@ -244,13 +247,19 @@ fn agent_source(source: AgentDefinitionSource) -> ContextSource {
     }
 }
 
-fn command_source(source: CommandSource) -> ContextSource {
+/// Maps to CC `getSourceDisplayName(skill.source)` (`settings/constants.ts:46-65`)
+/// for a skill's command source: it names the settings sources and
+/// `'plugin'`, and has no case for `'bundled'`, `'mcp'` or `'builtin'`, so
+/// those skills get `undefined` — left out of `/context`'s groups
+/// (`ContextVisualization.tsx:85-111`) and printed as `undefined` in its
+/// markdown table (`context-noninteractive.ts:286`).
+pub fn command_source(source: CommandSource) -> Option<ContextSource> {
     match source {
-        CommandSource::ProjectSettings => ContextSource::Project,
-        CommandSource::UserSettings => ContextSource::User,
-        CommandSource::PolicySettings => ContextSource::Managed,
-        CommandSource::Plugin | CommandSource::Mcp => ContextSource::Plugin,
-        CommandSource::Builtin | CommandSource::Bundled => ContextSource::BuiltIn,
+        CommandSource::ProjectSettings => Some(ContextSource::Project),
+        CommandSource::UserSettings => Some(ContextSource::User),
+        CommandSource::PolicySettings => Some(ContextSource::Managed),
+        CommandSource::Plugin => Some(ContextSource::Plugin),
+        CommandSource::Builtin | CommandSource::Bundled | CommandSource::Mcp => None,
     }
 }
 
@@ -652,7 +661,7 @@ pub fn analyze_context_usage(input: AnalyzeContextUsageInput<'_>) -> ContextData
     let skill_frontmatter = skill_commands
         .iter()
         .map(|command| ContextSkillFrontmatterInfo {
-            source: command_source(command.source),
+            source: command.source,
             name: crate::commands::get_command_name(command).to_string(),
             tokens: (crate::services::token_estimation::rough_token_count_estimation(&format!(
                 "{} {} {}",

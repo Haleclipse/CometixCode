@@ -22,6 +22,8 @@ pub struct BuiltinPluginDefinition {
     pub description: String,
     /// Maps to CC `BuiltinPluginDefinition.version`.
     pub version: Option<String>,
+    /// Maps to CC `BuiltinPluginDefinition.skills` (`types/plugin.ts:26`).
+    pub skills: Vec<crate::skills::bundled_skills::BundledSkillDefinition>,
     /// Maps to CC `BuiltinPluginDefinition.hooks`.
     pub hooks: Option<Value>,
     /// Maps to CC `BuiltinPluginDefinition.mcpServers`.
@@ -38,6 +40,7 @@ impl BuiltinPluginDefinition {
             name: name.into(),
             description: description.into(),
             version: None,
+            skills: Vec::new(),
             hooks: None,
             mcp_servers: None,
             is_available: None,
@@ -159,6 +162,22 @@ fn get_builtin_plugins_from_settings_and_definitions<'a>(
     }
 
     result
+}
+
+/// Maps to: CC `plugins/builtinPlugins.ts#getBuiltinPluginSkillCommands`
+/// (`:108-123`): the skills of the enabled builtin plugins, as commands.
+pub fn get_builtin_plugin_skill_commands() -> Vec<crate::commands::Command> {
+    let BuiltinPluginsResult { enabled, .. } = get_builtin_plugins();
+    let mut commands = Vec::new();
+    for plugin in enabled {
+        let Some(definition) = get_builtin_plugin_definition(&plugin.name) else {
+            continue;
+        };
+        for skill in definition.skills {
+            commands.push(crate::commands::Command::from_builtin_plugin_skill(skill));
+        }
+    }
+    commands
 }
 
 /// Clear the built-in plugin registry.

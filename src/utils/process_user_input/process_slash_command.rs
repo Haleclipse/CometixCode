@@ -578,15 +578,7 @@ pub(crate) fn prompt_slash_command_messages(
     if let Some(skill) = &command.prompt_command {
         skill.register_skill_hooks(&crate::bootstrap::state::get_session_id());
     }
-    let source = match command.source {
-        commands::CommandSource::Builtin => "builtin",
-        commands::CommandSource::PolicySettings => "policySettings",
-        commands::CommandSource::UserSettings => "userSettings",
-        commands::CommandSource::ProjectSettings => "projectSettings",
-        commands::CommandSource::Plugin => "plugin",
-        commands::CommandSource::Bundled => "bundled",
-        commands::CommandSource::Mcp => "mcp",
-    };
+    let source = command.source.official_name();
     let skill_content = prompt
         .iter()
         .filter_map(|block| match block {

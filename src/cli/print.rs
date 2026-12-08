@@ -243,7 +243,6 @@ pub fn run(config: &CliConfig) -> i32 {
     // at once in print mode, `:887-895`, so print registers none).
     crate::utils::process_signals::on_exit(crate::main::reset_cursor);
     crate::utils::secure_storage::keychain_prefetch::start_keychain_prefetch();
-    crate::plugins::bundled::init_builtin_plugins();
     if let Err(error) = crate::main::apply_live_startup_flags(&config.argv) {
         return fail(&error);
     }
@@ -339,6 +338,12 @@ pub fn run(config: &CliConfig) -> i32 {
         Ok(schema) => schema,
         Err(error) => return fail(&error),
     };
+    // CC `main.tsx:2818-2825`, as in `main::run`: before setup (whose session
+    // switch the resume load below carries) and the first `getCommands()`.
+    if crate::utils::process_env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() != Some("local-agent") {
+        crate::plugins::bundled::init_builtin_plugins();
+        crate::skills::bundled::init_bundled_skills();
+    }
     let resume_seed = if input_format == "stream-json" {
         None
     } else {
@@ -4554,10 +4559,12 @@ fn context_usage_response(context: &crate::tool::ToolUseContext) -> serde_json::
                 "totalSkills": skills.total_skills,
                 "includedSkills": skills.included_skills,
                 "tokens": skills.tokens,
+                // CC `print.ts:2975` spreads `collectContextData`'s result:
+                // each skill's `source` is the command's own string.
                 "skillFrontmatter": skills.skill_frontmatter.into_iter().map(|skill| {
                     serde_json::json!({
                         "name": skill.name,
-                        "source": skill.source.display_name(),
+                        "source": skill.source.official_name(),
                         "tokens": skill.tokens,
                     })
                 }).collect::<Vec<_>>(),
@@ -17361,6 +17368,50 @@ mod tests {
             .is_none()
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// CC `print.ts:2961-2975` spreads `collectContextData`'s result, so each
+    /// listed skill's `source` is the command's own string (`bundled`,
+    /// `projectSettings`), not `/context`'s display name.
+    #[test]
+    fn context_usage_lists_each_skill_with_its_command_source() {
+        use crate::skills::bundled_skills::{BundledSkillDefinition, register_bundled_skill};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _project = crate::utils::test_env::TempProjectDir::with_files(&[(
+            ".claude/skills/mine/SKILL.md",
+            "---\ndescription: Mine\n---\nMine",
+        )]);
+        fn fixture(
+            _args: &str,
+            _context: &crate::tool::ToolUseContext,
+        ) -> anyhow::Result<Vec<crate::types::message::UserContent>> {
+            Ok(Vec::new())
+        }
+        register_bundled_skill(BundledSkillDefinition::new("fixture", "Fixture", fixture));
+        crate::commands::clear_commands_cache();
+
+        let response = context_usage_response(&crate::tool::ToolUseContext::default());
+        let sources = response["skills"]["skillFrontmatter"]
+            .as_array()
+            .expect("the skills")
+            .iter()
+            .map(|skill| {
+                (
+                    skill["name"].as_str().unwrap().to_string(),
+                    skill["source"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            sources.contains(&("fixture".to_string(), "bundled".to_string())),
+            "{sources:?}"
+        );
+        assert!(
+            sources.contains(&("mine".to_string(), "projectSettings".to_string())),
+            "{sources:?}"
+        );
     }
 }
 

@@ -1719,6 +1719,16 @@ fn PluginComponentsDisplay(
                         .ok_or_else(|| {
                             anyhow::anyhow!("Built-in plugin {} not found", plugin.name)
                         })?;
+                        // CC `ManagePlugins.tsx:257`, `:266`: its skills'
+                        // names, ahead of the hooks and MCP servers.
+                        let skill_names = def
+                            .skills
+                            .iter()
+                            .map(|skill| Value::String(skill.name.to_string()))
+                            .collect::<Vec<_>>();
+                        if !skill_names.is_empty() {
+                            values.push(("Skills".into(), skill_names));
+                        }
                         for (label, value) in
                             [("Hooks", def.hooks), ("MCP Servers", def.mcp_servers)]
                         {
@@ -2080,5 +2090,46 @@ mod tests {
             *events.lock().unwrap(),
             vec!["search:true", "search:false", "menu"]
         );
+    }
+
+    /// CC `ManagePlugins.tsx:254-270`: a builtin plugin's components are its
+    /// skills' names, then its hooks and MCP servers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_builtin_plugin_lists_its_skills_before_its_hooks() {
+        use crate::skills::bundled_skills::BundledSkillDefinition;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        fn fixture(
+            _args: &str,
+            _context: &crate::tool::ToolUseContext,
+        ) -> anyhow::Result<Vec<crate::types::message::UserContent>> {
+            Ok(Vec::new())
+        }
+        let mut definition =
+            crate::plugins::builtin_plugins::BuiltinPluginDefinition::new("Skilled", "With skills");
+        definition.skills = vec![
+            BundledSkillDefinition::new("first", "First", fixture),
+            BundledSkillDefinition::new("second", "Second", fixture),
+        ];
+        definition.hooks = Some(serde_json::json!({"Stop": []}));
+        crate::plugins::builtin_plugins::register_builtin_plugin(definition);
+        let mut app = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                PluginComponentsDisplay(
+                    plugin: Some(plugin("Skilled", "builtin").plugin),
+                    marketplace: "builtin".to_string(),
+                )
+            }
+        };
+        let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
+        eprintln!("waiting for the installed components");
+        let text = loop {
+            let frame = frames.next().await.expect("the components").to_string();
+            if frame.contains("Installed components:") {
+                break frame;
+            }
+        };
+        let skills = text.find("• Skills: first, second").expect(&text);
+        let hooks = text.find("• Hooks: Stop").expect(&text);
+        assert!(skills < hooks, "{text}");
     }
 }

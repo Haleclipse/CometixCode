@@ -5,12 +5,12 @@
 //! Cometix mirrors that ownership: command consumers receive a launch snapshot;
 //! they do not read a second UI-only builtin registry.
 //!
-//! Bundled/workflow command producers remain an explicit follow-up at
-//! `load_all_commands`; the plugin command/skill readers are source-owned and
-//! already participate in this aggregate. This module wires the complete
-//! direct/provider command catalog, official runtime filters, aliases, and
-//! safety predicates without pretending that unported `load()/call()`
-//! implementations succeed.
+//! Bundled skills and builtin plugin skills head `load_all_commands`; the
+//! workflow producer is off with `WORKFLOW_SCRIPTS`; the plugin command/skill
+//! readers are source-owned and already participate in this aggregate. This
+//! module wires the complete direct/provider command catalog, official
+//! runtime filters, aliases, and safety predicates without pretending that
+//! unported `load()/call()` implementations succeed.
 
 pub mod add_dir;
 pub mod advisor;
@@ -80,6 +80,21 @@ pub enum CommandSource {
     Plugin,
     Bundled,
     Mcp,
+}
+
+impl CommandSource {
+    /// CC's `Command.source` string.
+    pub fn official_name(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::PolicySettings => "policySettings",
+            Self::UserSettings => "userSettings",
+            Self::ProjectSettings => "projectSettings",
+            Self::Plugin => "plugin",
+            Self::Bundled => "bundled",
+            Self::Mcp => "mcp",
+        }
+    }
 }
 
 /// Maps to: CC `types/command.ts::CommandAvailability`.
@@ -206,6 +221,10 @@ pub struct Command {
     /// connection it was fetched from and the server's prompt name
     /// (`client.ts:2073-2093`). `None` for every other command.
     pub mcp_prompt: Option<McpPromptBinding>,
+    /// What a bundled skill's `getPromptForCommand` closes over
+    /// (`skills/bundledSkills.ts:53-73`, `plugins/builtinPlugins.ts:158`).
+    /// `None` for every other command.
+    pub bundled_skill: Option<crate::skills::bundled_skills::BundledSkillBinding>,
 }
 
 impl PartialEq for Command {
@@ -242,6 +261,7 @@ impl PartialEq for Command {
             && self.plugin_info == other.plugin_info
             && self.plugin_context == other.plugin_context
             && self.mcp_prompt == other.mcp_prompt
+            && self.bundled_skill == other.bundled_skill
     }
 }
 
@@ -282,6 +302,7 @@ impl Command {
             plugin_info: None,
             plugin_context: None,
             mcp_prompt: None,
+            bundled_skill: None,
         }
     }
 
@@ -437,6 +458,7 @@ impl Command {
                 connection: client.clone(),
                 prompt_name: prompt_name.to_string(),
             }),
+            bundled_skill: None,
         }
     }
 
@@ -497,6 +519,83 @@ impl Command {
             plugin_info: None,
             plugin_context: None,
             mcp_prompt: None,
+            bundled_skill: None,
+        }
+    }
+
+    /// Maps to: CC `registerBundledSkill`'s command (`bundledSkills.ts:75-98`).
+    pub(crate) fn from_bundled_skill(
+        definition: crate::skills::bundled_skills::BundledSkillDefinition,
+    ) -> Self {
+        let aliases = definition
+            .aliases
+            .iter()
+            .copied()
+            .map(Cow::Borrowed)
+            .collect();
+        let files = definition.files;
+        Self {
+            aliases,
+            ..Self::from_skill_definition(definition, files)
+        }
+    }
+
+    /// Maps to: CC `skillDefinitionToCommand` (`plugins/builtinPlugins.ts:132-160`),
+    /// a builtin plugin's skill: as a bundled skill's command, but without
+    /// the aliases and with the definition's own `getPromptForCommand`, so its
+    /// files are never extracted. `isEnabled ?? (() => true)` is the absent
+    /// check's default.
+    pub(crate) fn from_builtin_plugin_skill(
+        definition: crate::skills::bundled_skills::BundledSkillDefinition,
+    ) -> Self {
+        Self::from_skill_definition(definition, &[])
+    }
+
+    fn from_skill_definition(
+        definition: crate::skills::bundled_skills::BundledSkillDefinition,
+        files: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        Self {
+            name: Cow::Borrowed(definition.name),
+            aliases: Vec::new(),
+            description: definition.description,
+            description_resolver: None,
+            has_user_specified_description: true,
+            argument_hint: definition.argument_hint.map(Cow::Borrowed),
+            argument_hint_resolver: None,
+            arg_names: Vec::new(),
+            when_to_use: definition.when_to_use,
+            version: None,
+            disable_model_invocation: definition.disable_model_invocation,
+            user_invocable: definition.user_invocable,
+            loaded_from: Some(crate::skills::load_skills_dir::SkillLoadedFrom::Bundled),
+            user_facing_name: None,
+            kind: CommandKind::Prompt,
+            source: CommandSource::Bundled,
+            availability: Vec::new(),
+            is_enabled: definition.is_enabled,
+            get_prompt_for_command: Some(crate::skills::bundled_skills::get_bundled_skill_prompt),
+            call: None,
+            is_hidden: !definition.user_invocable,
+            hidden_resolver: None,
+            immediate: false,
+            supports_non_interactive: false,
+            progress_message: Some(Cow::Borrowed("running")),
+            content_length: Some(0),
+            disable_non_interactive: false,
+            allowed_tools: definition
+                .allowed_tools
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect(),
+            prompt_command: None,
+            plugin_info: None,
+            plugin_context: None,
+            mcp_prompt: None,
+            bundled_skill: Some(crate::skills::bundled_skills::BundledSkillBinding::new(
+                definition.get_prompt_for_command,
+                files,
+            )),
         }
     }
 }
@@ -1052,10 +1151,17 @@ fn load_all_commands(cwd: &Path) -> Vec<Command> {
         }
     }
 
-    let mut loaded = crate::skills::load_skills_dir::get_skill_dir_commands(cwd)
-        .into_iter()
-        .map(Command::from_skill)
-        .collect::<Vec<_>>();
+    // CC `commands.ts:449-469` order: bundled skills, builtin plugin skills,
+    // skill-directory commands, (workflow commands, off: `WORKFLOW_SCRIPTS`),
+    // plugin commands, plugin skills, then `COMMANDS()`. The first two are
+    // registered synchronously at startup (`getSkills`, `:373-376`).
+    let mut loaded = crate::skills::bundled_skills::get_bundled_skills();
+    loaded.extend(crate::plugins::builtin_plugins::get_builtin_plugin_skill_commands());
+    loaded.extend(
+        crate::skills::load_skills_dir::get_skill_dir_commands(cwd)
+            .into_iter()
+            .map(Command::from_skill),
+    );
     let plugin_results = crate::utils::process_runtime::block_on_from_sync(async {
         futures::join!(
             crate::utils::plugins::load_plugin_commands::get_plugin_commands(),
@@ -2307,5 +2413,129 @@ mod tests {
         assert!(skill_names().is_empty());
         let _feature = FeatureOverrideGuard::set(FeatureFlag::McpSkills, true);
         assert_eq!(skill_names(), ["mcp:enabled"]);
+    }
+
+    fn fixture_prompt(
+        args: &str,
+        _context: &crate::tool::ToolUseContext,
+    ) -> anyhow::Result<Vec<crate::types::message::UserContent>> {
+        Ok(vec![crate::types::message::UserContent::Text(format!(
+            "fixture {args}"
+        ))])
+    }
+
+    /// CC `commands.ts:449-469`: bundled skills head the table, then the
+    /// builtin plugins' skills, then the skill directories; a user skill of
+    /// the same name stays listed but `findCommand` takes the bundled one.
+    /// A builtin plugin's skill drops the aliases and keeps its files
+    /// unextracted (`builtinPlugins.ts:132-160`).
+    #[test]
+    fn bundled_and_builtin_plugin_skills_head_the_command_table() {
+        use crate::skills::bundled_skills::{BundledSkillDefinition, register_bundled_skill};
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[(
+            ".claude/skills/fixture/SKILL.md",
+            "---\ndescription: The user's fixture\n---\nUser fixture",
+        )]);
+        register_bundled_skill(BundledSkillDefinition::new(
+            "fixture",
+            "Bundled fixture",
+            fixture_prompt,
+        ));
+        let mut plugin = crate::plugins::builtin_plugins::BuiltinPluginDefinition::new(
+            "builtin-fixture",
+            "A builtin plugin",
+        );
+        plugin.skills = vec![BundledSkillDefinition {
+            aliases: &["pf"],
+            files: &[("SKILL.md", "never written")],
+            ..BundledSkillDefinition::new("plugin-fixture", "Plugin fixture", fixture_prompt)
+        }];
+        crate::plugins::builtin_plugins::register_builtin_plugin(plugin);
+        clear_commands_cache();
+
+        let catalog = get_commands(project.path());
+        let names = catalog
+            .iter()
+            .map(|command| command.name.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names[..3],
+            ["fixture", "plugin-fixture", "fixture"],
+            "{names:?}"
+        );
+        assert_eq!(catalog[2].source, CommandSource::ProjectSettings);
+        assert_eq!(
+            find_command("fixture", &catalog).unwrap().source,
+            CommandSource::Bundled
+        );
+
+        let plugin_skill = &catalog[1];
+        assert_eq!(plugin_skill.source, CommandSource::Bundled);
+        assert!(plugin_skill.aliases.is_empty());
+        let blocks = (plugin_skill.get_prompt_for_command.unwrap())(
+            plugin_skill,
+            "x",
+            &crate::tool::ToolUseContext::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            blocks,
+            [crate::types::message::UserContent::Text(
+                "fixture x".to_string()
+            )]
+        );
+        assert!(
+            !crate::skills::bundled_skills::get_bundled_skill_extract_dir("plugin-fixture")
+                .exists()
+        );
+    }
+
+    /// CC `commands.ts:476-517`: a bundled skill's `isEnabled` is asked on
+    /// every `getCommands`, past the cached table.
+    #[test]
+    fn a_bundled_skill_is_enabled_per_call() {
+        use crate::skills::bundled_skills::{BundledSkillDefinition, register_bundled_skill};
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+        register_bundled_skill(BundledSkillDefinition {
+            is_enabled: Some(|| {
+                crate::utils::feature_flags::feature_enabled(FeatureFlag::BuildingClaudeApps)
+            }),
+            ..BundledSkillDefinition::new("gated-fixture", "Gated", fixture_prompt)
+        });
+        clear_commands_cache();
+        let listed = || find_command("gated-fixture", &get_commands(project.path())).is_some();
+        assert!(listed());
+        let _off = FeatureOverrideGuard::set(FeatureFlag::BuildingClaudeApps, false);
+        assert!(!listed());
+    }
+
+    /// CC `commands.ts:563-581`, `:749-751`: a bundled skill the model may
+    /// invoke reaches the Skill tool's listing, its description saying where
+    /// it comes from; and both reach the SDK's skills (`:586-606`).
+    #[test]
+    fn a_bundled_skill_is_listed_for_the_skill_tool() {
+        use crate::skills::bundled_skills::{BundledSkillDefinition, register_bundled_skill};
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = crate::utils::test_env::TempProjectDir::with_files(&[]);
+        register_bundled_skill(BundledSkillDefinition::new(
+            "listed-fixture",
+            "Listed",
+            fixture_prompt,
+        ));
+        register_bundled_skill(BundledSkillDefinition {
+            disable_model_invocation: true,
+            ..BundledSkillDefinition::new("user-only-fixture", "User only", fixture_prompt)
+        });
+        clear_commands_cache();
+        let listed = get_skill_tool_commands(project.path());
+        let fixture = find_command("listed-fixture", &listed).expect("listed");
+        assert_eq!(format_description_with_source(fixture), "Listed (bundled)");
+        assert!(find_command("user-only-fixture", &listed).is_none());
+
+        let sdk_skills = get_slash_command_tool_skills(project.path());
+        assert!(find_command("listed-fixture", &sdk_skills).is_some());
+        assert!(find_command("user-only-fixture", &sdk_skills).is_some());
     }
 }

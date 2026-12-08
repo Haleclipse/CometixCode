@@ -197,10 +197,13 @@ pub fn format_context_as_markdown_table(data: &ContextData) -> String {
         output.push_str("| Skill | Source | Tokens |\n");
         output.push_str("|-------|--------|--------|\n");
         for skill in &skills.skill_frontmatter {
+            // CC `:286` interpolates `getSourceDisplayName(skill.source)`,
+            // which is `undefined` for a bundled, MCP or builtin skill.
             output.push_str(&format!(
                 "| {} | {} | {} |\n",
                 skill.name,
-                skill.source.display_name(),
+                crate::utils::analyze_context::command_source(skill.source)
+                    .map_or("undefined", |source| source.display_name()),
                 format_tokens(skill.tokens)
             ));
         }
@@ -309,5 +312,38 @@ mod tests {
         assert!(output.contains("| Messages | 1k | 10.0% |"));
         assert!(output.contains("| Free space | 9k | 90.0% |"));
         assert!(output.contains("| Project | /repo/CLAUDE.md | 200 |"));
+    }
+
+    /// CC `:281-289`: a skill's source column is `getSourceDisplayName`,
+    /// which has no name for a bundled or MCP skill — JS prints `undefined`.
+    #[test]
+    fn a_bundled_skill_has_an_undefined_source_in_the_table() {
+        use crate::commands::CommandSource;
+        use crate::utils::analyze_context::{ContextSkillFrontmatterInfo, ContextSkillsInfo};
+        let skill = |name: &str, source| ContextSkillFrontmatterInfo {
+            source,
+            name: name.to_string(),
+            tokens: 50,
+        };
+        let data = ContextData {
+            skills: Some(ContextSkillsInfo {
+                total_skills: 3,
+                included_skills: 3,
+                tokens: 150,
+                skill_frontmatter: vec![
+                    skill("mine", CommandSource::UserSettings),
+                    skill("simplify", CommandSource::Bundled),
+                    skill("server:prompt", CommandSource::Mcp),
+                ],
+            }),
+            ..ContextData::default()
+        };
+        let output = format_context_as_markdown_table(&data);
+        assert!(output.contains("| mine | User | 50 |"), "{output}");
+        assert!(output.contains("| simplify | undefined | 50 |"), "{output}");
+        assert!(
+            output.contains("| server:prompt | undefined | 50 |"),
+            "{output}"
+        );
     }
 }
