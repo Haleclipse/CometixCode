@@ -631,8 +631,10 @@ fn extra_known_marketplaces_settings_key_check(
 /// Build-time gates, frozen at first access exactly as CC's memoized
 /// lazySchema freezes module-load state:
 /// - `CLAUDE_CODE_ENABLE_XAA` env → `xaaIdp`
-/// - `USER_TYPE=ant` → `classifierPermissionsEnabled`, the `max` effort
-///   level, and the `autoMode.deny` back-compat alias
+/// - `USER_TYPE=ant` → `classifierPermissionsEnabled` and the `autoMode.deny`
+///   back-compat alias. CC's `effortLevel` also adds `max` only for ant
+///   (`types.ts:703-711`); here it always takes `xhigh` and `max`, the
+///   2.1.198 effort policy `utils/ultracode.rs` carries.
 /// - `feature('TRANSCRIPT_CLASSIFIER')` (on) → `skipAutoPermissionPrompt`,
 ///   `useAutoModeDuringPlan`, `autoMode`
 /// - `feature('KAIROS') || feature('KAIROS_BRIEF')` (Brief on) → `defaultView`
@@ -644,8 +646,8 @@ fn extra_known_marketplaces_settings_key_check(
 ///   off here until its runtime is ported (a registered deviation), and the
 ///   shape has no `voiceEnabled` where CC's does.
 ///
-/// `enabledPlugins`' `z.undefined()` union arm is unreachable from JSON input
-/// (no JSON value parses to undefined) and is not mirrored.
+/// The shape also has two keys CC's lacks: `ultracode` (the same 2.1.198
+/// policy) and `promptCache1h` (`@cometix offset`, see `Settings`).
 pub fn settings_schema() -> &'static crate::utils::zod::Schema {
     static SCHEMA: std::sync::OnceLock<crate::utils::zod::Schema> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| {
@@ -950,6 +952,7 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
                 zod::record(zod::union(vec![
                     zod::array(zod::string()),
                     zod::boolean(),
+                    zod::undefined(),
                 ]))
                 .optional()
                 .describe(
@@ -1404,6 +1407,75 @@ mod zod_schema_tests {
     use super::*;
     use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::FeatureOverrideGuard;
+
+    /// CC 2.1.88's `toJSONSchema(SettingsSchema())` for this build's audience,
+    /// written by `jsonStringify(…, null, 2)`: the output of
+    /// `tests/fixtures/oracles/generators/z_settings_json_schema_oracle.mjs`
+    /// under the production build's features (Node and Bun agree).
+    fn cc_settings_json_schema() -> &'static str {
+        if crate::utils::build_profile::build_audience().is_internal() {
+            include_str!(
+                "../../../tests/fixtures/oracles/settings-json-schema-2.1.88/ant-output.json"
+            )
+        } else {
+            include_str!(
+                "../../../tests/fixtures/oracles/settings-json-schema-2.1.88/external-output.json"
+            )
+        }
+    }
+
+    /// The projection is CC's, byte for byte and in key order, but for the
+    /// shape's registered differences, each asserted present before it is set
+    /// aside: CC's `voiceEnabled` (VOICE_MODE kept off), this port's
+    /// `promptCache1h` (`@cometix offset`) and `ultracode`, and `effortLevel`'s
+    /// 2.1.198 levels.
+    #[test]
+    fn settings_schema_projects_as_cc_s() {
+        use crate::utils::slow_operations::json_stringify;
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _xaa = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_ENABLE_XAA");
+        let oracle = cc_settings_json_schema();
+        let mut expected: serde_json::Value = serde_json::from_str(oracle).unwrap();
+        // The comparison below goes through `json_stringify`; it must write
+        // CC's own text back unchanged.
+        assert_eq!(json_stringify(&expected, 2), oracle.trim_end());
+
+        let mut actual = crate::utils::zod::to_json_schema(settings_schema());
+        let properties =
+            |value: &mut serde_json::Value| value["properties"].as_object_mut().unwrap().clone();
+        let mut cc_properties = properties(&mut expected);
+        assert!(cc_properties.shift_remove("voiceEnabled").is_some());
+        expected["properties"] = serde_json::Value::Object(cc_properties);
+        let mut port_properties = properties(&mut actual);
+        for key in ["promptCache1h", "ultracode"] {
+            assert!(port_properties.shift_remove(key).is_some(), "{key}");
+        }
+        assert_eq!(
+            port_properties["effortLevel"]["enum"],
+            serde_json::json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        port_properties["effortLevel"]["enum"] =
+            expected["properties"]["effortLevel"]["enum"].clone();
+        actual["properties"] = serde_json::Value::Object(port_properties);
+
+        let (actual, expected) = (json_stringify(&actual, 2), json_stringify(&expected, 2));
+        let differing: Vec<String> = actual
+            .lines()
+            .zip(expected.lines())
+            .enumerate()
+            .filter(|(_, (a, e))| a != e)
+            .take(12)
+            .map(|(i, (a, e))| format!("line {}: {a:?} != {e:?}", i + 1))
+            .collect();
+        assert!(
+            actual == expected,
+            "{} vs {} lines; first differences: {differing:#?}",
+            actual.lines().count(),
+            expected.lines().count()
+        );
+    }
 
     /// Maps to: CC `EnvironmentVariablesSchema` — `z.coerce.string()` values:
     /// JSON authors write numbers/booleans, the schema coerces them through

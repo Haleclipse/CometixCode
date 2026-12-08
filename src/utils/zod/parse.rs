@@ -185,6 +185,15 @@ fn parse_at(
         // z.any()/z.unknown() preserve undefined; an optional object field
         // must remain absent rather than becoming an explicit null.
         Schema::Any => Ok(input.cloned()),
+        // zod/v4 `$ZodUndefined`: only an absent value passes; anything else
+        // is `invalid_type` expecting `undefined` (fixture: undefined_bad).
+        Schema::Undefined => match input {
+            None => Ok(None),
+            Some(_) => {
+                issues.push(type_error(path, "undefined", input));
+                Err(())
+            }
+        },
         Schema::String {
             check_order,
             min_length,
@@ -331,6 +340,7 @@ fn parse_at(
             nonnegative,
             min,
             max,
+            ..
         } => {
             let Some(n) = input.and_then(Value::as_f64) else {
                 issues.push(type_error(path, "number", input));
@@ -651,6 +661,9 @@ fn int_fract_issue(path: &[PathSegment]) -> Issue {
     }
 }
 
+/// zod/v4 `$ZodCheckNumberFormat`'s safe-integer issues (`checks.js:141-166`)
+/// carry no `inclusive`, so the en locale writes the strict `<` / `>`
+/// (`locales/en.js:70-84`; fixtures: int_over_safe, int_under_safe).
 fn int_bound_issue(path: &[PathSegment], code: IssueCode) -> Issue {
     let (bound, msg) = match code {
         IssueCode::TooBig => (
@@ -659,7 +672,7 @@ fn int_bound_issue(path: &[PathSegment], code: IssueCode) -> Issue {
         ),
         _ => (
             -MAX_SAFE_INTEGER,
-            "Too small: expected int to be >=-9007199254740991".to_string(),
+            "Too small: expected int to be >-9007199254740991".to_string(),
         ),
     };
     let mut issue = Issue {
@@ -667,7 +680,6 @@ fn int_bound_issue(path: &[PathSegment], code: IssueCode) -> Issue {
         path: path.to_vec(),
         message: msg,
         origin: Some("int"),
-        inclusive: Some(true),
         note: Some("Integers must be within the safe integer range."),
         ..Issue::default()
     };

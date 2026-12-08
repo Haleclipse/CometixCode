@@ -138,6 +138,27 @@
     }
   },
   {
+    "name": "int_under_safe",
+    "input": -9007199254740992,
+    "success": false,
+    "issues": [
+      {
+        "code": "too_small",
+        "minimum": -9007199254740991,
+        "note": "Integers must be within the safe integer range.",
+        "origin": "int",
+        "path": [],
+        "message": "Too small: expected int to be >-9007199254740991"
+      }
+    ],
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    }
+  },
+  {
     "name": "nonnegative_neg",
     "input": -1,
     "success": false,
@@ -1512,6 +1533,439 @@
     "json_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "string"
+    }
+  },
+  {
+    "name": "describe_after_optional",
+    "input": {},
+    "success": true,
+    "data": {},
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "description": "d",
+          "type": "string"
+        },
+        "b": {
+          "description": "e",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "describe_and_default",
+    "input": {},
+    "success": true,
+    "data": {
+      "a": "x",
+      "b": "x"
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "default": "x",
+          "description": "d",
+          "type": "string"
+        },
+        "b": {
+          "description": "d",
+          "default": "x",
+          "type": "string"
+        },
+        "c": {
+          "description": "n",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "describe_twice",
+    "input": "x",
+    "success": true,
+    "data": "x",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "b",
+      "type": "string"
+    }
+  },
+  {
+    "name": "default_twice",
+    "input": "x",
+    "success": true,
+    "data": "x",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "default": "b",
+      "type": "string"
+    }
+  },
+  {
+    "name": "describe_then_refine",
+    "input": {
+      "a": "x"
+    },
+    "success": true,
+    "data": {
+      "a": "x",
+      "b": "x"
+    },
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "b": {
+          "default": "x",
+          "description": "d",
+          "type": "string"
+        }
+      },
+      "required": [
+        "a",
+        "b"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "catch_over_default",
+    "input": "x",
+    "success": true,
+    "data": "x",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string"
+    }
+  },
+  {
+    "name": "catch_dynamic",
+    "input": "x",
+    "success": true,
+    "data": "x",
+    "json_schema": {
+      "__error__": "Dynamic catch values are not supported in JSON Schema"
+    }
+  },
+  {
+    "name": "nonnegative_then_int",
+    "input": 1,
+    "success": true,
+    "data": 1,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    }
+  },
+  {
+    "name": "int_then_nonnegative",
+    "input": 1,
+    "success": true,
+    "data": 1,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  {
+    "name": "min_then_int",
+    "input": 6,
+    "success": true,
+    "data": 6,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    }
+  },
+  {
+    "name": "int_then_min_max",
+    "input": 6,
+    "success": true,
+    "data": 6,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 10
+    }
+  },
+  {
+    "name": "max_then_int",
+    "input": 6,
+    "success": true,
+    "data": 6,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    }
+  },
+  {
+    "name": "positive_then_int",
+    "input": 6,
+    "success": true,
+    "data": 6,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  {
+    "name": "min_then_nonnegative",
+    "input": 6,
+    "success": true,
+    "data": 6,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 5
+    }
+  },
+  {
+    "name": "max_then_looser_max",
+    "input": 2,
+    "success": true,
+    "data": 2,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "maximum": 3
+    }
+  },
+  {
+    "name": "nonnegative_then_positive",
+    "input": 1,
+    "success": true,
+    "data": 1,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "exclusiveMinimum": 0
+    }
+  },
+  {
+    "name": "positive_then_min",
+    "input": 6,
+    "success": true,
+    "data": 6,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "number",
+      "minimum": 5
+    }
+  },
+  {
+    "name": "string_url_regex",
+    "input": "https://x.y",
+    "success": true,
+    "data": "https://x.y",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "pattern": "^https:"
+    }
+  },
+  {
+    "name": "string_regex_url",
+    "input": "https://x.y",
+    "success": true,
+    "data": "https://x.y",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https:"
+    }
+  },
+  {
+    "name": "string_length_then_min",
+    "input": "abcd",
+    "success": true,
+    "data": "abcd",
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 4
+    }
+  },
+  {
+    "name": "literal_null",
+    "input": null,
+    "success": true,
+    "data": null,
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "null",
+      "const": null
+    }
+  },
+  {
+    "name": "undefined_absent",
+    "input": {},
+    "success": true,
+    "data": {},
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "not": {}
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "undefined_bad",
+    "input": {
+      "a": 5
+    },
+    "success": false,
+    "issues": [
+      {
+        "expected": "undefined",
+        "code": "invalid_type",
+        "path": [
+          "a"
+        ],
+        "message": "Invalid input: expected undefined, received number"
+      }
+    ],
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "not": {}
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "union_with_undefined",
+    "input": {
+      "a": {
+        "k": "x"
+      }
+    },
+    "success": false,
+    "issues": [
+      {
+        "code": "invalid_union",
+        "errors": [
+          [
+            {
+              "expected": "array",
+              "code": "invalid_type",
+              "path": [],
+              "message": "Invalid input: expected array, received string"
+            }
+          ],
+          [
+            {
+              "expected": "boolean",
+              "code": "invalid_type",
+              "path": [],
+              "message": "Invalid input: expected boolean, received string"
+            }
+          ],
+          [
+            {
+              "expected": "undefined",
+              "code": "invalid_type",
+              "path": [],
+              "message": "Invalid input: expected undefined, received string"
+            }
+          ]
+        ],
+        "path": [
+          "a",
+          "k"
+        ],
+        "message": "Invalid input"
+      }
+    ],
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "not": {}
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "a"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "union_with_undefined_field",
+    "input": {},
+    "success": true,
+    "data": {},
+    "json_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "a": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "not": {}
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     }
   }
 ]

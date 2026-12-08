@@ -54,14 +54,19 @@ pub enum Schema {
         int: bool,
         positive: bool,
         nonnegative: bool,
-        /// `.min(n)` / `.max(n)` — inclusive bounds, projected as `minimum` /
-        /// `maximum` (unlike `.positive()`, which is `exclusiveMinimum`).
+        /// `.min(n)` / `.max(n)` — inclusive bounds, for parsing; the last
+        /// call wins here, where zod runs every check.
         min: Option<f64>,
         max: Option<f64>,
+        /// The checks in the order they were chained, which the projection
+        /// reads: its bounds depend on the order (`.int()` overwrites the
+        /// bounds before it; `.min`/`.max` project `minimum`/`maximum`,
+        /// `.positive()` `exclusiveMinimum`).
+        check_order: Vec<NumberCheck>,
     },
     /// Maps to: zod/v4 `z.boolean()`.
     Boolean,
-    /// Maps to: zod/v4 `z.literal(v)` → JSON Schema `{ "const": v }`.
+    /// Maps to: zod/v4 `z.literal(v)` → JSON Schema `{ "type": …, "const": v }`.
     Literal(serde_json::Value),
     /// Maps to: zod/v4 `z.enum([...])` (string-valued).
     Enum(Vec<&'static str>),
@@ -90,6 +95,9 @@ pub enum Schema {
     },
     /// Maps to: zod/v4 `z.any()` / `z.unknown()` — accepts anything.
     Any,
+    /// Maps to: zod/v4 `z.undefined()` — accepts only an absent value
+    /// (`enabledPlugins`' third union arm, `settings/types.ts:562`).
+    Undefined,
     /// Maps to: zod/v4 `z.strictObject({...})` → `additionalProperties: false`
     /// and `unrecognized_keys` on stray input.
     StrictObject(Shape),
@@ -136,15 +144,16 @@ pub enum Schema {
     /// Maps to: zod/v4 `.catch(undefined)` — a failing parse resolves to
     /// `undefined` (the key vanishes) instead of reporting issues. CC's two
     /// uses are both `.catch(undefined)` (`settings/types.ts:540,710`), so the
-    /// undefined form is the only one carried. Projection passes through to
-    /// `inner` (the tolerance is invisible to the schema consumer).
+    /// undefined form is the only one carried. Projection is `inner`'s less
+    /// any `default`: zod's own `default: undefined` covers it.
     CatchUndefined(Box<Schema>),
     /// Maps to: zod/v4 `.catch(ctx => { sideEffect(ctx.error); return
     /// undefined })` — the callback form of `.catch` whose fallback is still
     /// `undefined`, but which observes the swallowed error first. CC's one use
     /// logs the first issue (`PermissionPromptToolResultSchema.ts:53-59`);
-    /// zod invokes the catch function only on a FAILING parse. Projection
-    /// passes through to `inner`, exactly like `CatchUndefined`.
+    /// zod invokes the catch function only on a FAILING parse. zod refuses to
+    /// project it: the catch value is evaluated with no context, and reading
+    /// `ctx.error` throws.
     CatchUndefinedWith(CatchUndefinedFn, Box<Schema>),
     /// Maps to: zod/v4 `.check(ctx => ...)` — a post-validation checker that
     /// can push MULTIPLE `custom` issues with their own paths and dynamic
@@ -191,6 +200,18 @@ pub type TransformFn = fn(serde_json::Value) -> serde_json::Value;
 /// The side-effect half of `.catch(ctx => { f(ctx.error); return undefined })`.
 /// Receives the error the catch swallows; the resolution is always `undefined`.
 pub type CatchUndefinedFn = fn(&super::ZodError);
+
+/// Maps to: a zod number check, in `Schema::Number`'s chain order. Each one's
+/// `onattach` writes the projection's bounds (`zod/v4/core/checks.js`): `.int()`
+/// sets both safe-integer bounds outright, the others only tighten.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumberCheck {
+    Int,
+    Positive,
+    Nonnegative,
+    Min(f64),
+    Max(f64),
+}
 
 /// Maps to: the declaration order of zod string checks. Each kind occurs
 /// at most once in the CC schema chains carried here.
@@ -247,10 +268,17 @@ impl Schema {
         }
     }
 
+    fn record_number_check(&mut self, check: NumberCheck) {
+        if let Schema::Number { check_order, .. } = self {
+            check_order.push(check);
+        }
+    }
+
     /// Maps to: zod/v4 `.min(n)` — string length or array item count depending
     /// on the receiver, as zod's own `.min` does.
     pub fn min(mut self, n: u64) -> Self {
         self.record_string_check(StringCheck::Min);
+        self.record_number_check(NumberCheck::Min(n as f64));
         match &mut self {
             Schema::String { min_length, .. } => *min_length = Some(n),
             Schema::Array { min_items, .. } => *min_items = Some(n),
@@ -381,6 +409,7 @@ impl Schema {
 
     /// Maps to: zod/v4 `.max(n)` on an array or a number.
     pub fn max(mut self, n: u64) -> Self {
+        self.record_number_check(NumberCheck::Max(n as f64));
         match &mut self {
             Schema::Array { max_items, .. } => *max_items = Some(n),
             Schema::Number { max, .. } => *max = Some(n as f64),
@@ -410,6 +439,7 @@ impl Schema {
 
     /// Maps to: zod/v4 `.int()`.
     pub fn int(mut self) -> Self {
+        self.record_number_check(NumberCheck::Int);
         if let Schema::Number { int, .. } = &mut self {
             *int = true;
         }
@@ -418,6 +448,7 @@ impl Schema {
 
     /// Maps to: zod/v4 `.positive()`.
     pub fn positive(mut self) -> Self {
+        self.record_number_check(NumberCheck::Positive);
         if let Schema::Number { positive, .. } = &mut self {
             *positive = true;
         }
@@ -426,6 +457,7 @@ impl Schema {
 
     /// Maps to: zod/v4 `.nonnegative()`.
     pub fn nonnegative(mut self) -> Self {
+        self.record_number_check(NumberCheck::Nonnegative);
         if let Schema::Number { nonnegative, .. } = &mut self {
             *nonnegative = true;
         }
@@ -520,6 +552,7 @@ pub fn number() -> Schema {
         nonnegative: false,
         min: None,
         max: None,
+        check_order: Vec::new(),
     }
 }
 
@@ -573,6 +606,11 @@ pub fn partial_record(keys: Vec<&'static str>, value: Schema) -> Schema {
 /// Maps to: zod/v4 `z.any()`.
 pub fn any() -> Schema {
     Schema::Any
+}
+
+/// Maps to: zod/v4 `z.undefined()`.
+pub fn undefined() -> Schema {
+    Schema::Undefined
 }
 
 /// Maps to: zod/v4 `z.strictObject({...})`.

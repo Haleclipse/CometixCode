@@ -120,6 +120,22 @@ impl Issue {
         let mut m = Map::new();
         // zod's order varies by code; see the oracle samples in the tests.
         match self.code {
+            // The safe-integer floor, like the ceiling below, is code-first
+            // with its `note` (`checks.js:155-164`; oracle: int_under_safe).
+            IssueCode::TooSmall if self.note.is_some() => {
+                m.insert("code".into(), json!(self.code.as_str()));
+                if let Some(v) = self.minimum {
+                    m.insert("minimum".into(), js_number_to_json(v));
+                }
+                if let Some(n) = self.note {
+                    m.insert("note".into(), json!(n));
+                }
+                if let Some(o) = self.origin {
+                    m.insert("origin".into(), json!(o));
+                }
+                m.insert("path".into(), path_to_json(&self.path));
+                m.insert("message".into(), json!(self.message));
+            }
             IssueCode::TooSmall => {
                 if let Some(o) = self.origin {
                     m.insert("origin".into(), json!(o));
@@ -142,8 +158,8 @@ impl Issue {
             // zod reaches `too_big` by two different paths whose object
             // literals are built in different orders, and this dump is
             // byte-significant. The safe-integer ceiling (the one carrying
-            // `note`) is code-first; a `.max()` size check is origin-first with
-            // `inclusive`, exactly like `too_small`.
+            // `note`, and no `inclusive`) is code-first; a `.max()` size check
+            // is origin-first with `inclusive`, exactly like `too_small`.
             IssueCode::TooBig if self.note.is_some() => {
                 m.insert("code".into(), json!(self.code.as_str()));
                 if let Some(v) = self.maximum {
@@ -154,9 +170,6 @@ impl Issue {
                 }
                 if let Some(o) = self.origin {
                     m.insert("origin".into(), json!(o));
-                }
-                if let Some(i) = self.inclusive {
-                    m.insert("inclusive".into(), json!(i));
                 }
                 m.insert("path".into(), path_to_json(&self.path));
                 m.insert("message".into(), json!(self.message));

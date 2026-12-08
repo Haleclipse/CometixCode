@@ -32,7 +32,7 @@ fn schema_for(name: &str) -> Schema {
         "default_absent" | "default_null_fails" => {
             object(vec![("a", string().default(json!("d")))])
         }
-        "int_fract" | "int_over_safe" => number().int(),
+        "int_fract" | "int_over_safe" | "int_under_safe" => number().int(),
         "nonnegative_neg" => number().nonnegative(),
         "positive_zero" => number().positive(),
         "enum_ok" | "enum_bad" => enumeration(vec!["a", "b"]),
@@ -135,6 +135,55 @@ fn schema_for(name: &str) -> Schema {
                     .describe("The number of lines to read"),
             ),
         ]),
+        "describe_after_optional" => object(vec![
+            ("a", string().optional().describe("d")),
+            ("b", string().describe("e").optional()),
+        ]),
+        "describe_and_default" => object(vec![
+            ("a", string().describe("d").default(json!("x"))),
+            ("b", string().default(json!("x")).describe("d")),
+            ("c", number().int().optional().describe("n")),
+        ]),
+        "describe_twice" => string().describe("a").describe("b"),
+        "default_twice" => string().default(json!("a")).default(json!("b")),
+        "describe_then_refine" => object(vec![
+            (
+                "a",
+                string().describe("d").refine(
+                    |v| v.as_str().is_some_and(|s| !s.is_empty()),
+                    "Invalid input",
+                ),
+            ),
+            (
+                "b",
+                string().describe("d").default(json!("x")).refine(
+                    |v| v.as_str().is_some_and(|s| !s.is_empty()),
+                    "Invalid input",
+                ),
+            ),
+        ]),
+        "catch_over_default" => string().default(json!("d")).catch_undefined(),
+        "catch_dynamic" => string().catch_undefined_with(|_| {}),
+        "nonnegative_then_int" => number().nonnegative().int(),
+        "int_then_nonnegative" => number().int().nonnegative(),
+        "min_then_int" => number().min(5).int(),
+        "int_then_min_max" => number().int().min(5).max(10),
+        "max_then_int" => number().max(10).int(),
+        "positive_then_int" => number().positive().int(),
+        "min_then_nonnegative" => number().min(5).nonnegative(),
+        "max_then_looser_max" => number().max(3).max(10),
+        "nonnegative_then_positive" => number().nonnegative().positive(),
+        "positive_then_min" => number().positive().min(5),
+        "string_url_regex" => string().url().regex("^https:"),
+        "string_regex_url" => string().regex("^https:").url(),
+        "string_length_then_min" => string().length(4).min(2),
+        "literal_null" => literal(Value::Null),
+        "undefined_absent" | "undefined_bad" => object(vec![("a", undefined())]),
+        "union_with_undefined" => object(vec![(
+            "a",
+            record(union(vec![array(string()), boolean(), undefined()])),
+        )]),
+        "union_with_undefined_field" => object(vec![("a", union(vec![string(), undefined()]))]),
         "any_passthrough" => any(),
         "refine_ok" | "refine_fail" => {
             string().refine(|v| v.as_str().map_or(false, |s| s.len() > 3), "too short")
@@ -159,46 +208,38 @@ fn fixture_input(fx: &Value) -> Value {
     }
 }
 
-/// Every fixture's `toJSONSchema` must be reproduced by the carrier. Compares
-/// content key-order-insensitively: zod writes its own key order and the
-/// carrier preserves declaration order — what must match is the set of keys
-/// and values at every level, not their serialization order.
+/// Every fixture's `toJSONSchema` must be reproduced by the carrier, key order
+/// included: CC embeds the projected text in prompts (`updateConfig.ts:10-13`),
+/// so both sides are compared as `JSON.stringify` writes them. Where zod
+/// refuses to project, the carrier's `$error` carries zod's message. Every
+/// mismatch is listed.
 #[test]
 fn json_schema_matches_zod_v4_for_every_fixture() {
+    use crate::utils::slow_operations::json_stringify;
     let all: Value = serde_json::from_str(FIXTURES).expect("fixtures parse");
+    let mut missed = Vec::new();
     for case in all.as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let expected = &case["json_schema"];
-        if expected.get("__error__").is_some() {
-            continue; // schema zod itself could not project
+        let projected = to_json_schema(&schema_for(name));
+        if let Some(error) = expected.get("__error__") {
+            if projected.get("$error") != Some(error) {
+                missed.push(format!("{name}: {projected} refuses as {error}"));
+            }
+            continue;
         }
         // The draft marker is part of the projection, `$schema` included: no
         // caller attaches it, and `api.ts:160` ships this object verbatim.
-        let expected = expected.clone();
-        let got = to_json_schema(&schema_for(name));
-        assert!(
-            json_content_eq(&got, &expected),
-            "json_schema mismatch for {name}\n  got:  {got}\n  want: {expected}"
-        );
-    }
-}
-
-/// Content equality: objects compare key-sets and recurse; arrays compare in
-/// order; scalars compare by value (numbers by their f64, since fixtures come
-/// from JSON text where 30 and 30.0 are distinct only in representation).
-fn json_content_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .all(|(k, v)| y.get(k).map_or(false, |w| json_content_eq(v, w)))
+        let (got, want) = (json_stringify(&projected, 0), json_stringify(expected, 0));
+        if got != want {
+            missed.push(format!("{name}\n  got:  {got}\n  want: {want}"));
         }
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| json_content_eq(v, w))
-        }
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
-        _ => a == b,
     }
+    assert!(
+        missed.is_empty(),
+        "json_schema mismatches:\n{}",
+        missed.join("\n")
+    );
 }
 
 /// Successful fixtures: the transformed `data` must match.
@@ -214,6 +255,38 @@ fn safe_parse_data_matches_zod_v4_on_success() {
             .unwrap_or_else(|e| panic!("{name} should succeed, got {e:?}"));
         assert_eq!(got, case["data"], "data mismatch for {name}");
     }
+}
+
+/// Failed fixtures: each issue whole, as `ZodError.message` dumps it — nested
+/// `invalid_union` errors included — in zod's property order. Every mismatch
+/// is listed.
+#[test]
+fn safe_parse_issues_match_zod_v4_whole_on_failure() {
+    use crate::utils::slow_operations::json_stringify;
+    let all: Value = serde_json::from_str(FIXTURES).expect("fixtures parse");
+    let mut missed = Vec::new();
+    for case in all.as_array().unwrap() {
+        if case["success"].as_bool().unwrap_or(true) {
+            continue;
+        }
+        let name = case["name"].as_str().unwrap();
+        let got = match safe_parse(&schema_for(name), &fixture_input(case)) {
+            Ok(data) => format!("data {data}"),
+            Err(error) => json_stringify(
+                &Value::Array(error.issues.iter().map(|issue| issue.to_json()).collect()),
+                0,
+            ),
+        };
+        let want = json_stringify(&case["issues"], 0);
+        if got != want {
+            missed.push(format!("{name}\n  got:  {got}\n  want: {want}"));
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "issue mismatches:\n{}",
+        missed.join("\n")
+    );
 }
 
 /// Failed fixtures: the issue codes and paths must match. Message text is

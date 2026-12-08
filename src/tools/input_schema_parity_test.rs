@@ -6,9 +6,24 @@
 //! `utils/api.ts:160` ships to the API as `input_schema`. Regenerate with:
 //!
 //! ```text
-//! cd ../rebuild && bun ../CometixCode/scripts/dump_cc_tool_schemas.mjs \
+//! cd ../SrcRef && env -u USER_TYPE bun \
+//!   --feature=BRIDGE_MODE --feature=BUILTIN_EXPLORE_PLAN_AGENTS \
+//!   --feature=EXTRACT_MEMORIES --feature=BUILDING_CLAUDE_APPS \
+//!   --feature=TRANSCRIPT_CLASSIFIER --feature=AGENT_TRIGGERS \
+//!   --feature=AGENT_TRIGGERS_REMOTE --feature=TEAMMEM --feature=ULTRATHINK \
+//!   --feature=NEW_INIT --feature=CHICAGO_MCP --feature=VOICE_MODE \
+//!   --feature=KAIROS_BRIEF --feature=KAIROS_CHANNELS --feature=LODESTONE \
+//!   --feature=NATIVE_CLIPBOARD_IMAGE --feature=NATIVE_CLIENT_ATTESTATION \
+//!   --feature=CCR_REMOTE_SETUP --feature=ENHANCED_TELEMETRY_BETA \
+//!   --feature=TREE_SITTER_BASH_SHADOW \
+//!   ../CometixCode/scripts/dump_cc_tool_schemas.mjs \
 //!   > ../CometixCode/src/tools/cc_input_schemas.json
 //! ```
+//!
+//! (the `--feature=` list is every `true` entry of SrcRef's `scripts/build.ts`).
+//! The committed file was dumped from the old `../rebuild` tree; regenerated
+//! this way it is the same in key order, and differs only in AgentTool's
+//! gate-dependent nodes, which [`GATE_DEPENDENT_ORACLE_PATCHES`] handles.
 //!
 //! A tool listed in [`MIGRATED`] has had its hand-written JSON literal replaced
 //! by the carrier projection, and must reproduce CC's output exactly. Tools not
@@ -340,26 +355,37 @@ fn remove_at_pointer(schema: &mut Value, pointer: &str) {
     let parent = schema
         .pointer_mut(parent_pointer)
         .unwrap_or_else(|| panic!("{pointer} has no parent to remove from"));
+    // `shift_remove`: the members after it keep their order, as they do when
+    // zod omits a property.
     let removed = parent
         .as_object_mut()
         .unwrap_or_else(|| panic!("{pointer} does not name an object member"))
-        .remove(&key);
+        .shift_remove(&key);
     assert!(removed.is_some(), "{pointer} was already absent");
 }
 
 /// Every migrated tool projects byte-for-byte what CC's zod does — key sets,
-/// nested shapes, `required`, `additionalProperties`, and the `$schema`
-/// envelope. Key *order* is not compared: `serde_json` preserves insertion
-/// order and the carrier writes declaration order, but JSON object order is not
-/// semantic on the wire.
+/// nested shapes, `required`, `additionalProperties`, the `$schema` envelope,
+/// and the key order zod writes (the request body CC sends).
 #[test]
 fn migrated_tools_project_the_official_input_schema() {
+    use crate::utils::slow_operations::json_stringify;
     let _environment = OracleEnvironment::pin();
     let mut report = String::new();
     for (tool_dir, schema_fn) in MIGRATED {
         let want = oracle_schema(tool_dir);
         let got = schema_fn().input_schema;
-        let differences = json_differences(&got, &want);
+        let mut differences = json_differences(&got, &want);
+        if differences.is_empty() {
+            let (got, want) = (json_stringify(&got, 2), json_stringify(&want, 2));
+            differences.extend(
+                got.lines()
+                    .zip(want.lines())
+                    .enumerate()
+                    .find(|(_, (g, w))| g != w)
+                    .map(|(i, (g, w))| format!("key order, line {}: {g:?} != {w:?}", i + 1)),
+            );
+        }
         if differences.is_empty() {
             continue;
         }
