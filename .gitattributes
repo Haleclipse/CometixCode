@@ -11,6 +11,7 @@
 # Bundled skill content, embedded byte for byte with `include_str!`: CC's
 # bundle inlines it with LF line ends, so a CRLF checkout must not change it.
 src/skills/bundled/claude-api/** text eol=lf
+src/skills/bundled/verify/** text eol=lf
 
 # Byte-exact Kitty captures contain terminal controls, CR and padded cells.
 # Keep them unchanged and avoid interpreting terminal bytes as source diffs.
