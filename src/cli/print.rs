@@ -1975,10 +1975,18 @@ impl HeadlessInput {
 
     /// CC's stdin loop while an ask holds the engine: a user line is taken
     /// as it arrives, so a turn in progress can pick it up as a queued
-    /// command (`query.ts:1566-1578`). The first input that needs the engine
-    /// waits, and everything after it with it, until the ask returns — CC
-    /// handles control requests while `run()` asks
-    /// (`qe4h-census-2026-11-09.md:91`). A line the port could not read
+    /// command (`query.ts:1566-1578`), and a `cancel_async_message` is
+    /// handled as it arrives (`print.ts:3011-3016`), so it takes its command
+    /// out unless the turn's attachment pass already has — in line order,
+    /// after the lines read before it, which is why the reader thread does
+    /// not handle it. CC's pass only peeks, and removes what it used once
+    /// its attachments are made (`query.ts:1569-1578`, `:1630-1643`); this
+    /// port's takes them at the snapshot (`query.rs`
+    /// `drain_queued_commands_snapshot`), so a cancel that arrives inside
+    /// the pass finds nothing here where CC's answers true. The first
+    /// input that needs the engine waits, and everything after it with it,
+    /// until the ask returns — CC handles control requests while `run()`
+    /// asks (`qe4h-census-2026-11-09.md:91`). A line the port could not read
     /// waits too: its error result is a `result`, which must not land inside
     /// the turn, and CC has no such line (`structuredIO.ts:457-462` exits).
     /// Each call takes at most one input; with one waiting, or the input
@@ -2000,6 +2008,16 @@ impl HeadlessInput {
             // CC handles it as the line is read (`structuredIO.ts:395-397`).
             Ok(Ok(StructuredInput::OrphanedPermission(response))) => {
                 self.take_orphaned_permission(response).await;
+            }
+            // Its lifecycle closed as it was read (`take_on_arrival`).
+            Ok(Ok(StructuredInput::Control(control, _)))
+                if control
+                    .request
+                    .get("subtype")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("cancel_async_message") =>
+            {
+                cancel_async_message(&control);
             }
             Ok(input) => self.held = Some(input),
         }
@@ -3535,6 +3553,28 @@ async fn run_stream_json(
         .finish(config)
 }
 
+/// Maps to: CC `print.ts:3011-3016`, the stdin loop's `cancel_async_message`
+/// branch: the queued commands under that uuid leave the queue.
+/// `cmd.uuid === targetUuid`, so a request without one takes the commands
+/// without one, and one that is not a string takes none. It needs no engine,
+/// so a turn running is no reason to wait — it waits only behind an input
+/// held for the engine ([`HeadlessInput::take_without_engine`]).
+fn cancel_async_message(control: &ControlInput) {
+    let target = control.request.get("message_uuid");
+    let removed =
+        crate::utils::message_queue_manager::dequeue_all_matching(|command| match target {
+            None => command.uuid.is_none(),
+            Some(serde_json::Value::String(target)) => {
+                command.uuid.as_deref() == Some(target.as_str())
+            }
+            Some(_) => false,
+        });
+    control_success(
+        &control.request_id,
+        Some(serde_json::json!({"cancelled": !removed.is_empty()})),
+    );
+}
+
 async fn handle_control_request(
     control: ControlInput,
     initialized: &mut bool,
@@ -3917,25 +3957,7 @@ async fn handle_control_request(
                 Err(error) => control_error(&control.request_id, &error.to_string()),
             }
         }
-        "cancel_async_message" => {
-            // CC `print.ts:3011-3016`: the queued commands under that uuid
-            // leave the queue. `cmd.uuid === targetUuid`, so a request
-            // without one takes the commands without one, and one that is
-            // not a string takes none.
-            let target = control.request.get("message_uuid");
-            let removed =
-                crate::utils::message_queue_manager::dequeue_all_matching(|command| match target {
-                    None => command.uuid.is_none(),
-                    Some(serde_json::Value::String(target)) => {
-                        command.uuid.as_deref() == Some(target.as_str())
-                    }
-                    Some(_) => false,
-                });
-            control_success(
-                &control.request_id,
-                Some(serde_json::json!({"cancelled": !removed.is_empty()})),
-            );
-        }
+        "cancel_async_message" => cancel_async_message(&control),
         "seed_read_state" => {
             if let Some(seed) = read_state_seed_from_control(&control.request) {
                 engine.seed_read_state(seed);
@@ -13129,6 +13151,103 @@ mod tests {
         assert_eq!(queue::get_command_queue_length(), 0);
     }
 
+    /// CC `print.ts:3011-3016` while a turn runs: a `cancel_async_message`
+    /// sent after a user message, both while the turn waits for the model,
+    /// takes that message out of the queue as it is read and answers
+    /// `cancelled: true` — so the turn's attachment pass (`query.ts:1566-1578`)
+    /// never sees it, and the answer is out before the turn asks the model
+    /// again.
+    #[test]
+    fn a_cancel_sent_mid_turn_takes_its_message_out_before_the_turn_can() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let fixture = PrintResumeFixture::new("mid-turn-cancel");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        std::fs::write(fixture.original.join("README.md"), "manifest\n").unwrap();
+        std::env::set_current_dir(&fixture.original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut session, input, output) = headless_session(replay_config());
+        // Control responses go to stdout.
+        let lines = capture_stdout_lines_for_test();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let answered = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let answer = answered.clone();
+        let mid_turn = input.clone();
+        let second = "22222222-2222-4222-8222-222222222222";
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("tool_result") {
+                // What print wrote before the turn asked the model again.
+                while let Ok(line) = lines.try_recv() {
+                    let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if value["response"]["request_id"] == "cancel-second" {
+                        *answer.lock().unwrap() = Some(value);
+                    }
+                }
+                return ApiReply::Text("Done.".to_string());
+            }
+            // Both sent while the turn waits for the model; the reply waits
+            // until print's loop has taken them.
+            let _ = mid_turn.try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "uuid": second, "message": {"role": "user", "content": "second message"}})));
+            let _ = mid_turn.try_send(sdk_user_line(serde_json::json!({
+                "type": "control_request", "request_id": "cancel-second",
+                "request": {"subtype": "cancel_async_message", "message_uuid": second}})));
+            mid_turn.close();
+            ApiReply::AfterInputTaken(
+                mid_turn.clone(),
+                Box::new(ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use",
+                    "id": "toolu_read_1",
+                    "name": "Read",
+                    "input": {"file_path": "README.md"}
+                })])),
+            )
+        });
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "please read"}})))
+            .unwrap();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        assert!(
+            !requests[1].to_string().contains("second message"),
+            "{:#}",
+            requests[1]
+        );
+        let answer = answered
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the cancel answered before the turn's next request");
+        assert_eq!(
+            answer["response"]["response"],
+            serde_json::json!({"cancelled": true})
+        );
+        let written = written(&output);
+        assert_eq!(results(&written).len(), 1, "{written:#?}");
+        assert!(
+            !written
+                .iter()
+                .any(|value| value["isReplay"] == true && value["uuid"] == second),
+            "{written:#?}"
+        );
+        assert_eq!(queue::get_command_queue_length(), 0);
+    }
+
     /// CC `print.ts:1858-1863`: a `'now'` message aborts the turn in
     /// progress with the reason `interrupt`, which leaves no interruption
     /// message behind (`query.ts`), and runs next.
@@ -15154,6 +15273,36 @@ mod tests {
             assert!(suggestion.abort_controller.is_none(), "{subtype}");
             assert!(suggestion.pending_suggestion.is_none(), "{subtype}");
         }
+    }
+
+    /// CC `print.ts:3011-3016` handles a `cancel_async_message` in line
+    /// order, after the user lines read before it were queued
+    /// (`:4102-4109`). The reader thread sees lines before the main loop
+    /// queues them, so it leaves the cancel alone: it goes on to the main
+    /// loop, and the queue is untouched.
+    #[test]
+    fn a_cancel_is_not_handled_on_arrival() {
+        use crate::utils::message_queue_manager as queue;
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        queue::enqueue(queue::QueuedCommand {
+            uuid: Some("u1".to_string()),
+            ..queue::QueuedCommand::new("first", "prompt")
+        });
+        let (session, _input, _output) = headless_session(CliConfig::default());
+        let control = Ok(StructuredInput::Control(
+            ControlInput {
+                request_id: "c".to_string(),
+                request: serde_json::json!({"subtype": "cancel_async_message", "message_uuid": "u1"}),
+            },
+            None,
+        ));
+        assert!(take_on_arrival(
+            &control,
+            &session.engine_control,
+            &session.suggestion
+        ));
+        assert_eq!(queue::get_command_queue_length(), 1);
     }
 
     /// A foreground subagent sent to the background (CC `AgentTool.tsx:

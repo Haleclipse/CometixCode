@@ -3217,7 +3217,11 @@ where
         // dequeue in `drain_queued_commands_snapshot` takes exactly that set
         // in one step — commands outside it (other modes, other agents, slash
         // commands, higher priority buckets) stay queued like CC's
-        // un-consumed snapshot remainder.
+        // un-consumed snapshot remainder. One difference: in CC the consumed
+        // commands stay in the queue while the attachments are made, so a
+        // concurrent `cancel_async_message` (print's stdin loop) still finds
+        // them there and answers `cancelled: true`; here it finds nothing.
+        // Registered (`qe4h-census-2026-11-09.md:91`).
         let sleep_ran = tool_use_blocks
             .iter()
             .any(|block| block.name == crate::tools::sleep_tool::prompt::SLEEP_TOOL_NAME);
