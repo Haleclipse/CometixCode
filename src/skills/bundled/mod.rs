@@ -5,6 +5,8 @@
 //! §6).
 
 pub mod batch;
+pub mod claude_api;
+pub mod claude_api_content;
 pub mod keybindings;
 pub mod r#loop;
 pub mod simplify;
@@ -32,9 +34,12 @@ pub fn init_bundled_skills() {
         // tools' gate, asked on every call.
         r#loop::register_loop_skill();
     }
-    // `:56-63` schedule (AGENT_TRIGGERS_REMOTE), `:64-69` claude-api
-    // (BUILDING_CLAUDE_APPS), `:70-72` claude-in-chrome
-    // (`shouldAutoEnableClaudeInChrome()`).
+    // `:56-63`: schedule (AGENT_TRIGGERS_REMOTE).
+    if feature_enabled(FeatureFlag::BuildingClaudeApps) {
+        // `:64-69`.
+        claude_api::register_claude_api_skill();
+    }
+    // `:70-72`: claude-in-chrome (`shouldAutoEnableClaudeInChrome()`).
     if feature_enabled(FeatureFlag::RunSkillGenerator) {
         // `:73-78`: run-skill-generator, a generated stub in 2.1.88.
     }
@@ -78,6 +83,19 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// CC 2.1.88's claude-api command, the first record of
+    /// `tests/fixtures/oracles/generators/bs3_claude_api_prompt_oracle.mjs`'s
+    /// output; `claude_api.rs` tests the rest.
+    const CLAUDE_API_ORACLE: &str =
+        include_str!("../../../tests/fixtures/oracles/claude-api-prompt-2.1.88/cases.jsonl");
+
+    fn claude_api_command() -> Value {
+        let first = CLAUDE_API_ORACLE.lines().next().unwrap();
+        let row: Value = serde_json::from_str(first).unwrap();
+        assert!(row.get("command").is_some());
+        row
     }
 
     /// `/name args`'s single text block.
@@ -183,8 +201,13 @@ mod tests {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         init_bundled_skills();
         let skills = get_bundled_skills();
-        // update-config (`index.ts:25`) ahead of the BS-1 skills.
-        let oracle: Vec<Value> = update_config_oracle().into_iter().chain(oracle()).collect();
+        // update-config (`index.ts:25`) ahead of the BS-1 skills, claude-api
+        // (`:64-69`) after them.
+        let oracle: Vec<Value> = update_config_oracle()
+            .into_iter()
+            .chain(oracle())
+            .chain([claude_api_command()])
+            .collect();
         let expected: Vec<&Value> = oracle.iter().filter_map(|row| row.get("command")).collect();
         let names = skills
             .iter()
@@ -343,6 +366,22 @@ mod tests {
         };
         assert!(registered());
         let _off = FeatureOverrideGuard::set(FeatureFlag::AgentTriggers, false);
+        assert!(!registered());
+    }
+
+    /// CC `index.ts:64-69`: /claude-api is registered only under
+    /// BUILDING_CLAUDE_APPS.
+    #[test]
+    fn claude_api_is_registered_under_building_claude_apps() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let registered = || {
+            init_bundled_skills();
+            let found = find_command("claude-api", &get_bundled_skills()).is_some();
+            clear_bundled_skills();
+            found
+        };
+        assert!(registered());
+        let _off = FeatureOverrideGuard::set(FeatureFlag::BuildingClaudeApps, false);
         assert!(!registered());
     }
 
