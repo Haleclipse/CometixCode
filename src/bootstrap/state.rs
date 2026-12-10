@@ -654,11 +654,14 @@ pub fn get_use_cowork_plugins() -> bool {
 
 /// Set whether this session should use `cowork_plugins`.
 ///
-/// Maps to: CC `bootstrap/state.ts#setUseCoworkPlugins`.
+/// Maps to: CC `bootstrap/state.ts:1254-1257` `setUseCoworkPlugins`, which
+/// also drops the settings cache: cowork mode moves the user settings file to
+/// `cowork_settings.json` (`settings.ts:264-272`).
 pub fn set_use_cowork_plugins(value: bool) {
     if let Ok(mut slot) = USE_COWORK_PLUGINS.write() {
         *slot = value;
     }
+    crate::utils::settings::settings_cache::reset_settings_cache();
 }
 
 // ---------------------------------------------------------------------------

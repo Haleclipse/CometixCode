@@ -290,7 +290,7 @@ Live:
       --model <model>        Session model (or `default`)
       --effort <level>       Effort: low|medium|high|xhigh|max
       --thinking <mode>      adaptive|enabled|disabled
-      --mcp-debug            Deprecated alias for debug logging
+      --mcp-debug            Deprecated; does nothing (use --debug)
       --mcp-config <configs...>  Load MCP JSON files or inline JSON
       --strict-mcp-config    Ignore non-enterprise auto-discovered MCP configs
       --max-thinking-tokens <n>  Thinking budget (deprecated; prefer --thinking)

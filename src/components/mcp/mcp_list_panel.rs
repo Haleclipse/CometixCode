@@ -384,8 +384,9 @@ pub fn MCPListPanel<'a>(
     let has_failed_clients = servers
         .iter()
         .any(|server| server.official_client_type() == McpServerConnectionType::Failed);
-    let debug_mode =
-        std::env::args().any(|arg| arg == "--debug" || arg == "-d" || arg.starts_with("--debug="));
+    // CC `MCPListPanel.tsx:180` `isDebugMode()`: any of the launch's debug
+    // switches, or /debug mid-session.
+    let debug_mode = crate::utils::debug::is_debug_mode();
 
     element! {
         View(flex_direction: FlexDirection::Column) {
@@ -677,5 +678,38 @@ mod tests {
         assert!(text.contains("User MCPs"), "canvas=\n{text}");
         assert!(text.contains("github"), "canvas=\n{text}");
         assert!(text.contains("disabled"), "canvas=\n{text}");
+    }
+
+    /// CC `MCPListPanel.tsx:180` `isDebugMode()`: with a failed server the
+    /// footer says how to see its errors, and once /debug has turned debug
+    /// on mid-session it says they are shown inline.
+    #[test]
+    fn mcp_list_panel_failed_server_hint_follows_debug_mode_like_official() {
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ["DEBUG", "DEBUG_SDK", "CLAUDE_CODE_DEBUG"]
+            .map(crate::utils::test_env::EnvVarGuard::unset);
+        let render = || {
+            element! {
+                ContextProvider(value: Context::owned(*theme::current())) {
+                    MCPListPanel(
+                        servers: vec![server("filesystem", ConfigScope::Project, McpServerConnectionType::Failed)],
+                        agent_servers: Vec::new(),
+                    )
+                }
+            }
+            .render(Some(120))
+            .to_string()
+        };
+        let before = render();
+        assert!(
+            before.contains("※ Run claude --debug to see error logs"),
+            "canvas=\n{before}"
+        );
+        crate::utils::debug::enable_debug_logging();
+        let after = render();
+        assert!(
+            after.contains("※ Error logs shown inline with --debug"),
+            "canvas=\n{after}"
+        );
     }
 }

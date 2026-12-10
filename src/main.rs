@@ -948,10 +948,16 @@ pub fn apply_live_startup_flags(argv: &[String]) -> Result<(), String> {
             .map(std::path::PathBuf::from)
             .collect::<Vec<_>>();
     bootstrap::state::set_inline_plugins(inline_plugins);
-    bootstrap::state::set_use_cowork_plugins(
-        argv.iter()
-            .any(|arg| arg == "--cowork" || arg == "--cowork=true"),
-    );
+    // CC `cli/handlers/plugins.ts:105` and the like:
+    // `if (options.cowork) setUseCoworkPlugins(true)`. CC takes `--cowork`
+    // only on the plugin and marketplace subcommands (`main.tsx:5797-5799`);
+    // this port accepts it on any command.
+    if argv
+        .iter()
+        .any(|arg| arg == "--cowork" || arg == "--cowork=true")
+    {
+        bootstrap::state::set_use_cowork_plugins(true);
+    }
     Ok(())
 }
 
@@ -1716,8 +1722,10 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
     let argv = config.argv.clone();
     utils::tls_provider::install_crypto_provider();
 
+    // `--mcp-debug` is declared but read by nothing in CC (`main.tsx:1409-1413`,
+    // deprecated for `--debug`), so it does not turn debug mode on.
     utils::debug::init_from_parts(
-        config.debug || config.mcp_debug,
+        config.debug,
         config.debug_to_stderr,
         config.debug_file.clone(),
         config.debug_filter.as_deref(),

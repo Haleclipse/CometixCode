@@ -7,6 +7,7 @@
 pub mod batch;
 pub mod claude_api;
 pub mod claude_api_content;
+pub mod debug;
 pub mod keybindings;
 pub mod r#loop;
 pub mod simplify;
@@ -18,8 +19,9 @@ use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 pub fn init_bundled_skills() {
     update_config::register_update_config_skill();
     keybindings::register_keybindings_skill();
-    // `:27-31`: verify (ant), debug, lorem-ipsum (ant), skillify (ant),
-    // remember (ant).
+    // `:27`: verify (ant).
+    debug::register_debug_skill();
+    // `:29-31`: lorem-ipsum (ant), skillify (ant), remember (ant).
     simplify::register_simplify_skill();
     batch::register_batch_skill();
     // `:34`: stuck (ant).
@@ -93,6 +95,23 @@ mod tests {
 
     fn claude_api_command() -> Value {
         let first = CLAUDE_API_ORACLE.lines().next().unwrap();
+        let row: Value = serde_json::from_str(first).unwrap();
+        assert!(row.get("command").is_some());
+        row
+    }
+
+    /// CC 2.1.88's debug command for this build's audience, the first record
+    /// of `tests/fixtures/oracles/generators/bs4_debug_prompt_oracle.mjs`'s
+    /// output; `debug.rs` tests the rest.
+    #[cfg(not(feature = "anthropic_internal"))]
+    const DEBUG_ORACLE: &str =
+        include_str!("../../../tests/fixtures/oracles/debug-prompt-2.1.88/external.jsonl");
+    #[cfg(feature = "anthropic_internal")]
+    const DEBUG_ORACLE: &str =
+        include_str!("../../../tests/fixtures/oracles/debug-prompt-2.1.88/ant.jsonl");
+
+    fn debug_command() -> Value {
+        let first = DEBUG_ORACLE.lines().next().unwrap();
         let row: Value = serde_json::from_str(first).unwrap();
         assert!(row.get("command").is_some());
         row
@@ -201,13 +220,19 @@ mod tests {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         init_bundled_skills();
         let skills = get_bundled_skills();
-        // update-config (`index.ts:25`) ahead of the BS-1 skills, claude-api
-        // (`:64-69`) after them.
-        let oracle: Vec<Value> = update_config_oracle()
+        // update-config (`index.ts:25`) ahead of the BS-1 skills, debug
+        // (`:28`) right after keybindings-help, claude-api (`:64-69`) after
+        // them all.
+        let mut oracle: Vec<Value> = update_config_oracle()
             .into_iter()
             .chain(oracle())
             .chain([claude_api_command()])
             .collect();
+        let keybindings = oracle
+            .iter()
+            .position(|row| row["command"]["name"] == "keybindings-help")
+            .unwrap();
+        oracle.insert(keybindings + 1, debug_command());
         let expected: Vec<&Value> = oracle.iter().filter_map(|row| row.get("command")).collect();
         let names = skills
             .iter()

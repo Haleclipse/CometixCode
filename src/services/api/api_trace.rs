@@ -9,7 +9,10 @@
 //! surface is the `--debug` log and its category filter
 //! (`utils/debug.ts:203-228`, `utils/debugFilter.ts:9-14`), which the `api:`
 //! prefix here feeds so official filtering still applies. Nothing in this
-//! module reaches the model or the transcript.
+//! module reaches the transcript. It reaches the model one way: in a session
+//! launched with `--debug`, /debug's prompt carries the log's last lines,
+//! these among them. /debug turning logging on mid-session does not start the
+//! trace (`debug_filter_matches_api` reads the launch's switches).
 //!
 //! Env:
 //! - `COMETIX_TRACE=off|0|1|summary|true|full`
@@ -116,9 +119,6 @@ pub fn trace_level() -> TraceLevel {
 }
 
 fn debug_implies_summary() -> bool {
-    if !crate::utils::debug::is_debug_mode() {
-        return false;
-    }
     crate::utils::debug::debug_filter_matches_api()
 }
 

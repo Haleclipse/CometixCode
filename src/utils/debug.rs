@@ -5,7 +5,9 @@
 //!
 //! Developer defaults (aligned with CC):
 //! - `--debug` / `-d` → write to `~/.claude/debug/{session}.log` (TUI-safe;
-//!   Cometix uses `.log`; CC uses `.txt`)
+//!   Cometix uses `.log`; CC uses `.txt`), or to `CLAUDE_CODE_DEBUG_LOGS_DIR`,
+//!   which names the file itself
+//! - `/debug` mid-session → [`enable_debug_logging`]
 //! - `--debug-to-stderr` / `-d2e` → stderr instead of file
 //! - `--debug-file <path>` → explicit file (implies debug mode)
 //! - `--debug=api,hooks` / `-d api,hooks` → category filter
@@ -21,6 +23,7 @@ use crate::utils::debug_filter::{DebugFilter, parse_debug_filter, should_show_de
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maps to: CC `utils/debug.ts` `DebugLogLevel` + `LEVEL_ORDER`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,18 +67,23 @@ pub fn get_min_debug_log_level() -> DebugLogLevel {
         .unwrap_or(DebugLogLevel::Debug)
 }
 
-/// Maps to: CC `utils/debug.ts#getDebugLogPath`.
+/// Maps to: CC `utils/debug.ts:230-236` `getDebugLogPath`: `--debug-file`,
+/// else `CLAUDE_CODE_DEBUG_LOGS_DIR` — despite its name the log file itself,
+/// and taken when set at all, empty included (`??`) — else the session's file
+/// under the config home, joined and normalized as Node's `path.join`.
 pub fn get_debug_log_path() -> PathBuf {
     if let Some(path) = config().debug_file.clone() {
         return path;
     }
-    if let Some(dir) = crate::utils::process_env::var("CLAUDE_CODE_DEBUG_LOGS_DIR") {
-        return PathBuf::from(dir)
-            .join(format!("{}.log", crate::bootstrap::state::get_session_id()));
+    if let Some(path) = crate::utils::process_env::var_os("CLAUDE_CODE_DEBUG_LOGS_DIR") {
+        return PathBuf::from(path);
     }
-    crate::utils::env_utils::get_claude_config_home_dir()
-        .join("debug")
-        .join(format!("{}.log", crate::bootstrap::state::get_session_id()))
+    let file = format!("{}.log", crate::bootstrap::state::get_session_id());
+    crate::utils::fs_operations::native::join_paths(&[
+        crate::utils::env_utils::get_claude_config_home_dir().as_path(),
+        Path::new("debug"),
+        Path::new(&file),
+    ])
 }
 
 /// Maps to: CC `utils/debug.ts#logForDebugging`.
@@ -125,8 +133,11 @@ pub fn log_for_debugging_with_level(message: &str, level: DebugLogLevel) {
     }
 
     let path = get_debug_log_path();
-    append_debug_log(&path, &output);
-    update_latest_debug_log_symlink(&path);
+    // CC refreshes `latest` only after the append succeeded
+    // (`utils/debug.ts:149-150`, `:175-176`).
+    if append_debug_log(&path, &output) {
+        update_latest_debug_log_symlink(&path);
+    }
 }
 
 /// Maps to: CC `utils/debug.ts:104-125` `shouldLogDebugMessage`.
@@ -144,17 +155,18 @@ fn should_log_debug_message(message: &str) -> bool {
     should_show_debug_message(message, config().filter.as_ref())
 }
 
-fn append_debug_log(path: &Path, output: &str) {
+/// Whether the line was written. CC's synchronous append throws to the
+/// `logForDebugging` caller on failure; a failed write is dropped here.
+fn append_debug_log(path: &Path, output: &str) -> bool {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        let _ = file.write_all(output.as_bytes());
-    }
+        .and_then(|mut file| file.write_all(output.as_bytes()))
+        .is_ok()
 }
 
 /// Maps to: CC `updateLatestDebugLogSymlink` (best-effort).
@@ -289,16 +301,37 @@ pub fn announce_debug_startup_if_enabled() {
     }
 }
 
+/// Maps to: CC `utils/debug.ts:42` `runtimeDebugEnabled`, set by
+/// [`enable_debug_logging`].
+static RUNTIME_DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Maps to: CC `utils/debug.ts:44-57` `isDebugMode`: logging turned on
+/// mid-session, else the launch's switches ([`DebugConfig`]).
 pub fn is_debug_mode() -> bool {
-    config().debug
+    RUNTIME_DEBUG_ENABLED.load(Ordering::Relaxed) || config().debug
+}
+
+/// Maps to: CC `utils/debug.ts:59-69` `enableDebugLogging`: turns logging on
+/// mid-session (/debug), so a session launched without `--debug` starts
+/// capturing. Returns whether it was already on — always, for the internal
+/// audience, whose logs are written regardless (`shouldLogDebugMessage`).
+pub fn enable_debug_logging() -> bool {
+    let was_active = is_debug_mode()
+        || crate::utils::build_profile::has_internal_capability(
+            crate::utils::build_profile::InternalCapability::TelemetryPayloads,
+        );
+    RUNTIME_DEBUG_ENABLED.store(true, Ordering::Relaxed);
+    was_active
 }
 
 /// Whether the active debug filter would include API-category messages.
 ///
 /// Used by `services/api/api_trace` so `--debug=api` (or unfiltered `--debug`)
-/// implies at least summary-level JSONL tracing.
+/// implies at least summary-level JSONL tracing. It reads the launch's
+/// switches, not [`is_debug_mode`]: /debug turning logging on mid-session
+/// does what CC's does, and the trace has no CC counterpart to turn on.
 pub fn debug_filter_matches_api() -> bool {
-    if !is_debug_mode() {
+    if !config().debug {
         return false;
     }
     match config().filter.as_ref() {
@@ -498,6 +531,67 @@ fn parse_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CC `utils/debug.ts:230-236`: `--debug-file` comes before
+    /// `CLAUDE_CODE_DEBUG_LOGS_DIR` (which comes before the session's file:
+    /// `skills::bundled::debug`'s prompt test).
+    #[test]
+    fn the_debug_file_comes_before_the_logs_variable() {
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _logs = crate::utils::test_env::EnvVarGuard::set(
+            "CLAUDE_CODE_DEBUG_LOGS_DIR",
+            "/from-the-variable.txt",
+        );
+        init_from_parts(
+            false,
+            false,
+            Some(PathBuf::from("/from-the-flag.txt")),
+            None,
+        );
+        assert_eq!(get_debug_log_path(), PathBuf::from("/from-the-flag.txt"));
+    }
+
+    /// CC `utils/debug.ts:234`: the session's file is
+    /// `join(getClaudeConfigHomeDir(), 'debug', …)`, normalized as Node's
+    /// `path.join` normalizes.
+    #[cfg(unix)]
+    #[test]
+    fn the_session_file_path_is_joined_as_node_s_path_join() {
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _logs = crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_DEBUG_LOGS_DIR");
+        let _config =
+            crate::utils::test_env::EnvVarGuard::set("CLAUDE_CONFIG_DIR", "./cfg/./x/../");
+        init_from_parts(false, false, None, None);
+        assert_eq!(
+            get_debug_log_path(),
+            PathBuf::from(format!(
+                "cfg/debug/{}.log",
+                crate::bootstrap::state::get_session_id()
+            ))
+        );
+    }
+
+    /// CC `utils/debug.ts:44-69`: a session launched without debug starts
+    /// with it off; turning it on reports that it was off, leaves it on, and
+    /// reports on from then on. The internal audience is always on already.
+    #[test]
+    fn enable_debug_logging_turns_debug_mode_on_and_says_whether_it_was() {
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ["DEBUG", "DEBUG_SDK", "CLAUDE_CODE_DEBUG"]
+            .map(crate::utils::test_env::EnvVarGuard::unset);
+        init_from_parts(false, false, None, None);
+        assert!(!is_debug_mode());
+        assert_eq!(
+            enable_debug_logging(),
+            crate::utils::build_profile::has_internal_capability(
+                crate::utils::build_profile::InternalCapability::TelemetryPayloads,
+            )
+        );
+        assert!(is_debug_mode());
+        assert!(enable_debug_logging());
+        // The launch's switches are untouched: the API trace keys off them.
+        assert!(!debug_filter_matches_api());
+    }
 
     #[test]
     fn log_ant_error_matches_official_audience_stack_and_error_level() {

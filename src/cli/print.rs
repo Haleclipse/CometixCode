@@ -232,9 +232,10 @@ pub fn run(config: &CliConfig) -> i32 {
     crate::utils::tls_provider::install_crypto_provider();
     // CC `utils/debug.ts:85-89`: debug output goes to stderr only for
     // `--debug-to-stderr` / `-d2e`, in print as anywhere else; it is not a
-    // print default.
+    // print default. `--mcp-debug` is declared but read by nothing in CC
+    // (`main.tsx:1409-1413`), so it does not turn debug mode on.
     crate::utils::debug::init_from_parts(
-        config.debug || config.mcp_debug,
+        config.debug,
         config.debug_to_stderr,
         config.debug_file.clone(),
         config.debug_filter.as_deref(),

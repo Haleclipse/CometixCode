@@ -912,6 +912,21 @@ mod tests {
         );
     }
 
+    /// CC `skills/bundled/debug.ts:21-23`: /debug is the user's to run — the
+    /// model's Skill call is refused (`SkillTool.ts:411-418`, error code 4).
+    #[test]
+    fn debug_is_refused_to_the_model_like_official() {
+        use crate::tool::{ToolCall, ValidationResult};
+        let _lock = TEST_ENV_LOCK.lock().unwrap();
+        crate::skills::bundled::init_bundled_skills();
+        let context = crate::tool::ToolUseContext::default();
+        assert!(matches!(
+            SkillTool.validate_input(&serde_json::json!({"skill": "debug"}), &context),
+            ValidationResult::Error { message, error_code: 4 }
+                if message == "Skill debug cannot be used with Skill tool due to disable-model-invocation"
+        ));
+    }
+
     #[test]
     fn skill_execution_matches_official_catalog_validation_boundaries() {
         use crate::tool::{ToolCall, ValidationResult};

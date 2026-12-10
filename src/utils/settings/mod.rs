@@ -1,11 +1,10 @@
 //! Maps to: CC `utils/settings/settings.ts`.
 //!
-//! 1. userSettings     — ~/.claude/settings.json
+//! 1. userSettings     — ~/.claude/settings.json (cowork_settings.json in cowork mode)
 //! 2. projectSettings  — ${cwd}/.claude/settings.json
 //! 3. localSettings    — ${cwd}/.claude/settings.local.json
 //! 5. policySettings   — managed-settings.json + drop-in (Phase 2: remote, MDM, HKCU)
 //! - [ ] Policy: HKCU (Windows user registry)
-//! - [ ] Cowork mode: ~/.claude/cowork_settings.json
 
 pub mod all_errors;
 pub mod apply_settings_change;
@@ -86,6 +85,22 @@ pub(crate) fn get_relative_settings_file_path_for_source(source: SettingSource) 
     }
 }
 
+/// Maps to: CC `utils/settings/settings.ts:255-272` `getUserSettingsFilePath`:
+/// `cowork_settings.json` in cowork mode — the cowork flag (in CC set only by
+/// a plugin or marketplace command's `--cowork`; `main.rs` sets it for any
+/// command) or a truthy `CLAUDE_CODE_USE_COWORK_PLUGINS` — else
+/// `settings.json`.
+fn get_user_settings_file_path() -> &'static str {
+    if crate::bootstrap::state::get_use_cowork_plugins()
+        || crate::utils::env_utils::is_env_truthy(
+            crate::utils::process_env::var("CLAUDE_CODE_USE_COWORK_PLUGINS").as_deref(),
+        )
+    {
+        return "cowork_settings.json";
+    }
+    "settings.json"
+}
+
 ///   User → configHome + getUserSettingsFilePath()
 ///   Project/Local → cwd + relative
 ///   Policy → getManagedSettingsFilePath()
@@ -95,8 +110,7 @@ pub(crate) fn get_settings_file_path_for_source(source: SettingSource) -> Option
     match source {
         SettingSource::User => {
             let root = get_settings_root_path_for_source(source);
-            // Phase 2: cowork mode → cowork_settings.json
-            Some(root.join("settings.json"))
+            Some(root.join(get_user_settings_file_path()))
         }
         SettingSource::Project | SettingSource::Local => {
             let root = get_settings_root_path_for_source(source);
@@ -690,6 +704,51 @@ mod tests {
     use crate::utils::settings::constants::get_setting_source_display_name_capitalized;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvLock};
     use std::fs;
+
+    /// CC `settings.ts:255-282`: the user settings file is
+    /// `cowork_settings.json` in cowork mode — the cowork flag
+    /// (`setUseCoworkPlugins`, which a plugin command's `--cowork` sets) or a
+    /// truthy `CLAUDE_CODE_USE_COWORK_PLUGINS` — else `settings.json`.
+    /// Setting the flag drops the settings cache (`bootstrap/state.ts:1254-1257`),
+    /// so settings already read come from the new file.
+    #[test]
+    fn user_settings_file_is_cowork_settings_in_cowork_mode() {
+        let _lock = env_lock().lock().unwrap();
+        let _env = EnvVarGuard::unset("CLAUDE_CODE_USE_COWORK_PLUGINS");
+        let config_home = unique_temp_dir("cowork-user-settings").join("config");
+        fs::create_dir_all(&config_home).unwrap();
+        fs::write(config_home.join("settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        fs::write(
+            config_home.join("cowork_settings.json"),
+            r#"{"model":"opus"}"#,
+        )
+        .unwrap();
+        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
+        settings_cache::reset_settings_cache();
+        let file = || {
+            get_settings_file_path_for_source(SettingSource::User)
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_owned()
+        };
+        let model =
+            || get_settings_for_source(SettingSource::User).and_then(|settings| settings.model);
+        assert_eq!(file(), "settings.json");
+        assert_eq!(model().as_deref(), Some("sonnet"));
+        crate::bootstrap::state::set_use_cowork_plugins(true);
+        let (by_flag, cowork_model) = (file(), model());
+        crate::bootstrap::state::set_use_cowork_plugins(false);
+        assert_eq!(by_flag, "cowork_settings.json");
+        assert_eq!(cowork_model.as_deref(), Some("opus"));
+        assert_eq!(model().as_deref(), Some("sonnet"));
+        {
+            let _on = EnvVarGuard::set("CLAUDE_CODE_USE_COWORK_PLUGINS", "true");
+            assert_eq!(file(), "cowork_settings.json");
+        }
+        let _off = EnvVarGuard::set("CLAUDE_CODE_USE_COWORK_PLUGINS", "0");
+        assert_eq!(file(), "settings.json");
+    }
 
     /// CC `settings.ts:241` `resolve(getClaudeConfigHomeDir())`: a relative
     /// `CLAUDE_CONFIG_DIR` roots user-settings rules at an absolute path, the
