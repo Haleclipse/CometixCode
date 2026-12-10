@@ -10,8 +10,14 @@ pub mod claude_api_content;
 pub mod debug;
 pub mod keybindings;
 pub mod r#loop;
+pub mod lorem_ipsum;
+pub mod remember;
 pub mod simplify;
+pub mod skillify;
+pub mod stuck;
 pub mod update_config;
+pub mod verify;
+pub mod verify_content;
 
 use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 
@@ -19,12 +25,16 @@ use crate::utils::feature_flags::{FeatureFlag, feature_enabled};
 pub fn init_bundled_skills() {
     update_config::register_update_config_skill();
     keybindings::register_keybindings_skill();
-    // `:27`: verify (ant).
+    // verify, lorem-ipsum, skillify, remember and stuck register for the
+    // internal audience only, each checking it itself.
+    verify::register_verify_skill();
     debug::register_debug_skill();
-    // `:29-31`: lorem-ipsum (ant), skillify (ant), remember (ant).
+    lorem_ipsum::register_lorem_ipsum_skill();
+    skillify::register_skillify_skill();
+    remember::register_remember_skill();
     simplify::register_simplify_skill();
     batch::register_batch_skill();
-    // `:34`: stuck (ant).
+    stuck::register_stuck_skill();
     if feature_enabled(FeatureFlag::Kairos) || feature_enabled(FeatureFlag::KairosDream) {
         // `:35-40`: dream, a generated stub in 2.1.88 (SrcRef `STUBS.md`).
     }
@@ -115,6 +125,28 @@ mod tests {
         let row: Value = serde_json::from_str(first).unwrap();
         assert!(row.get("command").is_some());
         row
+    }
+
+    /// CC 2.1.88's internal-audience skills for this build's audience — none
+    /// registered for the external one — from
+    /// `tests/fixtures/oracles/generators/bs5_ant_skills_oracle.mjs`; the
+    /// first record lists the commands, each skill's file tests the rest.
+    #[cfg(not(feature = "anthropic_internal"))]
+    const ANT_SKILLS_ORACLE: &str =
+        include_str!("../../../tests/fixtures/oracles/ant-skills-2.1.88/external.jsonl");
+    #[cfg(feature = "anthropic_internal")]
+    const ANT_SKILLS_ORACLE: &str =
+        include_str!("../../../tests/fixtures/oracles/ant-skills-2.1.88/ant.jsonl");
+
+    /// Those commands, each as a `{"command": …}` row.
+    fn ant_skill_commands() -> Vec<Value> {
+        let first: Value = serde_json::from_str(ANT_SKILLS_ORACLE.lines().next().unwrap()).unwrap();
+        first["commands"]
+            .as_array()
+            .expect("the commands record")
+            .iter()
+            .map(|command| serde_json::json!({ "command": command }))
+            .collect()
     }
 
     /// `/name args`'s single text block.
@@ -228,11 +260,32 @@ mod tests {
             .chain(oracle())
             .chain([claude_api_command()])
             .collect();
-        let keybindings = oracle
-            .iter()
-            .position(|row| row["command"]["name"] == "keybindings-help")
-            .unwrap();
-        oracle.insert(keybindings + 1, debug_command());
+        let at = |oracle: &[Value], name: &str| {
+            oracle
+                .iter()
+                .position(|row| row["command"]["name"] == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        oracle.insert(at(&oracle, "keybindings-help") + 1, debug_command());
+        // The internal-audience skills (`:27`, `:29-31`, `:34`), none for
+        // the external audience.
+        let ant = ant_skill_commands();
+        let ant_skill = |name: &str| {
+            ant.iter()
+                .find(|row| row["command"]["name"] == name)
+                .cloned()
+        };
+        if let Some(verify) = ant_skill("verify") {
+            oracle.insert(at(&oracle, "keybindings-help") + 1, verify);
+        }
+        for name in ["remember", "skillify", "lorem-ipsum"] {
+            if let Some(skill) = ant_skill(name) {
+                oracle.insert(at(&oracle, "debug") + 1, skill);
+            }
+        }
+        if let Some(stuck) = ant_skill("stuck") {
+            oracle.insert(at(&oracle, "batch") + 1, stuck);
+        }
         let expected: Vec<&Value> = oracle.iter().filter_map(|row| row.get("command")).collect();
         let names = skills
             .iter()
@@ -392,6 +445,52 @@ mod tests {
         assert!(registered());
         let _off = FeatureOverrideGuard::set(FeatureFlag::AgentTriggers, false);
         assert!(!registered());
+    }
+
+    /// CC `verify.ts:13-15`, `loremIpsum.ts:235-237`, `skillify.ts:159-161`,
+    /// `remember.ts:5-7`, `stuck.ts:62-64`: each of the five returns early
+    /// unless the audience is internal, so the external build registers none
+    /// and the internal one all five, in CC's order.
+    #[test]
+    fn the_internal_audience_skills_register_for_it_only() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        init_bundled_skills();
+        const FIVE: [&str; 5] = ["verify", "lorem-ipsum", "skillify", "remember", "stuck"];
+        let registered: Vec<String> = get_bundled_skills()
+            .iter()
+            .map(|command| command.name.to_string())
+            .filter(|name| FIVE.contains(&name.as_str()))
+            .collect();
+        let expected: Vec<String> = ant_skill_commands()
+            .iter()
+            .map(|row| row["command"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(registered, expected);
+        assert_eq!(
+            registered.len(),
+            if cfg!(feature = "anthropic_internal") {
+                5
+            } else {
+                0
+            }
+        );
+    }
+
+    /// CC `remember.ts:71`: /remember is enabled while auto-memory is,
+    /// asked on every `getCommands`.
+    #[cfg(feature = "anthropic_internal")]
+    #[test]
+    fn remember_is_enabled_while_auto_memory_is() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let project = TempProjectDir::with_files(&[]);
+        let _env = ["CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_REMOTE"].map(EnvVarGuard::unset);
+        let _on = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0");
+        init_bundled_skills();
+        crate::commands::clear_commands_cache();
+        let listed = || find_command("remember", &get_commands(project.path())).is_some();
+        assert!(listed());
+        let _off = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
+        assert!(!listed());
     }
 
     /// CC `index.ts:64-69`: /claude-api is registered only under

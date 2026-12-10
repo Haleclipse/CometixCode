@@ -21,6 +21,7 @@ pub mod policy_limits;
 pub mod prompt_suggestion;
 pub mod rate_limit_messages;
 pub mod rate_limit_mocking;
+pub mod session_memory;
 pub mod team_memory_sync;
 pub mod tips;
 pub mod token_estimation;
