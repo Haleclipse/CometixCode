@@ -1815,10 +1815,9 @@ mod runtime {
     /// Maps to: CC `services/mcp/client.ts:492-550` `wrapFetchWithTimeout`: a
     /// GET as it is — for MCP transports a long-lived SSE stream — anything
     /// else with the Accept value the Streamable HTTP spec requires and a
-    /// fresh 60 s timeout. Deviation: the timeout runs until the body is
-    /// read, where CC's ends with the response headers; the requests this
-    /// fetch sends — OAuth's, and the SSE transport's POSTs, which the SDK
-    /// reads no answer from — have small or empty bodies.
+    /// fresh 60 s timeout, which ends with the response headers (`cleanup()`
+    /// once `baseFetch` resolves): the body is the caller's to read, the SSE
+    /// transport's POSTs dropping theirs unread.
     fn wrap_fetch_with_timeout(base_fetch: Arc<dyn FetchLike>) -> Arc<dyn FetchLike> {
         Arc::new(TimeoutFetch { base_fetch })
     }
@@ -8783,6 +8782,19 @@ rl.on('line', line => {
 
     #[test]
     fn legacy_sse_connects_and_discovers_tools_from_live_server() {
+        legacy_sse_live_server(false);
+    }
+
+    /// The SDK's `send` (`sse.js:174-195`) reads a POST's body only when the
+    /// status is not ok, and otherwise cancels it: a server that answers
+    /// 202 and never ends the body still connects and lists its tools — no
+    /// POST waits on its body, nor runs into the 60 s request timeout.
+    #[test]
+    fn legacy_sse_post_answers_need_not_end_like_official() {
+        legacy_sse_live_server(true);
+    }
+
+    fn legacy_sse_live_server(hold_post_bodies: bool) {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
 
         tokio::runtime::Builder::new_current_thread()
@@ -8853,6 +8865,8 @@ rl.on('line', line => {
 
                     let mut requests = Vec::<String>::new();
                     let mut tools_list_seen = false;
+                    // POST connections whose answer's body is left open.
+                    let mut held = Vec::new();
                     for _ in 0..4 {
                         let (mut socket, _) = listener.accept().await.expect("accept POST");
                         let raw = read_http_request(&mut socket).await;
@@ -8917,15 +8931,37 @@ rl.on('line', line => {
                                 .expect("queue error response");
                             }
                         }
-                        socket
-                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await
-                            .expect("write POST response");
+                        if hold_post_bodies {
+                            socket
+                                .write_all(b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nAccepted\r\n")
+                                .await
+                                .expect("write POST response head");
+                            held.push(socket);
+                        } else {
+                            socket
+                                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await
+                                .expect("write POST response");
+                        }
                         if tools_list_seen {
                             break;
                         }
                     }
                     assert!(tools_list_seen, "requests={requests:#?}");
+                    // `response.body?.cancel()`: the client closes each
+                    // POST's connection once it has the headers, the body
+                    // left unread.
+                    for socket in &mut held {
+                        let mut rest = [0_u8; 64];
+                        let read = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            socket.read(&mut rest),
+                        )
+                        .await
+                        .expect("the client closed the POST connection");
+                        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+                    }
+                    drop(held);
                     drop(tx);
                     let _ = writer.await;
                     requests

@@ -15,18 +15,97 @@ pub(crate) struct FetchRequest {
     pub(crate) body: Option<String>,
 }
 
-/// A fetch's response, its body read.
-#[derive(Clone, Debug)]
+/// A fetch's response: its status and headers, as `fetch` resolves with
+/// them, and its body, read only when [`Self::text`] asks for it — as a
+/// `Response`'s is. A caller that does not read it drops it, as the SDK's
+/// `response.body?.cancel()` does.
 pub(crate) struct FetchResponse {
     pub(crate) status: u16,
     pub(crate) headers: reqwest::header::HeaderMap,
-    pub(crate) body: String,
+    body: FetchBody,
+}
+
+enum FetchBody {
+    /// A body already text: a response built from one (`new Response(text,
+    /// response)`), or a test's.
+    Text(String),
+    /// The network's, not yet read, and the error a timeout while reading
+    /// it gives.
+    Unread(
+        reqwest::Response,
+        Box<dyn FnOnce() -> anyhow::Error + Send + Sync>,
+        Option<BodyAbort>,
+    ),
+}
+
+/// The fetch's abort signal, still live while the body is read: what
+/// resolves once it aborts, and the error the read then fails with.
+pub(crate) struct BodyAbort {
+    pub(crate) aborted: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+    pub(crate) error: fn() -> anyhow::Error,
+}
+
+impl std::fmt::Debug for FetchResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FetchResponse {
+    /// A response whose body is `body` (`new Response(body, { status,
+    /// headers })`).
+    pub(crate) fn from_text(
+        status: u16,
+        headers: reqwest::header::HeaderMap,
+        body: String,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            body: FetchBody::Text(body),
+        }
+    }
+
     /// `response.ok`.
     pub(crate) fn ok(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The response with `abort` bounding its body's read, as the fetch's
+    /// signal does once `fetch` has resolved.
+    pub(crate) fn with_body_abort(mut self, abort: BodyAbort) -> Self {
+        if let FetchBody::Unread(_, _, slot) = &mut self.body {
+            *slot = Some(abort);
+        }
+        self
+    }
+
+    /// `response.text()`: the body decoded as UTF-8 whatever the charset
+    /// says, a leading BOM dropped and bad bytes replaced.
+    pub(crate) async fn text(self) -> Result<String, FetchError> {
+        let (response, on_timeout, abort) = match self.body {
+            FetchBody::Text(text) => return Ok(text),
+            FetchBody::Unread(response, on_timeout, abort) => (response, on_timeout, abort),
+        };
+        let read = match abort {
+            None => response.bytes().await,
+            Some(abort) => tokio::select! {
+                biased;
+                () = (abort.aborted)() => return Err(FetchError::Other((abort.error)())),
+                read = response.bytes() => read,
+            },
+        };
+        match read {
+            Ok(bytes) => {
+                let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
+            Err(error) if error.is_timeout() => Err(FetchError::Other(on_timeout())),
+            Err(error) => Err(FetchError::Other(error.into())),
+        }
     }
 }
 
@@ -57,11 +136,12 @@ pub(crate) trait FetchLike: Send + Sync {
 
 /// Sends `request` with `client`, as Node's `fetch` would: a request that
 /// does not go out is a `TypeError` (`fetch failed`), unless it timed out,
-/// which is `on_timeout`'s error.
+/// which is `on_timeout`'s error — as is a timeout reading the body later.
+/// It resolves with the response headers; the body is the caller's to read.
 pub(crate) async fn send_with(
     client: &reqwest::Client,
     request: FetchRequest,
-    on_timeout: impl FnOnce() -> anyhow::Error,
+    on_timeout: impl FnOnce() -> anyhow::Error + Send + Sync + 'static,
 ) -> Result<FetchResponse, FetchError> {
     let mut builder = client.request(request.method, request.url);
     for (name, value) in request.headers {
@@ -77,33 +157,32 @@ pub(crate) async fn send_with(
     };
     let status = response.status().as_u16();
     let headers = response.headers().clone();
-    // `text()` / `json()` decode as UTF-8 whatever the charset says, a
-    // leading BOM dropped and bad bytes replaced.
-    let body = match response.bytes().await {
-        Ok(bytes) => {
-            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-            String::from_utf8_lossy(bytes).into_owned()
-        }
-        Err(error) if error.is_timeout() => return Err(FetchError::Other(on_timeout())),
-        Err(error) => return Err(FetchError::Other(error.into())),
-    };
     Ok(FetchResponse {
         status,
         headers,
-        body,
+        body: FetchBody::Unread(response, Box::new(on_timeout), None),
     })
 }
 
+/// Maps to: undici's `headersTimeout` and `bodyTimeout` defaults, 300 s each
+/// (`undici/lib/dispatcher/client.js:238-239`), which Node's `fetch` runs
+/// under: no call's own signal bounds a read past the headers once a
+/// wrapper's timer is cleared there (`wrapFetchWithTimeout`'s `cleanup()`).
+/// reqwest's per-read timeout is the nearest bound: it waits for the headers
+/// and for each read of the body.
+const UNDICI_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The global `fetch`, which the SDK falls back to when no `fetchFn` is
 /// given: the proxy and TLS options CC configures for it
-/// (`configureGlobalAgents`), no timeout.
+/// (`configureGlobalAgents`), no timeout of its own — undici's read bounds
+/// ([`UNDICI_READ_TIMEOUT`]) only.
 pub(crate) struct GlobalFetch;
 
 impl FetchLike for GlobalFetch {
     fn fetch(&self, request: FetchRequest) -> BoxFuture<'_, Result<FetchResponse, FetchError>> {
         Box::pin(async move {
             let client = crate::utils::proxy::get_proxy_fetch_options(false)
-                .and_then(|builder| Ok(builder.build()?))
+                .and_then(|builder| Ok(builder.read_timeout(UNDICI_READ_TIMEOUT).build()?))
                 .map_err(FetchError::Other)?;
             send_with(&client, request, || {
                 anyhow::anyhow!("The operation timed out")
@@ -162,13 +241,59 @@ mod tests {
         fn fetch(&self, request: FetchRequest) -> BoxFuture<'_, Result<FetchResponse, FetchError>> {
             self.0.lock().unwrap().push(request.headers);
             Box::pin(async {
-                Ok(FetchResponse {
-                    status: 200,
-                    headers: reqwest::header::HeaderMap::new(),
-                    body: String::new(),
-                })
+                Ok(FetchResponse::from_text(
+                    200,
+                    reqwest::header::HeaderMap::new(),
+                    String::new(),
+                ))
             })
         }
+    }
+
+    /// `fetch` resolves with the response once its headers are in; the body
+    /// is read when asked for (`response.text()`), so a body that never ends
+    /// holds up only a caller that reads it.
+    #[tokio::test]
+    async fn a_fetch_resolves_with_the_headers_before_the_body_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!(
+            "http://{}/messages",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nAcce\r\n",
+                )
+                .await
+                .unwrap();
+            // The rest of the body only once the test says so.
+            let _ = released.await;
+            socket.write_all(b"4\r\npted\r\n0\r\n\r\n").await.unwrap();
+        });
+        let request = FetchRequest {
+            method: reqwest::Method::POST,
+            url,
+            headers: Vec::new(),
+            body: Some("{}".to_string()),
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            GlobalFetch.fetch(request),
+        )
+        .await
+        .expect("resolved with the headers")
+        .unwrap();
+        assert_eq!(response.status, 202);
+        release.send(()).unwrap();
+        assert_eq!(response.text().await.unwrap(), "Accepted");
+        server.await.unwrap();
     }
 
     #[tokio::test]

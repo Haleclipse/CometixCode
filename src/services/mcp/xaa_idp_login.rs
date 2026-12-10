@@ -250,7 +250,7 @@ mod runtime {
         AuthorizationServerMetadata as OpenIdProviderDiscoveryMetadata, OAuthClientInformation,
     };
     use crate::utils::mcp_sdk::shared::transport::{
-        FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
+        FetchError, FetchLike, FetchRequest, FetchResponse, send_with,
     };
     use futures::future::BoxFuture;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -262,16 +262,19 @@ mod runtime {
     impl FetchLike for IdpRequestFetch {
         fn fetch(&self, request: FetchRequest) -> BoxFuture<'_, Result<FetchResponse, FetchError>> {
             Box::pin(async move {
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(IDP_REQUEST_TIMEOUT_MS),
-                    GlobalFetch.fetch(request),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(FetchError::Other(anyhow::anyhow!(
-                        "The operation was aborted due to timeout"
-                    )))
+                // `AbortSignal.timeout` stays live after the headers, so the
+                // client's total timeout bounds the caller's body read too.
+                let client = crate::utils::proxy::get_proxy_fetch_options(false)
+                    .and_then(|builder| {
+                        Ok(builder
+                            .timeout(std::time::Duration::from_millis(IDP_REQUEST_TIMEOUT_MS))
+                            .build()?)
+                    })
+                    .map_err(FetchError::Other)?;
+                send_with(&client, request, || {
+                    anyhow::anyhow!("The operation was aborted due to timeout")
                 })
+                .await
             })
         }
     }
@@ -318,8 +321,14 @@ mod runtime {
             );
         }
         // Captive portals and proxy auth pages return 200 with HTML.
-        // `res.json()` is `JSON.parse` of the body.
-        let Ok(body) = crate::utils::json::parse_json_value(&response.body) else {
+        // `res.json()` is `JSON.parse` of the body, in a try: a body that
+        // cannot be read is caught as one that is not JSON.
+        let Some(body) = response
+            .text()
+            .await
+            .ok()
+            .and_then(|text| crate::utils::json::parse_json_value(&text).ok())
+        else {
             anyhow::bail!(
                 "XAA IdP: OIDC discovery returned non-JSON at {url} (captive portal or proxy?)"
             );
@@ -1510,6 +1519,42 @@ mod tests {
 
         assert!(error.contains("token_type"), "{error}");
         assert!(!error.contains("SECRET"), "{error}");
+    }
+
+    /// CC `xaaIdpLogin.ts:217-226`: discovery reads the body with
+    /// `res.json()` in a try, so a body that cannot be read — the connection
+    /// closing short of its length — is reported as non-JSON.
+    #[test]
+    fn an_oidc_discovery_body_that_cannot_be_read_is_not_json_like_official() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+        crate::utils::tls_provider::install_crypto_provider();
+        let error = block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let issuer = format!("http://{}/idp", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"iss")
+                    .await
+                    .unwrap();
+            });
+            let error = discover_oidc(&issuer).await.unwrap_err();
+            server.await.unwrap();
+            (issuer, error.to_string())
+        });
+        assert_eq!(
+            error.1,
+            format!(
+                "XAA IdP: OIDC discovery returned non-JSON at {}/.well-known/openid-configuration (captive portal or proxy?)",
+                error.0
+            )
+        );
     }
 
     /// CC `xaaIdpLogin.ts:196-237`: the discovery URL is appended to the

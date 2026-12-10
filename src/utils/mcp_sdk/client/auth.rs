@@ -658,8 +658,8 @@ pub(crate) async fn discover_oauth_protected_resource_metadata(
             response.status
         );
     }
-    OAuthProtectedResourceMetadata::parse(&serde_json::from_str(&response.body)?)
-        .map_err(anyhow::Error::msg)
+    let body = response.text().await.map_err(FetchError::into_error)?;
+    OAuthProtectedResourceMetadata::parse(&serde_json::from_str(&body)?).map_err(anyhow::Error::msg)
 }
 
 /// Maps to: `:433-450` `fetchWithCorsRetry`: a request that cannot go out is
@@ -821,7 +821,8 @@ pub(crate) async fn discover_authorization_server_metadata(
                 }
             );
         }
-        let value: Value = serde_json::from_str(&response.body)?;
+        let body = response.text().await.map_err(FetchError::into_error)?;
+        let value: Value = serde_json::from_str(&body)?;
         let metadata = if kind == "oauth" {
             AuthorizationServerMetadata::parse_oauth(&value)
         } else {
@@ -1041,10 +1042,12 @@ async fn execute_token_request(
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = fetch.fetch(request).await.map_err(FetchError::into_error)?;
-    if !response.ok() {
-        return Err(parse_error_response(response.status, &response.body).into());
+    let (status, ok) = (response.status, response.ok());
+    let body = response.text().await.map_err(FetchError::into_error)?;
+    if !ok {
+        return Err(parse_error_response(status, &body).into());
     }
-    let value: Value = serde_json::from_str(&response.body)?;
+    let value: Value = serde_json::from_str(&body)?;
     OAuthTokens::parse(&value).map_err(|reason| anyhow::anyhow!("{reason}"))
 }
 
@@ -1166,11 +1169,12 @@ pub(crate) async fn register_client(
         return Err(crate::constants::oauth::OAuthCredentialSideEffectsUnavailable.into());
     }
     let response = fetch.fetch(request).await.map_err(FetchError::into_error)?;
-    if !response.ok() {
-        return Err(parse_error_response(response.status, &response.body).into());
+    let (status, ok) = (response.status, response.ok());
+    let body = response.text().await.map_err(FetchError::into_error)?;
+    if !ok {
+        return Err(parse_error_response(status, &body).into());
     }
-    OAuthClientInformationFull::parse(&serde_json::from_str(&response.body)?)
-        .map_err(anyhow::Error::msg)
+    OAuthClientInformationFull::parse(&serde_json::from_str(&body)?).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]

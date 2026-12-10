@@ -1009,20 +1009,25 @@ mod runtime {
     /// Maps to: CC `services/mcp/auth.ts:157-190` `normalizeOAuthErrorBody`:
     /// a success that is an OAuth error, not tokens, is made a 400, a
     /// non-standard `invalid_grant` code renamed; anything else is left.
-    pub(super) fn normalize_oauth_error_body(
+    pub(super) async fn normalize_oauth_error_body(
         response: transport::FetchResponse,
-    ) -> transport::FetchResponse {
+    ) -> Result<transport::FetchResponse, transport::FetchError> {
         if !response.ok() {
-            return response;
+            return Ok(response);
         }
-        let Ok(parsed) = serde_json::from_str::<Value>(&response.body) else {
-            return response;
+        let (status, headers) = (response.status, response.headers.clone());
+        let text = response.text().await?;
+        // `new Response(text, response)`.
+        let unchanged =
+            |text: String| transport::FetchResponse::from_text(status, headers.clone(), text);
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            return Ok(unchanged(text));
         };
         if OAuthTokens::parse(&parsed).is_ok() {
-            return response;
+            return Ok(unchanged(text));
         }
         let Some((error, description)) = oauth_error_response(&parsed) else {
-            return response;
+            return Ok(unchanged(text));
         };
         let normalized = if NONSTANDARD_INVALID_GRANT_ALIASES.contains(&error.as_str()) {
             serde_json::json!({
@@ -1042,11 +1047,11 @@ mod runtime {
             }
             data
         };
-        transport::FetchResponse {
-            status: 400,
-            headers: response.headers,
-            body: normalized.to_string(),
-        }
+        Ok(transport::FetchResponse::from_text(
+            400,
+            headers,
+            normalized.to_string(),
+        ))
     }
 
     /// Maps to: CC `services/mcp/auth.ts:198-237` `createAuthFetch`: the
@@ -1073,11 +1078,11 @@ mod runtime {
                     anyhow::anyhow!("The operation was aborted due to timeout")
                 })
                 .await?;
-                Ok(if is_post {
-                    normalize_oauth_error_body(response)
+                if is_post {
+                    normalize_oauth_error_body(response).await
                 } else {
-                    response
-                })
+                    Ok(response)
+                }
             })
         }
     }
@@ -1118,11 +1123,13 @@ mod runtime {
                 .await
                 .map_err(transport::FetchError::into_error)?;
             if response.ok() {
-                return SdkAuthorizationServerMetadata::parse_oauth(&serde_json::from_str(
-                    &response.body,
-                )?)
-                .map(Some)
-                .map_err(anyhow::Error::msg);
+                let body = response
+                    .text()
+                    .await
+                    .map_err(transport::FetchError::into_error)?;
+                return SdkAuthorizationServerMetadata::parse_oauth(&serde_json::from_str(&body)?)
+                    .map(Some)
+                    .map_err(anyhow::Error::msg);
             }
             anyhow::bail!(
                 "HTTP {} fetching configured auth server metadata from {configured_metadata_url}",

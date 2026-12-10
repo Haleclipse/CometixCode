@@ -156,7 +156,9 @@ impl Shared {
     }
 
     /// Maps to: `:159-201`, `send`'s request: the message POSTed to the
-    /// endpoint; a 401 authorizes and sends again, as often as it comes.
+    /// endpoint; a 401 authorizes and sends again, as often as it comes. A
+    /// success's body is not read (`:195` `response.body?.cancel()`): it
+    /// resolves with the headers, whatever the body does after them.
     async fn send(&self, message: TxJsonRpcMessage<RoleClient>) -> anyhow::Result<()> {
         let Some(endpoint) = self
             .endpoint
@@ -181,17 +183,22 @@ impl Shared {
                 .await
                 .map_err(|error| error.into_error())?;
             if response.ok() {
+                // Release connection - POST responses don't have content we need
+                drop(response);
                 return Ok(());
             }
-            if response.status == 401
+            let status = response.status;
+            let www_authenticate = response
+                .headers
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            // `response.text().catch(() => null)`, read before the 401 branch.
+            let text = response.text().await.ok();
+            if status == 401
                 && let Some(provider) = &self.provider
             {
-                let params = extract_www_authenticate_params(
-                    response
-                        .headers
-                        .get(reqwest::header::WWW_AUTHENTICATE)
-                        .and_then(|value| value.to_str().ok()),
-                );
+                let params = extract_www_authenticate_params(www_authenticate.as_deref());
                 {
                     let mut state = self.state();
                     state.resource_metadata_url = params.resource_metadata_url;
@@ -202,9 +209,8 @@ impl Shared {
                 continue;
             }
             anyhow::bail!(
-                "Error POSTing to endpoint (HTTP {}): {}",
-                response.status,
-                response.body
+                "Error POSTing to endpoint (HTTP {status}): {}",
+                text.as_deref().unwrap_or("null")
             );
         }
     }

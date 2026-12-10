@@ -111,11 +111,17 @@ mod runtime {
     use crate::services::mcp::auth::McpOAuthAbortSignal;
     use crate::utils::mcp_sdk::client::auth as sdk;
     use crate::utils::mcp_sdk::shared::transport::{
-        FetchError, FetchLike, FetchRequest, FetchResponse, GlobalFetch,
+        BodyAbort, FetchError, FetchLike, FetchRequest, FetchResponse, send_with,
     };
     use futures::future::BoxFuture;
+    use std::sync::Arc;
 
     const XAA_REQUEST_TIMEOUT_MS: u64 = 30000;
+
+    /// The caller's `AbortError` once its signal aborts.
+    fn aborted_error() -> anyhow::Error {
+        anyhow::anyhow!("This operation was aborted")
+    }
 
     /// Maps to: CC `services/mcp/xaa.ts:42-54` `makeXaaFetch`: the global
     /// `fetch` under `AbortSignal.any([AbortSignal.timeout(30 s),
@@ -141,19 +147,37 @@ mod runtime {
                         None => std::future::pending().await,
                     }
                 };
-                let fetched = tokio::time::timeout(
-                    std::time::Duration::from_millis(XAA_REQUEST_TIMEOUT_MS),
-                    GlobalFetch.fetch(request),
-                );
-                tokio::select! {
+                // `AbortSignal.timeout` stays live after the headers, so the
+                // client's total timeout bounds the caller's body read too;
+                // the abort signal goes along with the body.
+                let client = crate::utils::proxy::get_proxy_fetch_options(false)
+                    .and_then(|builder| {
+                        Ok(builder
+                            .timeout(std::time::Duration::from_millis(XAA_REQUEST_TIMEOUT_MS))
+                            .build()?)
+                    })
+                    .map_err(FetchError::Other)?;
+                let sent = send_with(&client, request, || {
+                    anyhow::anyhow!("The operation was aborted due to timeout")
+                });
+                let response = tokio::select! {
                     biased;
-                    () = aborted => Err(FetchError::Other(anyhow::anyhow!("This operation was aborted"))),
-                    fetched = fetched => fetched.unwrap_or_else(|_| {
-                        Err(FetchError::Other(anyhow::anyhow!(
-                            "The operation was aborted due to timeout"
-                        )))
-                    }),
-                }
+                    () = aborted => return Err(FetchError::Other(aborted_error())),
+                    sent = sent => sent?,
+                };
+                Ok(match &self.abort_signal {
+                    Some(signal) => {
+                        let signal = signal.clone();
+                        response.with_body_abort(BodyAbort {
+                            aborted: Arc::new(move || {
+                                let signal = signal.clone();
+                                Box::pin(async move { signal.cancelled().await })
+                            }),
+                            error: aborted_error,
+                        })
+                    }
+                    None => response,
+                })
             })
         }
     }
@@ -475,20 +499,26 @@ mod runtime {
         }
         let response = fetch.fetch(request).await.map_err(FetchError::into_error)?;
         if !response.ok() {
-            let body = slice_utf16(&redact_tokens(&response.body), 200);
+            let status = response.status;
+            let text = response.text().await.map_err(FetchError::into_error)?;
+            let body = slice_utf16(&redact_tokens(&text), 200);
             // 4xx → id_token rejected (invalid_grant etc.), clear cache.
             // 5xx → IdP outage, id_token may still be valid, preserve it.
-            let should_clear = response.status < 500;
+            let should_clear = status < 500;
             return Err(XaaTokenExchangeError::new(
-                format!(
-                    "XAA: token exchange failed: HTTP {}: {body}",
-                    response.status
-                ),
+                format!("XAA: token exchange failed: HTTP {status}: {body}"),
                 should_clear,
             )
             .into());
         }
-        let Ok(raw_exchange) = serde_json::from_str::<Value>(&response.body) else {
+        // `await res.json()` in a try: a body that cannot be read is caught
+        // as one that is not JSON.
+        let Some(raw_exchange) = response
+            .text()
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        else {
             // Transient network condition (captive portal, proxy) — don't clear id_token.
             return Err(XaaTokenExchangeError::new(
                 format!(
@@ -579,13 +609,19 @@ mod runtime {
         }
         let response = fetch.fetch(request).await.map_err(FetchError::into_error)?;
         if !response.ok() {
-            let body = slice_utf16(&redact_tokens(&response.body), 200);
-            anyhow::bail!(
-                "XAA: jwt-bearer grant failed: HTTP {}: {body}",
-                response.status
-            );
+            let status = response.status;
+            let text = response.text().await.map_err(FetchError::into_error)?;
+            let body = slice_utf16(&redact_tokens(&text), 200);
+            anyhow::bail!("XAA: jwt-bearer grant failed: HTTP {status}: {body}");
         }
-        let Ok(raw_tokens) = serde_json::from_str::<Value>(&response.body) else {
+        // `await res.json()` in a try: a body that cannot be read is caught
+        // as one that is not JSON.
+        let Some(raw_tokens) = response
+            .text()
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        else {
             anyhow::bail!(
                 "XAA: jwt-bearer grant returned non-JSON (captive portal?) at {token_endpoint}"
             );
@@ -887,6 +923,101 @@ pub(crate) mod tests {
                 .is_some()
         );
         assert_no_connection(&listener);
+    }
+
+    /// An endpoint that answers the first request with `head` and then
+    /// whatever `rest` does with the socket.
+    async fn one_answer(
+        head: &'static [u8],
+        rest: impl FnOnce(tokio::net::TcpStream) -> futures::future::BoxFuture<'static, ()>
+        + Send
+        + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(head).await.unwrap();
+            rest(socket).await;
+        });
+        (endpoint, server)
+    }
+
+    /// CC `xaa.ts:275-285`: the token exchange's 2xx body goes through
+    /// `res.json()` in a try, so one that cannot be read — the connection
+    /// closing short of its length — is reported as non-JSON, keeping the
+    /// id_token.
+    #[tokio::test]
+    async fn a_token_exchange_body_that_cannot_be_read_is_not_json_like_official() {
+        crate::constants::oauth::set_oauth_credential_side_effects_for_test(true);
+        crate::utils::tls_provider::install_crypto_provider();
+        let (endpoint, server) = one_answer(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"acc",
+            |socket| Box::pin(async move { drop(socket) }),
+        )
+        .await;
+        let error = request_jwt_authorization_grant(
+            &endpoint,
+            "audience",
+            "resource",
+            "id-token",
+            "idp-client",
+            Some("idp-secret"),
+            None,
+            None,
+        )
+        .await
+        .expect_err("a body that cannot be read");
+        let exchange = error
+            .downcast_ref::<XaaTokenExchangeError>()
+            .expect("the token exchange's error");
+        assert_eq!(
+            exchange.to_string(),
+            format!("XAA: token exchange returned non-JSON (captive portal?) at {endpoint}")
+        );
+        assert!(!exchange.should_clear_id_token);
+        server.await.unwrap();
+    }
+
+    /// CC `xaa.ts:42-54`: the request's signal — the caller's abort among
+    /// it — stays live while the body is read, so aborting then ends the
+    /// read with the caller's `AbortError`.
+    #[tokio::test]
+    async fn the_caller_s_abort_ends_a_body_being_read() {
+        use crate::utils::mcp_sdk::shared::transport::{FetchLike, FetchRequest};
+        let (endpoint, server) = one_answer(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{\"\r\n",
+            |socket| {
+                Box::pin(async move {
+                    // The rest of the body never comes.
+                    std::future::pending::<()>().await;
+                    drop(socket);
+                })
+            },
+        )
+        .await;
+        let handle = crate::services::mcp::auth::McpOAuthAbortHandle::new();
+        let fetch = super::runtime::XaaFetch::new(Some(handle.signal()));
+        let response = fetch
+            .fetch(FetchRequest {
+                method: reqwest::Method::POST,
+                url: url::Url::parse(&endpoint).unwrap(),
+                headers: Vec::new(),
+                body: Some(String::new()),
+            })
+            .await
+            .expect("the headers");
+        assert_eq!(response.status, 200);
+        handle.abort();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), response.text())
+            .await
+            .expect("the abort ends the read")
+            .expect_err("aborted");
+        assert_eq!(error.into_error().to_string(), "This operation was aborted");
+        server.abort();
     }
 
     use crate::utils::test_env::{FakeOAuthServer, TEST_ENV_LOCK};
