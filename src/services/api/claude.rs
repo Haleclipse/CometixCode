@@ -2893,15 +2893,16 @@ pub async fn query_model_streaming_items(
             Event::ContentBlockStart {
                 content_block,
                 index,
+                ..
             } => {
                 blocks.insert(index, ActiveClaudeStreamBlock::started(content_block));
             }
-            Event::ContentBlockDelta { delta, index } => {
+            Event::ContentBlockDelta { delta, index, .. } => {
                 if let Some(block) = blocks.get_mut(&index) {
                     block.push_delta(delta);
                 }
             }
-            Event::ContentBlockStop { index } => {
+            Event::ContentBlockStop { index, .. } => {
                 if let Some(mut block) = blocks.remove(&index) {
                     block.normalize_api_content(
                         &[],
@@ -2924,8 +2925,10 @@ fn stream_item_for_delta(
 ) -> Option<ClaudeStreamItem> {
     use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
     match delta {
-        Delta::TextDelta { text } if !text.is_empty() => Some(ClaudeStreamItem::Text(text.clone())),
-        Delta::ThinkingDelta { thinking } if !thinking.is_empty() => {
+        Delta::TextDelta { text, .. } if !text.is_empty() => {
+            Some(ClaudeStreamItem::Text(text.clone()))
+        }
+        Delta::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
             // Preview-only; signature arrives via SignatureDelta on the active
             // block and is attached at content_block_stop.
             Some(ClaudeStreamItem::Thinking {
@@ -2976,11 +2979,12 @@ impl ActiveClaudeStreamBlock {
             Block::Thinking {
                 thinking,
                 signature,
+                ..
             } => Self::Thinking {
                 thinking,
                 signature,
             },
-            Block::RedactedThinking { data } => Self::RedactedThinking(data),
+            Block::RedactedThinking { data, .. } => Self::RedactedThinking(data),
             Block::ToolUse {
                 id, input, name, ..
             } => Self::ToolUse {
@@ -3005,6 +3009,7 @@ impl ActiveClaudeStreamBlock {
             Block::WebSearchToolResult {
                 content,
                 tool_use_id,
+                ..
             } => Self::WebSearchToolResult {
                 tool_use_id,
                 content: serde_json::to_value(content).unwrap_or(JsonValue::Null),
@@ -3095,17 +3100,27 @@ impl ActiveClaudeStreamBlock {
     ) {
         use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
         match (self, delta) {
-            (Self::Text(text), Delta::TextDelta { text: delta }) => {
+            (Self::Text(text), Delta::TextDelta { text: delta, .. }) => {
                 text.push_str(&delta);
             }
-            (Self::Thinking { thinking, .. }, Delta::ThinkingDelta { thinking: delta }) => {
+            (
+                Self::Thinking { thinking, .. },
+                Delta::ThinkingDelta {
+                    thinking: delta, ..
+                },
+            ) => {
                 thinking.push_str(&delta);
             }
-            (Self::Thinking { signature, .. }, Delta::SignatureDelta { signature: delta }) => {
+            (
+                Self::Thinking { signature, .. },
+                Delta::SignatureDelta {
+                    signature: delta, ..
+                },
+            ) => {
                 // Maps to CC: `contentBlock.signature = delta.signature`
                 *signature = delta;
             }
-            (Self::ToolUse { input_json, .. }, Delta::InputJsonDelta { partial_json }) => {
+            (Self::ToolUse { input_json, .. }, Delta::InputJsonDelta { partial_json, .. }) => {
                 input_json.push_str(&partial_json);
             }
             _ => {}
@@ -4187,7 +4202,7 @@ fn stream_event_type_label(
     match event {
         Event::MessageStart { .. } => "message_start",
         Event::MessageDelta { .. } => "message_delta",
-        Event::MessageStop => "message_stop",
+        Event::MessageStop { .. } => "message_stop",
         Event::ContentBlockStart { .. } => "content_block_start",
         Event::ContentBlockDelta { .. } => "content_block_delta",
         Event::ContentBlockStop { .. } => "content_block_stop",
@@ -4426,7 +4441,7 @@ async fn drain_sdk_message_stream_to_channel(
         // `message_start` and `message_delta`, and a `message_delta` is priced
         // and added to the session before the event is yielded.
         match &event {
-            Event::MessageStart { message } => {
+            Event::MessageStart { message, .. } => {
                 locals.partial_message_model = Some(message.model.clone());
                 locals.usage = update_usage(
                     &locals.usage,
@@ -4459,7 +4474,7 @@ async fn drain_sdk_message_stream_to_channel(
         // precedes its `content_block_stop` event.
         'handled: {
             match event {
-                Event::MessageStart { message } => {
+                Event::MessageStart { message, .. } => {
                     let message = *message;
                     response_api_message_id = Some(message.id.clone());
                     response_model = Some(message.model);
@@ -4514,10 +4529,11 @@ async fn drain_sdk_message_stream_to_channel(
                 Event::ContentBlockStart {
                     content_block,
                     index,
+                    ..
                 } => {
                     blocks.insert(index, ActiveClaudeStreamBlock::started(content_block));
                 }
-                Event::ContentBlockDelta { delta, index } => {
+                Event::ContentBlockDelta { delta, index, .. } => {
                     let delta_item = stream_item_for_delta(&delta);
                     if let Some(block) = blocks.get_mut(&index) {
                         block.push_delta(delta);
@@ -4528,7 +4544,7 @@ async fn drain_sdk_message_stream_to_channel(
                         }
                     }
                 }
-                Event::ContentBlockStop { index } => {
+                Event::ContentBlockStop { index, .. } => {
                     if let Some(mut block) = blocks.remove(&index) {
                         // CC pushes one of `newMessages` per stopped block.
                         new_messages_len += 1;
@@ -4861,8 +4877,9 @@ fn merge_sdk_delta_usage(
 /// undocumented `cache_deleted_input_tokens` usage extension.
 ///
 /// Keeping the lookup at the serialized boundary avoids adding a non-v0.74
-/// field back to the SDK's public `Usage` structs. Raw JSON responses retain
-/// the value; typed v0.74 values correctly fall back to `None`. CC reads the
+/// field back to the SDK's public `Usage` structs. The SDK's usage types keep
+/// the keys they do not declare, so a typed value carries it as CC's
+/// `unknown` cast finds it, and so does raw JSON. CC reads the
 /// field only under `feature('CACHED_MICROCOMPACT')` (`:2970`, `:3024`), off
 /// in the production build.
 fn sdk_cache_deleted_input_tokens<T: Serialize>(usage: &T) -> Option<u64> {
@@ -9367,6 +9384,25 @@ mod tests {
             sdk_cache_deleted_input_tokens(&usage_with_deletions),
             Some(64)
         );
+        // The SDK's types keep the undeclared key, where CC's cast finds it.
+        let usage: anthropic_sdk::resources::beta::messages::BetaUsage =
+            serde_json::from_value(serde_json::json!({
+                "input_tokens": 100, "output_tokens": 0, "cache_deleted_input_tokens": 64
+            }))
+            .unwrap();
+        assert_eq!(
+            sdk_usage_to_token_usage(&usage).cache_deleted_input_tokens,
+            64
+        );
+        let delta: anthropic_sdk::resources::beta::messages::BetaMessageDeltaUsage =
+            serde_json::from_value(serde_json::json!({
+                "output_tokens": 77, "cache_deleted_input_tokens": 65
+            }))
+            .unwrap();
+        assert_eq!(
+            merge_sdk_delta_usage(Some(merged), &delta).cache_deleted_input_tokens,
+            65
+        );
         drop(cached_microcompact);
 
         // Every beta stop reason has its own value, the beta-only ones too.
@@ -9927,6 +9963,35 @@ mod tests {
         };
         let result = update_usage(&usage, None);
         assert_eq!(result, usage);
+    }
+
+    /// CC `claude.ts:2956-2964`, `:2985`: a `message_delta`'s usage has
+    /// `cache_creation` and `speed`, which the SDK's `BetaMessageDeltaUsage`
+    /// does not declare ("missing cache_creation, but it's real!"). The
+    /// stream loop reads them from the event's JSON, and the SDK keeps them.
+    #[test]
+    fn a_message_delta_usage_s_undeclared_fields_reach_the_usage_like_official() {
+        let event: anthropic_sdk::resources::beta::messages::BetaMessageStreamEvent =
+            serde_json::from_value(serde_json::json!({
+                "type": "message_delta",
+                "delta": {"container": null, "stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {
+                    "output_tokens": 7,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 3, "ephemeral_5m_input_tokens": 4},
+                    "speed": "fast"
+                }
+            }))
+            .unwrap();
+        // As the stream loop takes it.
+        let beta_event = serde_json::to_value(&event).unwrap();
+        let updated = update_usage(
+            &NonNullableUsage::default(),
+            beta_event.get("usage").and_then(JsonValue::as_object),
+        );
+        assert_eq!(updated.output_tokens, 7);
+        assert_eq!(updated.cache_creation.ephemeral_1h_input_tokens, 3);
+        assert_eq!(updated.cache_creation.ephemeral_5m_input_tokens, 4);
+        assert_eq!(updated.speed.as_deref(), Some("fast"));
     }
 
     // -- accumulate_usage --
@@ -11601,6 +11666,43 @@ mod tests {
             matches!(&raw, ActiveClaudeStreamBlock::Raw(value) if value["file_id"] == "file_1")
         );
         assert!(raw.into_item().is_none());
+    }
+
+    /// CC `claude.ts:2041-2048` keeps the block as it came: the SDK's types
+    /// hold the keys they do not declare, so a kept block, and a kept
+    /// content, has a key a newer API adds.
+    #[test]
+    fn a_kept_block_has_the_keys_its_type_does_not_declare() {
+        let block = |value| serde_json::from_value(value).unwrap();
+        for kept in [
+            serde_json::json!(
+                {"type": "container_upload", "file_id": "file_1", "new_key": {"n": 1}}
+            ),
+            serde_json::json!({
+                "type": "mcp_tool_use", "id": "mcptoolu_1", "name": "read",
+                "server_name": "fs", "input": {"path": "a"}, "new_key": [1]
+            }),
+        ] {
+            assert!(
+                matches!(
+                    ActiveClaudeStreamBlock::started(block(kept.clone())),
+                    ActiveClaudeStreamBlock::Raw(ref value) if *value == kept
+                ),
+                "{kept}"
+            );
+        }
+        let result = serde_json::json!({
+            "type": "web_search_result", "url": "https://a.example", "title": "A",
+            "encrypted_content": "enc", "page_age": "1 day", "new_key": "kept"
+        });
+        assert!(matches!(
+            ActiveClaudeStreamBlock::started(block(serde_json::json!({
+                "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+                "content": [result.clone()]
+            }))),
+            ActiveClaudeStreamBlock::WebSearchToolResult { content, .. }
+                if content == serde_json::json!([result])
+        ));
     }
 
     /// CC `claude.ts:2171-2211`: a stopped thinking block is yielded with
