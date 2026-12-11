@@ -541,9 +541,18 @@ fn extract_usage(result: &ApiMessage) -> ClassifierUsage {
     ClassifierUsage {
         input_tokens: result.usage.input_tokens.max(0) as u64,
         output_tokens: result.usage.output_tokens.max(0) as u64,
-        cache_read_input_tokens: result.usage.cache_read_input_tokens.unwrap_or(0).max(0) as u64,
-        cache_creation_input_tokens: result.usage.cache_creation_input_tokens.unwrap_or(0).max(0)
-            as u64,
+        cache_read_input_tokens: result
+            .usage
+            .cache_read_input_tokens
+            .into_option()
+            .unwrap_or(0)
+            .max(0) as u64,
+        cache_creation_input_tokens: result
+            .usage
+            .cache_creation_input_tokens
+            .into_option()
+            .unwrap_or(0)
+            .max(0) as u64,
     }
 }
 /// Maps to: CC `yoloClassifier.ts:624-628` `extractRequestId`.

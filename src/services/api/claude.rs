@@ -2976,13 +2976,15 @@ impl ActiveClaudeStreamBlock {
         use anthropic_sdk::resources::beta::messages::BetaContentBlock as Block;
         match block {
             Block::Text { text, .. } => Self::Text(text),
+            // CC keeps a whole block's `signature` as it came, `null` or left
+            // out; the typed carrier has `""` for both until #11a A′.
             Block::Thinking {
                 thinking,
                 signature,
                 ..
             } => Self::Thinking {
                 thinking,
-                signature,
+                signature: signature.into_option().unwrap_or_default(),
             },
             Block::RedactedThinking { data, .. } => Self::RedactedThinking(data),
             Block::ToolUse {
@@ -4485,10 +4487,11 @@ async fn drain_sdk_message_stream_to_channel(
                     usage: delta_usage,
                     ..
                 } => {
-                    let raw_stop_reason = delta.stop_reason.clone();
+                    let raw_stop_reason = delta.stop_reason.clone().into_option();
                     // CC `claude.ts:2242`: `stopReason = part.delta.stop_reason`,
                     // a null included.
-                    stop_reason = sdk_stop_reason_to_message_stop_reason(delta.stop_reason);
+                    stop_reason =
+                        sdk_stop_reason_to_message_stop_reason(delta.stop_reason.into_option());
                     match raw_stop_reason {
                         Some(BetaStopReason::MaxTokens) => {
                             crate::services::analytics::log_event(
@@ -4836,10 +4839,12 @@ fn sdk_usage_to_token_usage(
         output_tokens: nonnegative_i64_to_u64(usage.output_tokens),
         cache_creation_input_tokens: usage
             .cache_creation_input_tokens
+            .into_option()
             .map(nonnegative_i64_to_u64)
             .unwrap_or(0),
         cache_read_input_tokens: usage
             .cache_read_input_tokens
+            .into_option()
             .map(nonnegative_i64_to_u64)
             .unwrap_or(0),
         // CC reads this undocumented cache-editing field via an `unknown`
@@ -4848,6 +4853,10 @@ fn sdk_usage_to_token_usage(
     }
 }
 
+/// The assistant's usage after a `message_delta`: CC writes `updateUsage`'s
+/// result to the last message (`claude.ts:2214`, `:2244-2248`), which takes
+/// an input or cache count only when it is `!== null && > 0`
+/// (`:2932-2945`), so a delta's `0` does not overwrite `message_start`'s.
 fn merge_sdk_delta_usage(
     current: Option<crate::types::message::TokenUsage>,
     delta: &anthropic_sdk::resources::beta::messages::BetaMessageDeltaUsage,
@@ -4856,15 +4865,21 @@ fn merge_sdk_delta_usage(
     crate::types::message::TokenUsage {
         input_tokens: delta
             .input_tokens
+            .into_option()
+            .filter(|tokens| *tokens > 0)
             .map(nonnegative_i64_to_u64)
             .unwrap_or(current.input_tokens),
         output_tokens: nonnegative_i64_to_u64(delta.output_tokens),
         cache_creation_input_tokens: delta
             .cache_creation_input_tokens
+            .into_option()
+            .filter(|tokens| *tokens > 0)
             .map(nonnegative_i64_to_u64)
             .unwrap_or(current.cache_creation_input_tokens),
         cache_read_input_tokens: delta
             .cache_read_input_tokens
+            .into_option()
+            .filter(|tokens| *tokens > 0)
             .map(nonnegative_i64_to_u64)
             .unwrap_or(current.cache_read_input_tokens),
         cache_deleted_input_tokens: sdk_cache_deleted_input_tokens(delta)
@@ -5113,7 +5128,7 @@ fn sdk_message_response_to_assistant_message(
         timestamp: chrono::Utc::now(),
         content,
         model: Some(message.model),
-        stop_reason: sdk_stop_reason_to_message_stop_reason(message.stop_reason),
+        stop_reason: sdk_stop_reason_to_message_stop_reason(message.stop_reason.into_option()),
         usage: Some(usage),
     })
 }
@@ -9375,6 +9390,21 @@ mod tests {
         assert_eq!(merged.cache_read_input_tokens, 55);
         assert_eq!(merged.cache_deleted_input_tokens, 0);
 
+        // `claude.ts:2932-2945`: a delta's `0` or `null` keeps the count.
+        let zeroes: anthropic_sdk::resources::beta::messages::BetaMessageDeltaUsage =
+            serde_json::from_value(serde_json::json!({
+                "input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": null,
+                "output_tokens": 80
+            }))
+            .unwrap();
+        let kept = merge_sdk_delta_usage(Some(merged.clone()), &zeroes);
+        assert_eq!(kept.input_tokens, 100);
+        assert_eq!(kept.cache_creation_input_tokens, 12);
+        assert_eq!(kept.cache_read_input_tokens, 55);
+        assert_eq!(kept.output_tokens, 80);
+
         // `claude.ts:2970`, `:3024`: the field is read only under
         // `feature('CACHED_MICROCOMPACT')`, off in the production build.
         let usage_with_deletions = serde_json::json!({ "cache_deleted_input_tokens": 64 });
@@ -9459,21 +9489,27 @@ mod tests {
     fn a_block_the_sdks_types_did_not_read_is_built_by_its_type() {
         use anthropic_sdk::resources::beta::messages::BetaContentBlock;
 
-        // A thinking block whose signature is null.
+        // A thinking block whose thinking is null; one whose signature is
+        // null, which the SDK reads now, is built the same way.
         let block =
-            sdk_block(serde_json::json!({"type": "thinking", "thinking": "", "signature": null}));
+            sdk_block(serde_json::json!({"type": "thinking", "thinking": null, "signature": ""}));
         assert!(matches!(block, BetaContentBlock::Unknown(_)), "{block:?}");
-        let mut started = ActiveClaudeStreamBlock::started(block);
-        started.push_delta(sdk_delta(
-            serde_json::json!({"type": "thinking_delta", "thinking": "pondered"}),
-        ));
-        started.push_delta(sdk_delta(
-            serde_json::json!({"type": "signature_delta", "signature": "sig"}),
-        ));
-        assert!(matches!(
-            started.into_item(),
-            Some(ClaudeStreamItem::Thinking { text, signature }) if text == "pondered" && signature == "sig"
-        ));
+        for block in [
+            block,
+            sdk_block(serde_json::json!({"type": "thinking", "thinking": "", "signature": null})),
+        ] {
+            let mut started = ActiveClaudeStreamBlock::started(block);
+            started.push_delta(sdk_delta(
+                serde_json::json!({"type": "thinking_delta", "thinking": "pondered"}),
+            ));
+            started.push_delta(sdk_delta(
+                serde_json::json!({"type": "signature_delta", "signature": "sig"}),
+            ));
+            assert!(matches!(
+                started.into_item(),
+                Some(ClaudeStreamItem::Thinking { text, signature }) if text == "pondered" && signature == "sig"
+            ));
+        }
 
         // A text block whose citations are not an array.
         let mut started = ActiveClaudeStreamBlock::started(sdk_block(
@@ -9992,6 +10028,48 @@ mod tests {
         assert_eq!(updated.cache_creation.ephemeral_1h_input_tokens, 3);
         assert_eq!(updated.cache_creation.ephemeral_5m_input_tokens, 4);
         assert_eq!(updated.speed.as_deref(), Some("fast"));
+    }
+
+    /// CC yields the part as it came (`claude.ts:2299-2303`): each `null`
+    /// stays `null` and each key left out stays out, as the stream loop
+    /// writes the event it read.
+    #[test]
+    fn a_yielded_stream_event_has_the_nulls_and_missing_keys_of_the_part_like_official() {
+        for part in [
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+                    "content": [], "stop_reason": null, "stop_sequence": null,
+                    "usage": {"input_tokens": 3, "output_tokens": 1,
+                              "cache_creation_input_tokens": null, "service_tier": "standard"}
+                }
+            }),
+            serde_json::json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": "", "citations": null}
+            }),
+            serde_json::json!({
+                "type": "content_block_start", "index": 1,
+                "content_block": {"type": "thinking", "thinking": ""}
+            }),
+            serde_json::json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "citations_delta", "citation": {
+                    "type": "char_location", "cited_text": "c", "document_index": 0,
+                    "document_title": null, "end_char_index": 1, "start_char_index": 0
+                }}
+            }),
+            serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                "usage": {"output_tokens": 7, "input_tokens": null}
+            }),
+        ] {
+            let event: anthropic_sdk::resources::beta::messages::BetaMessageStreamEvent =
+                serde_json::from_value(part.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), part);
+        }
     }
 
     // -- accumulate_usage --

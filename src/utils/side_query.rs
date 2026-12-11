@@ -348,13 +348,19 @@ pub async fn side_query(opts: SideQueryOptions) -> anyhow::Result<BetaMessage> {
     event.insert("outputTokens".into(), response.usage.output_tokens.into());
     event.insert(
         "cachedInputTokens".into(),
-        response.usage.cache_read_input_tokens.unwrap_or(0).into(),
+        response
+            .usage
+            .cache_read_input_tokens
+            .into_option()
+            .unwrap_or(0)
+            .into(),
     );
     event.insert(
         "uncachedInputTokens".into(),
         response
             .usage
             .cache_creation_input_tokens
+            .into_option()
             .unwrap_or(0)
             .into(),
     );
