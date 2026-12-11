@@ -186,9 +186,18 @@ fn schema_for(name: &str) -> Schema {
             record(union(vec![array(string()), boolean(), undefined()])),
         )]),
         "union_with_undefined_field" => object(vec![("a", union(vec![string(), undefined()]))]),
-        "preprocess_optional_field" => {
-            object(vec![("a", preprocess(|v| v.clone(), string().optional()))])
-        }
+        "preprocess_optional_field" => object(vec![(
+            "a",
+            preprocess(|v| Some(v.clone()), string().optional()),
+        )]),
+        "preprocess_to_undefined_optional" => object(vec![(
+            "a",
+            preprocess(|v| (!v.is_null()).then(|| v.clone()), string().optional()),
+        )]),
+        "preprocess_to_undefined_required" => object(vec![(
+            "a",
+            preprocess(|v| (!v.is_null()).then(|| v.clone()), string()),
+        )]),
         "transform_optional_field" => object(vec![("a", string().optional().transform(|v| v))]),
         "default_over_transform" => object(vec![(
             "a",
@@ -196,7 +205,7 @@ fn schema_for(name: &str) -> Schema {
                 .transform(|v| json!(v.as_str().unwrap().len()))
                 .default(json!(3)),
         )]),
-        "default_over_preprocess" => preprocess(|v| v.clone(), string()).default(json!("x")),
+        "default_over_preprocess" => preprocess(|v| Some(v.clone()), string()).default(json!("x")),
         "default_over_object_transform" => {
             object(vec![("b", string().transform(|v| v))]).default(json!({"b": "x"}))
         }

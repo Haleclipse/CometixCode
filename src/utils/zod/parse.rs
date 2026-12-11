@@ -43,12 +43,13 @@ fn parse_at(
         Schema::Preprocess(f, inner) => {
             // zod runs the preprocessor on `undefined` too; the transform must
             // pass it through untouched so the inner optional/default decides.
-            // Real input transforms; absent input stays absent.
+            // Real input transforms; absent input stays absent, and a
+            // transform returning `undefined` makes it absent.
             match input {
                 None => parse_at(inner, None, path, issues),
                 Some(v) => {
                     let transformed = f(v);
-                    parse_at(inner, Some(&transformed), path, issues)
+                    parse_at(inner, transformed.as_ref(), path, issues)
                 }
             }
         }

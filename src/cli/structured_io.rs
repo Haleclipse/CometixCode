@@ -490,8 +490,8 @@ async fn request_sdk_hook_callback(
 /// call's -32042 leg (print.ts:2189-2198) and print's server-request handler
 /// (print.ts:1330-1338). A form request carries its `requested_schema` (the
 /// -32042 leg only ever has URL params). Any failure (closed channel, an
-/// aborted signal, error subtype, malformed action) resolves to
-/// `{action: 'cancel'}`, matching CC's catch.
+/// aborted signal, error subtype, an answer that fails the schema) resolves
+/// to `{action: 'cancel'}`, matching CC's catch.
 pub(super) async fn request_sdk_elicitation(
     bridge: &SdkControlBridge,
     server_name: &str,
@@ -592,17 +592,19 @@ pub(super) async fn request_sdk_elicitation(
     let Some(result) = response.response else {
         return ElicitationResult::new(ElicitationAction::Cancel);
     };
-    // CC validates against SDKControlElicitationResponseSchema — action is a
-    // required enum; a mismatch throws and lands in the cancel catch.
-    let action = match result.get("action").and_then(serde_json::Value::as_str) {
-        Some("accept") => ElicitationAction::Accept,
-        Some("decline") => ElicitationAction::Decline,
-        Some("cancel") => ElicitationAction::Cancel,
-        _ => return ElicitationResult::new(ElicitationAction::Cancel),
+    // CC resolves with `schema.parse(result)` (`:416-420`) of
+    // SDKControlElicitationResponseSchema: an action that is not one of the
+    // three, or a content that is not an object, throws, and the catch
+    // cancels.
+    let Ok(data) = crate::utils::zod::safe_parse(
+        crate::entrypoints::sdk::control_schemas::sdk_control_elicitation_response_schema(),
+        &result,
+    ) else {
+        return ElicitationResult::new(ElicitationAction::Cancel);
     };
     ElicitationResult {
-        action,
-        content: result.get("content").filter(|c| c.is_object()).cloned(),
+        action: ElicitationAction::from(data["action"].as_str().unwrap_or_default()),
+        content: data.get("content").cloned(),
     }
 }
 
@@ -2832,6 +2834,67 @@ mod tests {
             .await;
             responder.await.unwrap();
             assert_eq!(result.action, ElicitationAction::Cancel);
+        });
+    }
+
+    /// Maps to: CC `structuredIO.handleElicitation` (`:694-721`) under
+    /// `SDKControlElicitationResponseSchema` (`controlSchemas.ts:538-545`),
+    /// per CC's own run (`tests/fixtures/oracles/generators/
+    /// r10b_elicit_result_oracle.mjs`): a content that is not an object —
+    /// a string, an array, `null`, a number — fails the whole answer, which
+    /// is a cancel; stray top-level fields are dropped.
+    #[test]
+    fn sdk_elicitation_answers_follow_the_official_schema() {
+        use crate::services::mcp::elicitation_handler::{
+            ElicitationRequestParams, elicitation_result_json,
+        };
+        let records = include_str!("../../tests/fixtures/oracles/elicit-result-2.1.88/cases.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record.get("control").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 12);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (bridge, _outbound, observed) = bridge_with_observed_outbound();
+            for record in &records {
+                let pending = bridge.pending.clone();
+                let observed = observed.clone();
+                let response = record.get("response").cloned();
+                let responder = tokio::spawn(async move {
+                    let (request_id, sender) = next_control_request(&observed, &pending).await;
+                    let _ = sender
+                        .send(ControlResponseInput {
+                            request_id,
+                            subtype: "success".to_string(),
+                            response,
+                            error: None,
+                        })
+                        .await;
+                });
+                let result = request_sdk_elicitation(
+                    &bridge,
+                    "docs-server",
+                    ElicitationRequestParams::Form {
+                        message: "Fill in".to_string(),
+                        requested_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": {"choice": {"type": "string"}},
+                        }),
+                    },
+                    &crate::tool::AbortController::default(),
+                )
+                .await;
+                responder.await.unwrap();
+                assert_eq!(
+                    elicitation_result_json(&result),
+                    record["result"],
+                    "{record}"
+                );
+            }
         });
     }
 

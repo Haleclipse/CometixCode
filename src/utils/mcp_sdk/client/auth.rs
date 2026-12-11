@@ -705,7 +705,7 @@ async fn try_metadata_discovery(
 ) -> anyhow::Result<Option<FetchResponse>> {
     let headers = vec![(
         "MCP-Protocol-Version".to_string(),
-        super::super::LATEST_PROTOCOL_VERSION.to_string(),
+        super::super::types::LATEST_PROTOCOL_VERSION.to_string(),
     )];
     fetch_with_cors_retry(url, Some(headers), fetch).await
 }
@@ -794,7 +794,7 @@ pub(crate) async fn discover_authorization_server_metadata(
     let headers = vec![
         (
             "MCP-Protocol-Version".to_string(),
-            super::super::LATEST_PROTOCOL_VERSION.to_string(),
+            super::super::types::LATEST_PROTOCOL_VERSION.to_string(),
         ),
         ("Accept".to_string(), "application/json".to_string()),
     ];

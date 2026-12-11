@@ -170,8 +170,11 @@ pub enum Schema {
     Describe(Box<Schema>, String),
 }
 
-/// The transform half of `z.preprocess`. Pure: value in, value out.
-pub type PreprocessFn = fn(&serde_json::Value) -> serde_json::Value;
+/// The transform half of `z.preprocess`. Pure: value in, value out; `None` is
+/// the transform returning `undefined`, which the inner schema then sees as
+/// absent (the MCP SDK's `ElicitResultSchema` turns a `null` content into
+/// `undefined` this way, so its `.optional()` takes it).
+pub type PreprocessFn = fn(&serde_json::Value) -> Option<serde_json::Value>;
 
 /// The predicate half of `.refine`. `false` rejects.
 pub type RefineFn = fn(&serde_json::Value) -> bool;

@@ -37,7 +37,7 @@ pub fn semantic_boolean(inner: crate::utils::zod::Schema) -> crate::utils::zod::
         |value| {
             let mut value = value.clone();
             preprocess(&mut value);
-            value
+            Some(value)
         },
         inner,
     )

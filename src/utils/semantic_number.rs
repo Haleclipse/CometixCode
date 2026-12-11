@@ -69,7 +69,7 @@ pub fn semantic_number(inner: crate::utils::zod::Schema) -> crate::utils::zod::S
         |value| {
             let mut value = value.clone();
             preprocess(&mut value);
-            value
+            Some(value)
         },
         inner,
     )

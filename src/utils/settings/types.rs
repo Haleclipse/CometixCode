@@ -577,8 +577,8 @@ pub fn extra_known_marketplace_schema() -> &'static crate::utils::zod::Schema {
 /// preprocess — forwards-compat: drop unknown surface names so a future enum
 /// value doesn't fail safeParse and null out the ENTIRE managed-settings file.
 /// Degrades to less-locked, never to everything-unlocked.
-fn drop_unknown_customization_surfaces(v: &serde_json::Value) -> serde_json::Value {
-    match v.as_array() {
+fn drop_unknown_customization_surfaces(v: &serde_json::Value) -> Option<serde_json::Value> {
+    Some(match v.as_array() {
         Some(arr) => serde_json::Value::Array(
             arr.iter()
                 .filter(|x| {
@@ -589,7 +589,7 @@ fn drop_unknown_customization_surfaces(v: &serde_json::Value) -> serde_json::Val
                 .collect(),
         ),
         None => v.clone(),
-    }
+    })
 }
 
 /// Maps to: CC `utils/settings/types.ts:570-596` — the `extraKnownMarketplaces`

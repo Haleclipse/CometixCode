@@ -14,7 +14,8 @@
 use super::elicitation_handler::{
     ElicitationAction, ElicitationMode, ElicitationRequestEvent, ElicitationResult,
     ElicitationWaitingDismissAction, ElicitationWaitingState, elicitation_request_json,
-    rmcp_elicitation_params_to_event_params, run_elicitation_hooks, run_elicitation_result_hooks,
+    elicitation_result_json, rmcp_elicitation_params_to_event_params, run_elicitation_hooks,
+    run_elicitation_result_hooks,
 };
 use super::types::{
     ConnectedMcpServer, McpServerConnection, McpServerConnectionType, ScopedMcpServerConfig,
@@ -1456,9 +1457,9 @@ mod runtime {
                     request,
                     RmcpElicitRequestParams::UrlElicitationParams { .. }
                 ) {
-                    return Err(McpError::invalid_params(
+                    return Err(crate::utils::mcp_sdk::types::mcp_error(
+                        rmcp::model::ErrorCode::INVALID_PARAMS,
                         "Client does not support URL-mode elicitation requests",
-                        None,
                     ));
                 }
                 let result = match handler {
@@ -1480,7 +1481,23 @@ mod runtime {
                         ElicitationResult::new(ElicitationAction::Cancel)
                     }
                 };
-                Ok(elicitation_result_to_rmcp(result))
+                // The wrapper's `safeParse(ElicitResultSchema, result)`
+                // (`:220-226`): what fails it is answered with an
+                // InvalidParams error, and what passes is sent as the schema
+                // left it — a `null` content dropped.
+                match crate::utils::zod::safe_parse(
+                    crate::utils::mcp_sdk::types::elicit_result_schema(),
+                    &elicitation_result_json(&result),
+                ) {
+                    Ok(data) => Ok(elicitation_result_to_rmcp(ElicitationResult {
+                        content: data.get("content").cloned(),
+                        ..result
+                    })),
+                    Err(error) => Err(crate::utils::mcp_sdk::types::mcp_error(
+                        rmcp::model::ErrorCode::INVALID_PARAMS,
+                        &format!("Invalid elicitation result: {}", error.message()),
+                    )),
+                }
             }
         }
 
@@ -7059,6 +7076,130 @@ rl.on('line', line => {
                 call(&reconnected_client, "held-answer").await.as_deref(),
                 Some("accept")
             );
+
+            runtime::clear_server_cache(SERVER, None).await;
+        });
+        let _ = std::fs::remove_file(script_path);
+    }
+
+    /// SDK `client/index.js:191-240`, per the SDK's own run
+    /// (`tests/fixtures/oracles/generators/r10b_elicit_result_oracle.mjs`):
+    /// whatever the elicitation handler answers is checked against
+    /// `ElicitResultSchema` before it is sent. A content that is not a record
+    /// of strings, numbers, booleans and string arrays is answered with
+    /// `MCP error -32602: Invalid elicitation result: <the issues>`, whatever
+    /// the action; a `null` content is sent as none; a URL-mode request is
+    /// refused with `MCP error -32602: …`. The server sees each answer as
+    /// the SDK sends it.
+    #[test]
+    fn server_elicitation_answers_follow_the_sdk_result_schema() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let records =
+            include_str!("../../../tests/fixtures/oracles/elicit-result-2.1.88/cases.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|record| record.get("sdk").is_some())
+                .collect::<Vec<_>>();
+        assert_eq!(records.len(), 16);
+        let script_path = std::env::temp_dir().join(format!(
+            "cometix-mcp-elicit-answer-{}.mjs",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &script_path,
+            r#"
+import readline from 'node:readline'
+const rl = readline.createInterface({ input: process.stdin })
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + '\n')
+}
+let pendingCall
+let next = 0
+rl.on('line', line => {
+  let message
+  try { message = JSON.parse(line) } catch { return }
+  if (message.method === undefined) {
+    // The client's answer to an `elicitation/create`, as it came.
+    const { jsonrpc, id, ...answer } = message
+    send({ jsonrpc: '2.0', id: pendingCall, result: { content: [{ type: 'text', text: JSON.stringify(answer) }] } })
+    return
+  }
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: {
+        protocolVersion: '2025-11-25',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'elicit-answer-fixture', version: '1.0.0' }
+      }
+    })
+  } else if (message.method === 'tools/call') {
+    pendingCall = message.id
+    next += 1
+    send({ jsonrpc: '2.0', id: `srv-${next}`, method: 'elicitation/create', params: message.params.arguments })
+  } else {
+    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })
+  }
+})
+"#,
+        )
+        .expect("write MCP fixture");
+
+        block_on_with_process_runtime(async {
+            const SERVER: &str = "elicit-answer-fixture";
+            let mut config = ScopedMcpServerConfig::stdio_for_test("node");
+            config.args = vec![script_path.to_string_lossy().to_string()];
+            let connected = runtime::connect_to_server(SERVER, &config).await;
+            let client = connected
+                .as_connected()
+                .expect("a connected record")
+                .client
+                .clone();
+            // The handler answers each request with the next record's result;
+            // a URL-mode request never reaches it. Were it reached, the empty
+            // queue's cancel would show in the answer the server reports.
+            let answers = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<
+                ElicitationResult,
+            >::new()));
+            client.set_elicitation_handler({
+                let answers = answers.clone();
+                move |_request, _request_id, _cancelled| {
+                    use futures::FutureExt as _;
+                    let answer = answers
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| ElicitationResult::new(ElicitationAction::Cancel));
+                    async move { answer }.boxed()
+                }
+            });
+            for record in &records {
+                let result = &record["result"];
+                let url_mode = record["params"]["mode"] == "url";
+                if !url_mode {
+                    answers.lock().unwrap().push_back(ElicitationResult {
+                        action: ElicitationAction::from(result["action"].as_str().unwrap()),
+                        content: result.get("content").cloned(),
+                    });
+                }
+                let value = runtime::call_mcp_tool(
+                    &client,
+                    "ask",
+                    record["params"].as_object().unwrap().clone(),
+                    None,
+                )
+                .await
+                .expect("tool call");
+                let text = value["content"][0]["text"].as_str().expect("the answer");
+                assert_eq!(
+                    serde_json::from_str::<Value>(text).unwrap(),
+                    record["answer"],
+                    "{record}"
+                );
+                assert!(answers.lock().unwrap().is_empty(), "{record}");
+            }
 
             runtime::clear_server_cache(SERVER, None).await;
         });
