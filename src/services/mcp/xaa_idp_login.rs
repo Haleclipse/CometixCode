@@ -253,7 +253,7 @@ mod runtime {
         FetchError, FetchLike, FetchRequest, FetchResponse, send_with,
     };
     use futures::future::BoxFuture;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     /// The global `fetch` under `AbortSignal.timeout(IDP_REQUEST_TIMEOUT_MS)`
     /// (`xaaIdpLogin.ts:208-211`, `:459-464`).
@@ -346,31 +346,6 @@ mod runtime {
         Ok(metadata)
     }
 
-    /// Node's default `--max-http-header-size`; llhttp refuses a longer head.
-    const MAX_CALLBACK_REQUEST_HEAD_BYTES: usize = 16 * 1024;
-
-    /// A request's head, read as Node's parser reads it before the server's
-    /// handler runs: up to the blank line. `None` when the connection ends,
-    /// fails or overflows first — Node destroys that socket and the server
-    /// carries on.
-    async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
-        let mut head = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        loop {
-            if let Some(end) = head.windows(4).position(|window| window == b"\r\n\r\n") {
-                head.truncate(end);
-                return Some(String::from_utf8_lossy(&head).into_owned());
-            }
-            if head.len() > MAX_CALLBACK_REQUEST_HEAD_BYTES {
-                return None;
-            }
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return None,
-                Ok(read) => head.extend_from_slice(&chunk[..read]),
-            }
-        }
-    }
-
     /// `res.writeHead(status, headers)` and `res.end(body)`: a socket that
     /// has gone away throws nothing there, so a failed write is dropped.
     async fn write_response(
@@ -406,23 +381,20 @@ mod runtime {
     /// callback server: not `/callback` is a 404; an `error` the failure
     /// page and the flow's failure; a state that is not the flow's, or no
     /// code, a 400 and the flow's failure; a code the success page and the
-    /// flow's code (`Ok(Some)`). A connection that ends before its head is
-    /// in is `Ok(None)`. The target is read as the legacy
-    /// `url.parse(req.url, true)` reads it, approximated
+    /// flow's code (`Ok(Some)`). The request is read as Node's server reads
+    /// it before the handler runs (`utils/node_http.rs`), which answers a
+    /// head it cannot read by itself (`Ok(None)`). The target is read as the
+    /// legacy `url.parse(req.url, true)` reads it, approximated
     /// (`docs/JS_BUILTINS_CONSOLIDATION.md` J6b); a repeated key is an
     /// array, seen as its values joined with commas.
     async fn handle_idp_callback_stream(
         mut stream: tokio::net::TcpStream,
         expected_state: &str,
     ) -> anyhow::Result<Option<String>> {
-        let Some(request) = read_request_head(&mut stream).await else {
+        let Some(request) = crate::utils::node_http::read_request(&mut stream).await else {
             return Ok(None);
         };
-        let target = request
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .unwrap_or_default();
+        let target = request.url();
         let parsed = reqwest::Url::parse(&format!("http://localhost{target}")).ok();
         let Some(parsed) = parsed.filter(|parsed| parsed.path() == "/callback") else {
             write_response(&mut stream, "404 Not Found", None, "").await;
@@ -696,6 +668,39 @@ mod runtime {
     #[cfg(test)]
     mod runtime_tests {
         use super::*;
+        use tokio::io::AsyncReadExt as _;
+
+        /// The callback is read as Node's server reads it
+        /// (`utils/node_http.rs`): one whose head is cut short gets Node's
+        /// 400, not a page of the handler's, and is not the flow's.
+        #[tokio::test]
+        async fn a_callback_cut_short_is_answered_before_the_handler() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = async {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                stream
+                    .write_all(b"GET /callback?code=c&state=st HTTP/1.1\r\nHost: localhost\r\n")
+                    .await
+                    .unwrap();
+                stream.shutdown().await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_idp_callback_stream(stream, "st").await
+            };
+            let (response, handled) = tokio::join!(client, server);
+            assert_eq!(
+                response,
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+            );
+            assert!(matches!(handled, Ok(None)), "{handled:?}");
+        }
 
         #[tokio::test]
         async fn oidc_discovery_url_is_joined_like_official() {

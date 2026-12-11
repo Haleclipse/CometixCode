@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 
 /// The authorization's settlement, CC's `promiseResolver` / `promiseRejecter`.
@@ -371,16 +371,20 @@ async fn handle_error(state: &Mutex<ListenerState>, error: std::io::Error) {
 }
 
 /// Maps to: CC `:134-150` `handleRedirect`: `new URL(req.url, 'http://' +
-/// host)`; a path other than the callback path is a 404, otherwise the code
-/// and state (`searchParams.get`) go to `validateAndRespond`.
+/// (req.headers.host || 'localhost'))`; a path other than the callback path
+/// is a 404, otherwise the code and state (`searchParams.get`) go to
+/// `validateAndRespond`. The request is read as Node's server reads it
+/// before the handler runs (`utils/node_http.rs`), which answers a head it
+/// cannot read by itself.
 async fn handle_redirect(mut stream: TcpStream, callback_path: &str, state: &Mutex<ListenerState>) {
-    let Some((target, host)) = read_request_head(&mut stream).await else {
+    let Some(request) = crate::utils::node_http::read_request(&mut stream).await else {
         return;
     };
-    let base = format!("http://{}", host.as_deref().unwrap_or("localhost"));
+    let host = request.host().filter(|host| !host.is_empty());
+    let base = format!("http://{}", host.unwrap_or("localhost"));
     let Some(parsed_url) = url::Url::parse(&base)
         .ok()
-        .and_then(|base| base.join(&target).ok())
+        .and_then(|base| base.join(request.url()).ok())
     else {
         return;
     };
@@ -457,32 +461,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The request line's target and the `Host` header of one HTTP request head.
-async fn read_request_head(stream: &mut TcpStream) -> Option<(String, Option<String>)> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    while !buffer.windows(4).any(|window| window == b"\r\n\r\n") {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 || buffer.len() > 64 * 1024 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-    }
-    let head = String::from_utf8_lossy(&buffer);
-    let mut lines = head.split("\r\n");
-    let target = lines.next()?.split_whitespace().nth(1)?.to_string();
-    let host = lines
-        .take_while(|line| !line.is_empty())
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("host")
-                .then(|| value.trim().to_string())
-        })
-        .filter(|host| !host.is_empty());
-    Some((target, host))
-}
-
 async fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -504,6 +482,7 @@ async fn redirect(mut stream: TcpStream, location: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt as _;
 
     fn bound() -> AuthCodeListener {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -532,6 +511,49 @@ mod tests {
 
     fn location(url: &str) -> String {
         format!("Location: {url}\r\n")
+    }
+
+    /// Node's server reads a request before `handleRedirect` sees it
+    /// (`utils/node_http.rs`): a callback whose head is cut short gets
+    /// Node's 400 and settles nothing, nor does one whose head passes the
+    /// size limit (431); the next whole callback takes the code.
+    #[test]
+    fn a_callback_cut_short_is_refused_before_the_handler() {
+        run(async {
+            let listener = bound();
+            let port = listener.get_port();
+            let (sent, received) = tokio::sync::oneshot::channel();
+            let code = listener
+                .wait_for_authorization("st", async move {
+                    let raw = |request: String| async move {
+                        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                        stream.write_all(request.as_bytes()).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                        read_all(stream).await
+                    };
+                    let cut = raw(format!(
+                        "GET /callback?code=cut&state=st HTTP/1.1\r\nHost: localhost:{port}\r\n"
+                    ))
+                    .await;
+                    let long = raw(format!(
+                        "GET /callback?code=long&state=st HTTP/1.1\r\nHost: localhost:{port}\r\nX: {}\r\n\r\n",
+                        "a".repeat(16 * 1024)
+                    ))
+                    .await;
+                    let callback = send(port, "/callback?code=whole&state=st").await;
+                    let _ = sent.send((cut, long, callback));
+                })
+                .await
+                .unwrap();
+            assert_eq!(code, "whole");
+            let (cut, long, _callback) = received.await.unwrap();
+            assert_eq!(cut, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            assert_eq!(
+                long,
+                "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n"
+            );
+            listener.close().await;
+        });
     }
 
     /// CC `start` binds a callback listener: an outlet of the OAuth gate.

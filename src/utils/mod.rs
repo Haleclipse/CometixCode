@@ -136,6 +136,7 @@ pub mod model_cost;
 pub mod mtls;
 pub mod native_installer;
 pub(crate) mod node_buffer;
+pub(crate) mod node_http;
 pub mod node_os;
 pub mod notebook;
 pub mod path;
