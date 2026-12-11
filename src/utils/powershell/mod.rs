@@ -5,3 +5,4 @@
 
 pub mod dangerous_cmdlets;
 pub mod parser;
+pub mod static_prefix;

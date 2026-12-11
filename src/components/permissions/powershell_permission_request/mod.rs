@@ -3,9 +3,10 @@
 //!
 //! The dialog derives what CC's does from the row — the destructive warning,
 //! the editable prefix's initial value, the suggestions — and answers the row
-//! itself (`onSelect`, `:152-242`). The AST refinement of the prefix
-//! (`utils/powershell/staticPrefix.ts`) is not ported, so the prefix stays at
-//! its initial value; the debug-info toggle and the input modes are props.
+//! itself (`onSelect`, `:152-242`). The effect that refines the prefix from
+//! the AST (`:86-107`, `utils/powershell/static_prefix.rs`) is not mounted
+//! yet, so the prefix stays at its initial value; the debug-info toggle and
+//! the input modes are props.
 
 pub mod powershell_tool_use_options;
 

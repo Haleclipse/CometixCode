@@ -14,6 +14,7 @@ pub mod powershell_provider;
 pub mod read_only_command_validation;
 pub mod shell_provider;
 pub mod shell_tool_utils;
+pub mod spec_prefix;
 
 use crate::utils::process_env::JsTruthy;
 use shell_provider::{ShellProvider, ShellType};

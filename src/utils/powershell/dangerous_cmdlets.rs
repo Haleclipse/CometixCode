@@ -2,10 +2,10 @@
 //!
 //! Shared constants for PowerShell cmdlets that execute arbitrary code. CC's
 //! consumers are the permission-engine validators
-//! (`tools/PowerShellTool/powershellSecurity.ts`, ported) and the UI
-//! suggestion gate (`utils/powershell/staticPrefix.ts`, not ported yet), so
-//! the suggestion-only sets here have no Rust reader until that file lands.
-//! CC's `Set`s are lowercase name lists; lookups are `.contains`.
+//! (`tools/PowerShellTool/powershellSecurity.ts`) and the UI suggestion gate
+//! (`utils/powershell/staticPrefix.ts`), which reads the suggestion-only sets
+//! through `NEVER_SUGGEST`. CC's `Set`s are lowercase name lists; lookups are
+//! `.contains`.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
