@@ -1137,7 +1137,7 @@ mod tests {
             RenderableMessage::assistant_block(
                 "fixture-assistant",
                 crate::types::message::AssistantContent::Text(
-                    "I will check this safely.".to_string(),
+                    "I will check this safely.".to_string().into(),
                 ),
             ),
             RenderableMessage::assistant_block(
@@ -1155,9 +1155,9 @@ mod tests {
             let idx = messages.len();
             messages.push(RenderableMessage::assistant_block(
                 format!("fixture-text-{idx}"),
-                crate::types::message::AssistantContent::Text(format!(
-                    "fixture transcript row {idx}"
-                )),
+                crate::types::message::AssistantContent::Text(
+                    format!("fixture transcript row {idx}").into(),
+                ),
             ));
         }
         messages

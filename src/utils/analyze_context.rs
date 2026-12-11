@@ -329,7 +329,11 @@ fn count_message_breakdown(messages: &[Message]) -> ContextMessageBreakdown {
                                     ) as u64
                                 });
                         }
-                        AssistantContent::Text(text) | AssistantContent::Thinking { text, .. } => {
+                        AssistantContent::Text(crate::types::message::TextBlockParam {
+                            text,
+                            ..
+                        })
+                        | AssistantContent::Thinking { text, .. } => {
                             breakdown.assistant_message_tokens +=
                                 crate::services::token_estimation::rough_token_count_estimation(
                                     text,

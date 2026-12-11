@@ -3483,7 +3483,7 @@ fn last_assistant_text_for_tool_summary(
             .iter()
             .rev()
             .find_map(|content| match content {
-                crate::types::message::AssistantContent::Text(text) => Some(text.clone()),
+                crate::types::message::AssistantContent::Text(text) => Some(text.text.clone()),
                 _ => None,
             })
     })
@@ -4444,7 +4444,7 @@ fn claude_stream_item_to_assistant_content(
 ) -> Option<crate::types::message::AssistantContent> {
     match item {
         crate::services::api::claude::ClaudeStreamItem::Text(text) => {
-            Some(crate::types::message::AssistantContent::Text(text))
+            Some(crate::types::message::AssistantContent::Text(text.into()))
         }
         crate::services::api::claude::ClaudeStreamItem::Thinking { text, signature } => {
             Some(crate::types::message::AssistantContent::Thinking { text, signature })
@@ -4647,7 +4647,7 @@ fn assistant_content_to_source_event_kind_with_status(
     match content {
         crate::types::message::AssistantContent::Text(text) => {
             Some(QuerySourceEventKind::AssistantText {
-                text,
+                text: text.text,
                 is_api_error_message: false,
             })
         }
@@ -4797,7 +4797,7 @@ pub(crate) fn sdk_error_event(content: &str) -> PendingQueryEvent {
         .content
         .iter()
         .find_map(|block| match block {
-            crate::types::message::AssistantContent::Text(text) => Some(text.clone()),
+            crate::types::message::AssistantContent::Text(text) => Some(text.text.clone()),
             _ => None,
         })
         .unwrap_or_default();
@@ -4926,7 +4926,7 @@ impl QuerySourceEvent {
                 // `isApiErrorMessage` is a message-level field, carried here as
                 // the `MessageIdentity` sibling block the renderer derives it
                 // from (`normalize_messages` rides it on every split row).
-                let mut content = vec![crate::types::message::AssistantContent::Text(text)];
+                let mut content = vec![crate::types::message::AssistantContent::Text(text.into())];
                 if is_api_error_message {
                     content.push(crate::types::message::AssistantContent::MessageIdentity(
                         crate::types::message::AssistantMessageIdentity {
@@ -5466,7 +5466,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::AssistantContent::Text(
-                "display-only".to_string(),
+                "display-only".to_string().into(),
             )],
             model: None,
             stop_reason: None,
@@ -5518,7 +5518,7 @@ mod tests {
                         text: "signed thinking".to_string(),
                         signature: "sig".to_string(),
                     },
-                    crate::types::message::AssistantContent::Text("visible".to_string()),
+                    crate::types::message::AssistantContent::Text("visible".to_string().into()),
                     crate::types::message::AssistantContent::RedactedThinking {
                         data: "signature".to_string(),
                     },
@@ -5541,7 +5541,7 @@ mod tests {
         assert!(matches!(
             &fallback[0],
             crate::types::message::Message::Assistant(message)
-                if message.content == vec![crate::types::message::AssistantContent::Text("visible".to_string())]
+                if message.content == vec![crate::types::message::AssistantContent::Text("visible".to_string().into())]
         ));
         crate::utils::process_env::remove("NODE_ENV");
     }
@@ -5568,7 +5568,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -5869,8 +5869,8 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                crate::types::message::AssistantContent::Text("first".to_string()),
-                crate::types::message::AssistantContent::Text("last".to_string()),
+                crate::types::message::AssistantContent::Text("first".to_string().into()),
+                crate::types::message::AssistantContent::Text("last".to_string().into()),
             ],
             model: None,
             stop_reason: Some(crate::types::message::StopReason::ToolUse),
@@ -6114,7 +6114,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: Some("claude".to_string()),
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6155,7 +6155,7 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![crate::types::message::AssistantContent::Text(
-                            "previous response".to_string(),
+                            "previous response".to_string().into(),
                         )],
                         model: Some("claude".to_string()),
                         stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6252,7 +6252,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6392,7 +6392,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: Some("claude-fallback-model".to_string()),
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6437,7 +6437,9 @@ mod tests {
                                 text: "signed thinking".to_string(),
                                 signature: "sig".to_string(),
                             },
-                            crate::types::message::AssistantContent::Text("visible".to_string()),
+                            crate::types::message::AssistantContent::Text(
+                                "visible".to_string().into(),
+                            ),
                             crate::types::message::AssistantContent::RedactedThinking {
                                 data: "signature".to_string(),
                             },
@@ -6506,7 +6508,7 @@ mod tests {
         assert!(seen_messages[1].iter().any(|message| matches!(
             message,
             crate::types::message::Message::Assistant(assistant)
-                if assistant.content == vec![crate::types::message::AssistantContent::Text("visible".to_string())]
+                if assistant.content == vec![crate::types::message::AssistantContent::Text("visible".to_string().into())]
         )));
         let mut events = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
@@ -6588,7 +6590,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: Some("claude-fallback-model".to_string()),
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6634,7 +6636,9 @@ mod tests {
                                 text: "signed thinking".to_string(),
                                 signature: "sig".to_string(),
                             },
-                            crate::types::message::AssistantContent::Text("visible".to_string()),
+                            crate::types::message::AssistantContent::Text(
+                                "visible".to_string().into(),
+                            ),
                             crate::types::message::AssistantContent::RedactedThinking {
                                 data: "signature".to_string(),
                             },
@@ -6700,7 +6704,7 @@ mod tests {
         assert!(seen_messages[1].iter().any(|message| matches!(
             message,
             crate::types::message::Message::Assistant(assistant)
-                if assistant.content == vec![crate::types::message::AssistantContent::Text("visible".to_string())]
+                if assistant.content == vec![crate::types::message::AssistantContent::Text("visible".to_string().into())]
         )));
         let mut events = Vec::new();
         while let Ok(event) = event_rx.try_recv() {
@@ -6778,7 +6782,7 @@ mod tests {
                             uuid: uuid::Uuid::new_v4().to_string(),
                             timestamp: chrono::Utc::now(),
                             content: vec![crate::types::message::AssistantContent::Text(
-                                "done".to_string(),
+                                "done".to_string().into(),
                             )],
                             model: Some("claude-fallback-model".to_string()),
                             stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6989,7 +6993,7 @@ mod tests {
                             uuid: "first-block".to_string(),
                             timestamp: chrono::Utc::now(),
                             content: vec![crate::types::message::AssistantContent::Text(
-                                "first block".to_string(),
+                                "first block".to_string().into(),
                             )],
                             model: Some("claude-primary".to_string()),
                             stop_reason: None,
@@ -7023,7 +7027,7 @@ mod tests {
                                 uuid: "answer".to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: Some("claude-primary".to_string()),
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7255,7 +7259,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: Some("claude-fallback".to_string()),
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7322,7 +7326,7 @@ mod tests {
                                 uuid: "streamed-first".to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "streamed first".to_string(),
+                                    "streamed first".to_string().into(),
                                 )],
                                 model: Some("claude-primary".to_string()),
                                 stop_reason: None,
@@ -7346,7 +7350,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "fallback final".to_string(),
+                                    "fallback final".to_string().into(),
                                 )],
                                 model: Some("claude-fallback".to_string()),
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7469,7 +7473,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7617,7 +7621,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7735,7 +7739,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7852,7 +7856,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: Some(request.options.model.clone()),
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7948,7 +7952,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: Some(request.options.model.clone()),
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -8354,7 +8358,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "large plan context".to_string(),
+                    "large plan context".to_string().into(),
                 )],
                 model: Some("default-sonnet".to_string()),
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -8587,7 +8591,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "spawned".to_string(),
+                                    "spawned".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -9440,7 +9444,7 @@ mod tests {
                         crate::types::message::StopReason::ToolUse,
                     ),
                     None => (
-                        AssistantContent::Text("done".to_string()),
+                        AssistantContent::Text("done".to_string().into()),
                         crate::types::message::StopReason::EndTurn,
                     ),
                 };
@@ -9633,7 +9637,7 @@ mod tests {
                             .iter()
                             .filter_map(|content| match content {
                                 crate::types::message::AssistantContent::Text(text) => {
-                                    Some(text.clone())
+                                    Some(text.text.clone())
                                 }
                                 _ => None,
                             })
@@ -9758,7 +9762,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "partial refusal text".to_string(),
+                                    "partial refusal text".to_string().into(),
                                 )],
                                 model: Some("claude-opus-4-20250514".to_string()),
                                 stop_reason: Some(crate::types::message::StopReason::Refusal),
@@ -9876,7 +9880,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "post sampling done".to_string(),
+                                    "post sampling done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -10057,7 +10061,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -10152,7 +10156,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "typed assistant".to_string(),
+                                    "typed assistant".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -11013,7 +11017,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -11179,7 +11183,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -11370,7 +11374,7 @@ mod tests {
                         )]
                     } else {
                         vec![crate::types::message::AssistantContent::Text(
-                            "done after tracking".to_string(),
+                            "done after tracking".to_string().into(),
                         )]
                     };
                     tx.send(
@@ -11587,7 +11591,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "hello".to_string(),
+                                    "hello".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -11726,7 +11730,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done after streamed permission".to_string(),
+                                        "done after streamed permission".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -11896,7 +11900,7 @@ mod tests {
                         .ok();
                         crate::types::message::AssistantContent::ToolUse(tool_use)
                     } else {
-                        crate::types::message::AssistantContent::Text("done".to_string())
+                        crate::types::message::AssistantContent::Text("done".to_string().into())
                     };
                     let stop_reason = if call == 0 {
                         crate::types::message::StopReason::ToolUse
@@ -12293,7 +12297,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    format!("answer {call}"),
+                                    format!("answer {call}").into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -12439,7 +12443,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    format!("assistant {call}"),
+                                    format!("assistant {call}").into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -12597,9 +12601,9 @@ mod tests {
                         )
                     } else {
                         (
-                            crate::types::message::AssistantContent::Text(format!(
-                                "assistant {call}"
-                            )),
+                            crate::types::message::AssistantContent::Text(
+                                format!("assistant {call}").into(),
+                            ),
                             crate::types::message::StopReason::EndTurn,
                         )
                     };
@@ -12692,7 +12696,7 @@ mod tests {
                                 signature: "sig".to_string(),
                             },
                             crate::types::message::AssistantContent::Text(
-                                "I will read a file.".to_string(),
+                                "I will read a file.".to_string().into(),
                             ),
                             crate::types::message::AssistantContent::ToolUse(
                                 crate::types::message::ToolUseBlock {
@@ -12756,7 +12760,9 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![
-                            crate::types::message::AssistantContent::Text("hello".to_string()),
+                            crate::types::message::AssistantContent::Text(
+                                "hello".to_string().into(),
+                            ),
                             crate::types::message::AssistantContent::ToolUse(
                                 crate::types::message::ToolUseBlock {
                                     id: crate::types::ids::ToolUseId(
@@ -12947,7 +12953,9 @@ mod tests {
                             crate::types::message::AssistantMessage {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
-                                content: vec![crate::types::message::AssistantContent::Text(text)],
+                                content: vec![crate::types::message::AssistantContent::Text(
+                                    text.into(),
+                                )],
                                 model: None,
                                 stop_reason: Some(stop_reason),
                                 usage: None,
@@ -13081,7 +13089,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "partial".to_string(),
+                                    "partial".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::MaxTokens),
@@ -13168,7 +13176,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "partial answer".to_string(),
+                                        "partial answer".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: None,
@@ -13197,7 +13205,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -13300,7 +13308,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "partial answer".to_string(),
+                                    "partial answer".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::MaxTokens),
@@ -13424,7 +13432,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string(),
+                                    "done".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -13502,7 +13510,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "final only answer".to_string(),
+                                    "final only answer".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -13582,7 +13590,7 @@ mod tests {
                                     timestamp: chrono::Utc::now(),
                                     content: vec![
                                         crate::types::message::AssistantContent::Text(
-                                            text.to_string(),
+                                            text.to_string().into(),
                                         ),
                                         crate::types::message::AssistantContent::MessageIdentity(
                                             crate::types::message::AssistantMessageIdentity {
@@ -13762,7 +13770,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -13913,7 +13921,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -14047,7 +14055,7 @@ mod tests {
                             uuid: uuid::Uuid::new_v4().to_string(),
                             timestamp: chrono::Utc::now(),
                             content: vec![crate::types::message::AssistantContent::Text(
-                                "done".to_string(),
+                                "done".to_string().into(),
                             )],
                             model: None,
                             stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -14570,7 +14578,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -14699,7 +14707,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -14840,7 +14848,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "plan mode entered".to_string(),
+                                        "plan mode entered".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -14981,7 +14989,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -15158,7 +15166,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -15324,7 +15332,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -15476,7 +15484,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -15622,7 +15630,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -15755,7 +15763,7 @@ mod tests {
                         )]
                     } else {
                         vec![crate::types::message::AssistantContent::Text(
-                            "done".to_string(),
+                            "done".to_string().into(),
                         )]
                     };
                     let stop_reason = if call == 0 {
@@ -15941,7 +15949,7 @@ mod tests {
             } else {
                 (
                     vec![crate::types::message::AssistantContent::Text(
-                        "done".to_string(),
+                        "done".to_string().into(),
                     )],
                     crate::types::message::StopReason::EndTurn,
                 )
@@ -16535,7 +16543,7 @@ mod tests {
                                     uuid: uuid::Uuid::new_v4().to_string(),
                                     timestamp: chrono::Utc::now(),
                                     content: vec![crate::types::message::AssistantContent::Text(
-                                        "done".to_string(),
+                                        "done".to_string().into(),
                                     )],
                                     model: None,
                                     stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -16754,7 +16762,7 @@ mod prompt_context_contract_tests {
                 tx.send(QueryModelStreamItem::Assistant(AssistantMessage {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
-                    content: vec![AssistantContent::Text("Done.".to_string())],
+                    content: vec![AssistantContent::Text("Done.".to_string().into())],
                     model: Some("claude-sonnet-4-6".to_string()),
                     stop_reason: Some(StopReason::EndTurn),
                     usage: None,

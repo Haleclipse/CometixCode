@@ -258,7 +258,7 @@ fn make_output_from_search_response(
                     text_acc.push_str(text);
                 } else {
                     in_text = true;
-                    text_acc = text.clone();
+                    text_acc = text.text.clone();
                 }
             }
             crate::types::message::AssistantContent::Thinking { .. }
@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn web_search_output_from_response_maps_official_blocks() {
         let blocks = vec![
-            crate::types::message::AssistantContent::Text("Intro text".to_string()),
+            crate::types::message::AssistantContent::Text("Intro text".to_string().into()),
             crate::types::message::AssistantContent::ServerToolUse(
                 crate::types::message::ToolUseBlock {
                     id: crate::types::ids::ToolUseId("srvu_1".to_string()),
@@ -898,7 +898,7 @@ mod tests {
                     {"title": "Rust Book", "url": "https://doc.rust-lang.org/book/"}
                 ]),
             },
-            crate::types::message::AssistantContent::Text("Summary text".to_string()),
+            crate::types::message::AssistantContent::Text("Summary text".to_string().into()),
         ];
         let output = make_output_from_search_response(&blocks, "rust ownership", 1.25);
         assert_eq!(output.query, "rust ownership");

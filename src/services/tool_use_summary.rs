@@ -66,7 +66,7 @@ pub async fn generate_tool_use_summary(params: GenerateToolUseSummaryParams) -> 
         .content
         .into_iter()
         .filter_map(|content| match content {
-            crate::types::message::AssistantContent::Text(text) => Some(text),
+            crate::types::message::AssistantContent::Text(text) => Some(text.text),
             _ => None,
         })
         .collect::<String>()

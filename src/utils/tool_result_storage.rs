@@ -791,7 +791,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::AssistantContent::Text(
-                "ok".to_string(),
+                "ok".to_string().into(),
             )],
             model: None,
             stop_reason: Some(crate::types::message::StopReason::EndTurn),

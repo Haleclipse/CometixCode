@@ -1138,7 +1138,7 @@ mod tests {
             stop_reason: None,
             usage: None,
         };
-        let text = |text: &str| AssistantContent::Text(text.to_string());
+        let text = |text: &str| AssistantContent::Text(text.to_string().into());
         let thinking = AssistantContent::Thinking {
             text: "pondering".to_string(),
             signature: String::new(),
@@ -1332,7 +1332,7 @@ mod tests {
             assistant_messages: vec![AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("last assistant".to_string())],
+                content: vec![AssistantContent::Text("last assistant".to_string().into())],
                 model: None,
                 stop_reason: None,
                 usage: None,

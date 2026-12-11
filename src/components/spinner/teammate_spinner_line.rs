@@ -701,7 +701,7 @@ mod tests {
     fn preview_lines_hang_under_the_line() {
         let mut previewed = teammate("previewed");
         previewed.messages = vec![assistant(vec![AssistantContent::Text(
-            "checked permissions".to_string(),
+            "checked permissions".to_string().into(),
         )])];
         // CC `:290-294`: blank pointer column, then the tree continuation.
         let text = render_line(
@@ -739,7 +739,9 @@ mod tests {
     fn a_long_preview_line_wraps_under_itself() {
         let mut previewed = teammate("previewed");
         previewed.messages = vec![assistant(vec![AssistantContent::Text(
-            "one two three four five six seven eight nine ten eleven twelve".to_string(),
+            "one two three four five six seven eight nine ten eleven twelve"
+                .to_string()
+                .into(),
         )])];
         let text = render_line(
             previewed,
@@ -785,14 +787,16 @@ mod tests {
             summarize_metadata: None,
         });
         let messages = vec![
-            assistant(vec![AssistantContent::Text("older line".to_string())]),
+            assistant(vec![AssistantContent::Text(
+                "older line".to_string().into(),
+            )]),
             user,
             assistant(vec![
                 tool_use(
                     "Bash",
                     serde_json::json!({"description": "", "command": "cargo test\n--nocapture"}),
                 ),
-                AssistantContent::Text("\nnewer one\n   \nnewer two".to_string()),
+                AssistantContent::Text("\nnewer one\n   \nnewer two".to_string().into()),
             ]),
         ];
 
@@ -809,7 +813,7 @@ mod tests {
     fn message_preview_uses_the_tool_fallback_and_caps_at_three() {
         let messages = vec![assistant(vec![
             tool_use("Read", serde_json::json!({"file_path": "/tmp/a"})),
-            AssistantContent::Text("one\ntwo\nthree\nfour".to_string()),
+            AssistantContent::Text("one\ntwo\nthree\nfour".to_string().into()),
         ])];
 
         assert_eq!(

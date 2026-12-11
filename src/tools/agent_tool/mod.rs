@@ -3963,7 +3963,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::AssistantContent::Text(
-                text.to_string(),
+                text.to_string().into(),
             )],
             model: None,
             stop_reason: None,
@@ -5113,7 +5113,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "inspected".to_string(),
+                    "inspected".to_string().into(),
                 )],
                 model: Some("claude-sonnet-4-6".to_string()),
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6082,7 +6082,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "no user row".to_string(),
+                    "no user row".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,

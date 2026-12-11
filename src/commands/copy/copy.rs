@@ -804,7 +804,7 @@ mod tests {
     #[test]
     fn collect_recent_assistant_texts_matches_official_filter_and_order() {
         let mut messages = vec![
-            assistant(vec![AssistantContent::Text("old".to_string())]),
+            assistant(vec![AssistantContent::Text("old".to_string().into())]),
             assistant(vec![AssistantContent::ToolUse(
                 crate::types::message::ToolUseBlock {
                     id: crate::types::ids::ToolUseId("tool-1".to_string()),
@@ -820,14 +820,16 @@ mod tests {
                 max_retries: 0,
             }),
             assistant(vec![
-                AssistantContent::Text("new one".to_string()),
-                AssistantContent::Text("new two".to_string()),
+                AssistantContent::Text("new one".to_string().into()),
+                AssistantContent::Text("new two".to_string().into()),
             ]),
         ];
         for index in 0..25 {
             messages.insert(
                 0,
-                assistant(vec![AssistantContent::Text(format!("archive-{index}"))]),
+                assistant(vec![AssistantContent::Text(
+                    format!("archive-{index}").into(),
+                )]),
             );
         }
 
@@ -864,9 +866,9 @@ mod tests {
     #[test]
     fn copy_call_matches_official_age_validation_and_picker_gate() {
         let messages = vec![
-            assistant(vec![AssistantContent::Text("first".to_string())]),
+            assistant(vec![AssistantContent::Text("first".to_string().into())]),
             assistant(vec![AssistantContent::Text(
-                "answer\n```rust\nfn main() {}\n```".to_string(),
+                "answer\n```rust\nfn main() {}\n```".to_string().into(),
             )]),
         ];
 

@@ -800,7 +800,7 @@ mod tests {
                 uuid: "a1".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "response".to_string(),
+                    "response".to_string().into(),
                 )],
                 model: None,
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),

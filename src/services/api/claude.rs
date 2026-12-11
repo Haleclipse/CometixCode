@@ -950,7 +950,7 @@ pub fn assistant_message_to_message_param(
                 AssistantContent::Text(text) => {
                     serde_json::json!({
                         "type": "text",
-                        "text": text,
+                        "text": text.as_str(),
                     })
                 }
                 AssistantContent::Thinking { text, signature } => {
@@ -3236,7 +3236,9 @@ fn claude_stream_item_to_assistant_content(
     item: ClaudeStreamItem,
 ) -> Option<crate::types::message::AssistantContent> {
     match item {
-        ClaudeStreamItem::Text(text) => Some(crate::types::message::AssistantContent::Text(text)),
+        ClaudeStreamItem::Text(text) => {
+            Some(crate::types::message::AssistantContent::Text(text.into()))
+        }
         ClaudeStreamItem::Thinking { text, signature } => {
             Some(crate::types::message::AssistantContent::Thinking { text, signature })
         }
@@ -5783,7 +5785,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             assistant.content[0],
-            crate::types::message::AssistantContent::Text(String::new())
+            crate::types::message::AssistantContent::Text(String::new().into())
         );
         let crate::types::message::AssistantContent::ToolUse(block) = &assistant.content[1] else {
             panic!("missing normalized fallback tool")
@@ -6031,7 +6033,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp,
             content: vec![
-                crate::types::message::AssistantContent::Text("answer".to_string()),
+                crate::types::message::AssistantContent::Text("answer".to_string().into()),
                 crate::types::message::AssistantContent::MessageIdentity(identity),
             ],
             model: Some("claude-test".to_string()),
@@ -6085,7 +6087,7 @@ mod tests {
             Some(crate::types::message::TokenUsage::default()),
         );
         let second = assistant_message_for_completed_block(
-            crate::types::message::AssistantContent::Text("answer".to_string()),
+            crate::types::message::AssistantContent::Text("answer".to_string().into()),
             Some("claude-test".to_string()),
             Some("req-shared".to_string()),
             Some("msg-shared".to_string()),
@@ -6134,7 +6136,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::AssistantContent::Text(
-                "final".to_string(),
+                "final".to_string().into(),
             )],
             model: Some("claude-test".to_string()),
             stop_reason: None,
@@ -6245,7 +6247,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::AssistantContent::Text(
-                "final prompt marker".to_string(),
+                "final prompt marker".to_string().into(),
             )],
             model: None,
             stop_reason: None,
@@ -6357,7 +6359,7 @@ mod tests {
                 summarize_metadata: None,
             }),
             Message::Assistant(assistant_message_for_completed_block(
-                crate::types::message::AssistantContent::Text("continue".to_string()),
+                crate::types::message::AssistantContent::Text("continue".to_string().into()),
                 None,
                 None,
                 Some("msg_continue".to_string()),
@@ -6849,7 +6851,7 @@ mod tests {
                     text: "internal reasoning".to_string(),
                     signature: "sig_abc".to_string(),
                 },
-                crate::types::message::AssistantContent::Text("answer".to_string()),
+                crate::types::message::AssistantContent::Text("answer".to_string().into()),
             ],
             model: Some("claude-sonnet-4-20250514".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6896,7 +6898,7 @@ mod tests {
                     text: "internal reasoning".to_string(),
                     signature: String::new(),
                 },
-                crate::types::message::AssistantContent::Text("answer".to_string()),
+                crate::types::message::AssistantContent::Text("answer".to_string().into()),
             ],
             model: Some("claude-sonnet-4-20250514".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -6933,7 +6935,7 @@ mod tests {
                 crate::types::message::AssistantContent::RedactedThinking {
                     data: "encrypted-thinking-payload".to_string(),
                 },
-                crate::types::message::AssistantContent::Text("answer".to_string()),
+                crate::types::message::AssistantContent::Text("answer".to_string().into()),
             ],
             model: Some("claude-sonnet-4-20250514".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7188,7 +7190,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp,
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "two".to_string(),
+                    "two".to_string().into(),
                 )],
                 model: Some("claude-sonnet-4-20250514".to_string()),
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -7266,7 +7268,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp,
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "two".to_string(),
+                    "two".to_string().into(),
                 )],
                 model: Some("claude-sonnet-4-20250514".to_string()),
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -11685,7 +11687,7 @@ mod tests {
                     text: "weighing".to_string(),
                     signature: "sig_w".to_string(),
                 },
-                crate::types::message::AssistantContent::Text("cut".to_string()),
+                crate::types::message::AssistantContent::Text("cut".to_string().into()),
             ]
         );
     }

@@ -71,7 +71,7 @@ mod tests {
             timestamp: DateTime::parse_from_rfc3339("2026-07-09T12:34:00Z")
                 .unwrap()
                 .with_timezone(&Utc),
-            content: vec![AssistantContent::Text("hello".to_string())],
+            content: vec![AssistantContent::Text("hello".to_string().into())],
             model: Some("claude-sonnet-4".to_string()),
             stop_reason: Some(StopReason::EndTurn),
             usage: None,

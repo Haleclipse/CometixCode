@@ -500,7 +500,7 @@ mod tests {
         Message::Assistant(crate::types::message::AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text(text.to_string())],
+            content: vec![AssistantContent::Text(text.to_string().into())],
             model: None,
             stop_reason: None,
             usage,
@@ -637,7 +637,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text("API Error: 529 overloaded".to_string()),
+                AssistantContent::Text("API Error: 529 overloaded".to_string().into()),
                 AssistantContent::MessageIdentity(
                     crate::types::message::AssistantMessageIdentity {
                         is_api_error_message: true,
@@ -715,7 +715,7 @@ mod tests {
                             uuid: uuid::Uuid::new_v4().to_string(),
                             timestamp: chrono::Utc::now(),
                             content: vec![
-                                AssistantContent::Text("  run the tests  ".to_string()),
+                                AssistantContent::Text("  run the tests  ".to_string().into()),
                                 AssistantContent::MessageIdentity(
                                     crate::types::message::AssistantMessageIdentity {
                                         request_id: Some("req_suggestion_1".to_string()),

@@ -149,7 +149,7 @@ mod tests {
         let messages = vec![Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("response".to_string())],
+            content: vec![AssistantContent::Text("response".to_string().into())],
             model: Some("claude".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: Some(TokenUsage {
@@ -176,7 +176,7 @@ mod tests {
         let older_large = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("large".to_string())],
+            content: vec![AssistantContent::Text("large".to_string().into())],
             model: Some("claude".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: Some(TokenUsage {
@@ -190,7 +190,7 @@ mod tests {
         let newer_without_usage = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("synthetic-ish".to_string())],
+            content: vec![AssistantContent::Text("synthetic-ish".to_string().into())],
             model: None,
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: None,
@@ -216,7 +216,7 @@ mod tests {
         let real = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("response".to_string())],
+            content: vec![AssistantContent::Text("response".to_string().into())],
             model: Some("claude".to_string()),
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: Some(TokenUsage {
@@ -255,7 +255,7 @@ mod tests {
             Message::Assistant(AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("response".to_string())],
+                content: vec![AssistantContent::Text("response".to_string().into())],
                 model: Some("claude-sonnet-4-20250514".to_string()),
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
                 usage: Some(TokenUsage {

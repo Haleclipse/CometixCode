@@ -1381,7 +1381,7 @@ mod tests {
                 uuid: "ctx-message".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "hi".to_string(),
+                    "hi".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,

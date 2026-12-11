@@ -2338,7 +2338,7 @@ async fn run_query(input: QueryRunInput<'_>) -> Result<(), String> {
                                 if !crate::utils::messages::SYNTHETIC_MESSAGES
                                     .contains(&text.as_str()) =>
                             {
-                                text.clone()
+                                text.text.clone()
                             }
                             _ => String::new(),
                         },
@@ -3461,7 +3461,7 @@ mod tests {
             uuid: "assistant-uuid".to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text("hello".to_string()),
+                AssistantContent::Text("hello".to_string().into()),
                 AssistantContent::MessageIdentity(
                     crate::types::message::AssistantMessageIdentity {
                         request_id: Some("req_1".to_string()),

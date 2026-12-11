@@ -1813,7 +1813,7 @@ mod tests {
     fn subagent_text(text: &str) -> ToolUseProgressMessage {
         agent_progress(RenderableMessage::assistant_block(
             format!("assistant-text-{text}"),
-            crate::types::message::AssistantContent::Text(text.to_string()),
+            crate::types::message::AssistantContent::Text(text.to_string().into()),
         ))
     }
 

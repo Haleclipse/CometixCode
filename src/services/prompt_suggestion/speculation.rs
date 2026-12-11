@@ -1113,7 +1113,7 @@ mod tests {
         Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text(text.to_string())],
+            content: vec![AssistantContent::Text(text.to_string().into())],
             model: None,
             stop_reason: Some(StopReason::EndTurn),
             usage: None,
@@ -1821,7 +1821,7 @@ mod tests {
             messages: Arc::new(Mutex::new(vec![Message::Assistant(AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("done".to_string())],
+                content: vec![AssistantContent::Text("done".to_string().into())],
                 model: None,
                 stop_reason: Some(StopReason::EndTurn),
                 usage: None,

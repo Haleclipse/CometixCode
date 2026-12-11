@@ -633,7 +633,7 @@ mod tests {
         let messages = vec![Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![AssistantContent::Text("hi".to_string())],
+            content: vec![AssistantContent::Text("hi".to_string().into())],
             model: Some("claude-sonnet-4-6".to_string()),
             stop_reason: Some(StopReason::EndTurn),
             usage: Some(crate::types::message::TokenUsage {

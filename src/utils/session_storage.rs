@@ -1266,7 +1266,8 @@ fn transcript_assistant_content_blocks(
                         .get("text")
                         .and_then(|value| value.as_str())
                         .unwrap_or_default()
-                        .to_string(),
+                        .to_string()
+                        .into(),
                 )),
                 Some("thinking") => Some(crate::types::message::AssistantContent::Thinking {
                     text: block
@@ -5104,7 +5105,9 @@ fn typed_message_entry(
                 .iter()
                 .filter(|block| !matches!(block, AssistantContent::MessageIdentity(_)))
                 .map(|block| match block {
-                    AssistantContent::Text(text) => serde_json::json!({"type":"text","text":text}),
+                    AssistantContent::Text(text) => {
+                        serde_json::json!({"type":"text","text":text.as_str()})
+                    }
                     AssistantContent::Thinking { text, signature } => serde_json::json!({
                         "type":"thinking","thinking":text,"signature":signature
                     }),
@@ -6942,7 +6945,7 @@ mod tests {
                 uuid: "assistant-ordinary".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "hi".to_string(),
+                    "hi".to_string().into(),
                 )],
                 model: Some("claude-test".to_string()),
                 stop_reason: None,
@@ -6961,7 +6964,7 @@ mod tests {
                 uuid: "assistant-stable".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    crate::types::message::AssistantContent::Text("answer".to_string()),
+                    crate::types::message::AssistantContent::Text("answer".to_string().into()),
                     crate::types::message::AssistantContent::MessageIdentity(
                         crate::types::message::AssistantMessageIdentity {
                             request_id: Some("req_stable".to_string()),
@@ -7033,7 +7036,7 @@ mod tests {
             ),
             make(
                 "assistant-text",
-                crate::types::message::AssistantContent::Text("answer".to_string()),
+                crate::types::message::AssistantContent::Text("answer".to_string().into()),
             ),
         ];
         let entries = messages
@@ -7467,7 +7470,7 @@ mod tests {
                 uuid: "tombstone-join-assistant".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    crate::types::message::AssistantContent::Text("answer".to_string()),
+                    crate::types::message::AssistantContent::Text("answer".to_string().into()),
                     crate::types::message::AssistantContent::MessageIdentity(
                         crate::types::message::AssistantMessageIdentity {
                             request_id: Some("req_join".to_string()),
@@ -7974,7 +7977,7 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![crate::types::message::AssistantContent::Text(
-                            "continued".to_string(),
+                            "continued".to_string().into(),
                         )],
                         model: Some("claude-test".to_string()),
                         stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -8086,7 +8089,7 @@ mod tests {
                 uuid: "agent-reply-uuid".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "done".to_string(),
+                    "done".to_string().into(),
                 )],
                 model: Some("claude-test".to_string()),
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -8319,7 +8322,7 @@ mod tests {
             uuid: uuid.to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::AssistantContent::Text(
-                text.to_string(),
+                text.to_string().into(),
             )],
             model: Some("claude-test".to_string()),
             stop_reason: None,

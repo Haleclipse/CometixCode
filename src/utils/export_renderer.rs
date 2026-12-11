@@ -168,7 +168,7 @@ mod tests {
             uuid: "many".into(),
             timestamp: chrono::Utc::now(),
             content: (0..81)
-                .map(|i| AssistantContent::Text(format!("block-{i}")))
+                .map(|i| AssistantContent::Text(format!("block-{i}").into()))
                 .collect(),
             model: None,
             stop_reason: None,

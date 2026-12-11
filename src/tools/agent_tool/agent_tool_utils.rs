@@ -285,7 +285,7 @@ fn assistant_text_blocks(assistant: &AssistantMessage) -> Vec<String> {
         .content
         .iter()
         .filter_map(|block| match block {
-            AssistantContent::Text(text) => Some(text.clone()),
+            AssistantContent::Text(text) => Some(text.text.clone()),
             _ => None,
         })
         .collect()
@@ -718,7 +718,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text("mid".to_string()),
+                AssistantContent::Text("mid".to_string().into()),
                 AssistantContent::ToolUse(crate::types::message::ToolUseBlock {
                     id: crate::types::ids::ToolUseId("toolu_1".into()),
                     name: "Read".into(),
@@ -738,7 +738,7 @@ mod tests {
         let assistant = AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("done".to_string())],
+            content: vec![AssistantContent::Text("done".to_string().into())],
             model: Some("model".to_string()),
             stop_reason: Some(StopReason::EndTurn),
             usage: Some(TokenUsage {

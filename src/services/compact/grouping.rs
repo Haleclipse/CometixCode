@@ -48,7 +48,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text(text.to_string()),
+                AssistantContent::Text(text.to_string().into()),
                 AssistantContent::MessageIdentity(AssistantMessageIdentity {
                     request_id: Some("req-shared".to_string()),
                     api_message_id: Some(api_id.to_string()),
@@ -84,7 +84,7 @@ mod tests {
             Message::Assistant(AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text(text.to_string())],
+                content: vec![AssistantContent::Text(text.to_string().into())],
                 model: None,
                 stop_reason: None,
                 usage: None,

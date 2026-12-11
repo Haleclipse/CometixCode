@@ -677,7 +677,9 @@ pub(crate) fn assistant_content_value(
 ) -> Option<Value> {
     use crate::types::message::AssistantContent;
     match content {
-        AssistantContent::Text(text) => Some(serde_json::json!({"type":"text","text":text})),
+        AssistantContent::Text(text) => {
+            Some(serde_json::json!({"type":"text","text":text.as_str()}))
+        }
         AssistantContent::Thinking { text, signature } => Some(serde_json::json!({
             "type":"thinking", "thinking":text, "signature":signature
         })),
@@ -1133,8 +1135,8 @@ mod tests {
         let values = normalize_message(&assistant(
             uuid,
             vec![
-                AssistantContent::Text("Alpha.".to_string()),
-                AssistantContent::Text("Beta.".to_string()),
+                AssistantContent::Text("Alpha.".to_string().into()),
+                AssistantContent::Text("Beta.".to_string().into()),
             ],
         ));
         assert_eq!(
@@ -1154,7 +1156,7 @@ mod tests {
 
         let single = normalize_message(&assistant(
             uuid,
-            vec![AssistantContent::Text("Alone.".to_string())],
+            vec![AssistantContent::Text("Alone.".to_string().into())],
         ));
         assert_eq!(single.len(), 1);
         assert_eq!(single[0]["uuid"], uuid);
@@ -1183,7 +1185,7 @@ mod tests {
             "toolu_agent_1",
             assistant(
                 "6f0e1a2b-0000-4000-8000-000000000001",
-                vec![AssistantContent::Text("Looking.".to_string())],
+                vec![AssistantContent::Text("Looking.".to_string().into())],
             ),
         );
         assert_eq!(values.len(), 1);
@@ -1218,7 +1220,7 @@ mod tests {
             "toolu_agent_1",
             assistant(
                 "6f0e1a2b-0000-4000-8000-000000000003",
-                vec![AssistantContent::Text("   ".to_string())],
+                vec![AssistantContent::Text("   ".to_string().into())],
             ),
         );
         assert!(empty.is_empty(), "{empty:?}");
@@ -1319,7 +1321,7 @@ mod tests {
             assert!(
                 normalize_message(&assistant(
                     "a",
-                    vec![AssistantContent::Text(text.to_string())]
+                    vec![AssistantContent::Text(text.to_string().into())]
                 ))
                 .is_empty(),
                 "{text:?}"
@@ -1360,7 +1362,10 @@ mod tests {
             assert!(
                 normalize_message(&assistant(
                     "a",
-                    vec![AssistantContent::Text("   ".to_string()), identity(error)]
+                    vec![
+                        AssistantContent::Text("   ".to_string().into()),
+                        identity(error)
+                    ]
                 ))
                 .is_empty(),
                 "{error:?}"
@@ -1376,8 +1381,8 @@ mod tests {
         let values = normalize_message(&assistant(
             "916c9c1f-a0ad-4f4b-8ff2-1234567890ab",
             vec![
-                AssistantContent::Text("Alpha.".to_string()),
-                AssistantContent::Text("Beta.".to_string()),
+                AssistantContent::Text("Alpha.".to_string().into()),
+                AssistantContent::Text("Beta.".to_string().into()),
                 identity(Some("unknown")),
             ],
         ));

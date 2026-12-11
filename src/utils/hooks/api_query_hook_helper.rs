@@ -260,7 +260,7 @@ mod tests {
         AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![AssistantContent::Text(text.to_string())],
+            content: vec![AssistantContent::Text(text.to_string().into())],
             model: Some("model".to_string()),
             stop_reason: None,
             usage: None,

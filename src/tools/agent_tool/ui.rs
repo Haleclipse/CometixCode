@@ -1681,7 +1681,7 @@ fn agent_progress_rows(
                     input: tool_use.input.clone(),
                     status: lookups.tool_use_status(tool_use.id.0.as_str()),
                 }),
-                AssistantContent::Text(text) => Some(AgentProgressRow::Text(text.clone())),
+                AssistantContent::Text(text) => Some(AgentProgressRow::Text(text.text.clone())),
                 _ => None,
             }
         })
@@ -2154,7 +2154,7 @@ mod collapsed_progress_tests {
                 message: AssistantMessage {
                     uuid: uuid.to_string(),
                     timestamp: chrono::Utc::now(),
-                    content: vec![AssistantContent::Text("working".to_string())],
+                    content: vec![AssistantContent::Text("working".to_string().into())],
                     model: None,
                     stop_reason: None,
                     usage,
@@ -2295,7 +2295,7 @@ mod collapsed_progress_tests {
             ),
             agent_progress(RenderableMessage::assistant_block(
                 "assistant-md",
-                AssistantContent::Text("Checked **auth.rs**".to_string()),
+                AssistantContent::Text("Checked **auth.rs**".to_string().into()),
             )),
         ];
         let (plain, ansi) = render(&progress, false, false, None, None);
@@ -2912,7 +2912,7 @@ mod grouped_agent_stat_tests {
                 message: AssistantMessage {
                     uuid: uuid.to_string(),
                     timestamp: chrono::Utc::now(),
-                    content: vec![AssistantContent::Text("working".to_string())],
+                    content: vec![AssistantContent::Text("working".to_string().into())],
                     model: None,
                     stop_reason: None,
                     usage,
@@ -3583,7 +3583,7 @@ mod tests {
                             agent_progress(RenderableMessage::assistant_block(
                                 "nested-progress-text",
                                 crate::types::message::AssistantContent::Text(
-                                    "### Progress\n\nReading auth files".to_string(),
+                                    "### Progress\n\nReading auth files".to_string().into(),
                                 ),
                             )),
                             agent_progress(RenderableMessage::assistant_block(
@@ -3624,7 +3624,7 @@ mod tests {
                             agent_progress(RenderableMessage::assistant_block(
                                 "nested-transparent-replay",
                                 crate::types::message::AssistantContent::Text(
-                                    "Nested VM progress".to_string(),
+                                    "Nested VM progress".to_string().into(),
                                 ),
                             )),
                         ],
@@ -3680,7 +3680,7 @@ mod tests {
         let progress = vec![agent_progress(RenderableMessage::assistant_block(
             "multi-line-text",
             crate::types::message::AssistantContent::Text(
-                "first paragraph\n\nsecond paragraph".to_string(),
+                "first paragraph\n\nsecond paragraph".to_string().into(),
             ),
         ))];
         let canvas = element! {
@@ -3934,7 +3934,7 @@ mod tests {
         let progress = vec![
             agent_progress(RenderableMessage::assistant_block(
                 "rejected-text",
-                crate::types::message::AssistantContent::Text("Scanning auth".to_string()),
+                crate::types::message::AssistantContent::Text("Scanning auth".to_string().into()),
             )),
             agent_progress(RenderableMessage::assistant_block(
                 "rejected-read",

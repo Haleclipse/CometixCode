@@ -1339,7 +1339,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
                 content: vec![
-                    AssistantContent::Text("model-authored text is excluded".to_string()),
+                    AssistantContent::Text("model-authored text is excluded".to_string().into()),
                     AssistantContent::ToolUse(ToolUseBlock {
                         id: ToolUseId("toolu_1".to_string()),
                         name: "Bash".to_string(),

@@ -570,9 +570,131 @@ impl AdvisorResult {
     }
 }
 
+/// Maps to: CC's assistant text block, as the API sends it (`BetaTextBlock`,
+/// SDK `resources/beta/messages/messages.d.ts:1250`) and as CC sends it back
+/// (`TextBlockParam`, `resources/messages/messages.d.ts:540`). CC never
+/// rebuilds it (`claude.ts:2019-2028`, `utils/messages.ts:2241`), so every
+/// key it came with goes back. Here `text` is the text and `rest` holds the
+/// block's other keys (all but `type` and `text`) in the order received, for
+/// the readers of a block to fill; a block built from a string has none.
+///
+/// It reads as its text (`Deref<Target = String>`, comparison with strings,
+/// `From` both ways). It has no `Serialize` of its own, so a site that
+/// writes a text block chooses what it writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextBlockParam {
+    pub text: String,
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::ops::Deref for TextBlockParam {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl std::ops::DerefMut for TextBlockParam {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.text
+    }
+}
+
+impl From<String> for TextBlockParam {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            rest: serde_json::Map::new(),
+        }
+    }
+}
+
+impl From<&str> for TextBlockParam {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+impl From<TextBlockParam> for String {
+    fn from(block: TextBlockParam) -> Self {
+        block.text
+    }
+}
+
+impl PartialEq<str> for TextBlockParam {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for TextBlockParam {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl PartialEq<String> for TextBlockParam {
+    fn eq(&self, other: &String) -> bool {
+        &self.text == other
+    }
+}
+
+impl PartialEq<TextBlockParam> for String {
+    fn eq(&self, other: &TextBlockParam) -> bool {
+        *self == other.text
+    }
+}
+
+/// The derived serde form of `AssistantContent::Text`, which no file or
+/// request uses: the text alone when the block has no other keys (the form
+/// it has always had), the whole block otherwise; both are read back. It is
+/// not the API's or the transcript's block form, which has `type` (that key
+/// would land in `rest` here): a reader of those builds its own carrier.
+mod text_block_param_serde {
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::TextBlockParam;
+
+    pub fn serialize<S: Serializer>(
+        block: &TextBlockParam,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if block.rest.is_empty() {
+            return serializer.serialize_str(&block.text);
+        }
+        let mut map = serializer.serialize_map(Some(block.rest.len() + 1))?;
+        map.serialize_entry("text", &block.text)?;
+        for (key, value) in &block.rest {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<TextBlockParam, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Form {
+            Text(String),
+            Block {
+                text: String,
+                #[serde(flatten)]
+                rest: serde_json::Map<String, serde_json::Value>,
+            },
+        }
+        Ok(match Form::deserialize(deserializer)? {
+            Form::Text(text) => text.into(),
+            Form::Block { text, rest } => TextBlockParam { text, rest },
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssistantContent {
-    Text(String),
+    Text(#[serde(with = "text_block_param_serde")] TextBlockParam),
     /// Maps to Anthropic `ThinkingBlock` / `ThinkingBlockParam`.
     ///
     /// `signature` is required when replaying assistant thinking into the next
@@ -1894,6 +2016,48 @@ pub struct CollapsedReadSearchGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An assistant text block reads as its text, and keeps its other keys
+    /// beside it.
+    #[test]
+    fn a_text_block_reads_as_its_text() {
+        let mut block = TextBlockParam::from("hi");
+        assert_eq!(block, "hi");
+        assert_eq!(block, "hi".to_string());
+        assert_eq!("hi".to_string(), block);
+        assert_eq!(block.len(), 2);
+        block.push('!');
+        assert_eq!(block.as_str(), "hi!");
+        assert!(block.rest.is_empty());
+        assert_eq!(String::from(block), "hi!");
+    }
+
+    /// `AssistantContent`'s derived serde form, which nothing persists: the
+    /// text alone without other keys, as it has always been, and the whole
+    /// block with them; both come back as they went.
+    #[test]
+    fn a_text_block_s_derived_form_is_its_text_until_it_has_other_keys() {
+        use serde_json::json;
+        let plain = AssistantContent::Text("hi".into());
+        assert_eq!(serde_json::to_value(&plain).unwrap(), json!({"Text": "hi"}));
+        let cited = AssistantContent::Text(TextBlockParam {
+            text: "hi".into(),
+            rest: json!({"citations": null}).as_object().unwrap().clone(),
+        });
+        let written = serde_json::to_value(&cited).unwrap();
+        assert_eq!(written, json!({"Text": {"text": "hi", "citations": null}}));
+        for (value, content) in [
+            (json!({"Text": "hi"}), plain.clone()),
+            (json!({"Text": {"text": "hi"}}), plain),
+            (written, cited),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<AssistantContent>(value).unwrap(),
+                content
+            );
+        }
+        assert!(serde_json::from_value::<AssistantContent>(json!({"Text": {"text": 1}})).is_err());
+    }
 
     /// A user message's blocks as sent: text as text, images and plain
     /// base64 documents as their typed variants, and every other block whole

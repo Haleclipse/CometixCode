@@ -444,7 +444,7 @@ mod tests {
     fn assistant(id: &str, text: &str) -> RenderableMessage {
         RenderableMessage::assistant_block(
             id,
-            crate::types::message::AssistantContent::Text(text.to_string()),
+            crate::types::message::AssistantContent::Text(text.to_string().into()),
         )
     }
 

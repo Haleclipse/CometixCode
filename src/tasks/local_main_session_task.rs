@@ -898,7 +898,9 @@ mod tests {
                 }
                 let (tx, rx) = tokio::sync::mpsc::channel(16);
                 let (blocks, stop_reason) = if first {
-                    let mut blocks = vec![block(AssistantContent::Text("hello world".to_string()))];
+                    let mut blocks = vec![block(AssistantContent::Text(
+                        "hello world".to_string().into(),
+                    ))];
                     blocks.extend((0..tool_uses).map(|index| {
                         block(AssistantContent::ToolUse(ToolUseBlock {
                             id: crate::types::ids::ToolUseId(format!("toolu_background_{index}")),
@@ -909,7 +911,7 @@ mod tests {
                     (blocks, StopReason::ToolUse)
                 } else {
                     (
-                        vec![block(AssistantContent::Text("done".to_string()))],
+                        vec![block(AssistantContent::Text("done".to_string().into()))],
                         StopReason::EndTurn,
                     )
                 };
@@ -1014,7 +1016,7 @@ mod tests {
         let text_of = |message: &Message| match message {
             Message::Assistant(assistant) => {
                 assistant.content.iter().find_map(|content| match content {
-                    AssistantContent::Text(text) => Some(text.clone()),
+                    AssistantContent::Text(text) => Some(text.text.clone()),
                     _ => None,
                 })
             }

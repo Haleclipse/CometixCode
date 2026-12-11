@@ -330,7 +330,7 @@ mod tests {
         let assistant = AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("no tools".to_string())],
+            content: vec![AssistantContent::Text("no tools".to_string().into())],
             model: None,
             stop_reason: None,
             usage: None,

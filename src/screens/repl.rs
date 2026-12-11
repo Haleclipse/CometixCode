@@ -12085,7 +12085,7 @@ mod tests {
             text: "reasoning".to_string(),
             signature: "sig".to_string(),
         };
-        let text = || AssistantContent::Text("visible".to_string());
+        let text = || AssistantContent::Text("visible".to_string().into());
         let rendered = assistant(vec![thinking(), text()]);
         let model_only = assistant(vec![AssistantContent::RedactedThinking {
             data: "redacted".to_string(),
@@ -16613,7 +16613,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "current history".to_string(),
+                    "current history".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,
@@ -18121,7 +18121,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::AssistantContent::Text(
-                                    "already speculated reply".to_string(),
+                                    "already speculated reply".to_string().into(),
                                 )],
                                 model: None,
                                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -22571,7 +22571,7 @@ mod tests {
                             uuid: uuid::Uuid::new_v4().to_string(),
                             timestamp: chrono::Utc::now(),
                             content: vec![crate::types::message::AssistantContent::Text(
-                                "half way".to_string(),
+                                "half way".to_string().into(),
                             )],
                             model: None,
                             stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -23488,7 +23488,7 @@ mod tests {
                         .iter()
                         .filter_map(|content| match content {
                             crate::types::message::AssistantContent::Text(text) => {
-                                Some(text.clone())
+                                Some(text.text.clone())
                             }
                             _ => None,
                         })

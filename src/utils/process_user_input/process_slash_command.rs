@@ -3502,7 +3502,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "older response".to_string(),
+                    "older response".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,
@@ -3512,7 +3512,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "latest response".to_string(),
+                    "latest response".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,
@@ -3678,7 +3678,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "Fix the login flow".to_string(),
+                    "Fix the login flow".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,

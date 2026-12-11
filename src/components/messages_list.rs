@@ -2364,7 +2364,10 @@ mod tests {
             RenderableMessage::user_block(uuid, UserContent::Text(text.to_string()))
         };
         let assistant_text = |uuid: &str, text: &str| {
-            RenderableMessage::assistant_block(uuid, AssistantContent::Text(text.to_string()))
+            RenderableMessage::assistant_block(
+                uuid,
+                AssistantContent::Text(text.to_string().into()),
+            )
         };
         let brief_use = |uuid: &str, id: &str| {
             RenderableMessage::assistant_block(
@@ -2438,7 +2441,7 @@ mod tests {
             RenderableMessage::user("u1", "question"),
             RenderableMessage::assistant_block(
                 "a1",
-                AssistantContent::Text("working notes".to_string()),
+                AssistantContent::Text("working notes".to_string().into()),
             ),
             RenderableMessage::assistant_block(
                 "b1",
@@ -2461,7 +2464,7 @@ mod tests {
             RenderableMessage::user("u2", "follow-up"),
             RenderableMessage::assistant_block(
                 "a2",
-                AssistantContent::Text("plain answer".to_string()),
+                AssistantContent::Text("plain answer".to_string().into()),
             ),
         ]
     }
@@ -2529,7 +2532,7 @@ mod tests {
             RenderableMessage::assistant_blocks(
                 "e1",
                 vec![
-                    AssistantContent::Text("API Error: overloaded".to_string()),
+                    AssistantContent::Text("API Error: overloaded".to_string().into()),
                     AssistantContent::MessageIdentity(AssistantMessageIdentity {
                         is_api_error_message: true,
                         ..Default::default()
@@ -4436,7 +4439,7 @@ mod tests {
             RenderableMessage::user("before-1", "old prompt"),
             RenderableMessage::assistant_block(
                 "before-2",
-                crate::types::message::AssistantContent::Text("old reply".to_string()),
+                crate::types::message::AssistantContent::Text("old reply".to_string().into()),
             ),
             boundary,
             RenderableMessage::user("after-1", "new prompt"),
@@ -4654,12 +4657,15 @@ mod tests {
                     UserContent::Text("more".to_string()),
                 ],
             ),
-            RenderableMessage::assistant_block("a1", AssistantContent::Text(String::new())),
-            RenderableMessage::assistant_block("a2", AssistantContent::Text("reply".to_string())),
+            RenderableMessage::assistant_block("a1", AssistantContent::Text(String::new().into())),
+            RenderableMessage::assistant_block(
+                "a2",
+                AssistantContent::Text("reply".to_string().into()),
+            ),
             RenderableMessage::assistant_blocks(
                 "a3",
                 vec![
-                    AssistantContent::Text("  ".to_string()),
+                    AssistantContent::Text("  ".to_string().into()),
                     AssistantContent::MessageIdentity(AssistantMessageIdentity::new(
                         Some("req_1".to_string()),
                         Some("msg_1".to_string()),
@@ -4682,7 +4688,7 @@ mod tests {
             RenderableMessage::system("s1", "notice"),
             RenderableMessage::assistant_block(
                 "a1",
-                crate::types::message::AssistantContent::Text("reply".to_string()),
+                crate::types::message::AssistantContent::Text("reply".to_string().into()),
             ),
         ];
 
@@ -5010,7 +5016,7 @@ mod tests {
         let progress = ToolUseProgressMessage::AgentProgress {
             message: Box::new(RenderableMessage::assistant_block(
                 "nested-assistant",
-                crate::types::message::AssistantContent::Text("Read auth files".to_string()),
+                crate::types::message::AssistantContent::Text("Read auth files".to_string().into()),
             )),
             prompt: String::new(),
             agent_id: "agent-1".to_string(),
@@ -6089,7 +6095,7 @@ mod tests {
             tool_result("result-read", "toolu_read", ToolResultStatus::Error),
             RenderableMessage::assistant_block(
                 "a1",
-                crate::types::message::AssistantContent::Text("done".to_string()),
+                crate::types::message::AssistantContent::Text("done".to_string().into()),
             ),
         ];
 
@@ -6220,7 +6226,7 @@ mod tests {
             teammate_shutdown("mate-2"),
             RenderableMessage::assistant_block(
                 "text",
-                crate::types::message::AssistantContent::Text("done".to_string()),
+                crate::types::message::AssistantContent::Text("done".to_string().into()),
             ),
             teammate_shutdown("mate-3"),
         ];
@@ -6322,7 +6328,7 @@ mod tests {
             ),
             RenderableMessage::assistant_block(
                 "a1",
-                crate::types::message::AssistantContent::Text("content".to_string()),
+                crate::types::message::AssistantContent::Text("content".to_string().into()),
             ),
         ];
 
@@ -6345,7 +6351,7 @@ mod tests {
     fn text_row(uuid: &str, text: &str) -> RenderableMessage {
         RenderableMessage::assistant_block(
             uuid,
-            crate::types::message::AssistantContent::Text(text.to_string()),
+            crate::types::message::AssistantContent::Text(text.to_string().into()),
         )
     }
 

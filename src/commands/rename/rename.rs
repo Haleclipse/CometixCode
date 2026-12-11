@@ -104,7 +104,7 @@ mod tests {
         Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![AssistantContent::Text(text.to_string())],
+            content: vec![AssistantContent::Text(text.to_string().into())],
             model: None,
             stop_reason: None,
             usage: None,
@@ -144,7 +144,7 @@ mod tests {
         assert!(matches!(
             &request.messages[1],
             Message::Assistant(message)
-                if message.content == vec![AssistantContent::Text("new".to_string())]
+                if message.content == vec![AssistantContent::Text("new".to_string().into())]
         ));
         assert_eq!(
             request.full_path,

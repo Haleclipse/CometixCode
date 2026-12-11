@@ -1592,7 +1592,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
                 content: vec![
-                    AssistantContent::Text(text.to_string()),
+                    AssistantContent::Text(text.to_string().into()),
                     AssistantContent::MessageIdentity(
                         crate::types::message::AssistantMessageIdentity {
                             request_id: Some("req-compact".to_string()),
@@ -1759,7 +1759,7 @@ mod tests {
         let keep = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![AssistantContent::Text("keep".to_string())],
+            content: vec![AssistantContent::Text("keep".to_string().into())],
             model: None,
             stop_reason: None,
             usage: None,

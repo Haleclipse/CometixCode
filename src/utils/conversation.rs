@@ -975,7 +975,7 @@ fn parse_assistant_content(value: &serde_json::Value) -> Vec<AssistantContent> {
 
     match content {
         Some(serde_json::Value::String(s)) => {
-            vec![AssistantContent::Text(s.clone())]
+            vec![AssistantContent::Text(s.clone().into())]
         }
         Some(serde_json::Value::Array(arr)) => arr
             .iter()
@@ -991,7 +991,7 @@ fn parse_assistant_content_block(block: &serde_json::Value) -> Option<AssistantC
     match block_type {
         "text" => {
             let text = block.get("text")?.as_str()?.to_string();
-            Some(AssistantContent::Text(text))
+            Some(AssistantContent::Text(text.into()))
         }
         "thinking" => {
             let text = block

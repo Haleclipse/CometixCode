@@ -59,7 +59,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
             content: if has_text {
-                vec![AssistantContent::Text("hello".to_string())]
+                vec![AssistantContent::Text("hello".to_string().into())]
             } else {
                 vec![AssistantContent::Thinking {
                     text: "thought".to_string(),

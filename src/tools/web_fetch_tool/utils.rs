@@ -655,7 +655,7 @@ pub(crate) async fn apply_prompt_to_markdown(
     ensure_not_aborted(abort_controller)?;
     for block in assistant.content {
         if let crate::types::message::AssistantContent::Text(text) = block {
-            return Ok(text);
+            return Ok(text.text);
         }
     }
     Ok("No response from model".to_string())

@@ -201,7 +201,7 @@ mod tests {
                         text: "ignored".to_string(),
                         signature: String::new(),
                     },
-                    AssistantContent::Text("recent".to_string()),
+                    AssistantContent::Text("recent".to_string().into()),
                 ],
                 model: None,
                 stop_reason: Some(StopReason::EndTurn),

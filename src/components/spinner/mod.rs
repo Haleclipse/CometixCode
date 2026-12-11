@@ -1688,7 +1688,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::AssistantContent::Text(
-                    "Checking preview line".to_string(),
+                    "Checking preview line".to_string().into(),
                 )],
                 model: None,
                 stop_reason: None,

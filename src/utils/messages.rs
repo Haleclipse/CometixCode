@@ -1532,7 +1532,9 @@ pub fn ensure_tool_result_pairing(
             .iter()
             .any(|content| !matches!(content, AssistantContent::MessageIdentity(_)))
         {
-            final_content.push(AssistantContent::Text("[Tool use interrupted]".to_string()));
+            final_content.push(AssistantContent::Text(
+                "[Tool use interrupted]".to_string().into(),
+            ));
         }
         assistant.content = final_content;
         result.push(Message::Assistant(assistant));
@@ -1665,9 +1667,9 @@ pub fn strip_advisor_blocks(
                     _ => false,
                 });
             if only_invisible_or_blank {
-                assistant
-                    .content
-                    .push(AssistantContent::Text("[Advisor response]".to_string()));
+                assistant.content.push(AssistantContent::Text(
+                    "[Advisor response]".to_string().into(),
+                ));
             }
             Message::Assistant(assistant)
         })
@@ -2439,7 +2441,7 @@ fn filter_trailing_thinking_from_last_assistant(mut messages: Vec<Message>) -> V
     if remaining == 0 {
         last.content.insert(
             0,
-            AssistantContent::Text("[No message content]".to_string()),
+            AssistantContent::Text("[No message content]".to_string().into()),
         );
     }
     messages
@@ -2465,7 +2467,7 @@ fn ensure_non_empty_assistant_content(mut messages: Vec<Message>) -> Vec<Message
         );
         assistant.content.insert(
             0,
-            crate::types::message::AssistantContent::Text(NO_CONTENT_MESSAGE.to_string()),
+            crate::types::message::AssistantContent::Text(NO_CONTENT_MESSAGE.to_string().into()),
         );
     }
     messages
@@ -4311,7 +4313,7 @@ mod tests {
         // any-orphan filterIncompleteToolCalls would drop it).
         let partial = assistant(vec![tool_use("toolu_done"), tool_use("toolu_orphan")]);
         let all_orphan = assistant(vec![tool_use("toolu_lost")]);
-        let plain = assistant(vec![AssistantContent::Text("hi".to_string())]);
+        let plain = assistant(vec![AssistantContent::Text("hi".to_string().into())]);
         let done = result_row("toolu_done");
 
         let filtered = filter_unresolved_tool_uses(vec![
@@ -4366,7 +4368,7 @@ mod tests {
         use crate::types::message::AssistantContent;
 
         let messages = vec![
-            assistant_row(vec![AssistantContent::Text("   ".to_string())]),
+            assistant_row(vec![AssistantContent::Text("   ".to_string().into())]),
             assistant_row(vec![AssistantContent::Thinking {
                 text: "hidden".to_string(),
                 signature: String::new(),
@@ -4415,15 +4417,15 @@ mod tests {
         use crate::types::message::AssistantContent;
 
         let blank_plus_thinking = assistant_row(vec![
-            AssistantContent::Text("\n\n".to_string()),
+            AssistantContent::Text("\n\n".to_string().into()),
             AssistantContent::Thinking {
                 text: "reasoning".to_string(),
                 signature: String::new(),
             },
         ]);
         let two_blanks = assistant_row(vec![
-            AssistantContent::Text("\n\n".to_string()),
-            AssistantContent::Text("\t".to_string()),
+            AssistantContent::Text("\n\n".to_string().into()),
+            AssistantContent::Text("\t".to_string().into()),
         ]);
 
         assert_eq!(
@@ -4447,7 +4449,7 @@ mod tests {
                 text: "reasoning".to_string(),
                 signature: String::new(),
             },
-            AssistantContent::Text("answer".to_string()),
+            AssistantContent::Text("answer".to_string().into()),
         ]);
         let redacted_only = assistant_row(vec![AssistantContent::RedactedThinking {
             data: "opaque".to_string(),
@@ -4514,7 +4516,7 @@ mod tests {
                 paired
             );
             // Another id's content does not adopt it.
-            let other = streamed(AssistantContent::Text("answer".to_string()), "msg_2");
+            let other = streamed(AssistantContent::Text("answer".to_string().into()), "msg_2");
             assert_eq!(
                 filter_orphaned_thinking_only_messages(vec![
                     streamed(hidden.clone(), "msg_1"),
@@ -4605,8 +4607,8 @@ mod tests {
                 uuid: parent.to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    AssistantContent::Text("first".to_string()),
-                    AssistantContent::Text("second".to_string()),
+                    AssistantContent::Text("first".to_string().into()),
+                    AssistantContent::Text("second".to_string().into()),
                 ],
                 model: None,
                 stop_reason: None,
@@ -4670,7 +4672,7 @@ mod tests {
             uuid: parent.to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text("only".to_string()),
+                AssistantContent::Text("only".to_string().into()),
                 AssistantContent::MessageIdentity(identity.clone()),
             ],
             model: None,
@@ -4686,7 +4688,7 @@ mod tests {
             uuid: parent.to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text("first".to_string()),
+                AssistantContent::Text("first".to_string().into()),
                 AssistantContent::ToolUse(ToolUseBlock {
                     id: crate::types::ids::ToolUseId("toolu_1".to_string()),
                     name: "Bash".to_string(),
@@ -4742,8 +4744,8 @@ mod tests {
                 uuid: parent.to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    AssistantContent::Text("first".to_string()),
-                    AssistantContent::Text("second".to_string()),
+                    AssistantContent::Text("first".to_string().into()),
+                    AssistantContent::Text("second".to_string().into()),
                 ],
                 model: None,
                 stop_reason: None,
@@ -4976,7 +4978,7 @@ mod tests {
             // yields them: one `message.id`.
             crate::types::message::Message::Assistant(
                 crate::services::api::claude::assistant_message_for_completed_block(
-                    crate::types::message::AssistantContent::Text("a".to_string()),
+                    crate::types::message::AssistantContent::Text("a".to_string().into()),
                     Some("model-a".to_string()),
                     None,
                     Some("msg_1".to_string()),
@@ -4986,7 +4988,7 @@ mod tests {
             ),
             crate::types::message::Message::Assistant(
                 crate::services::api::claude::assistant_message_for_completed_block(
-                    crate::types::message::AssistantContent::Text("b".to_string()),
+                    crate::types::message::AssistantContent::Text("b".to_string().into()),
                     Some("model-b".to_string()),
                     None,
                     Some("msg_1".to_string()),
@@ -5024,8 +5026,8 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>(),
             vec![
-                crate::types::message::AssistantContent::Text("a".to_string()),
-                crate::types::message::AssistantContent::Text("b".to_string())
+                crate::types::message::AssistantContent::Text("a".to_string().into()),
+                crate::types::message::AssistantContent::Text("b".to_string().into())
             ]
         );
     }
@@ -5041,7 +5043,7 @@ mod tests {
         let streamed = |text: &str, id: &str| {
             Message::Assistant(
                 crate::services::api::claude::assistant_message_for_completed_block(
-                    AssistantContent::Text(text.to_string()),
+                    AssistantContent::Text(text.to_string().into()),
                     None,
                     None,
                     Some(id.to_string()),
@@ -5113,8 +5115,8 @@ mod tests {
         // Rows without an id share CC's `undefined` one and join.
         let unnamed = normalize_messages_for_api(vec![
             user_row("q"),
-            assistant_row(vec![AssistantContent::Text("first".to_string())]),
-            assistant_row(vec![AssistantContent::Text("second".to_string())]),
+            assistant_row(vec![AssistantContent::Text("first".to_string().into())]),
+            assistant_row(vec![AssistantContent::Text("second".to_string().into())]),
         ]);
         assert_eq!(unnamed.len(), 2, "{unnamed:#?}");
         assert_eq!(texts(&unnamed[1]), ["first", "second"]);
@@ -5151,14 +5153,14 @@ mod tests {
         let trailing = normalize_messages_for_api(vec![
             user_row("q"),
             assistant_row(vec![
-                AssistantContent::Text("answer".to_string()),
+                AssistantContent::Text("answer".to_string().into()),
                 thinking(),
                 envelope(),
             ]),
         ]);
         assert_eq!(
             blocks(trailing.last().unwrap()),
-            [AssistantContent::Text("answer".to_string())]
+            [AssistantContent::Text("answer".to_string().into())]
         );
 
         // A final thinking row that outlives the orphan filter — its id has
@@ -5178,14 +5180,16 @@ mod tests {
         };
         let all_thinking = normalize_messages_for_api(vec![
             user_row("q"),
-            streamed(AssistantContent::Text("answer".to_string())),
+            streamed(AssistantContent::Text("answer".to_string().into())),
             user_row("next"),
             streamed(thinking()),
         ]);
         assert_eq!(all_thinking.len(), 4, "{all_thinking:#?}");
         assert_eq!(
             blocks(all_thinking.last().unwrap()),
-            [AssistantContent::Text("[No message content]".to_string())]
+            [AssistantContent::Text(
+                "[No message content]".to_string().into()
+            )]
         );
 
         let empty = normalize_messages_for_api(vec![
@@ -5196,7 +5200,9 @@ mod tests {
         ]);
         assert_eq!(
             blocks(&empty[1]),
-            [AssistantContent::Text(NO_CONTENT_MESSAGE.to_string())]
+            [AssistantContent::Text(
+                NO_CONTENT_MESSAGE.to_string().into()
+            )]
         );
         assert!(blocks(empty.last().unwrap()).is_empty(), "{empty:#?}");
     }
@@ -5480,7 +5486,7 @@ mod tests {
             crate::types::message::Message::Assistant(assistant)
                 if assistant.content == vec![
                     crate::types::message::AssistantContent::Text(
-                        "[Tool use interrupted]".to_string()
+                        "[Tool use interrupted]".to_string().into()
                     )
                 ]
         ));
@@ -5510,7 +5516,7 @@ mod tests {
             &stripped[0],
             crate::types::message::Message::Assistant(assistant)
                 if assistant.content == vec![crate::types::message::AssistantContent::Text(
-                    "[Advisor response]".to_string()
+                    "[Advisor response]".to_string().into()
                 )]
         ));
     }
@@ -5529,7 +5535,7 @@ mod tests {
                     crate::types::message::AssistantContent::RedactedThinking {
                         data: "redacted".to_string(),
                     },
-                    crate::types::message::AssistantContent::Text("visible".to_string()),
+                    crate::types::message::AssistantContent::Text("visible".to_string().into()),
                 ],
                 model: None,
                 stop_reason: Some(crate::types::message::StopReason::EndTurn),
@@ -5543,7 +5549,7 @@ mod tests {
             &stripped[0],
             crate::types::message::Message::Assistant(assistant)
                 if assistant.content == vec![
-                    crate::types::message::AssistantContent::Text("visible".to_string())
+                    crate::types::message::AssistantContent::Text("visible".to_string().into())
                 ]
         ));
     }
@@ -7003,7 +7009,7 @@ mod attachment_completion_tests {
         );
 
         let whitespace = streamed(crate::types::message::AssistantContent::Text(
-            "\n\n".to_string(),
+            "\n\n".to_string().into(),
         ));
         let normalized = normalize_messages_for_api(vec![
             user_with("u0", vec![UserContent::Text("first".into())]),

@@ -328,7 +328,7 @@ pub fn production_agent_generator_runtime() -> AgentGeneratorRuntime {
                         .content
                         .into_iter()
                         .filter_map(|block| match block {
-                            AssistantContent::Text(text) => Some(text),
+                            AssistantContent::Text(text) => Some(text.text),
                             _ => None,
                         })
                         .collect::<Vec<_>>()

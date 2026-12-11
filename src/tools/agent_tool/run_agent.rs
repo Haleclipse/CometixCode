@@ -2702,7 +2702,7 @@ mod tests {
         let text_assistant = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("earlier result".to_string())],
+            content: vec![AssistantContent::Text("earlier result".to_string().into())],
             model: Some("model".to_string()),
             stop_reason: Some(StopReason::EndTurn),
             usage: None,
@@ -4428,7 +4428,7 @@ mod tests {
             uuid: "assistant-uuid".to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                AssistantContent::Text("thinking out loud".to_string()),
+                AssistantContent::Text("thinking out loud".to_string().into()),
                 AssistantContent::ToolUse(ToolUseBlock {
                     id: crate::types::ids::ToolUseId("toolu_read".to_string()),
                     name: "Read".to_string(),
@@ -4539,7 +4539,7 @@ mod tests {
         let assistant = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("just prose".to_string())],
+            content: vec![AssistantContent::Text("just prose".to_string().into())],
             model: Some("model".to_string()),
             stop_reason: None,
             usage: None,
@@ -4787,7 +4787,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    AssistantContent::Text(text.to_string()),
+                    AssistantContent::Text(text.to_string().into()),
                     AssistantContent::MessageIdentity(
                         crate::types::message::AssistantMessageIdentity::new(
                             Some("req_streamed".to_string()),
@@ -5105,7 +5105,7 @@ mod tests {
             crate::query::QueryEvent::Message(Message::Assistant(AssistantMessage {
                 uuid: "assistant-uuid".to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("looking".to_string())],
+                content: vec![AssistantContent::Text("looking".to_string().into())],
                 model: Some("claude-test".to_string()),
                 stop_reason: None,
                 usage: None,
