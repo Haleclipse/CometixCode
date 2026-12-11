@@ -1552,7 +1552,7 @@ fn register_elicitation_handlers(
                 (server_name.clone(), handle_elicitation.clone());
             connected
                 .client
-                .set_elicitation_handler(move |request, _request_id, mut cancelled| {
+                .set_elicitation_handler(move |request, _request_id, signal| {
                     let (server_name, handle_elicitation) =
                         (server_name.clone(), handle_elicitation.clone());
                     async move {
@@ -1563,9 +1563,9 @@ fn register_elicitation_handlers(
                                 elicitation_request_json(&request)
                             ),
                         );
-                        // `:1294-1309`.
+                        // `:1294-1309`: the hooks run under `extra.signal`.
                         if let Some(hook_response) =
-                            run_elicitation_hooks(&server_name, &request).await
+                            run_elicitation_hooks(&server_name, &request, &signal).await
                         {
                             crate::utils::log::log_mcp_debug(
                                 &server_name,
@@ -1584,30 +1584,13 @@ fn register_elicitation_handlers(
                             }
                             ElicitationRequestParams::Form { .. } => None,
                         };
-                        // `:1330-1338`: `extra.signal` is the request's; its
-                        // cancellation aborts the control request. A request
-                        // cancelled already (during the hooks) is aborted
-                        // before it is handed on, so `sendRequest` sends
-                        // nothing (`structuredIO.ts:483-485`).
-                        let signal = crate::tool::AbortController::default();
-                        let already_cancelled = (&mut cancelled).now_or_never().is_some();
-                        if already_cancelled {
-                            signal.abort();
-                        }
+                        // `:1330-1338`: `extra.signal` goes on with the
+                        // request; its cancellation aborts the control
+                        // request, and a request cancelled already (during
+                        // the hooks) sends nothing (`structuredIO.ts:483-485`).
                         let raw_result = match handle_elicitation.get() {
                             Some(handler) => {
-                                let mut sent = handler(server_name.clone(), params, signal.clone());
-                                if already_cancelled {
-                                    sent.await
-                                } else {
-                                    tokio::select! {
-                                        result = &mut sent => result,
-                                        _ = cancelled => {
-                                            signal.abort();
-                                            sent.await
-                                        }
-                                    }
-                                }
+                                handler(server_name.clone(), params, signal.clone()).await
                             }
                             // Print always passes `handleElicitation`.
                             None => ElicitationResult::new(ElicitationAction::Cancel),
@@ -1616,6 +1599,7 @@ fn register_elicitation_handlers(
                         run_elicitation_result_hooks(
                             &server_name,
                             raw_result,
+                            &signal,
                             Some(mode),
                             elicitation_id.as_deref(),
                         )
@@ -6472,7 +6456,6 @@ mod tests {
             ElicitationAction, ElicitationRequestParams,
         };
         use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig, Transport};
-        use futures::FutureExt as _;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let docs = McpServerConnection::connected_for_test(
             "docs",
@@ -6528,7 +6511,7 @@ mod tests {
             .block_on(handler(
                 form_elicit_request("Pick one"),
                 "1".to_string(),
-                futures::future::pending().boxed(),
+                crate::tool::AbortController::default(),
             ));
         assert_eq!(result.action, ElicitationAction::Accept);
         let calls = calls.lock().unwrap();
@@ -6547,7 +6530,6 @@ mod tests {
     fn a_cancelled_print_elicitation_aborts_the_sdk_request() {
         use crate::services::mcp::elicitation_handler::{ElicitationAction, ElicitationResult};
         use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
-        use futures::FutureExt as _;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let docs = McpServerConnection::connected_for_test(
             "docs",
@@ -6590,7 +6572,7 @@ mod tests {
             .block_on(handler(
                 form_elicit_request("Pick one"),
                 "1".to_string(),
-                futures::future::ready(()).boxed(),
+                aborted_signal(),
             ));
         assert_eq!(
             result.action,
@@ -6607,7 +6589,6 @@ mod tests {
     fn an_already_cancelled_print_elicitation_reaches_the_sdk_leg_aborted() {
         use crate::services::mcp::elicitation_handler::{ElicitationAction, ElicitationResult};
         use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
-        use futures::FutureExt as _;
         crate::utils::process_runtime::initialize_test_process_runtime();
         let docs = McpServerConnection::connected_for_test(
             "docs",
@@ -6640,10 +6621,85 @@ mod tests {
             .block_on(handler(
                 form_elicit_request("Pick one"),
                 "1".to_string(),
-                futures::future::ready(()).boxed(),
+                aborted_signal(),
             ));
         assert_eq!(result.action, ElicitationAction::Cancel);
         assert_eq!(aborted_on_arrival.lock().unwrap().as_slice(), [true]);
+    }
+
+    /// CC `print.ts:1295-1299`, `:1340-1346`: print's elicitation hooks run
+    /// under the request's `extra.signal`. With it live both the Elicitation
+    /// and the ElicitationResult hook run; with it aborted neither does.
+    #[cfg(unix)]
+    #[test]
+    fn print_elicitation_hooks_run_under_the_requests_signal() {
+        use crate::services::mcp::elicitation_handler::ElicitationAction;
+        use crate::services::mcp::elicitation_handler::test_support::{
+            marker_hooks, with_elicitation_hooks,
+        };
+        use crate::services::mcp::types::{McpServerConnection, ScopedMcpServerConfig};
+        let _guard = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-print-elicitation-hooks-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (elicitation, result) = marker_hooks(&dir);
+        let ran = |dir: &std::path::Path| {
+            (
+                dir.join("elicitation-ran").exists(),
+                dir.join("result-ran").exists(),
+            )
+        };
+        with_elicitation_hooks(&elicitation, &result, || {
+            let docs = McpServerConnection::connected_for_test(
+                "docs",
+                ScopedMcpServerConfig::stdio_for_test("docs"),
+            );
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            register_elicitation_handlers(
+                std::slice::from_ref(&docs),
+                &ElicitationRegistered::default(),
+                &recording_handle_elicitation(&calls, ElicitationAction::Accept),
+                &std::sync::Arc::new(std::sync::Mutex::new(HeadlessOutput::new("text", false))),
+            );
+            let handler = docs
+                .as_connected()
+                .unwrap()
+                .client
+                .elicitation_handler_for_test()
+                .expect("docs has the print handler");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            runtime.block_on(handler(
+                form_elicit_request("Pick one"),
+                "1".to_string(),
+                crate::tool::AbortController::default(),
+            ));
+            assert_eq!(ran(&dir), (true, true), "the hooks run under a live signal");
+            std::fs::remove_file(dir.join("elicitation-ran")).unwrap();
+            std::fs::remove_file(dir.join("result-ran")).unwrap();
+
+            runtime.block_on(handler(
+                form_elicit_request("Pick one"),
+                "2".to_string(),
+                aborted_signal(),
+            ));
+            assert_eq!(ran(&dir), (false, false), "an aborted signal runs no hook");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `extra.signal` of a request the server has cancelled.
+    fn aborted_signal() -> crate::tool::AbortController {
+        let signal = crate::tool::AbortController::default();
+        signal.abort();
+        signal
     }
 
     /// CC `print.ts:3209`: `mcp_toggle` forgets the server's registration

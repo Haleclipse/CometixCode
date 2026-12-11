@@ -61,6 +61,7 @@ pub async fn execute_instructions_loaded_hooks_with_config(
         Some(input.load_reason),
         INSTRUCTIONS_LOADED_TIMEOUT_MS,
         Vec::new(),
+        None,
     )
     .await;
 }

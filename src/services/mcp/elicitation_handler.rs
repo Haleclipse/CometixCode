@@ -7,12 +7,12 @@
 //! the SDK side (dispatch to a connection's handler, the default handler, the
 //! URL-mode refusal) and the tool call's -32042 retry stay in
 //! `services/mcp/client.rs`, as in CC. A queued event carries its producer's
-//! callbacks (`respond`, and the retry's `onWaitingDismiss`), as CC's does;
-//! the hook results are reduced here, though CC reduces them in
-//! `utils/hooks.ts`.
+//! callbacks (`respond`, and the retry's `onWaitingDismiss`), as CC's does.
+//! The hooks run and their results are reduced in `services/hooks/elicitation.rs`
+//! (CC `utils/hooks.ts`); what they mean for the request is decided here.
 
 use super::client::McpClient;
-use crate::services::hooks::{HookBlockingError, HookElicitationResponse, HookResult};
+use crate::services::hooks::HookElicitationResponse;
 use rmcp::model::ElicitRequestParams as RmcpElicitRequestParams;
 use serde_json::{Map, Value};
 use tokio::sync::oneshot;
@@ -240,51 +240,6 @@ fn hook_response_to_result(response: &HookElicitationResponse) -> ElicitationRes
     }
 }
 
-/// Maps to: CC `executeElicitationHooks`'s reduction of the hook results
-/// (`utils/hooks.ts:4509-4523`), which belongs to the hooks module there.
-pub fn reduce_elicitation_hook_results(
-    results: &[HookResult],
-) -> (Option<ElicitationResult>, Option<HookBlockingError>) {
-    let mut response = None;
-    let mut blocking_error = None;
-    for result in results {
-        if let Some(error) = &result.blocking_error {
-            blocking_error = Some(error.clone());
-        }
-        if let Some(hook_response) = &result.elicitation_response {
-            response = Some(hook_response_to_result(hook_response));
-        }
-    }
-    (response, blocking_error)
-}
-
-/// Maps to: CC `executeElicitationResultHooks`'s reduction of the hook
-/// results (`utils/hooks.ts:4561-4575`), followed by `runElicitationResultHooks`
-/// declining on a blocking error and applying the override
-/// (`elicitationHandler.ts:282-295`).
-pub fn reduce_elicitation_result_hook_results(
-    original: &ElicitationResult,
-    results: &[HookResult],
-) -> (ElicitationResult, Option<HookBlockingError>) {
-    let mut final_result = original.clone();
-    let mut blocking_error = None;
-    for result in results {
-        if let Some(error) = &result.blocking_error {
-            blocking_error = Some(error.clone());
-        }
-        if let Some(hook_response) = &result.elicitation_result_response {
-            final_result = hook_response_to_result(hook_response);
-            if final_result.content.is_none() {
-                final_result.content = original.content.clone();
-            }
-        }
-    }
-    if blocking_error.is_some() {
-        final_result = ElicitationResult::new(ElicitationAction::Decline);
-    }
-    (final_result, blocking_error)
-}
-
 /// CC SDK `ElicitationCompleteNotificationSchema.method`.
 pub(crate) const ELICITATION_COMPLETE_NOTIFICATION_METHOD: &str =
     "notifications/elicitation/complete";
@@ -337,12 +292,12 @@ pub(super) fn register_elicitation_handler(
     use futures::FutureExt as _;
     {
         let (server_name, store) = (server_name.to_owned(), store.clone());
-        client.set_elicitation_handler(move |request, request_id, cancelled| {
+        client.set_elicitation_handler(move |request, request_id, signal| {
             queue_elicitation_request(
                 server_name.clone(),
                 request,
                 request_id,
-                cancelled,
+                signal,
                 store.clone(),
             )
             .boxed()
@@ -407,10 +362,9 @@ async fn queue_elicitation_request(
     server_name: String,
     request: RmcpElicitRequestParams,
     request_id: String,
-    mut cancelled: futures::future::BoxFuture<'static, ()>,
+    signal: crate::tool::AbortController,
     store: crate::state::store::AppStore,
 ) -> ElicitationResult {
-    use futures::FutureExt as _;
     crate::utils::log::log_mcp_debug(
         &server_name,
         &format!(
@@ -418,7 +372,8 @@ async fn queue_elicitation_request(
             elicitation_request_json(&request)
         ),
     );
-    if let Some(hook_response) = run_elicitation_hooks(&server_name, &request).await {
+    // `:91-95`: the hooks run under the request's `extra.signal`.
+    if let Some(hook_response) = run_elicitation_hooks(&server_name, &request, &signal).await {
         crate::utils::log::log_mcp_debug(
             &server_name,
             &format!(
@@ -438,12 +393,9 @@ async fn queue_elicitation_request(
     };
 
     // `:119-122`: a request already cancelled is not queued.
-    if (&mut cancelled).now_or_never().is_some() {
+    if signal.is_aborted() {
         return ElicitationResult::new(ElicitationAction::Cancel);
     }
-    // The request's `extra.signal`, aborted below when the request is
-    // cancelled, as the SDK aborts it.
-    let signal = crate::tool::AbortController::default();
     // `:114` `new Promise(resolve => …)`: `respond` (`:138-146`) resolves it;
     // once settled, later calls do nothing.
     let (resolve, receiver) = oneshot::channel::<ElicitationResult>();
@@ -472,15 +424,26 @@ async fn queue_elicitation_request(
         app.elicitation =
             std::sync::Arc::new(crate::state::app_state_store::ElicitationState { queue });
     });
-    let raw_result = tokio::select! {
-        _ = cancelled => {
-            // `:113-117` `onAbort` resolves the request with a cancel and
-            // leaves the queue alone: the dialog sees the aborted signal and
-            // cancels it out of the queue (`ElicitationDialog.tsx:193-209`),
-            // its `respond` reaching a promise already settled.
-            signal.abort();
-            ElicitationResult::new(ElicitationAction::Cancel)
+    // `:152` `extra.signal.addEventListener('abort', onAbort, { once: true })`.
+    // A signal that aborted before the listener went in drops the sender,
+    // which resolves the receiver all the same.
+    let (on_abort, aborted) = oneshot::channel::<()>();
+    let on_abort = std::sync::Mutex::new(Some(on_abort));
+    let _abort_listener = signal.add_abort_listener(move |_| {
+        if let Some(on_abort) = on_abort
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = on_abort.send(());
         }
+    });
+    let raw_result = tokio::select! {
+        // `:113-117` `onAbort` resolves the request with a cancel and leaves
+        // the queue alone: the dialog sees the aborted signal and cancels it
+        // out of the queue (`ElicitationDialog.tsx:193-209`), its `respond`
+        // reaching a promise already settled.
+        _ = aborted => ElicitationResult::new(ElicitationAction::Cancel),
         response = receiver => {
             response.unwrap_or_else(|_| ElicitationResult::new(ElicitationAction::Cancel))
         }
@@ -492,9 +455,11 @@ async fn queue_elicitation_request(
             elicitation_result_json(&raw_result)
         ),
     );
+    // `:159-165`.
     run_elicitation_result_hooks(
         &server_name,
         raw_result,
+        &signal,
         Some(mode),
         elicitation_id.as_deref(),
     )
@@ -587,15 +552,18 @@ fn load_mcp_elicitation_hooks_config_and_env() -> Option<(
     Some((config, hook_context, Vec::new()))
 }
 
-/// Maps to: CC `runElicitationHooks` (`elicitationHandler.ts:214-257`).
+/// Maps to: CC `runElicitationHooks(serverName, params, signal)`
+/// (`elicitationHandler.ts:214-257`): the hooks run under the request's
+/// signal; a blocking error is a decline, a hook's response the answer.
 pub(crate) async fn run_elicitation_hooks(
     server_name: &str,
     request: &RmcpElicitRequestParams,
+    signal: &crate::tool::AbortController,
 ) -> Option<ElicitationResult> {
     let (config, hook_context, base_env) = load_mcp_elicitation_hooks_config_and_env()?;
     let (message, requested_schema, mode, url, elicitation_id) =
         rmcp_elicitation_hook_details(request);
-    let results = crate::services::hooks::elicitation::execute_elicitation_hooks(
+    let hook_result = crate::services::hooks::elicitation::execute_elicitation_hooks(
         &config,
         &hook_context,
         server_name,
@@ -605,14 +573,16 @@ pub(crate) async fn run_elicitation_hooks(
         url.as_deref(),
         elicitation_id.as_deref(),
         base_env,
+        Some(signal),
     )
     .await;
-    let (response, blocking_error) = reduce_elicitation_hook_results(&results);
-    if blocking_error.is_some() {
-        Some(ElicitationResult::new(ElicitationAction::Decline))
-    } else {
-        response
+    if hook_result.blocking_error.is_some() {
+        return Some(ElicitationResult::new(ElicitationAction::Decline));
     }
+    hook_result
+        .elicitation_response
+        .as_ref()
+        .map(hook_response_to_result)
 }
 
 pub(crate) fn elicitation_complete_notification_message(
@@ -659,17 +629,21 @@ pub(crate) fn spawn_elicitation_notification_hooks(
 }
 
 /// Maps to: CC `runElicitationResultHooks(serverName, result, signal, mode?,
-/// elicitationId?)` (`elicitationHandler.ts:264-313`), minus the signal.
+/// elicitationId?)` (`elicitationHandler.ts:264-313`): the hooks run under
+/// the request's signal (an aborted one runs none); a blocking error is a
+/// decline, a hook's response overrides the action and, when it carries
+/// one, the content; either way the response notification fires.
 pub(crate) async fn run_elicitation_result_hooks(
     server_name: &str,
     result: ElicitationResult,
+    signal: &crate::tool::AbortController,
     mode: Option<ElicitationMode>,
     elicitation_id: Option<&str>,
 ) -> ElicitationResult {
     let Some((config, hook_context, base_env)) = load_mcp_elicitation_hooks_config_and_env() else {
         return result;
     };
-    let results = crate::services::hooks::elicitation::execute_elicitation_result_hooks(
+    let hook_result = crate::services::hooks::elicitation::execute_elicitation_result_hooks(
         &config,
         &hook_context,
         server_name,
@@ -678,9 +652,20 @@ pub(crate) async fn run_elicitation_result_hooks(
         mode.map(ElicitationMode::as_str),
         elicitation_id,
         base_env,
+        Some(signal),
     )
     .await;
-    let final_result = reduce_elicitation_result_hook_results(&result, &results).0;
+    let final_result = if hook_result.blocking_error.is_some() {
+        ElicitationResult::new(ElicitationAction::Decline)
+    } else {
+        match &hook_result.elicitation_result_response {
+            Some(response) => ElicitationResult {
+                action: ElicitationAction::from(response.action.as_str()),
+                content: response.content.clone().or(result.content),
+            },
+            None => result,
+        }
+    };
     spawn_elicitation_notification_hooks(
         elicitation_response_notification_message(server_name, final_result.action.as_str()),
         "elicitation_response",
@@ -689,9 +674,47 @@ pub(crate) async fn run_elicitation_result_hooks(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    /// The session's hooks: one command on Elicitation, one on
+    /// ElicitationResult, under workspace trust, for the length of `test`.
+    /// The caller holds `TEST_ENV_LOCK`: the hooks snapshot is the process's.
+    /// The hooks keep CC's default timeout, ten minutes: past the test
+    /// harness's limit, so only a signal ends a hook that blocks.
+    #[cfg(unix)]
+    pub(crate) fn with_elicitation_hooks(elicitation: &str, result: &str, test: impl FnOnce()) {
+        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
+        // The response notification hooks are detached onto it.
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let settings: crate::utils::settings::SettingsJson =
+            serde_json::from_value(serde_json::json!({ "hooks": {
+                "Elicitation": [{ "hooks": [{ "type": "command", "command": elicitation }] }],
+                "ElicitationResult": [{ "hooks": [{ "type": "command", "command": result }] }],
+            }}))
+            .unwrap();
+        crate::utils::hooks::hooks_config_snapshot::capture_hooks_config_snapshot(
+            &settings, None, false,
+        );
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+        crate::utils::hooks::hooks_config_snapshot::reset_hooks_config_snapshot();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// An Elicitation and an ElicitationResult hook that leave
+    /// `elicitation-ran` and `result-ran` in `dir` when they run.
+    #[cfg(unix)]
+    pub(crate) fn marker_hooks(dir: &std::path::Path) -> (String, String) {
+        (
+            format!("touch '{}'", dir.join("elicitation-ran").display()),
+            format!("touch '{}'", dir.join("result-ran").display()),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::hooks::{HookBlockingError, HookElicitationResponse, HookResult};
 
     #[test]
     fn find_and_mark_elicitation_completion_matches_official_queue_lookup() {
@@ -758,7 +781,6 @@ mod tests {
     /// the handler reaches it is answered with a cancel and never queued.
     #[test]
     fn a_request_cancelled_before_it_is_queued_is_answered_cancel_and_never_queued() {
-        use futures::FutureExt as _;
         let store = crate::state::store::AppStore::new(
             crate::state::app_state_store::AppState::default(),
             None,
@@ -778,7 +800,11 @@ mod tests {
                 "docs".to_string(),
                 request,
                 "1".to_string(),
-                futures::future::ready(()).boxed(),
+                {
+                    let signal = crate::tool::AbortController::default();
+                    signal.abort();
+                    signal
+                },
                 store.clone(),
             ));
         assert_eq!(result, ElicitationResult::new(ElicitationAction::Cancel));
@@ -788,63 +814,167 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reduce_elicitation_hook_results_keeps_last_response_and_blocking_error() {
-        let mut first = HookResult::default();
-        first.elicitation_response = Some(HookElicitationResponse {
-            action: "accept".to_string(),
-            content: Some(serde_json::json!({"a": 1})),
-        });
-        let mut second = HookResult::default();
-        second.elicitation_response = Some(HookElicitationResponse {
-            action: "decline".to_string(),
-            content: None,
-        });
-        second.blocking_error = Some(HookBlockingError {
-            blocking_error: "blocked".to_string(),
-            command: "hook".to_string(),
-        });
+    use test_support::with_elicitation_hooks;
 
-        let (response, blocking) = reduce_elicitation_hook_results(&[first, second]);
-        assert_eq!(
-            response,
-            Some(ElicitationResult::new(ElicitationAction::Decline))
+    fn form_request() -> RmcpElicitRequestParams {
+        serde_json::from_value(serde_json::json!({
+            "mode": "form",
+            "message": "Pick one",
+            "requestedSchema": {"type": "object", "properties": {}}
+        }))
+        .unwrap()
+    }
+
+    /// CC `elicitationHandler.ts:91-95`, `:159-165`, over
+    /// `executeHooksOutsideREPL` (`utils/hooks.ts:3051-3053`, `:3281-3284`):
+    /// the hooks run under the request's `extra.signal`. A cancel while a
+    /// hook runs ends the hook, the request is answered with a cancel, and
+    /// the result hooks, under the signal already aborted, do not run.
+    #[cfg(unix)]
+    #[test]
+    fn a_request_cancelled_while_its_hook_runs_ends_the_hook() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-elicitation-hook-signal-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = |name: &str| dir.join(name).display().to_string();
+        // The hook blocks opening a FIFO nobody writes: in the shell itself,
+        // so killing the shell leaves nothing behind. Only the cancel can end
+        // it within the test harness's time limit.
+        let fifo = marker("never-written");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
         );
-        assert_eq!(blocking.unwrap().blocking_error, "blocked");
+        let elicitation = format!(
+            "touch '{}'; read line < '{fifo}'; touch '{}'",
+            marker("started"),
+            marker("finished")
+        );
+        let result = format!("touch '{}'", marker("result-ran"));
+        with_elicitation_hooks(&elicitation, &result, || {
+            let store = crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            );
+            let signal = crate::tool::AbortController::default();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let answer = runtime.block_on(async {
+                let answered = queue_elicitation_request(
+                    "docs".to_string(),
+                    form_request(),
+                    "1".to_string(),
+                    signal.clone(),
+                    store.clone(),
+                );
+                let cancel = async {
+                    // The hook has started once its marker exists; a request
+                    // queued instead means it never ran.
+                    while !dir.join("started").exists() {
+                        assert!(
+                            store.get().elicitation.queue.is_empty(),
+                            "the request was queued: its hook never ran"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    signal.abort();
+                };
+                let (answer, ()) = tokio::join!(answered, cancel);
+                answer
+            });
+            assert_eq!(answer, ElicitationResult::new(ElicitationAction::Cancel));
+            assert!(
+                !dir.join("finished").exists(),
+                "the hook ran to its end instead of being cancelled"
+            );
+            assert!(
+                !dir.join("result-ran").exists(),
+                "a result hook ran under the aborted signal"
+            );
+            assert!(store.get().elicitation.queue.is_empty(), "nothing queued");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// CC `executeHooksOutsideREPL`'s command result (`utils/hooks.ts:3318-3357`)
+    /// read by `parseElicitationHookOutput` (`:4388-4468`) and
+    /// `runElicitationHooks` / `runElicitationResultHooks`
+    /// (`elicitationHandler.ts:214-313`): exit code 2 is a decline whatever
+    /// stdout says; exit code 1 is read from stderr, so an answer on stdout
+    /// is not one; a result hook that accepts without content keeps the
+    /// answer's content.
+    #[cfg(unix)]
     #[test]
-    fn reduce_elicitation_result_hook_results_preserves_original_content_when_override_omits_it() {
-        let original = ElicitationResult {
+    fn elicitation_hooks_are_read_by_their_exit_code_as_official() {
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let accept = r#"{"hookSpecificOutput":{"hookEventName":"Elicitation","action":"accept","content":{"a":1}}}"#;
+        let result_accept =
+            r#"{"hookSpecificOutput":{"hookEventName":"ElicitationResult","action":"accept"}}"#;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let signal = crate::tool::AbortController::default();
+        let answered = ElicitationResult {
             action: ElicitationAction::Accept,
-            content: Some(serde_json::json!({"email":"user@example.com"})),
+            content: Some(serde_json::json!({"email": "user@example.com"})),
         };
-        let mut hook = HookResult::default();
-        hook.elicitation_result_response = Some(HookElicitationResponse {
-            action: "accept".to_string(),
-            content: None,
-        });
-
-        let (result, blocking) = reduce_elicitation_result_hook_results(&original, &[hook]);
-        assert!(blocking.is_none());
-        assert_eq!(result, original);
-    }
-
-    #[test]
-    fn reduce_elicitation_result_hook_results_declines_when_blocking() {
-        let original = ElicitationResult {
-            action: ElicitationAction::Accept,
-            content: Some(serde_json::json!({"email":"user@example.com"})),
-        };
-        let mut hook = HookResult::default();
-        hook.blocking_error = Some(HookBlockingError {
-            blocking_error: "no".to_string(),
-            command: "hook".to_string(),
-        });
-
-        let (result, blocking) = reduce_elicitation_result_hook_results(&original, &[hook]);
-        assert!(blocking.is_some());
-        assert_eq!(result, ElicitationResult::new(ElicitationAction::Decline));
+        for (elicitation, result, hook_answer, final_answer) in [
+            (
+                format!("printf '%s' '{accept}'; exit 2"),
+                format!("printf '%s' '{result_accept}'; exit 2"),
+                Some(ElicitationResult::new(ElicitationAction::Decline)),
+                ElicitationResult::new(ElicitationAction::Decline),
+            ),
+            (
+                format!("printf '%s' '{accept}'; exit 1"),
+                format!("printf '%s' '{result_accept}'; exit 1"),
+                None,
+                answered.clone(),
+            ),
+            (
+                format!("printf '%s' '{accept}'"),
+                format!("printf '%s' '{result_accept}'"),
+                Some(ElicitationResult {
+                    action: ElicitationAction::Accept,
+                    content: Some(serde_json::json!({"a": 1})),
+                }),
+                answered.clone(),
+            ),
+        ] {
+            with_elicitation_hooks(&elicitation, &result, || {
+                let got = runtime.block_on(async {
+                    (
+                        run_elicitation_hooks("docs", &form_request(), &signal).await,
+                        run_elicitation_result_hooks(
+                            "docs",
+                            answered.clone(),
+                            &signal,
+                            Some(ElicitationMode::Form),
+                            None,
+                        )
+                        .await,
+                    )
+                });
+                assert_eq!(
+                    got,
+                    (hook_answer.clone(), final_answer.clone()),
+                    "{elicitation}"
+                );
+            });
+        }
     }
 
     #[test]

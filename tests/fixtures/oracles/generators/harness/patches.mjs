@@ -12,6 +12,8 @@
 // classifyYoloAction) block every action without a request, as the Rust
 // tests' COMETIX_AUTO_CLASSIFIER_FORCE=block does. CC_PWSH_REPLAY=1 replays
 // recorded pwsh output in utils/powershell/parser.ts (see PWSH_REPLAY_EXECA).
+// CC_EXPORT_ELICITATION_PARSE=1 exports utils/hooks.ts's private
+// parseElicitationHookOutput as __ccParseElicitationHookOutput.
 
 import { fileURLToPath } from 'node:url'
 
@@ -159,6 +161,10 @@ export function patchSource(path, source) {
     if (!/export function isReplBridgeActive\b/.test(source)) {
       source += '\nexport function isReplBridgeActive(): boolean { return false }\n'
     }
+  } else if (path.endsWith('/src/utils/hooks.ts') && process.env.CC_EXPORT_ELICITATION_PARSE === '1') {
+    // utils/hooks.ts keeps parseElicitationHookOutput to itself; the #10a
+    // oracle calls it as executeElicitationHooks does.
+    source += '\nexport { parseElicitationHookOutput as __ccParseElicitationHookOutput }\n'
   }
   return source
 }

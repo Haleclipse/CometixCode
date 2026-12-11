@@ -1024,13 +1024,13 @@ mod runtime {
     }
 
     /// A handler [`McpClient::set_elicitation_handler`] registers: it gets the
-    /// request's params, its id, and a future that completes when the request
-    /// is cancelled (the SDK's `extra.signal`), and answers the request.
+    /// request's params, its id, and the SDK's `extra.signal` — aborted when
+    /// the request is cancelled — and answers the request.
     pub(crate) type ElicitationHandler = Arc<
         dyn Fn(
                 RmcpElicitRequestParams,
                 String,
-                futures::future::BoxFuture<'static, ()>,
+                crate::tool::AbortController,
             ) -> futures::future::BoxFuture<'static, ElicitationResult>
             + Send
             + Sync,
@@ -1226,7 +1226,7 @@ mod runtime {
             handler: impl Fn(
                 RmcpElicitRequestParams,
                 String,
-                futures::future::BoxFuture<'static, ()>,
+                crate::tool::AbortController,
             ) -> futures::future::BoxFuture<'static, ElicitationResult>
             + Send
             + Sync
@@ -1437,7 +1437,6 @@ mod runtime {
             request: RmcpElicitRequestParams,
             context: RequestContext<RoleClient>,
         ) -> impl Future<Output = Result<RmcpElicitResult, McpError>> + Send + '_ {
-            use futures::FutureExt as _;
             let server_name = self.server_name.clone();
             let handler = self
                 .client
@@ -1463,9 +1462,27 @@ mod runtime {
                     ));
                 }
                 let result = match handler {
+                    // `Protocol._onrequest` (`shared/protocol.js:310-316`)
+                    // hands the handler `extra.signal`, which `_oncancel`
+                    // (`:169-177`) aborts when the server cancels the
+                    // request; the handler runs on to its answer. The SDK
+                    // also aborts it the moment the transport closes
+                    // (`_onclose`, `:254-258`); rmcp cancels the request's
+                    // token only once its service ends, after up to five
+                    // seconds of draining (registered in docs/TODO.md).
                     Some(handler) => {
-                        let cancelled = async move { ct.cancelled().await }.boxed();
-                        handler(request, request_id, cancelled).await
+                        let signal = crate::tool::AbortController::default();
+                        let answered = handler(request, request_id, signal.clone());
+                        let aborted = async {
+                            ct.cancelled().await;
+                            signal.abort();
+                        };
+                        tokio::pin!(answered, aborted);
+                        tokio::select! {
+                            biased;
+                            () = &mut aborted => answered.await,
+                            result = &mut answered => result,
+                        }
                     }
                     // Maps to: CC the default handler `connectToServer`
                     // registers (`client.ts:1188-1197`), until
@@ -3007,7 +3024,10 @@ mod runtime {
         handle_elicitation: crate::tool::HandleElicitationCallback,
     ) -> Option<Value> {
         for elicitation in elicitations {
-            if let Some(hook_response) = run_elicitation_hooks(server_name, &elicitation).await {
+            // `client.ts:2924-2928`: the hooks run under the tool call's signal.
+            if let Some(hook_response) =
+                run_elicitation_hooks(server_name, &elicitation, signal).await
+            {
                 if hook_response.action != ElicitationAction::Accept {
                     return Some(mcp_tool_text_result(
                         url_elicitation_required_result_message(
@@ -3045,6 +3065,7 @@ mod runtime {
             let final_result = run_elicitation_result_hooks(
                 server_name,
                 user_result,
+                signal,
                 Some(ElicitationMode::Url),
                 elicitation_id,
             )
@@ -6329,6 +6350,72 @@ rl.on('line', line => {
             });
     }
 
+    /// CC `client.ts:2924-2928`, `:3000-3006`: the retry's Elicitation and
+    /// ElicitationResult hooks run under the tool call's signal. With it
+    /// live both run; with it aborted neither does.
+    #[cfg(unix)]
+    #[test]
+    fn url_elicitation_hooks_run_under_the_tool_calls_signal() {
+        use crate::services::mcp::elicitation_handler::test_support::{
+            marker_hooks, with_elicitation_hooks,
+        };
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cometix-url-elicitation-hooks-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (elicitation, result) = marker_hooks(&dir);
+        let ran = |dir: &std::path::Path| {
+            (
+                dir.join("elicitation-ran").exists(),
+                dir.join("result-ran").exists(),
+            )
+        };
+        with_elicitation_hooks(&elicitation, &result, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let retry = |signal: crate::tool::AbortController| {
+                runtime.block_on(async move {
+                    let store = crate::state::store::AppStore::new(
+                        crate::state::app_state_store::AppState::default(),
+                        None,
+                    );
+                    runtime::process_url_elicitation_required(
+                        "docs",
+                        "login",
+                        vec![rmcp::model::ElicitRequestParams::UrlElicitationParams {
+                            meta: None,
+                            message: "Authorize".to_string(),
+                            url: "https://example.com/auth".to_string(),
+                            elicitation_id: "e1".to_string(),
+                        }],
+                        &signal,
+                        &crate::tool::AppStoreRef::new(store),
+                        // The user answers at once, so nothing is queued.
+                        crate::tool::HandleElicitationCallback::new(|_, _, _| {
+                            Box::pin(async { ElicitationResult::new(ElicitationAction::Accept) })
+                        }),
+                    )
+                    .await
+                })
+            };
+
+            retry(crate::tool::AbortController::default());
+            assert_eq!(ran(&dir), (true, true), "the hooks run under a live signal");
+            std::fs::remove_file(dir.join("elicitation-ran")).unwrap();
+            std::fs::remove_file(dir.join("result-ran")).unwrap();
+
+            let aborted = crate::tool::AbortController::default();
+            aborted.abort();
+            retry(aborted);
+            assert_eq!(ran(&dir), (false, false), "an aborted signal runs no hook");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// CC `client.ts:2955-2962`: a tool call whose signal has already aborted
     /// cancels without queuing; one aborted while queued cancels and leaves
     /// its queue item, carrying the aborted signal, for the dialog to cancel
@@ -7165,7 +7252,7 @@ rl.on('line', line => {
             >::new()));
             client.set_elicitation_handler({
                 let answers = answers.clone();
-                move |_request, _request_id, _cancelled| {
+                move |_request, _request_id, _signal| {
                     use futures::FutureExt as _;
                     let answer = answers
                         .lock()

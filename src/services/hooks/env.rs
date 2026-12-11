@@ -4,10 +4,10 @@
 //! `executeCwdChangedHooks`, and `executeFileChangedHooks`.
 //!
 //! These hooks run outside the REPL transcript path and return summaries to the
-//! caller instead of injecting model-visible messages. The shared full
-//! `executeHooks` orchestrator is still being ported, so this module preserves
-//! the official outside-REPL boundary for command hooks and leaves prompt/agent,
-//! callback/function, and HTTP-hook dispatch to the broader orchestrator slice.
+//! caller instead of injecting model-visible messages. The outside-REPL
+//! executor runs command and callback hooks and refuses a function hook, as
+//! CC's does; HTTP, prompt and agent hooks do not reach it (the hook config
+//! keeps none of them).
 
 use super::exec::exec_command_hook;
 use super::load_hooks_config;
@@ -133,12 +133,18 @@ fn outside_result_from_exec(
 }
 
 /// Maps to the command-hook branch of CC `executeHooksOutsideREPL(...)`.
+///
+/// `signal` is CC's: a signal already aborted runs no hook (`:3051-3053`),
+/// and each command hook runs under it and its own timeout together
+/// (`createCombinedAbortSignal`, `:3281-3284`), which `exec_command_hook`
+/// races; either ending it is `Hook cancelled`.
 pub async fn execute_hooks_outside_repl_with_config(
     config: &RegisteredHooks,
     hook_input: Value,
     match_query: Option<&str>,
     timeout_ms: u64,
     base_env: Vec<(String, String)>,
+    signal: Option<&crate::tool::AbortController>,
 ) -> Vec<HookOutsideReplResult> {
     let Some(event) = hook_event_from_input(&hook_input) else {
         return Vec::new();
@@ -162,73 +168,87 @@ pub async fn execute_hooks_outside_repl_with_config(
     if matched.is_empty() {
         return Vec::new();
     }
-
-    let json_input = hook_input.to_string();
-    let mut results = Vec::with_capacity(matched.len());
-    for (hook_index, matched_hook) in matched.iter().enumerate() {
-        // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
-        let result = match &matched_hook.hook {
-            // CC hooks.ts:3172-3186.
-            crate::schemas::hooks::RegisteredHook::Function(_) => {
-                super::exec::log_function_hook_outside_repl(event);
-                HookOutsideReplResult {
-                    command: "function".to_string(),
-                    succeeded: false,
-                    output: super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT.to_string(),
-                    blocked: false,
-                    ..Default::default()
-                }
-            }
-            crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let json = super::exec::exec_callback_hook(callback, &json_input, None).await;
-                // CC hooks.ts:3122-3133 — callbacks succeed, surface
-                // systemMessage as output, and block via decision === 'block';
-                // they carry no process exit semantics.
-                HookOutsideReplResult {
-                    command: "callback".to_string(),
-                    succeeded: true,
-                    output: json.system_message.clone().unwrap_or_default(),
-                    blocked: json.decision.as_deref() == Some("block"),
-                    ..Default::default()
-                }
-            }
-            crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let command_timeout_ms = command.timeout_ms(timeout_ms);
-                let mut env = base_env.clone();
-                // Maps to CC `execCommandHook` `CLAUDE_ENV_FILE` injection. PowerShell
-                // hooks are routed through their separate shell owner; this path is the
-                // Bash `.sh` environment contract.
-                if matches!(
-                    event,
-                    HookEvent::Setup
-                        | HookEvent::SessionStart
-                        | HookEvent::CwdChanged
-                        | HookEvent::FileChanged
-                ) {
-                    if let Ok(path) = crate::utils::session_environment::get_hook_env_file_path(
-                        event.as_str(),
-                        hook_index,
-                    ) {
-                        env.push(("CLAUDE_ENV_FILE".to_string(), path.display().to_string()));
-                    }
-                }
-                let exec_result = exec_command_hook(
-                    &command.command,
-                    &json_input,
-                    Duration::from_millis(command_timeout_ms),
-                    env,
-                    matched_hook.plugin_root.as_deref(),
-                    matched_hook.plugin_id.as_deref(),
-                    None,
-                )
-                .await;
-                outside_result_from_exec(&command.command, &exec_result)
-            }
-        };
-        results.push(result);
+    if signal.is_some_and(crate::tool::AbortController::is_aborted) {
+        return Vec::new();
     }
 
-    results
+    let json_input = hook_input.to_string();
+    // CC `:3083-3084`, `:3379`: the hooks run at once (`Promise.all`), their
+    // results in the hooks' order.
+    let runs = matched
+        .iter()
+        .enumerate()
+        .map(|(hook_index, matched_hook)| {
+            let (json_input, base_env) = (&json_input, &base_env);
+            async move {
+                // CC hooks.ts:2147 — callback hooks resolve via the SDK consumer.
+                match &matched_hook.hook {
+                    // CC hooks.ts:3172-3186.
+                    crate::schemas::hooks::RegisteredHook::Function(_) => {
+                        super::exec::log_function_hook_outside_repl(event);
+                        HookOutsideReplResult {
+                            command: "function".to_string(),
+                            succeeded: false,
+                            output: super::exec::FUNCTION_HOOK_OUTSIDE_REPL_OUTPUT.to_string(),
+                            blocked: false,
+                            ..Default::default()
+                        }
+                    }
+                    crate::schemas::hooks::RegisteredHook::Callback(callback) => {
+                        let json =
+                            super::exec::exec_callback_hook(callback, json_input, None).await;
+                        // CC hooks.ts:3122-3133 — callbacks succeed, surface
+                        // systemMessage as output, and block via decision === 'block';
+                        // they carry no process exit semantics.
+                        HookOutsideReplResult {
+                            command: "callback".to_string(),
+                            succeeded: true,
+                            output: json.system_message.clone().unwrap_or_default(),
+                            blocked: json.decision.as_deref() == Some("block"),
+                            ..Default::default()
+                        }
+                    }
+                    crate::schemas::hooks::RegisteredHook::Command(command) => {
+                        let command_timeout_ms = command.timeout_ms(timeout_ms);
+                        let mut env = base_env.clone();
+                        // Maps to CC `execCommandHook` `CLAUDE_ENV_FILE` injection. PowerShell
+                        // hooks are routed through their separate shell owner; this path is the
+                        // Bash `.sh` environment contract.
+                        if matches!(
+                            event,
+                            HookEvent::Setup
+                                | HookEvent::SessionStart
+                                | HookEvent::CwdChanged
+                                | HookEvent::FileChanged
+                        ) {
+                            if let Ok(path) =
+                                crate::utils::session_environment::get_hook_env_file_path(
+                                    event.as_str(),
+                                    hook_index,
+                                )
+                            {
+                                env.push((
+                                    "CLAUDE_ENV_FILE".to_string(),
+                                    path.display().to_string(),
+                                ));
+                            }
+                        }
+                        let exec_result = exec_command_hook(
+                            &command.command,
+                            json_input,
+                            Duration::from_millis(command_timeout_ms),
+                            env,
+                            matched_hook.plugin_root.as_deref(),
+                            matched_hook.plugin_id.as_deref(),
+                            signal,
+                        )
+                        .await;
+                        outside_result_from_exec(&command.command, &exec_result)
+                    }
+                }
+            }
+        });
+    futures::future::join_all(runs).await
 }
 
 /// Maps to: CC `executeEnvHooks(...)`.
@@ -238,9 +258,10 @@ pub async fn execute_env_hooks_with_config(
     timeout_ms: u64,
     base_env: Vec<(String, String)>,
 ) -> EnvHookExecutionResult {
-    let results =
-        execute_hooks_outside_repl_with_config(config, hook_input, None, timeout_ms, base_env)
-            .await;
+    let results = execute_hooks_outside_repl_with_config(
+        config, hook_input, None, timeout_ms, base_env, None,
+    )
+    .await;
     // Maps to CC `executeEnvHooks`: hook-written exports must be visible to the
     // next Bash command.
     if !results.is_empty() {
@@ -379,6 +400,7 @@ pub async fn execute_config_change_hooks_with_config(
         Some(source.as_str()),
         timeout_ms,
         base_env,
+        None,
     )
     .await;
 
@@ -513,6 +535,112 @@ mod tests {
         assert_eq!(result.system_messages, vec!["env updated"]);
     }
 
+    /// CC `hooks.ts:3051-3053`: a signal already aborted runs no hook at
+    /// all, a callback hook included (it takes no signal here of its own).
+    #[tokio::test]
+    async fn an_aborted_signal_runs_no_outside_repl_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _trust_guard = SessionTrustGuard::accepted();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let config: RegisteredHooks = std::collections::HashMap::from([(
+            "FileChanged".to_string(),
+            vec![crate::schemas::hooks::RegisteredHookMatcher {
+                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
+                    crate::schemas::hooks::HookCallback {
+                        callback: std::sync::Arc::new({
+                            let calls = std::sync::Arc::clone(&calls);
+                            move |_, _| {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                Box::pin(async { serde_json::json!({}) })
+                            }
+                        }),
+                        timeout: None,
+                    },
+                )],
+                ..Default::default()
+            }],
+        )]);
+        let run = |signal: crate::tool::AbortController| {
+            let config = &config;
+            async move {
+                execute_hooks_outside_repl_with_config(
+                    config,
+                    serde_json::json!({
+                        "hook_event_name": "FileChanged",
+                        "file_path": "/repo/.envrc",
+                        "event": "change"
+                    }),
+                    Some(".envrc"),
+                    5_000,
+                    vec![],
+                    Some(&signal),
+                )
+                .await
+            }
+        };
+
+        assert_eq!(run(crate::tool::AbortController::default()).await.len(), 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a live signal runs the hook"
+        );
+
+        let aborted = crate::tool::AbortController::default();
+        aborted.abort();
+        assert!(run(aborted).await.is_empty());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "an aborted signal runs none"
+        );
+    }
+
+    /// CC `hooks.ts:3083-3084`, `:3379`: the matched hooks run at once
+    /// (`Promise.all`), their results in the hooks' order. The first hook
+    /// waits for the second's marker, so it can only finish if both run at
+    /// the same time; one after another, it would wait out its timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outside_repl_hooks_run_at_once_in_order() {
+        let _trust_guard = SessionTrustGuard::accepted();
+        let marker = std::env::temp_dir().join(format!(
+            "cometix-hooks-at-once-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let marker = marker.display().to_string();
+        let config = config(serde_json::json!({
+            "FileChanged": [{"hooks": [
+                {"command": format!("while [ ! -e '{marker}' ]; do sleep 0.01; done; printf first"), "timeout": 30},
+                {"command": format!("touch '{marker}'; printf second"), "timeout": 30}
+            ]}]
+        }));
+        let hook_input = serde_json::json!({
+            "hook_event_name": "FileChanged",
+            "file_path": "/repo/.envrc",
+            "event": "change"
+        });
+
+        let results = execute_hooks_outside_repl_with_config(
+            &config,
+            hook_input,
+            Some(".envrc"),
+            30_000,
+            vec![],
+            None,
+        )
+        .await;
+        let _ = std::fs::remove_file(&marker);
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| (result.succeeded, result.output.as_str()))
+                .collect::<Vec<_>>(),
+            [(true, "first"), (true, "second")]
+        );
+    }
+
     #[tokio::test]
     async fn file_changed_hook_uses_file_event_matcher_and_blocks_on_exit_two() {
         let _trust_guard = SessionTrustGuard::accepted();
@@ -534,6 +662,7 @@ mod tests {
             Some(".envrc"),
             5_000,
             vec![],
+            None,
         )
         .await;
 

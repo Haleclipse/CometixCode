@@ -1,14 +1,17 @@
 //! Elicitation hook execution.
-//! Maps to: CC utils/hooks.ts:4470-4580 (executeElicitationHooks, executeElicitationResultHooks).
+//! Maps to: CC utils/hooks.ts:4371-4575 (`ElicitationHookResult`,
+//! `parseElicitationHookOutput`, executeElicitationHooks,
+//! executeElicitationResultHooks), over `executeHooksOutsideREPL`
+//! ([`execute_hooks_outside_repl_with_config`]).
 
-use super::exec::exec_command_hook;
-use super::matching::get_matching_hooks;
-use super::parsing::{ParsedHookOutput, parse_hook_output, process_hook_json_output};
-use super::{HookContext, HookEvent, HookResult, RegisteredHooks, create_base_hook_input};
+use super::env::{
+    HookOutsideReplResult, TOOL_HOOK_EXECUTION_TIMEOUT_MS, execute_hooks_outside_repl_with_config,
+};
+use super::{
+    HookBlockingError, HookContext, HookElicitationResponse, HookEvent, RegisteredHooks,
+    create_base_hook_input,
+};
 use serde_json::{Map, Value};
-use std::time::Duration;
-
-const TOOL_HOOK_TIMEOUT_MS: u64 = 30_000;
 
 fn base_object(ctx: &HookContext) -> Map<String, Value> {
     create_base_hook_input(ctx)
@@ -79,7 +82,100 @@ pub fn build_elicitation_result_hook_input(
     Value::Object(input)
 }
 
-/// Maps to: CC `executeElicitationHooks()` (hooks.ts:4470-4524).
+/// Maps to: CC `ElicitationHookResult` (`hooks.ts:4371-4376`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElicitationHookResult {
+    pub elicitation_response: Option<HookElicitationResponse>,
+    pub blocking_error: Option<HookBlockingError>,
+}
+
+/// Maps to: CC `ElicitationResultHookResult` (`hooks.ts:4377-4382`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElicitationResultHookResult {
+    pub elicitation_result_response: Option<HookElicitationResponse>,
+    pub blocking_error: Option<HookBlockingError>,
+}
+
+/// Maps to: CC `parseElicitationHookOutput(result, expectedEventName)`
+/// (`hooks.ts:4388-4468`): what one hook's `HookOutsideReplResult` says to
+/// an elicitation. A block — exit code 2, or `decision: 'block'` — is a
+/// blocking error; otherwise only a sync JSON object that passes
+/// `hookJSONOutputSchema` and names the expected event with an action
+/// counts, a `decline` also being a blocking error. Anything that fails to
+/// parse says nothing (CC's `catch`).
+fn parse_elicitation_hook_output(
+    result: &HookOutsideReplResult,
+    expected_event_name: HookEvent,
+) -> (Option<HookElicitationResponse>, Option<HookBlockingError>) {
+    use crate::utils::string_utils::JsTrim as _;
+    // `reason || fallback`: an empty string is falsy.
+    let blocking = |reason: Option<&str>, fallback: &str| HookBlockingError {
+        blocking_error: reason
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or(fallback)
+            .to_string(),
+        command: result.command.clone(),
+    };
+    // Exit code 2 = blocking (same as executeHooks path).
+    if result.blocked && !result.succeeded {
+        return (
+            None,
+            Some(blocking(
+                Some(&result.output),
+                "Elicitation blocked by hook",
+            )),
+        );
+    }
+    let trimmed = result.output.js_trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return (None, None);
+    }
+    // `JSON.parse(trimmed)`.
+    let Ok(value) = crate::utils::json::parse_json_value(trimmed) else {
+        return (None, None);
+    };
+    let Ok(parsed) =
+        crate::utils::zod::safe_parse(crate::types::hooks::hook_json_output_schema(), &value)
+    else {
+        return (None, None);
+    };
+    // `isAsyncHookJSONOutput` (`types/hooks.ts:189-193`).
+    if parsed.get("async") == Some(&Value::Bool(true)) {
+        return (None, None);
+    }
+    let reason = parsed.get("reason").and_then(Value::as_str);
+    if parsed.get("decision").and_then(Value::as_str) == Some("block") || result.blocked {
+        return (None, Some(blocking(reason, "Elicitation blocked by hook")));
+    }
+    let Some(specific) = parsed.get("hookSpecificOutput") else {
+        return (None, None);
+    };
+    if specific.get("hookEventName").and_then(Value::as_str) != Some(expected_event_name.as_str()) {
+        return (None, None);
+    }
+    let Some(action) = specific.get("action").and_then(Value::as_str) else {
+        return (None, None);
+    };
+    let response = HookElicitationResponse {
+        action: action.to_string(),
+        content: specific.get("content").cloned(),
+    };
+    let blocking_error = (action == "decline").then(|| {
+        blocking(
+            reason,
+            if expected_event_name == HookEvent::Elicitation {
+                "Elicitation denied by hook"
+            } else {
+                "Elicitation result blocked by hook"
+            },
+        )
+    });
+    (Some(response), blocking_error)
+}
+
+/// Maps to: CC `executeElicitationHooks()` (hooks.ts:4470-4523): the
+/// Elicitation hooks run outside the REPL under the request's signal, each
+/// result parsed, the last response and the last blocking error kept.
 pub async fn execute_elicitation_hooks(
     config: &RegisteredHooks,
     hook_context: &HookContext,
@@ -90,19 +186,9 @@ pub async fn execute_elicitation_hooks(
     url: Option<&str>,
     elicitation_id: Option<&str>,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
-    // Maps to: CC `hooks.ts:3016-3036`, reached through
-    // `executeHooksOutsideREPL({hookInput, matchQuery: serverName, …})`
-    // (`:4502-4507`).
-    if crate::services::hooks::should_skip_hook_execution(HookEvent::Elicitation, server_name) {
-        return Vec::new();
-    }
-    let matched = get_matching_hooks(config, HookEvent::Elicitation, server_name, None);
-    if matched.is_empty() {
-        return Vec::new();
-    }
-
-    let input_str = build_elicitation_hook_input(
+    signal: Option<&crate::tool::AbortController>,
+) -> ElicitationHookResult {
+    let hook_input = build_elicitation_hook_input(
         hook_context,
         server_name,
         message,
@@ -110,51 +196,32 @@ pub async fn execute_elicitation_hooks(
         mode,
         url,
         elicitation_id,
+    );
+    let results = execute_hooks_outside_repl_with_config(
+        config,
+        hook_input,
+        Some(server_name),
+        TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+        base_env,
+        signal,
     )
-    .to_string();
-
-    let hook_event = HookEvent::Elicitation;
-    let mut results = Vec::new();
-    for hook in &matched {
-        // CC hooks.ts:2147 — callback hooks resolve by calling back into the
-        // SDK consumer; command hooks spawn (executeHookCallback vs command).
-        let result = match &hook.hook {
-            // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
-            // function hook; its non-JSON output parses to nothing here.
-            crate::schemas::hooks::RegisteredHook::Function(_) => {
-                super::exec::log_function_hook_outside_repl(hook_event);
-                HookResult::default()
-            }
-            crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
-                process_hook_json_output(&json, "callback")
-            }
-            crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
-                let exec_result = exec_command_hook(
-                    &command.command,
-                    &input_str,
-                    Duration::from_millis(timeout),
-                    base_env.clone(),
-                    hook.plugin_root.as_deref(),
-                    hook.plugin_id.as_deref(),
-                    None,
-                )
-                .await;
-                match parse_hook_output(&exec_result.stdout) {
-                    ParsedHookOutput::Json(json) => {
-                        process_hook_json_output(&json, &command.command)
-                    }
-                    _ => HookResult::default(),
-                }
-            }
-        };
-        results.push(result);
+    .await;
+    let mut out = ElicitationHookResult::default();
+    for result in &results {
+        let (response, blocking_error) =
+            parse_elicitation_hook_output(result, HookEvent::Elicitation);
+        if blocking_error.is_some() {
+            out.blocking_error = blocking_error;
+        }
+        if response.is_some() {
+            out.elicitation_response = response;
+        }
     }
-    results
+    out
 }
 
-/// Maps to: CC `executeElicitationResultHooks()` (hooks.ts:4525-4580).
+/// Maps to: CC `executeElicitationResultHooks()` (hooks.ts:4525-4575), as
+/// [`execute_elicitation_hooks`] for the ElicitationResult hooks.
 pub async fn execute_elicitation_result_hooks(
     config: &RegisteredHooks,
     hook_context: &HookContext,
@@ -164,68 +231,37 @@ pub async fn execute_elicitation_result_hooks(
     mode: Option<&str>,
     elicitation_id: Option<&str>,
     base_env: Vec<(String, String)>,
-) -> Vec<HookResult> {
-    // Maps to: CC `hooks.ts:3016-3036`, reached through
-    // `executeHooksOutsideREPL({hookInput, matchQuery: serverName, …})`
-    // (`:4554-4559`).
-    if crate::services::hooks::should_skip_hook_execution(HookEvent::ElicitationResult, server_name)
-    {
-        return Vec::new();
-    }
-    let matched = get_matching_hooks(config, HookEvent::ElicitationResult, server_name, None);
-    if matched.is_empty() {
-        return Vec::new();
-    }
-
-    let input_str = build_elicitation_result_hook_input(
+    signal: Option<&crate::tool::AbortController>,
+) -> ElicitationResultHookResult {
+    let hook_input = build_elicitation_result_hook_input(
         hook_context,
         server_name,
         action,
         content,
         mode,
         elicitation_id,
+    );
+    let results = execute_hooks_outside_repl_with_config(
+        config,
+        hook_input,
+        Some(server_name),
+        TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+        base_env,
+        signal,
     )
-    .to_string();
-
-    let hook_event = HookEvent::ElicitationResult;
-    let mut results = Vec::new();
-    for hook in &matched {
-        // CC hooks.ts:2147 — callback hooks resolve by calling back into the
-        // SDK consumer; command hooks spawn (executeHookCallback vs command).
-        let result = match &hook.hook {
-            // CC hooks.ts:3172-3186 — `executeHooksOutsideREPL` refuses a
-            // function hook; its non-JSON output parses to nothing here.
-            crate::schemas::hooks::RegisteredHook::Function(_) => {
-                super::exec::log_function_hook_outside_repl(hook_event);
-                HookResult::default()
-            }
-            crate::schemas::hooks::RegisteredHook::Callback(callback) => {
-                let json = super::exec::exec_callback_hook(callback, &input_str, None).await;
-                process_hook_json_output(&json, "callback")
-            }
-            crate::schemas::hooks::RegisteredHook::Command(command) => {
-                let timeout = command.timeout_ms(TOOL_HOOK_TIMEOUT_MS);
-                let exec_result = exec_command_hook(
-                    &command.command,
-                    &input_str,
-                    Duration::from_millis(timeout),
-                    base_env.clone(),
-                    hook.plugin_root.as_deref(),
-                    hook.plugin_id.as_deref(),
-                    None,
-                )
-                .await;
-                match parse_hook_output(&exec_result.stdout) {
-                    ParsedHookOutput::Json(json) => {
-                        process_hook_json_output(&json, &command.command)
-                    }
-                    _ => HookResult::default(),
-                }
-            }
-        };
-        results.push(result);
+    .await;
+    let mut out = ElicitationResultHookResult::default();
+    for result in &results {
+        let (response, blocking_error) =
+            parse_elicitation_hook_output(result, HookEvent::ElicitationResult);
+        if blocking_error.is_some() {
+            out.blocking_error = blocking_error;
+        }
+        if response.is_some() {
+            out.elicitation_result_response = response;
+        }
     }
-    results
+    out
 }
 
 #[cfg(test)]
@@ -314,7 +350,7 @@ mod tests {
             }],
         )]);
         let config = crate::services::hooks::test_support::registered_config(&config);
-        let results = futures::executor::block_on(execute_elicitation_hooks(
+        let result = futures::executor::block_on(execute_elicitation_hooks(
             &config,
             &hook_context(),
             "docs",
@@ -324,7 +360,56 @@ mod tests {
             Some("https://example.com/auth"),
             Some("elicit-1"),
             Vec::new(),
+            None,
         ));
-        assert!(results.is_empty());
+        assert_eq!(result, ElicitationHookResult::default());
+    }
+
+    /// CC's own `parseElicitationHookOutput`, exported by the oracle harness
+    /// (`tests/fixtures/oracles/generators/r10a_elicitation_hook_parse_oracle.mjs`),
+    /// over the results `executeHooksOutsideREPL` can give: exit codes,
+    /// blank and non-JSON output, schema failures, async output, blocks,
+    /// declines, the event name, and what `JSON.parse` takes that a strict
+    /// parser does not, under both expected events.
+    #[test]
+    fn a_hook_result_parses_as_official() {
+        let records = include_str!(
+            "../../../tests/fixtures/oracles/elicitation-hook-parse-2.1.88/cases.jsonl"
+        )
+        .lines()
+        // A lone surrogate in CC's answer is written as its escape.
+        .map(|line| crate::utils::json::parse_json_value(line).unwrap())
+        .collect::<Vec<_>>();
+        assert_eq!(records.len(), 116);
+        for record in &records {
+            let result = &record["result"];
+            let result = HookOutsideReplResult {
+                command: result["command"].as_str().unwrap().to_string(),
+                succeeded: result["succeeded"].as_bool().unwrap(),
+                output: result["output"].as_str().unwrap().to_string(),
+                blocked: result["blocked"].as_bool().unwrap(),
+                ..Default::default()
+            };
+            let expected = match record["expected"].as_str().unwrap() {
+                "Elicitation" => HookEvent::Elicitation,
+                _ => HookEvent::ElicitationResult,
+            };
+            let (response, blocking_error) = parse_elicitation_hook_output(&result, expected);
+            let mut outcome = serde_json::Map::new();
+            if let Some(response) = response {
+                let mut value = serde_json::json!({ "action": response.action });
+                if let Some(content) = response.content {
+                    value["content"] = content;
+                }
+                outcome.insert("response".to_string(), value);
+            }
+            if let Some(blocking_error) = blocking_error {
+                outcome.insert(
+                    "blockingError".to_string(),
+                    serde_json::to_value(blocking_error).unwrap(),
+                );
+            }
+            assert_eq!(Value::Object(outcome), record["outcome"], "{record}");
+        }
     }
 }

@@ -1015,8 +1015,14 @@ mod tests {
     /// A matcher-free `printf` hook on every event any executor family reads.
     #[cfg(not(windows))]
     fn hook_on_every_event() -> RegisteredHooks {
+        hook_on_every_event_with("printf ran-hook")
+    }
+
+    /// A matcher-free `command` hook on every event any executor family reads.
+    #[cfg(not(windows))]
+    fn hook_on_every_event_with(command: &str) -> RegisteredHooks {
         let entry = serde_json::json!({
-            "hooks": [{"command": "printf ran-hook", "timeout": 5}]
+            "hooks": [{"command": command, "timeout": 5}]
         });
         let config: HooksConfig = serde_json::from_value(serde_json::Value::Object(
             HOOK_EVENTS
@@ -1038,6 +1044,10 @@ mod tests {
     #[cfg(not(windows))]
     async fn run_every_executor_family() -> Vec<(&'static str, bool)> {
         let config = hook_on_every_event();
+        // An elicitation executor keeps only what parses as an answer or a
+        // block (`parseElicitationHookOutput`), so its hook shows it ran by
+        // exiting 2.
+        let blocking_config = hook_on_every_event_with("printf ran-hook >&2; exit 2");
         let context = HookContext::default();
         let abort = crate::tool::AbortController::default();
 
@@ -1069,6 +1079,7 @@ mod tests {
                     None,
                     5_000,
                     vec![],
+                    None,
                 )
                 .await
                 .is_empty(),
@@ -1172,8 +1183,8 @@ mod tests {
             ),
             (
                 "elicitation::execute_elicitation_hooks",
-                !elicitation::execute_elicitation_hooks(
-                    &config,
+                elicitation::execute_elicitation_hooks(
+                    &blocking_config,
                     &context,
                     "docs",
                     "Authorize",
@@ -1182,14 +1193,16 @@ mod tests {
                     None,
                     None,
                     vec![],
+                    None,
                 )
                 .await
-                .is_empty(),
+                .blocking_error
+                .is_some(),
             ),
             (
                 "elicitation::execute_elicitation_result_hooks",
-                !elicitation::execute_elicitation_result_hooks(
-                    &config,
+                elicitation::execute_elicitation_result_hooks(
+                    &blocking_config,
                     &context,
                     "docs",
                     "accept",
@@ -1197,9 +1210,11 @@ mod tests {
                     None,
                     None,
                     vec![],
+                    None,
                 )
                 .await
-                .is_empty(),
+                .blocking_error
+                .is_some(),
             ),
             (
                 "lifecycle::execute_event (query::stop_hooks progress path)",

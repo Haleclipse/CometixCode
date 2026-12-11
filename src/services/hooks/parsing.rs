@@ -93,7 +93,8 @@ pub fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
     // `jsonParse(...)` throwing falls back to ordinary plain text, so exit 2
     // still follows the non-JSON blocking convention. Only syntactically valid
     // JSON that fails the hook schema takes the non-blocking validation path.
-    let value = match serde_json::from_str::<serde_json::Value>(trimmed) {
+    // `jsonParse` takes what serde refuses (a lone surrogate, `1e400`).
+    let value = match crate::utils::json::parse_json_value(trimmed) {
         Ok(value) => value,
         Err(error) => {
             crate::utils::debug::log_for_debugging(&format!(
@@ -448,6 +449,27 @@ mod tests {
     fn schema_invalid_json_remains_a_validation_error_like_official() {
         assert!(matches!(
             parse_hook_output(r#"{"continue":"not-a-boolean"}"#),
+            ParsedHookOutput::ValidationError { .. }
+        ));
+    }
+
+    /// CC `jsonParse` (`hooks.ts:385`) takes what a strict parser refuses: a
+    /// lone surrogate and `1e400` are JSON, so such output is read as hook
+    /// JSON — valid or a validation error — and never as plain text, which
+    /// exit code 2 would make a block.
+    #[test]
+    fn output_json_parse_takes_but_a_strict_parser_refuses_is_json_like_official() {
+        let ParsedHookOutput::Json(json) = parse_hook_output(r#"{"systemMessage":"a\ud800"}"#)
+        else {
+            panic!("a lone surrogate is still JSON");
+        };
+        assert_eq!(json.system_message.as_deref(), Some("a\u{fffd}"));
+        assert!(matches!(
+            parse_hook_output(r#"{"decision":"\ud800"}"#),
+            ParsedHookOutput::ValidationError { .. }
+        ));
+        assert!(matches!(
+            parse_hook_output(r#"{"continue":1e400}"#),
             ParsedHookOutput::ValidationError { .. }
         ));
     }
