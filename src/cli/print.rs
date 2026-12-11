@@ -10123,6 +10123,35 @@ mod tests {
         assert_eq!(result["stop_reason"], "compaction", "{result:#}");
     }
 
+    /// A block type and a stop reason the SDK's 0.74.0 unions do not list
+    /// no longer fail the response: TS's SDK hands them on unvalidated, CC
+    /// keeps the block (`claude.ts:2041-2048`, which the port still leaves
+    /// out) and the stop reason as it came.
+    #[test]
+    fn values_the_sdks_unions_do_not_list_do_not_fail_the_response() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("unlisted-values");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let emitted = run_scripted_ask(CliConfig::default(), |_| {
+            ApiReply::Stopped(
+                vec![
+                    serde_json::json!({"type": "advisor_tool_result", "tool_use_id": "t", "content": {"k": 1}}),
+                    serde_json::json!({"type": "text", "text": "after"}),
+                ],
+                "brand_new_reason",
+            )
+        });
+
+        let result = emitted.last().unwrap();
+        assert_eq!(result["type"], "result", "{emitted:#?}");
+        assert_eq!(result["is_error"], false, "{result:#}");
+        assert_eq!(result["result"], "after", "{result:#}");
+        assert_eq!(result["stop_reason"], "brand_new_reason", "{result:#}");
+    }
+
     /// A Write the default mode asks about, for a file in the fixture's cwd.
     fn asking_write(fixture: &PrintResumeFixture, id: &str) -> serde_json::Value {
         serde_json::json!({

@@ -4480,6 +4480,13 @@ fn claude_stream_item_to_assistant_content(
                 content,
             },
         ),
+        crate::services::api::claude::ClaudeStreamItem::Advisor {
+            tool_use_id,
+            content,
+        } => Some(crate::types::message::AssistantContent::Advisor {
+            tool_use_id: crate::types::ids::ToolUseId(tool_use_id),
+            content,
+        }),
     }
 }
 

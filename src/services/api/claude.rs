@@ -148,6 +148,12 @@ pub enum ClaudeStreamItem {
         tool_use_id: String,
         content: JsonValue,
     },
+    /// Maps to: CC `AdvisorToolResultBlock` (`utils/advisor.ts:16-32`), kept
+    /// by `content_block_start`'s `default` arm (`claude.ts:2041-2048`).
+    Advisor {
+        tool_use_id: String,
+        content: crate::types::message::AdvisorResult,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -2949,11 +2955,12 @@ enum ActiveClaudeStreamBlock {
         tool_use_id: String,
         content: JsonValue,
     },
-    /// A beta block CC keeps as it came (`claude.ts:2041-2048`, the
-    /// `default` arm) and the port has no assistant content for:
-    /// `compaction`, `mcp_tool_use`, the code-execution and fetch results.
-    /// CC yields it as an assistant of its own; leaving it out also moves
-    /// the `message_delta` write-back (stop reason, usage) to the assistant
+    /// A block CC keeps as it came (`claude.ts:2041-2048`, the `default`
+    /// arm): a beta block the port has no assistant content for
+    /// (`compaction`, `mcp_tool_use`, the code-execution and fetch results),
+    /// `advisor_tool_result`, and a type the SDK's union does not list. CC
+    /// yields it as an assistant of its own; leaving one out also moves the
+    /// `message_delta` write-back (stop reason, usage) to the assistant
     /// before it, and a response of nothing else leaves no assistant at all.
     Raw(JsonValue),
 }
@@ -3002,7 +3009,38 @@ impl ActiveClaudeStreamBlock {
                 tool_use_id,
                 content: serde_json::to_value(content).unwrap_or(JsonValue::Null),
             },
+            Block::Unknown(block) => Self::from_unlisted_block(block),
             other => Self::Raw(serde_json::to_value(other).unwrap_or(JsonValue::Null)),
+        }
+    }
+
+    /// A block the SDK kept as received: a type its union does not list, or
+    /// a listed one in a shape it does not declare. CC builds a block by its
+    /// `type` whatever its shape (`claude.ts:1995-2049`), reading only what
+    /// it needs; any other type is its `default` arm, kept as it came.
+    fn from_unlisted_block(block: JsonValue) -> Self {
+        let text = |key: &str| {
+            block
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        match block.get("type").and_then(JsonValue::as_str) {
+            Some("text") => Self::Text(text("text")),
+            Some("thinking") => Self::Thinking {
+                thinking: text("thinking"),
+                signature: text("signature"),
+            },
+            Some(kind @ ("tool_use" | "server_tool_use")) => Self::ToolUse {
+                id: text("id"),
+                name: text("name"),
+                input_json: initial_tool_input_json(
+                    block.get("input").cloned().unwrap_or(JsonValue::Null),
+                ),
+                is_server: kind == "server_tool_use",
+            },
+            _ => Self::Raw(block),
         }
     }
 
@@ -3022,8 +3060,8 @@ impl ActiveClaudeStreamBlock {
                 is_server,
                 ..
             } => {
-                // Unreachable until the SDK's `BetaServerToolName` takes
-                // `advisor`: the stream fails to parse such a block first.
+                // The SDK keeps a server tool name its union does not list
+                // (`BetaServerToolName::Other`), `advisor` among them.
                 if is_server && name == "advisor" {
                     // Maps to CC: `[AdvisorTool] Advisor tool called`
                     crate::utils::debug::log_for_debugging("[AdvisorTool] Advisor tool called");
@@ -3034,6 +3072,15 @@ impl ActiveClaudeStreamBlock {
                     input_json: String::new(),
                     is_server,
                 }
+            }
+            Self::Raw(block) => {
+                if block["type"] == "advisor_tool_result" {
+                    // Maps to CC: `[AdvisorTool] Advisor tool result received`
+                    crate::utils::debug::log_for_debugging(
+                        "[AdvisorTool] Advisor tool result received",
+                    );
+                }
+                Self::Raw(block)
             }
             other => other,
         }
@@ -3122,6 +3169,23 @@ impl ActiveClaudeStreamBlock {
                 tool_use_id,
                 content,
             }),
+            // An advisor result has its carrier, as the transcript reads it
+            // (`conversation.rs`); CC renders it (`Message.tsx:467`).
+            Self::Raw(block)
+                if block["type"] == "advisor_tool_result"
+                    && let Some(content) = block
+                        .get("content")
+                        .cloned()
+                        .and_then(|content| serde_json::from_value(content).ok()) =>
+            {
+                Some(ClaudeStreamItem::Advisor {
+                    tool_use_id: block["tool_use_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    content,
+                })
+            }
             Self::Raw(block) => {
                 // CC yields it as the assistant's content; without a carrier
                 // the port leaves it out rather than fail the response.
@@ -3190,6 +3254,13 @@ fn claude_stream_item_to_assistant_content(
                 content,
             },
         ),
+        ClaudeStreamItem::Advisor {
+            tool_use_id,
+            content,
+        } => Some(crate::types::message::AssistantContent::Advisor {
+            tool_use_id: crate::types::ids::ToolUseId(tool_use_id),
+            content,
+        }),
     }
 }
 
@@ -4737,6 +4808,7 @@ fn sdk_stop_reason_to_message_stop_reason(
         BetaStopReason::Compaction => StopReason::Compaction,
         BetaStopReason::Refusal => StopReason::Refusal,
         BetaStopReason::ModelContextWindowExceeded => StopReason::ModelContextWindowExceeded,
+        BetaStopReason::Other(reason) => StopReason::Other(reason),
     })
 }
 
@@ -9319,6 +9391,11 @@ mod tests {
                 BetaStopReason::ModelContextWindowExceeded,
                 crate::types::message::StopReason::ModelContextWindowExceeded,
             ),
+            // One the SDK's union does not list, kept as it came.
+            (
+                BetaStopReason::Other("brand_new_reason".to_string()),
+                crate::types::message::StopReason::Other("brand_new_reason".to_string()),
+            ),
         ] {
             let expected_json = serde_json::to_value(&reason).unwrap();
             let mapped = sdk_stop_reason_to_message_stop_reason(Some(reason)).unwrap();
@@ -9326,6 +9403,100 @@ mod tests {
             // The transcript writes the API's string back.
             assert_eq!(serde_json::to_value(&mapped).unwrap(), expected_json);
         }
+    }
+
+    fn sdk_block(block: JsonValue) -> anthropic_sdk::resources::beta::messages::BetaContentBlock {
+        serde_json::from_value(block).unwrap()
+    }
+
+    fn sdk_delta(
+        delta: JsonValue,
+    ) -> anthropic_sdk::resources::beta::messages::BetaContentBlockDelta {
+        serde_json::from_value(delta).unwrap()
+    }
+
+    /// CC builds a block by its `type` whatever its shape
+    /// (`claude.ts:1995-2049`): a listed type the SDK's types did not read is
+    /// still that block, takes its deltas and is yielded; any other type is
+    /// CC's `default` arm, kept as it came (and left out here).
+    #[test]
+    fn a_block_the_sdks_types_did_not_read_is_built_by_its_type() {
+        use anthropic_sdk::resources::beta::messages::BetaContentBlock;
+
+        // A thinking block whose signature is null.
+        let block =
+            sdk_block(serde_json::json!({"type": "thinking", "thinking": "", "signature": null}));
+        assert!(matches!(block, BetaContentBlock::Unknown(_)), "{block:?}");
+        let mut started = ActiveClaudeStreamBlock::started(block);
+        started.push_delta(sdk_delta(
+            serde_json::json!({"type": "thinking_delta", "thinking": "pondered"}),
+        ));
+        started.push_delta(sdk_delta(
+            serde_json::json!({"type": "signature_delta", "signature": "sig"}),
+        ));
+        assert!(matches!(
+            started.into_item(),
+            Some(ClaudeStreamItem::Thinking { text, signature }) if text == "pondered" && signature == "sig"
+        ));
+
+        // A text block whose citations are not an array.
+        let mut started = ActiveClaudeStreamBlock::started(sdk_block(
+            serde_json::json!({"type": "text", "text": "", "citations": {}}),
+        ));
+        started.push_delta(sdk_delta(
+            serde_json::json!({"type": "text_delta", "text": "hi"}),
+        ));
+        assert!(matches!(started.into_item(), Some(ClaudeStreamItem::Text(text)) if text == "hi"));
+
+        // A tool use without its input.
+        let mut started = ActiveClaudeStreamBlock::started(sdk_block(
+            serde_json::json!({"type": "tool_use", "id": "toolu_1", "name": "Read"}),
+        ));
+        started.push_delta(sdk_delta(
+            serde_json::json!({"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a\"}"}),
+        ));
+        assert!(matches!(
+            started.into_item(),
+            Some(ClaudeStreamItem::ToolUse { id, name, input, is_server: false })
+                if id == "toolu_1" && name == "Read" && input == serde_json::json!({"file_path": "/a"})
+        ));
+
+        // A type the union does not list.
+        assert!(
+            ActiveClaudeStreamBlock::started(sdk_block(
+                serde_json::json!({"type": "new_block", "k": 1})
+            ))
+            .into_item()
+            .is_none()
+        );
+    }
+
+    /// The advisor's server tool use and its result, which the SDK keeps
+    /// (`BetaServerToolName::Other`, `BetaContentBlock::Unknown`): the call
+    /// is a server tool use (`claude.ts:2003-2014`), the result its carrier,
+    /// as the transcript reads it, so the two stay paired.
+    #[test]
+    fn an_advisor_call_and_its_result_are_kept() {
+        let call = ActiveClaudeStreamBlock::started(sdk_block(serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_1", "name": "advisor", "input": {}
+        })));
+        assert!(matches!(
+            call.into_item(),
+            Some(ClaudeStreamItem::ToolUse { id, name, is_server: true, .. })
+                if id == "srvtoolu_1" && name == "advisor"
+        ));
+        let result = ActiveClaudeStreamBlock::started(sdk_block(serde_json::json!({
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {"type": "advisor_result", "text": "advice"}
+        })));
+        assert!(matches!(
+            result.into_item(),
+            Some(ClaudeStreamItem::Advisor {
+                tool_use_id,
+                content: crate::types::message::AdvisorResult::Result { text },
+            }) if tool_use_id == "srvtoolu_1" && text == "advice"
+        ));
     }
 
     // -- verify_api_key stub --

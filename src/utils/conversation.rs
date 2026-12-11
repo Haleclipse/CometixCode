@@ -937,7 +937,8 @@ fn parse_assistant_stop_reason(value: &serde_json::Value) -> Option<StopReason> 
         "compaction" => Some(StopReason::Compaction),
         "refusal" | "Refusal" => Some(StopReason::Refusal),
         "model_context_window_exceeded" => Some(StopReason::ModelContextWindowExceeded),
-        _ => None,
+        // CC keeps the message's `stop_reason` as written.
+        other => Some(StopReason::Other(other.to_string())),
     }
 }
 
@@ -1319,7 +1320,8 @@ mod tests {
         ));
     }
 
-    /// The beta-only stop reasons a transcript holds read back as written.
+    /// The beta-only stop reasons a transcript holds read back as written,
+    /// and so one the SDK's union does not list.
     #[test]
     fn into_typed_messages_reads_beta_only_stop_reasons() {
         for (raw, expected) in [
@@ -1327,6 +1329,10 @@ mod tests {
             (
                 "model_context_window_exceeded",
                 StopReason::ModelContextWindowExceeded,
+            ),
+            (
+                "brand_new_reason",
+                StopReason::Other("brand_new_reason".to_string()),
             ),
         ] {
             let typed = into_typed_messages(vec![json!({

@@ -1290,6 +1290,10 @@ pub enum StopReason {
     Compaction,
     Refusal,
     ModelContextWindowExceeded,
+    /// A stop reason the SDK's union does not list: CC keeps the response's
+    /// string as it came, into the message, the transcript and SDK output.
+    #[serde(untagged)]
+    Other(String),
 }
 
 fn is_zero_u64(value: &u64) -> bool {
