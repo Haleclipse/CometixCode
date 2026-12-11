@@ -3,10 +3,10 @@
 //!
 //! The dialog derives what CC's does from the row — the destructive warning,
 //! the editable prefix's initial value, the suggestions — and answers the row
-//! itself (`onSelect`, `:152-242`). The effect that refines the prefix from
-//! the AST (`:86-107`, `utils/powershell/static_prefix.rs`) is not mounted
-//! yet, so the prefix stays at its initial value; the debug-info toggle and
-//! the input modes are props.
+//! itself (`onSelect`, `:152-242`). The editable prefix starts as the command
+//! and is refined from its AST (`:86-107`, `utils/powershell/static_prefix.rs`)
+//! unless the user has edited it; the debug-info toggle and the input modes
+//! are props.
 
 pub mod powershell_tool_use_options;
 
@@ -251,10 +251,68 @@ pub fn powershell_destructive_warning(command: &str) -> Option<String> {
 }
 
 /// Maps to: CC `PowerShellPermissionRequest.tsx:83-85`: the editable prefix
-/// starts as the command itself, or as nothing for a multiline command (whose
-/// "don't ask again" option `powershellToolUseOptions` then hides).
+/// starts as the command itself, or as nothing for a multiline command, whose
+/// "don't ask again" input `powershellToolUseOptions` then hides until the
+/// refinement (`:87-107`, which does not look at lines) gives it a prefix.
 pub fn powershell_initial_editable_prefix(command: &str) -> Option<String> {
     (!command.contains('\n')).then(|| command.to_string())
+}
+
+/// Maps to: CC `PowerShellPermissionRequest.tsx:93-95`
+/// `getCompoundCommandPrefixesStatic(command, element =>
+/// isAllowlistedCommand(element, element.text))`, its rejection caught to
+/// nothing (`:102`). The parse spawns pwsh and waits for it, so it runs on a
+/// thread of its own, off the render loop; UI work carries no async context
+/// (PORTING A5).
+async fn compound_command_prefixes(command: String) -> Vec<String> {
+    // Tests answer only the commands they register; any other never answers,
+    // as while pwsh is still parsing, and spawns no pwsh.
+    #[cfg(test)]
+    let Some((recorded, reader)) = tests::PREFIX_READERS.lock().unwrap().get(&command).cloned()
+    else {
+        return std::future::pending().await;
+    };
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let compute = || {
+            crate::utils::powershell::static_prefix::get_compound_command_prefixes_static(
+                &command,
+                Some(
+                    &|element: &crate::utils::powershell::parser::ParsedCommandElement| {
+                        crate::tools::powershell_tool::read_only_validation::is_allowlisted_command(
+                            element,
+                            &element.text,
+                        )
+                    },
+                ),
+            )
+        };
+        // Tests replay pwsh's recorded parse on this thread.
+        #[cfg(test)]
+        let prefixes = crate::utils::powershell::parser::pwsh_replay::with_recordings(
+            crate::utils::powershell::parser::pwsh_replay::recordings(&recorded),
+            compute,
+        );
+        #[cfg(not(test))]
+        let prefixes = compute();
+        let _ = sender.send(prefixes);
+    });
+    let prefixes = receiver.await.unwrap_or_default();
+    // Tests see what was computed and say when the dialog takes it; it is
+    // handled before this poll returns.
+    #[cfg(test)]
+    let prefixes = {
+        let (answer, answered) = futures::channel::oneshot::channel();
+        let _ = reader.send((prefixes, answer)).await;
+        answered
+            .await
+            .map(|(prefixes, taken)| {
+                let _ = taken.send(());
+                prefixes
+            })
+            .unwrap_or_default()
+    };
+    prefixes
 }
 
 fn sync_feedback_text(
@@ -321,8 +379,38 @@ pub fn PowerShellPermissionRequest(
     let mut feedback_state = hooks.use_state(ShellPermissionFeedbackState::default);
     let accept_feedback = hooks.use_state(String::new);
     let reject_feedback = hooks.use_state(String::new);
-    // CC `:83-85`, then the user's edits.
+    // CC `:83-85`, then the AST's refinement and the user's edits.
     let editable_prefix_value = hooks.use_state(|| powershell_initial_editable_prefix(&command));
+    // CC `:86`: a ref, so setting it does not re-render.
+    let has_user_edited_prefix = hooks.use_ref(|| false);
+    // CC `:87-107`: refine the prefix from the command's AST, per
+    // subcommand, leaving out the ones already auto-allowed (read-only). The
+    // generation is CC's `cancelled`: a result for an earlier command changes
+    // nothing, and the handler's futures drop with the component.
+    let prefix_generation = hooks.use_ref(|| 0u64);
+    let refine_prefix =
+        hooks.use_async_handler(move |(generation, command): (u64, String)| async move {
+            let prefixes = compound_command_prefixes(command).await;
+            if prefix_generation.get() != generation || has_user_edited_prefix.get() {
+                return;
+            }
+            if let Some(first) = prefixes.first() {
+                let mut editable_prefix_value = editable_prefix_value;
+                editable_prefix_value.set(Some(format!("{first}:*")));
+            }
+        });
+    hooks.use_effect(
+        {
+            let command = command.clone();
+            move || {
+                let mut prefix_generation = prefix_generation;
+                let generation = prefix_generation.get().wrapping_add(1);
+                prefix_generation.set(generation);
+                refine_prefix((generation, command));
+            }
+        },
+        command.clone(),
+    );
 
     let feedback_snapshot = feedback_state.read().clone();
     let yes_input_mode = props.yes_input_mode || feedback_snapshot.yes_input_mode;
@@ -580,7 +668,12 @@ pub fn PowerShellPermissionRequest(
                         match key.as_str() {
                             "yes" => accept_feedback.set(text),
                             "no" => reject_feedback.set(text),
-                            _ => editable_prefix_value.set(Some(text)),
+                            // CC `:109-112` `onEditablePrefixChange`.
+                            _ => {
+                                let mut has_user_edited_prefix = has_user_edited_prefix;
+                                has_user_edited_prefix.set(true);
+                                editable_prefix_value.set(Some(text));
+                            }
                         }
                     }),
                     on_input_submit: Handler::from(move |(key, _text): (String, String)| {
@@ -615,11 +708,412 @@ mod tests {
     use crate::utils::permissions::permission_explainer::{PermissionExplanation, RiskLevel};
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use std::sync::{Arc, Mutex};
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// The prefixes a dialog computed, with where it is answered: the
+    /// prefixes it takes, and what tells the test it took them.
+    type ControlledPrefixes = (
+        Vec<String>,
+        futures::channel::oneshot::Sender<(Vec<String>, futures::channel::oneshot::Sender<()>)>,
+    );
+
+    /// pwsh's recorded parse of a command to replay, and where the prefixes
+    /// computed from it go.
+    type PrefixReader = (
+        Vec<serde_json::Value>,
+        async_channel::Sender<ControlledPrefixes>,
+    );
+
+    /// Per command (`compound_command_prefixes`).
+    pub(super) static PREFIX_READERS: std::sync::LazyLock<
+        Mutex<std::collections::HashMap<String, PrefixReader>>,
+    > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+    /// Registers `command`: a dialog computes its prefixes from the static
+    /// prefix oracle's recorded parse
+    /// (`tests/fixtures/oracles/static-prefix-2.1.88`) and hands them to the
+    /// returned receiver; also returns what CC computes.
+    fn register_prefixes(
+        command: &str,
+    ) -> (Vec<String>, async_channel::Receiver<ControlledPrefixes>) {
+        let record =
+            include_str!("../../../../tests/fixtures/oracles/static-prefix-2.1.88/cases.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|record| record["kind"] == "static" && record["command"] == command)
+                .expect("an oracle record of the command");
+        let expected = serde_json::from_value(record["compound"].clone()).unwrap();
+        let (sender, receiver) = async_channel::unbounded();
+        // A command is registered by one test only: in one process (not the
+        // gate's), a second registration would take the first's prefixes.
+        assert!(
+            PREFIX_READERS
+                .lock()
+                .unwrap()
+                .insert(command.to_string(), (vec![record["pwsh"].clone()], sender))
+                .is_none(),
+            "{command:?} is registered by another test"
+        );
+        (expected, receiver)
+    }
+
+    #[derive(Default, Props)]
+    struct PrefixHarnessProps {
+        /// The commands the dialog is shown for, F5 moving to the next.
+        commands: Vec<String>,
+    }
+
+    /// The dialog for one command, then the next on F5 (the same mounted
+    /// dialog with a new request), showing the rules its answer saves.
+    #[component]
+    fn PrefixHarness(
+        props: &PrefixHarnessProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        let mut shown = hooks.use_state(|| 0usize);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(KeyEvent {
+                code: KeyCode::F(5),
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                shown.set(shown.get() + 1);
+            }
+        });
+        let command = props.commands[shown.get()].clone();
+        let result = hooks.use_state(|| None::<PermissionPromptResponse>);
+        let saved = result.read().as_ref().map(|response| {
+            let rules = response
+                .permission_updates
+                .iter()
+                .flat_map(|update| match update {
+                    PermissionUpdate::AddRules { rules, .. } => rules
+                        .iter()
+                        .filter_map(|rule| rule.rule_content.clone())
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            format!("saved={rules:?}")
+        });
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    ContextProvider(value: Context::owned(*theme::current())) {
+                        // The terminal root's layout: a full-width row in a
+                        // full-width column.
+                        View(flex_direction: FlexDirection::Column, width: 100pct) {
+                            View(width: 100pct) {
+                                PowerShellPermissionRequest(
+                                    request: Some(with_suggestion(powershell_request(&command, ""), &command)),
+                                    on_select: move |response: PermissionPromptResponse| {
+                                        let mut result = result;
+                                        result.set(Some(response));
+                                    },
+                                )
+                            }
+                            #(saved.map(|text| element! { Text(content: text) }))
+                            crate::utils::test_render::KeyCountEcho
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn await_prefixes<S>(
+        frames: &mut S,
+        reads: &async_channel::Receiver<ControlledPrefixes>,
+    ) -> ControlledPrefixes
+    where
+        S: futures::Stream<Item = Canvas> + Unpin,
+    {
+        eprintln!("powershell prefix: waiting for the dialog's computed prefixes");
+        loop {
+            futures::select! {
+                read = reads.recv().fuse() => return read.unwrap(),
+                frame = frames.next().fuse() => {
+                    frame.expect("the dialog ended");
+                }
+            }
+        }
+    }
+
+    async fn await_frame<S>(frames: &mut S, needle: &str, seen: &mut Vec<String>)
+    where
+        S: futures::Stream<Item = Canvas> + Unpin,
+    {
+        eprintln!("powershell prefix: waiting for {needle:?}");
+        loop {
+            let frame = frames.next().await.expect("the dialog ended").to_string();
+            let found = frame.contains(needle);
+            seen.push(frame);
+            if found {
+                return;
+            }
+        }
+    }
+
+    /// Answers `answer` with `prefixes`, waits until the dialog has taken
+    /// them, then for the frame of an unbound key: the frames up to it show
+    /// whatever taking them set (handled in the poll that takes them, drawn
+    /// on a later one).
+    async fn answer_and_settle<S>(
+        frames: &mut S,
+        keys: &futures::channel::mpsc::UnboundedSender<TerminalEvent>,
+        answer: futures::channel::oneshot::Sender<(
+            Vec<String>,
+            futures::channel::oneshot::Sender<()>,
+        )>,
+        prefixes: Vec<String>,
+        key_count: usize,
+        seen: &mut Vec<String>,
+    ) where
+        S: futures::Stream<Item = Canvas> + Unpin,
+    {
+        let (taken, mut heard) = futures::channel::oneshot::channel();
+        answer.send((prefixes, taken)).unwrap();
+        eprintln!("powershell prefix: waiting for the prefixes to be taken");
+        loop {
+            futures::select! {
+                _ = heard => break,
+                frame = frames.next().fuse() => seen.push(frame.expect("the dialog ended").to_string()),
+            }
+        }
+        keys.unbounded_send(key(KeyCode::F(23))).unwrap();
+        await_frame(frames, &format!("keys={key_count} "), seen).await;
+    }
+
+    fn prefix_harness(commands: &[&str]) -> AnyElement<'static> {
+        let commands = commands
+            .iter()
+            .map(|command| command.to_string())
+            .collect::<Vec<_>>();
+        element!(PrefixHarness(commands: commands)).into_any()
+    }
+
+    /// CC `:87-107` with `select.tsx:241-268`: the prefix is refined from the
+    /// command's AST, the read-only `git status` left out, the Select shows
+    /// the refinement, and the answer saves it.
+    #[test]
+    fn the_editable_prefix_is_refined_from_the_commands_ast() {
+        let command = "git status; git push";
+        let (expected, reads) = register_prefixes(command);
+        assert_eq!(expected, ["git push"]);
+        futures::executor::block_on(async {
+            let (keys, events) = futures::channel::mpsc::unbounded();
+            let mut app = prefix_harness(&[command]);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut seen = Vec::new();
+            let (computed, answer) = await_prefixes(&mut frames, &reads).await;
+            assert_eq!(computed, expected);
+            answer_and_settle(&mut frames, &keys, answer, computed, 1, &mut seen).await;
+            assert!(
+                seen.last()
+                    .unwrap()
+                    .contains("don’t ask again for: git push:*"),
+                "{}",
+                seen.last().unwrap()
+            );
+            keys.unbounded_send(key(KeyCode::Down)).unwrap();
+            await_frame(&mut frames, "keys=2 ", &mut seen).await;
+            keys.unbounded_send(key(KeyCode::Enter)).unwrap();
+            await_frame(&mut frames, "saved=", &mut seen).await;
+            assert!(
+                seen.last().unwrap().contains(r#"saved=["git push:*"]"#),
+                "{}",
+                seen.last().unwrap()
+            );
+        });
+    }
+
+    /// CC `:97`, `:109-112`: a refinement arriving after the user has typed
+    /// in the prefix leaves what they typed.
+    #[test]
+    fn a_refinement_after_the_users_edit_is_dropped() {
+        let command = "kubectl get pods; kubectl get svc";
+        let (expected, reads) = register_prefixes(command);
+        assert_eq!(expected, ["kubectl get"]);
+        futures::executor::block_on(async {
+            let (keys, events) = futures::channel::mpsc::unbounded();
+            let mut app = prefix_harness(&[command]);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut seen = Vec::new();
+            let (computed, answer) = await_prefixes(&mut frames, &reads).await;
+            assert_eq!(computed, expected);
+            keys.unbounded_send(key(KeyCode::Down)).unwrap();
+            await_frame(&mut frames, "keys=1 ", &mut seen).await;
+            keys.unbounded_send(key(KeyCode::Char('x'))).unwrap();
+            await_frame(&mut frames, "kubectl get pods; kubectl get svcx", &mut seen).await;
+            let edited = seen.len();
+            answer_and_settle(&mut frames, &keys, answer, computed, 3, &mut seen).await;
+            assert!(
+                seen.last()
+                    .unwrap()
+                    .contains("kubectl get pods; kubectl get svcx"),
+                "{}",
+                seen.last().unwrap()
+            );
+            assert!(
+                seen[edited..]
+                    .iter()
+                    .all(|frame| !frame.contains("kubectl get:*")),
+                "{:#?}",
+                &seen[edited..]
+            );
+        });
+    }
+
+    /// CC `:98`, `:102`: no prefixes (every subcommand read-only, a parse
+    /// that failed) leave the prefix as it was.
+    #[test]
+    fn no_prefixes_leave_the_editable_prefix() {
+        let command = "Get-ChildItem; Get-Date";
+        let (expected, reads) = register_prefixes(command);
+        assert!(expected.is_empty());
+        futures::executor::block_on(async {
+            let (keys, events) = futures::channel::mpsc::unbounded();
+            let mut app = prefix_harness(&[command]);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut seen = Vec::new();
+            let (computed, answer) = await_prefixes(&mut frames, &reads).await;
+            assert_eq!(computed, expected);
+            answer_and_settle(&mut frames, &keys, answer, computed, 1, &mut seen).await;
+            assert!(
+                seen.last()
+                    .unwrap()
+                    .contains("don’t ask again for: Get-ChildItem; Get-Date"),
+                "{}",
+                seen.last().unwrap()
+            );
+        });
+    }
+
+    /// CC `:83-85`, `:87-107`: a multiline command starts with no editable
+    /// prefix, so no "don't ask again" input; the refinement, which does not
+    /// look at lines, gives it one, and the Select shows the input it had no
+    /// value for (`select.tsx:755-757`, `:241-268`) and saves it.
+    #[test]
+    fn a_refinement_gives_a_multiline_command_its_prefix_input() {
+        let command = "git status\nnpm test";
+        let (expected, reads) = register_prefixes(command);
+        assert_eq!(expected, ["npm test"]);
+        futures::executor::block_on(async {
+            let (keys, events) = futures::channel::mpsc::unbounded();
+            let mut app = prefix_harness(&[command]);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut seen = Vec::new();
+            // The refinement waits for the answer below, so the mounted
+            // dialog has no prefix input yet.
+            await_frame(&mut frames, "Do you want to proceed?", &mut seen).await;
+            assert!(
+                !seen.last().unwrap().contains("don’t ask again for: "),
+                "{}",
+                seen.last().unwrap()
+            );
+            let (computed, answer) = await_prefixes(&mut frames, &reads).await;
+            answer_and_settle(&mut frames, &keys, answer, computed, 1, &mut seen).await;
+            assert!(
+                seen.last()
+                    .unwrap()
+                    .contains("don’t ask again for: npm test:*"),
+                "{}",
+                seen.last().unwrap()
+            );
+            keys.unbounded_send(key(KeyCode::Down)).unwrap();
+            await_frame(&mut frames, "keys=2 ", &mut seen).await;
+            keys.unbounded_send(key(KeyCode::Enter)).unwrap();
+            await_frame(&mut frames, "saved=", &mut seen).await;
+            assert!(
+                seen.last().unwrap().contains(r#"saved=["npm test:*"]"#),
+                "{}",
+                seen.last().unwrap()
+            );
+        });
+    }
+
+    /// CC `:88`, `:97`, `:103-105`: a refinement for a command the dialog no
+    /// longer shows is dropped (`cancelled`); the current command's applies,
+    /// its first prefix (`:99`).
+    #[test]
+    fn a_refinement_for_an_earlier_command_is_dropped() {
+        let first = "Git Push origin; git push upstream";
+        let second = "npm test; cargo build; npm run lint";
+        let (first_expected, first_reads) = register_prefixes(first);
+        assert_eq!(first_expected, ["Git Push"]);
+        let (second_expected, second_reads) = register_prefixes(second);
+        assert_eq!(second_expected, ["npm", "cargo build"]);
+        futures::executor::block_on(async {
+            let (keys, events) = futures::channel::mpsc::unbounded();
+            let mut app = prefix_harness(&[first, second]);
+            let mut frames = Box::pin(app.mock_terminal_render_loop(
+                MockTerminalConfig::with_events(events).with_size(120, 30),
+            ));
+            let mut seen = Vec::new();
+            let (first_computed, first_answer) = await_prefixes(&mut frames, &first_reads).await;
+            assert_eq!(first_computed, first_expected);
+            keys.unbounded_send(key(KeyCode::F(5))).unwrap();
+            let (second_computed, second_answer) = await_prefixes(&mut frames, &second_reads).await;
+            answer_and_settle(
+                &mut frames,
+                &keys,
+                second_answer,
+                second_computed,
+                2,
+                &mut seen,
+            )
+            .await;
+            assert!(
+                seen.last().unwrap().contains("don’t ask again for: npm:*"),
+                "{}",
+                seen.last().unwrap()
+            );
+            let switched = seen.len();
+            answer_and_settle(
+                &mut frames,
+                &keys,
+                first_answer,
+                first_computed,
+                3,
+                &mut seen,
+            )
+            .await;
+            assert!(
+                seen.last().unwrap().contains("don’t ask again for: npm:*"),
+                "{}",
+                seen.last().unwrap()
+            );
+            assert!(
+                seen[switched..]
+                    .iter()
+                    .all(|frame| !frame.contains("Git Push:*")),
+                "{:#?}",
+                &seen[switched..]
+            );
+        });
     }
 
     fn powershell_request(command: &str, description: &str) -> PermissionRequestData {

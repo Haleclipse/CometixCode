@@ -82,8 +82,10 @@ fn to_select_option(option: &PermissionOptionWithLabel) -> SelectOptionData {
             .map(|placeholder| SelectInputOptionData {
                 placeholder: Some(placeholder.clone()),
                 value: String::new(),
+                initial_value: None,
                 show_label_with_value: false,
                 label_value_separator: None,
+                reset_cursor_on_update: false,
             }),
     }
 }

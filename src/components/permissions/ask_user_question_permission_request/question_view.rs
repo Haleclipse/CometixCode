@@ -105,10 +105,15 @@ pub fn question_select_options(
             } else {
                 "Type something.".to_string()
             }),
-            // CC `initialValue`.
+            // CC `initialValue` (`QuestionView.tsx:198`).
             value: state
                 .map(|state| state.text_input_value.clone())
                 .unwrap_or_default(),
+            initial_value: Some(
+                state
+                    .map(|state| state.text_input_value.clone())
+                    .unwrap_or_default(),
+            ),
             ..SelectInputOptionData::default()
         }),
         ..SelectOptionData::default()

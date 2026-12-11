@@ -39,6 +39,8 @@ pub struct SelectInputOptionProps {
     pub show_label_with_value: bool,
     /// Maps to: CC `labelValueSeparator`, default ", ".
     pub label_value_separator: Option<String>,
+    /// Maps to: CC `resetCursorOnUpdate`, default false.
+    pub reset_cursor_on_update: bool,
     pub description: Option<String>,
     pub dim_description: bool,
     /// Maps to: CC `layout` — only the description padding differs
@@ -120,6 +122,28 @@ pub fn SelectInputOption(
         if *input_value.read() != props.input_value {
             input_value.set(props.input_value.clone());
             cursor.set(cursor.get().min(props.input_value.len()));
+        }
+    }
+    // Maps to: CC select-input-option.tsx:122-139. The user's typing sets
+    // `isUserEditing`; the effect, run here in the render body on a change of
+    // its dependencies, moves the cursor to the end when the option gains
+    // focus or its value changes from outside (an async refinement), and
+    // only clears the flag after the user's own change.
+    let mut is_user_editing = hooks.use_ref(|| false);
+    let mut cursor_reset_deps = hooks.use_ref(|| Option::<(bool, bool, String)>::None);
+    let deps = (
+        props.reset_cursor_on_update,
+        props.is_focused,
+        props.input_value.clone(),
+    );
+    if cursor_reset_deps.read().as_ref() != Some(&deps) {
+        *cursor_reset_deps.write() = Some(deps);
+        if props.reset_cursor_on_update && props.is_focused {
+            if is_user_editing.get() {
+                is_user_editing.set(false);
+            } else {
+                cursor.set(props.input_value.len());
+            }
         }
     }
     let image_ids = image_attachment_ids(&props.pasted_contents);
@@ -371,7 +395,8 @@ pub fn SelectInputOption(
                     select_navigation_passthrough: true,
                     disable_cursor_movement_for_up_down_keys: true,
                     placeholder: props.placeholder.clone().or_else(|| Some(props.label.clone())),
-                    on_change: { let change = props.on_input_change.clone(); move |value| change(value) },
+                    // CC :275-279 `isUserEditing.current = true` first.
+                    on_change: { let change = props.on_input_change.clone(); move |value| { let mut editing = is_user_editing; editing.set(true); change(value) } },
                     on_submit: { let submit = props.on_submit.clone(); move |value| submit(value) },
                     on_exit: { let exit = props.on_exit.clone(); move |_| exit(()) },
                 )
@@ -399,7 +424,8 @@ pub fn SelectInputOption(
                     select_navigation_passthrough: true,
                     disable_cursor_movement_for_up_down_keys: true,
                     placeholder: props.placeholder.clone().or_else(|| Some(props.label.clone())),
-                    on_change: { let change = props.on_input_change.clone(); move |value| change(value) },
+                    // CC :313-316 `isUserEditing.current = true` first.
+                    on_change: { let change = props.on_input_change.clone(); move |value| { let mut editing = is_user_editing; editing.set(true); change(value) } },
                     on_submit: { let submit = props.on_submit.clone(); move |value| submit(value) },
                     on_exit: { let exit = props.on_exit.clone(); move |_| exit(()) },
                 )

@@ -1195,8 +1195,11 @@ pub fn MessageSelector<'a>(
                                     // CC inputValues entry — the summarize
                                     // feedback joins with onSummarize wiring.
                                     value: String::new(),
+                                    // CC `MessageSelector.tsx:180` `initialValue: ''`.
+                                    initial_value: Some(String::new()),
                                     show_label_with_value: option.show_label_with_value,
                                     label_value_separator: option.label_value_separator.clone(),
+                                    reset_cursor_on_update: false,
                                 }
                             }),
                             ..Default::default()

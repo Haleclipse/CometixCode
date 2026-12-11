@@ -896,6 +896,7 @@ mod tests {
                 value: String::new(),
                 show_label_with_value: true,
                 label_value_separator: Some(": ".to_string()),
+                ..Default::default()
             }),
             ..SelectOptionData::default()
         };

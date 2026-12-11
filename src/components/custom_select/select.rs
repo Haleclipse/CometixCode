@@ -16,8 +16,16 @@ use unicode_width::UnicodeWidthStr;
 pub struct SelectInputOptionData {
     pub placeholder: Option<String>,
     pub value: String,
+    /// Maps to: CC `initialValue?: string` (`select.tsx:42`), which Select
+    /// shows while its map has no entry and syncs into the map when it
+    /// changes, as long as the user has not edited (`:241-268`). `None` for
+    /// the options CC gives none; `value` still seeds the map at mount.
+    pub initial_value: Option<String>,
     pub show_label_with_value: bool,
     pub label_value_separator: Option<String>,
+    /// Maps to: CC `resetCursorOnUpdate?: boolean` (`select.tsx:69`), passed
+    /// to the option (`:805`; the other layouts' `:370`, `:508`).
+    pub reset_cursor_on_update: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +144,42 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
             })
             .collect::<BTreeMap<_, _>>()
     });
+    // Maps to: CC select.tsx:241-268. `lastInitialValues` is a ref; the
+    // effect that reads it runs here, in the render body (PORTING
+    // `useEffect` on a changed value): an option's changed `initialValue`
+    // replaces its value only while that value is still the last
+    // `initialValue` synced, i.e. the user has not edited it.
+    let mut last_initial_values = hooks.use_ref(BTreeMap::<String, String>::new);
+    if editable_inputs {
+        let mut input_values = input_values;
+        for option in &props.options {
+            let Some(new_initial) = option
+                .input
+                .as_ref()
+                .and_then(|input| input.initial_value.as_ref())
+            else {
+                continue;
+            };
+            let last_initial = last_initial_values
+                .read()
+                .get(&option.value)
+                .cloned()
+                .unwrap_or_default();
+            let current_value = input_values
+                .read()
+                .get(&option.value)
+                .cloned()
+                .unwrap_or_default();
+            if *new_initial != last_initial && current_value == last_initial {
+                input_values
+                    .write()
+                    .insert(option.value.clone(), new_initial.clone());
+            }
+            last_initial_values
+                .write()
+                .insert(option.value.clone(), new_initial.clone());
+        }
+    }
     // Maps to: CC select.tsx's shared image-selection state. It is shared by
     // input options and reset when the focused input disappears.
     let mut images_selected = hooks.use_state(|| false);
@@ -346,7 +390,12 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                 is_selected: is_selected,
                                 show_scroll_down: are_more_options_below && is_last_visible_option,
                                 show_scroll_up: are_more_options_above && is_first_visible_option,
-                                input_value: if editable_inputs { input_values.read().get(&option.value).cloned().unwrap_or_default() } else { input.value },
+                                // CC :755-757 (the other layouts' :330-332, :468-470)
+                                // `inputValues.has(value) ? … : option.initialValue || ''`.
+                                // The sync above runs in this frame, so the map already
+                                // holds any non-empty initial value; the fallback is CC's
+                                // shape, for the frame CC renders before its effect.
+                                input_value: if editable_inputs { input_values.read().get(&option.value).cloned().or(input.initial_value).unwrap_or_default() } else { input.value },
                                 on_input_change: if editable_inputs { let change = props.on_input_change.clone(); let key = option.value.clone(); Handler::from(move |text: String| { let mut values = input_values; values.write().insert(key.clone(), text.clone()); change((key.clone(), text)); }) } else { Handler::default() },
                                 on_submit: if editable_inputs { let submit = props.on_input_submit.clone(); let key = option.value.clone(); Handler::from(move |text| submit((key.clone(), text))) } else { Handler::default() },
                                 on_exit: props.on_cancel.clone(),
@@ -356,6 +405,7 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
                                 // `inlineDescriptions` as showLabel.
                                 show_label_with_value: input.show_label_with_value || props.inline_descriptions,
                                 label_value_separator: input.label_value_separator,
+                                reset_cursor_on_update: input.reset_cursor_on_update,
                                 description: option.description.clone(),
                                 dim_description: option.disabled || option.dim_description,
                                 layout_expanded: layout == SelectLayout::Expanded,
@@ -502,7 +552,250 @@ pub fn Select(props: &SelectProps, mut hooks: Hooks) -> impl Into<AnyElement<'st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
+
+    #[derive(Default, Props)]
+    struct InputValueHostProps {
+        /// The input option's values, F5 stepping to the next.
+        values: Vec<String>,
+        /// Whether a value is the option's `initial_value` too, or only the
+        /// `value` that seeds the map at mount.
+        as_initial_value: bool,
+        reset_cursor_on_update: bool,
+    }
+
+    /// A Select whose editable input option (focused at first; Down and Up
+    /// move the focus) takes its value from the host, as the permission
+    /// dialogs give it theirs.
+    #[component]
+    fn InputValueHost(
+        props: &InputValueHostProps,
+        mut hooks: Hooks,
+    ) -> impl Into<AnyElement<'static>> {
+        let mut step = hooks.use_state(|| 0usize);
+        let mut focused = hooks.use_state(|| 0usize);
+        hooks.use_terminal_events(move |event| {
+            if let TerminalEvent::Key(KeyEvent {
+                code,
+                kind: KeyEventKind::Press,
+                ..
+            }) = event
+            {
+                match code {
+                    KeyCode::F(5) => step.set(step.get() + 1),
+                    KeyCode::Down => focused.set(1),
+                    KeyCode::Up => focused.set(0),
+                    _ => {}
+                }
+            }
+        });
+        let value = props.values[step.get()].clone();
+        let options = vec![
+            SelectOptionData {
+                label: "Prefix".to_string(),
+                value: "prefix".to_string(),
+                input: Some(SelectInputOptionData {
+                    value: value.clone(),
+                    initial_value: props.as_initial_value.then_some(value),
+                    show_label_with_value: true,
+                    label_value_separator: Some(": ".to_string()),
+                    reset_cursor_on_update: props.reset_cursor_on_update,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            SelectOptionData {
+                label: "No".to_string(),
+                value: "no".to_string(),
+                ..Default::default()
+            },
+        ];
+        // The editable input's environment, as the application gives it
+        // (CC useTextInput.ts:105-106 reads the store).
+        let store = hooks.use_const(|| {
+            crate::state::store::AppStore::new(
+                crate::state::app_state_store::AppState::default(),
+                None,
+            )
+        });
+        let runtime = hooks.use_const(
+            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
+        );
+        element! {
+            ContextProvider(value: Context::owned(store.clone())) {
+                ContextProvider(value: Context::owned(runtime.clone())) {
+                    FocusScope(handle_keys: false) {
+                        ContextProvider(value: Context::owned(*theme::current())) {
+                            Select(
+                                options: options,
+                                focused_index: focused.get(),
+                                visible_option_count: 5usize,
+                                on_input_change: Handler::from(|_: (String, String)| {}),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn play_input_value_host(
+        values: &[&str],
+        as_initial_value: bool,
+        reset_cursor_on_update: bool,
+        batches: Vec<KeyBatch>,
+    ) -> crate::utils::test_render::Played {
+        let values = values
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        play_keys(
+            element! {
+                InputValueHost(
+                    values: values,
+                    as_initial_value: as_initial_value,
+                    reset_cursor_on_update: reset_cursor_on_update,
+                )
+            }
+            .into_any(),
+            (80, 10),
+            batches,
+        )
+    }
+
+    fn key(code: KeyCode) -> TerminalEvent {
+        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
+    }
+
+    /// CC select.tsx:241-268: a changed `initialValue` replaces a value the
+    /// user has not edited.
+    #[test]
+    fn a_changed_initial_value_replaces_an_unedited_value() {
+        let played = play_input_value_host(
+            &["ab", "abcd"],
+            true,
+            false,
+            vec![KeyBatch::new(vec![key(KeyCode::F(5))])],
+        );
+        let last = played.settled.last().unwrap().to_string();
+        assert!(last.contains("Prefix: abcd"), "{last}");
+    }
+
+    /// CC select.tsx:255: once the user has edited the value, a changed
+    /// `initialValue` leaves it alone.
+    #[test]
+    fn a_changed_initial_value_leaves_an_edited_value() {
+        let played = play_input_value_host(
+            &["ab", "abcd"],
+            true,
+            false,
+            vec![
+                KeyBatch::after("Prefix: ab", vec![key(KeyCode::Char('X'))]),
+                KeyBatch::new(vec![key(KeyCode::F(5))]),
+            ],
+        );
+        let last = played.settled.last().unwrap().to_string();
+        assert!(last.contains("Prefix: abX"), "{last}");
+        assert!(
+            played
+                .frames
+                .iter()
+                .all(|frame| !frame.to_string().contains("abcd")),
+            "{:#?}",
+            played
+                .frames
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// CC select.tsx:247: an option without `initialValue` is not synced; the
+    /// `value` that seeds the map at mount does not count as one.
+    #[test]
+    fn an_option_without_initial_value_is_not_synced() {
+        let played = play_input_value_host(
+            &["ab", "abcd"],
+            false,
+            false,
+            vec![KeyBatch::new(vec![key(KeyCode::F(5))])],
+        );
+        let last = played.settled.last().unwrap().to_string();
+        assert!(last.contains("Prefix: ab"), "{last}");
+        assert!(
+            played
+                .frames
+                .iter()
+                .all(|frame| !frame.to_string().contains("abcd")),
+            "{:#?}",
+            played
+                .frames
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// CC select-input-option.tsx:122-139: with `resetCursorOnUpdate`, a
+    /// value changed from outside puts the cursor at its end, so typing
+    /// appends; without it the cursor stays where it was.
+    #[test]
+    fn reset_cursor_on_update_moves_the_cursor_after_an_outside_change() {
+        for (reset_cursor_on_update, typed) in [(true, "Prefix: abcdX"), (false, "Prefix: abXcd")] {
+            let played = play_input_value_host(
+                &["ab", "abcd"],
+                true,
+                reset_cursor_on_update,
+                vec![
+                    KeyBatch::new(vec![key(KeyCode::F(5))]),
+                    KeyBatch::after("Prefix: abcd", vec![key(KeyCode::Char('X'))]),
+                ],
+            );
+            let last = played.settled.last().unwrap().to_string();
+            assert!(
+                last.contains(typed),
+                "reset_cursor_on_update={reset_cursor_on_update}: {last}"
+            );
+        }
+    }
+
+    /// CC select-input-option.tsx:133-135: the user's own typing changes the
+    /// value without moving the cursor to the end (`isUserEditing`).
+    #[test]
+    fn reset_cursor_on_update_leaves_the_cursor_after_the_users_typing() {
+        let played = play_input_value_host(
+            &["abcd"],
+            true,
+            true,
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Left), key(KeyCode::Left)]),
+                KeyBatch::new(vec![key(KeyCode::Char('X'))]),
+                KeyBatch::new(vec![key(KeyCode::Char('Y'))]),
+            ],
+        );
+        let last = played.settled.last().unwrap().to_string();
+        assert!(last.contains("Prefix: abXYcd"), "{last}");
+    }
+
+    /// CC select-input-option.tsx:132, :139: with `resetCursorOnUpdate` the
+    /// cursor goes to the end when the option regains focus.
+    #[test]
+    fn reset_cursor_on_update_moves_the_cursor_when_focused_again() {
+        let played = play_input_value_host(
+            &["abcd"],
+            true,
+            true,
+            vec![
+                KeyBatch::new(vec![key(KeyCode::Left), key(KeyCode::Left)]),
+                KeyBatch::new(vec![key(KeyCode::Down)]),
+                KeyBatch::new(vec![key(KeyCode::Up)]),
+                KeyBatch::new(vec![key(KeyCode::Char('X'))]),
+            ],
+        );
+        let last = played.settled.last().unwrap().to_string();
+        assert!(last.contains("Prefix: abcdX"), "{last}");
+    }
 
     fn canvas_lines(canvas: &Canvas) -> Vec<String> {
         (0..canvas.height())

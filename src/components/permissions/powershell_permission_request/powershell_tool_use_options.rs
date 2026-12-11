@@ -48,6 +48,7 @@ pub enum PowerShellPermissionOptionKind {
         initial_value: Option<String>,
         show_label_with_value: bool,
         label_value_separator: Option<String>,
+        reset_cursor_on_update: bool,
     },
 }
 
@@ -74,6 +75,7 @@ impl PowerShellPermissionOption {
         initial_value: Option<String>,
         show_label_with_value: bool,
         label_value_separator: Option<&str>,
+        reset_cursor_on_update: bool,
     ) -> Self {
         Self {
             label: label.into(),
@@ -83,6 +85,7 @@ impl PowerShellPermissionOption {
                 initial_value,
                 show_label_with_value,
                 label_value_separator: label_value_separator.map(str::to_string),
+                reset_cursor_on_update,
             },
         }
     }
@@ -99,11 +102,14 @@ impl PowerShellPermissionOption {
                 initial_value,
                 show_label_with_value,
                 label_value_separator,
+                reset_cursor_on_update,
             } => Some(crate::components::custom_select::SelectInputOptionData {
                 placeholder: Some(placeholder.clone()),
                 value: initial_value.clone().unwrap_or_default(),
+                initial_value: initial_value.clone(),
                 show_label_with_value: *show_label_with_value,
                 label_value_separator: label_value_separator.clone(),
+                reset_cursor_on_update: *reset_cursor_on_update,
             }),
         };
         SelectOptionData {
@@ -152,6 +158,7 @@ pub fn powershell_tool_use_options(
             None,
             false,
             None,
+            false,
         ));
     } else {
         options.push(PowerShellPermissionOption::select(
@@ -173,6 +180,7 @@ pub fn powershell_tool_use_options(
                 input.editable_prefix.clone(),
                 true,
                 Some(": "),
+                true,
             ));
         } else if let Some(label) = generate_shell_suggestions_label(
             &input.suggestions,
@@ -195,6 +203,7 @@ pub fn powershell_tool_use_options(
             None,
             false,
             None,
+            false,
         ));
     } else {
         options.push(PowerShellPermissionOption::select(
@@ -275,6 +284,7 @@ mod tests {
                 initial_value: Some("Get-Process:*".to_string()),
                 show_label_with_value: true,
                 label_value_separator: Some(": ".to_string()),
+                reset_cursor_on_update: true,
             }
         );
         assert_eq!(options[2].value, PowerShellToolUseOptionValue::No);
@@ -371,6 +381,7 @@ mod tests {
                 initial_value: None,
                 show_label_with_value: false,
                 label_value_separator: None,
+                reset_cursor_on_update: false,
             }
         );
         assert_eq!(
@@ -380,6 +391,7 @@ mod tests {
                 initial_value: None,
                 show_label_with_value: false,
                 label_value_separator: None,
+                reset_cursor_on_update: false,
             }
         );
     }
