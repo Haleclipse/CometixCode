@@ -69,7 +69,7 @@ dependencies = [
 [[package]]
 name = "anthropic-sdk"
 version = "0.74.0"
-source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#6617fcaad5cd1f276c827568a0f87619e17745d2"
+source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#d5a5864d9e81f09ba3641e5ffc602d8626199ac2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -91,7 +91,7 @@ dependencies = [
 [[package]]
 name = "anthropic-sdk-bedrock"
 version = "0.26.3"
-source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#6617fcaad5cd1f276c827568a0f87619e17745d2"
+source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#d5a5864d9e81f09ba3641e5ffc602d8626199ac2"
 dependencies = [
  "anthropic-sdk",
  "base64 0.22.1",
@@ -115,7 +115,7 @@ dependencies = [
 [[package]]
 name = "anthropic-sdk-foundry"
 version = "0.2.3"
-source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#6617fcaad5cd1f276c827568a0f87619e17745d2"
+source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#d5a5864d9e81f09ba3641e5ffc602d8626199ac2"
 dependencies = [
  "anthropic-sdk",
  "chrono",
@@ -132,7 +132,7 @@ dependencies = [
 [[package]]
 name = "anthropic-sdk-vertex"
 version = "0.14.3"
-source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#6617fcaad5cd1f276c827568a0f87619e17745d2"
+source = "git+https://github.com/Haleclipse/anthropic-sdk-rs#d5a5864d9e81f09ba3641e5ffc602d8626199ac2"
 dependencies = [
  "anthropic-sdk",
  "base64 0.22.1",

@@ -1009,27 +1009,15 @@ pub fn assistant_message_to_message_param(
                     // and error results carry no text at all, so they ship as
                     // EMPTY text blocks.
                     //
-                    // What blocks the faithful version is not the wire format
-                    // but a layer CC does not have: `build_sdk_message_create_params`
-                    // deserializes into `anthropic_sdk::ContentBlockParam`,
-                    // whose variant list has no `advisor_tool_result` and no
-                    // passthrough arm, so the whole request fails to build. CC
-                    // says its own SDK lacks the type too (utils/advisor.ts:7-8)
-                    // and casts past it, which TypeScript makes free.
-                    //
-                    // ACCEPTED, not pending (ruling 2026-08-09). Advisor is an
-                    // unreleased internal tool: it exists in the CC sources we
-                    // port from but is not a working feature of the shipped
-                    // build, so nothing exercises this path. Closing the gap
-                    // would mean editing the `../anthropic-sdk-rs` fork — a
-                    // reviewed batch of its own — to serve a code path that
-                    // cannot currently run. Not worth it.
-                    //
-                    // Revisit ONLY if advisor becomes live upstream. The route
-                    // is known: give `ContentBlockParam` a passthrough variant
-                    // (preferred over an advisor-specific one — CC's own SDK
-                    // keeps lagging beta blocks, so the next one would need the
-                    // same edit again), then send these blocks unchanged.
+                    // What blocked the faithful version was a layer CC does
+                    // not have: the request's messages went through the SDK's
+                    // typed `ContentBlockParam`, whose variant list has no
+                    // `advisor_tool_result`, so the whole request failed to
+                    // build. CC says its own SDK lacks the type too
+                    // (utils/advisor.ts:7-8) and casts past it. The messages
+                    // now go to the wire as built, so nothing stands in the
+                    // way of sending these blocks unchanged; what remains is
+                    // an assistant carrier that keeps them.
                     //
                     // The three sibling gaps are NOT affected and stay fixed:
                     // pairing (`server_tool_result_id` exhaustive match),
@@ -1890,17 +1878,6 @@ fn convert_local_messages_to_sdk(
                         }),
                     }),
                 );
-                crate::utils::debug::log_for_debugging_with_level(
-                    &format!("api: [API:trace] {error}"),
-                    crate::utils::debug::DebugLogLevel::Error,
-                );
-                if let Ok(values) = local_messages
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<Result<Vec<_>, _>>()
-                {
-                    super::dump_prompts::dump_local_messages_on_error(&values, &error.to_string());
-                }
                 return Err(error);
             }
         }
@@ -1987,12 +1964,12 @@ struct SdkMessageCreatePlan {
     private_body_overrides: SdkPrivateBodyOverrides,
 }
 
-/// Maps to CC `services/api/claude.ts` `paramsFromContext(...)`: CC adds
-/// first-party cache-editing fields to structurally typed SDK objects at
-/// runtime. They are not public `anthropic-sdk-typescript` message models, so
-/// Cometix keeps those extras in its request adapter and overlays them through
-/// `RequestOptions`. The create object itself is `BetaMessageCreateParams`
-/// because official passes it to `anthropic.beta.messages.create`.
+/// Maps to CC `services/api/claude.ts` `paramsFromContext(...)`. CC's params
+/// object goes to `anthropic.beta.messages.create` as JSON, its messages as
+/// CC built them (cache-editing fields and blocks the SDK's types do not
+/// describe included). The plan's typed `BetaMessageCreateParams` carry the
+/// other fields; the messages, and a system prompt with private fields, are
+/// overlaid as JSON through `RequestOptions` body patches.
 fn build_sdk_message_create_plan(
     messages: &[Message],
     system_prompt: &SystemPrompt,
@@ -2169,28 +2146,20 @@ fn build_sdk_message_create_plan(
     );
 
     let local_messages = strip_excess_media_items_typed(local_messages, API_MAX_MEDIA_PER_REQUEST);
-    let (sdk_compatible_messages, has_private_message_extensions) =
-        strip_private_cache_extensions_for_sdk(&local_messages);
-    let private_messages = has_private_message_extensions
-        .then(|| serde_json::to_value(&local_messages))
-        .transpose()?;
-    let sdk_messages = match convert_local_messages_to_sdk(&sdk_compatible_messages, &trace) {
-        Ok(messages) => messages,
-        Err(error) => {
-            super::api_trace::emit_always_when_enabled(
-                &trace,
-                "request_failed",
-                serde_json::json!({
-                    "reason": "convert_error",
-                    "error": error.to_string(),
-                }),
-            );
-            return Err(error);
-        }
-    };
-
-    if sdk_messages.is_empty() {
+    if local_messages.is_empty() {
         anyhow::bail!("cannot query model without at least one user or assistant message");
+    }
+    // CC sends the messages as it built them: `anthropic.beta.messages.create`
+    // writes the params object as JSON (`claude.ts:1822-1834`). They go as the
+    // body's `messages`, whole, and the typed params carry none. The SDK's
+    // typed request params cannot hold every block (a Files API source, a
+    // block only the beta API has, a citation's keys); converting to them is
+    // a trace diagnostic only (`convert_ok` / `convert_error`), made when
+    // tracing is on, and fails nothing.
+    let raw_messages = serde_json::to_value(&local_messages)?;
+    if super::api_trace::trace_level().is_enabled() {
+        let (sdk_compatible_messages, _) = strip_private_cache_extensions_for_sdk(&local_messages);
+        let _ = convert_local_messages_to_sdk(&sdk_compatible_messages, &trace);
     }
 
     let skip_global_cache_for_system_prompt = should_use_global_cache_scope()
@@ -2302,7 +2271,7 @@ fn build_sdk_message_create_plan(
 
     let params = anthropic_sdk::resources::beta::messages::BetaMessageCreateParams {
         max_tokens: max_tokens as i64,
-        messages: serde_json::from_value(serde_json::to_value(&sdk_messages)?)?,
+        messages: Vec::new(),
         model: normalize_model_string_for_api(&options.model),
         system,
         temperature,
@@ -2327,7 +2296,7 @@ fn build_sdk_message_create_plan(
     };
 
     let private_body_overrides = SdkPrivateBodyOverrides {
-        messages: private_messages,
+        messages: Some(raw_messages),
         system: private_system,
     };
     let effective_body = sdk_message_body_with_private_overrides(&params, &private_body_overrides)
@@ -2338,7 +2307,7 @@ fn build_sdk_message_create_plan(
         "params_ready",
         serde_json::json!({
             "model": params.model,
-            "message_count": params.messages.len(),
+            "message_count": local_messages.len(),
             "tool_count": tool_count,
             "max_tokens": params.max_tokens,
             "params": effective_body.clone(),
@@ -2361,6 +2330,8 @@ fn build_sdk_message_create_plan(
     })
 }
 
+/// The plan's params object as the request sends it: the typed params with
+/// the messages and system overlaid (the request options' patches aside).
 #[cfg(test)]
 fn build_sdk_message_create_params(
     messages: &[Message],
@@ -2368,11 +2339,10 @@ fn build_sdk_message_create_params(
     thinking_config: &ThinkingConfig,
     tools: &[Tool],
     options: &Options,
-) -> anyhow::Result<anthropic_sdk::resources::beta::messages::BetaMessageCreateParams> {
-    Ok(
-        build_sdk_message_create_plan(messages, system_prompt, thinking_config, tools, options)?
-            .params,
-    )
+) -> anyhow::Result<JsonValue> {
+    let plan =
+        build_sdk_message_create_plan(messages, system_prompt, thinking_config, tools, options)?;
+    sdk_message_body_with_private_overrides(&plan.params, &plan.private_body_overrides)
 }
 
 fn strip_private_cache_extensions_for_sdk(messages: &[MessageParam]) -> (Vec<MessageParam>, bool) {
@@ -2420,23 +2390,38 @@ fn sdk_message_body_with_private_overrides(
     Ok(body)
 }
 
+/// The inverse of [`sdk_message_body_with_private_overrides`] for a body
+/// headed back into the typed params: its `messages` (left as `[]`, which
+/// the typed params require) and its `system`, to go as body patches.
+fn take_sdk_private_body_overrides(body: &mut JsonValue) -> SdkPrivateBodyOverrides {
+    let Some(object) = body.as_object_mut() else {
+        return SdkPrivateBodyOverrides::default();
+    };
+    SdkPrivateBodyOverrides {
+        messages: object.insert("messages".to_string(), JsonValue::Array(Vec::new())),
+        system: object.remove("system"),
+    }
+}
+
+/// Puts the body's `messages` and `system` ahead of the request's other
+/// patches: CC spreads `...extraBodyParams` after them (`claude.ts:1701`,
+/// `:1723`), so a `CLAUDE_CODE_EXTRA_BODY` key of the same name wins.
 fn apply_sdk_private_body_overrides(
     request_options: &mut anthropic_sdk::RequestOptions,
     overrides: &SdkPrivateBodyOverrides,
 ) {
+    let mut patches = Vec::new();
     if let Some(messages) = overrides.messages.as_ref() {
-        request_options
-            .json_body_patches
-            .push(anthropic_sdk::JsonBodyPatch::set(
-                "messages",
-                messages.clone(),
-            ));
+        patches.push(anthropic_sdk::JsonBodyPatch::set(
+            "messages",
+            messages.clone(),
+        ));
     }
     if let Some(system) = overrides.system.as_ref() {
-        request_options
-            .json_body_patches
-            .push(anthropic_sdk::JsonBodyPatch::set("system", system.clone()));
+        patches.push(anthropic_sdk::JsonBodyPatch::set("system", system.clone()));
     }
+    patches.append(&mut request_options.json_body_patches);
+    request_options.json_body_patches = patches;
 }
 
 /// Rust carrier for CC `queryModelWithStreaming(...)`'s closure-captured
@@ -2490,6 +2475,15 @@ fn build_sdk_message_request_options(
         base.headers = Some(headers);
     }
 
+    // In CC's order (`claude.ts:1718-1726`): `context_management`, then
+    // `...extraBodyParams`, which can overwrite it, then `output_config`.
+    if let Some(context_management) = plan.context_management {
+        base.json_body_patches
+            .push(anthropic_sdk::JsonBodyPatch::set(
+                "context_management",
+                context_management,
+            ));
+    }
     for (key, value) in plan.extra_body_params {
         base.json_body_patches
             .push(anthropic_sdk::JsonBodyPatch::set(key, value));
@@ -2499,13 +2493,6 @@ fn build_sdk_message_request_options(
             .push(anthropic_sdk::JsonBodyPatch::set(
                 "output_config",
                 JsonValue::Object(plan.output_config),
-            ));
-    }
-    if let Some(context_management) = plan.context_management {
-        base.json_body_patches
-            .push(anthropic_sdk::JsonBodyPatch::set(
-                "context_management",
-                context_management,
             ));
     }
 
@@ -2977,7 +2964,8 @@ impl ActiveClaudeStreamBlock {
         match block {
             Block::Text { text, .. } => Self::Text(text),
             // CC keeps a whole block's `signature` as it came, `null` or left
-            // out; the typed carrier has `""` for both until #11a A′.
+            // out; the typed thinking carrier has no such state and holds
+            // `""` for both.
             Block::Thinking {
                 thinking,
                 signature,
@@ -4076,6 +4064,11 @@ async fn open_sdk_message_stream_with_retry(
                 )
                 .map_err(crate::services::api::with_retry::RetryableError::Other)?;
                 apply_sdk_private_body_overrides(&mut request_options, &private_body_overrides);
+                let message_count = private_body_overrides
+                    .messages
+                    .as_ref()
+                    .and_then(JsonValue::as_array)
+                    .map_or(0, Vec::len);
 
                 // CC `claude.ts:1810-1830`: a client request id the error log
                 // can name even when a timeout leaves no server id;
@@ -4121,7 +4114,7 @@ async fn open_sdk_message_stream_with_retry(
                     serde_json::json!({
                         "model": attempt_options.model,
                         "stream": true,
-                        "message_count": params.messages.len(),
+                        "message_count": message_count,
                     }),
                 );
                 Ok((stream, params.max_tokens))
@@ -5423,6 +5416,11 @@ async fn execute_non_streaming_request_with_initial_consecutive_529_errors(
                 request_options.timeout =
                     Some(std::time::Duration::from_millis(fallback_timeout_ms));
                 request_options.max_retries = Some(0);
+                // The messages and system go as the streaming request's do,
+                // as body patches ahead of the extra body params: the typed
+                // params cannot hold every block.
+                let overrides = take_sdk_private_body_overrides(&mut body);
+                apply_sdk_private_body_overrides(&mut request_options, &overrides);
                 let mut params: anthropic_sdk::resources::beta::messages::BetaMessageCreateParams =
                     serde_json::from_value(body).map_err(|error| {
                         crate::services::api::with_retry::RetryableError::Other(anyhow::anyhow!(
@@ -6297,6 +6295,57 @@ mod tests {
         assert!(assistant_blocks[0].get("cache_control").is_some());
     }
 
+    /// CC sends the messages as it built them (`claude.ts:1822-1834`): a
+    /// block the SDK's typed request params do not describe, such as the
+    /// Files API image an SDK host sends, goes in the body as it is, where
+    /// converting to the typed params failed the request.
+    #[test]
+    fn a_block_the_typed_request_params_do_not_describe_is_sent_as_it_is() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
+        let image = serde_json::json!(
+            {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+        );
+        let messages = vec![Message::User(UserMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![
+                crate::types::message::UserContent::from_content_block(image.clone(), false),
+                crate::types::message::UserContent::Text("what is this".to_string()),
+            ],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        })];
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+
+        let plan = build_sdk_message_create_plan(
+            &messages,
+            &Vec::new(),
+            &ThinkingConfig::Disabled,
+            &[],
+            &options,
+        )
+        .expect("the request is planned");
+        let mut request_options = anthropic_sdk::RequestOptions::default();
+        apply_sdk_private_body_overrides(&mut request_options, &plan.private_body_overrides);
+        let mut sent = serde_json::to_value(&plan.params).unwrap();
+        request_options.apply_json_body_patches(&mut sent).unwrap();
+        let blocks = sent["messages"][0]["content"].as_array().unwrap();
+        assert!(blocks.contains(&image), "{sent}");
+    }
+
     #[test]
     fn sdk_request_adapter_overlays_private_cached_mc_blocks_without_widening_sdk_types() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -6382,23 +6431,9 @@ mod tests {
             &options,
         )
         .expect("SDK request plan");
+        // The typed params carry no messages: they all go as the body patch.
         let typed_body = serde_json::to_value(&plan.params).expect("typed body serialize");
-        let typed_blocks = typed_body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|message| message["content"].as_array().into_iter().flatten())
-            .collect::<Vec<_>>();
-        assert!(
-            typed_blocks
-                .iter()
-                .all(|block| block.get("cache_reference").is_none())
-        );
-        assert!(
-            !typed_blocks
-                .iter()
-                .any(|block| block["type"] == "cache_edits")
-        );
+        assert_eq!(typed_body["messages"], serde_json::json!([]));
 
         let effective_body =
             sdk_message_body_with_private_overrides(&plan.params, &plan.private_body_overrides)
@@ -8080,6 +8115,106 @@ mod tests {
 
         crate::utils::process_env::remove("CLAUDE_CODE_EXTRA_BODY");
         crate::utils::betas::clear_betas_caches();
+    }
+
+    /// CC's params object (`claude.ts:1700-1727`) has `messages`, `system`
+    /// and `context_management` before `...extraBodyParams`, and
+    /// `output_config` after it: a `CLAUDE_CODE_EXTRA_BODY` key overwrites
+    /// the first three, and `output_config`, built on the extra one,
+    /// overwrites it.
+    #[test]
+    fn the_extra_body_overwrites_what_cc_spreads_before_it() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
+        crate::utils::process_env::remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS");
+        crate::utils::betas::clear_betas_caches();
+        crate::services::analytics::growthbook::reset_growth_book();
+        // As in the test above: thinking summaries kept, so
+        // `context_management` is sent.
+        let _interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
+        crate::bootstrap::state::set_is_interactive(false);
+        crate::utils::process_env::set(
+            "CLAUDE_CODE_EXTRA_BODY",
+            r#"{"messages":"extra","system":"extra","context_management":"extra","output_config":{"other":true}}"#,
+        );
+
+        let messages = vec![Message::User(UserMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::UserContent::Text("hi".to_string())],
+            is_compact_summary: false,
+            plan_content: None,
+            image_paste_ids: None,
+            is_visible_in_transcript_only: false,
+            mcp_meta: None,
+            source_tool_assistant_uuid: None,
+            permission_mode: None,
+            origin: None,
+            summarize_metadata: None,
+        })];
+        let mut options = Options::new(
+            "claude-sonnet-4-6".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        options.effort_value = Some(EffortValue::Named("high".to_string()));
+
+        let mut request_options = build_sdk_message_request_options(
+            &messages,
+            &ThinkingConfig::Enabled {
+                budget_tokens: Some(1024),
+            },
+            &options,
+            &sdk_request_beta_capture_for_testing(&[], &options),
+            None,
+            anthropic_sdk::RequestOptions::default(),
+        )
+        .expect("request options build");
+        apply_sdk_private_body_overrides(
+            &mut request_options,
+            &SdkPrivateBodyOverrides {
+                messages: Some(serde_json::json!("planned")),
+                system: Some(serde_json::json!("planned")),
+            },
+        );
+        let mut body = serde_json::json!({});
+        request_options.apply_json_body_patches(&mut body).unwrap();
+
+        // An extra `output_config` that is not an object stays among the
+        // extra params; CC's own, with the effort, still comes after it.
+        crate::utils::process_env::set("CLAUDE_CODE_EXTRA_BODY", r#"{"output_config":null}"#);
+        let null_extra = build_sdk_message_request_options(
+            &messages,
+            &ThinkingConfig::Enabled {
+                budget_tokens: Some(1024),
+            },
+            &options,
+            &sdk_request_beta_capture_for_testing(&[], &options),
+            None,
+            anthropic_sdk::RequestOptions::default(),
+        )
+        .expect("request options build");
+        let mut null_extra_body = serde_json::json!({});
+        null_extra
+            .apply_json_body_patches(&mut null_extra_body)
+            .unwrap();
+        crate::utils::process_env::remove("CLAUDE_CODE_EXTRA_BODY");
+        crate::utils::betas::clear_betas_caches();
+        assert_eq!(
+            null_extra_body["output_config"],
+            serde_json::json!({"effort": "high"})
+        );
+
+        assert_eq!(body["messages"], "extra");
+        assert_eq!(body["system"], "extra");
+        assert_eq!(body["context_management"], "extra");
+        // CC's `output_config` starts from the extra one (`claude.ts:1559-1561`)
+        // and adds the effort, so it holds both.
+        assert_eq!(
+            body["output_config"],
+            serde_json::json!({"other": true, "effort": "high"})
+        );
     }
 
     #[test]
@@ -10356,6 +10491,8 @@ mod tests {
         acks: tokio::sync::mpsc::UnboundedSender<u32>,
         first_request: tokio::sync::oneshot::Receiver<()>,
         server: tokio::task::JoinHandle<()>,
+        /// Each request's JSON body, in the order they arrived.
+        bodies: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     }
 
     impl RetryStub {
@@ -10365,6 +10502,8 @@ mod tests {
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             let (acks, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
             let (first_request_tx, first_request) = tokio::sync::oneshot::channel();
+            let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = bodies.clone();
             let server = tokio::spawn(async move {
                 let mut first_request_tx = Some(first_request_tx);
                 let mut acknowledged = 0u32;
@@ -10398,6 +10537,9 @@ mod tests {
                             return;
                         }
                         request.extend_from_slice(&buffer[..count]);
+                    }
+                    if let Ok(body) = serde_json::from_slice(&request[body_start..]) {
+                        received.lock().unwrap().push(body);
                     }
                     if let Some(tx) = first_request_tx.take() {
                         let _ = tx.send(());
@@ -10540,6 +10682,7 @@ mod tests {
                 acks,
                 first_request,
                 server,
+                bodies,
             }
         }
 
@@ -10553,9 +10696,18 @@ mod tests {
             let messages = vec![Message::User(crate::utils::messages::create_user_message(
                 "hi".to_string(),
             ))];
+            self.open_messages(options, &messages).await
+        }
+
+        /// [`Self::open`] for these messages.
+        async fn open_messages(
+            &mut self,
+            options: &Options,
+            messages: &[Message],
+        ) -> tokio::sync::mpsc::Receiver<QueryModelStreamItem> {
             let system_prompt: SystemPrompt = Vec::new();
             let call = query_model_with_streaming(
-                &messages,
+                messages,
                 &system_prompt,
                 &ThinkingConfig::Disabled,
                 &[],
@@ -10908,6 +11060,65 @@ mod tests {
         crate::utils::config::set_test_global_config(None);
 
         assert_eq!(seen, ["streaming fallback", "assistant"]);
+    }
+
+    /// CC sends the messages as built to the stream and to its non-streaming
+    /// fallback alike (`claude.ts:1822-1834`, `:2650-2660`): a block the
+    /// typed request params do not describe is in both bodies, where the
+    /// request failed before it was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stream_and_its_fallback_send_the_messages_as_built() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(vec![StubReply::NotFound, StubReply::JsonMessage]).await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+        let image = serde_json::json!(
+            {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+        );
+        // The beta request types read this one, but write its nulls as
+        // left out.
+        let document = serde_json::json!({
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": "notes"},
+            "citations": null,
+            "title": null
+        });
+        let mut message = crate::utils::messages::create_user_message("what is this".to_string());
+        for block in [&document, &image] {
+            message.content.insert(
+                0,
+                crate::types::message::UserContent::from_content_block(block.clone(), false),
+            );
+        }
+
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let mut rx = stub
+            .open_messages(&options, &[Message::User(message)])
+            .await;
+        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        let bodies = stub.bodies.lock().unwrap().clone();
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["streaming fallback", "assistant"]);
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["stream"], true);
+        assert_eq!(bodies[1]["stream"], false);
+        for body in &bodies {
+            let blocks = body["messages"][0]["content"].as_array().unwrap();
+            assert!(blocks.contains(&image), "{body}");
+            assert!(blocks.contains(&document), "{body}");
+        }
     }
 
     /// The events `logEvent` queued under `name`, oldest first.
@@ -12369,9 +12580,11 @@ mod tests {
             &options,
         )
         .unwrap();
-        let payload = serde_json::to_value(plan.params).unwrap();
-        // CC messages.ts:1481-1529/2180/2411-2455, through actual SDK request
-        // construction (including role repair), without any HTTP/model call.
+        let payload =
+            sdk_message_body_with_private_overrides(&plan.params, &plan.private_body_overrides)
+                .unwrap();
+        // CC messages.ts:1481-1529/2180/2411-2455, through the request plan
+        // (including role repair), without any HTTP/model call.
         assert_eq!(
             payload["messages"],
             serde_json::json!([{"role":"user","content":[

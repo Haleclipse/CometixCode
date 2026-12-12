@@ -290,27 +290,6 @@ fn summarize_response(response: &Value) -> Value {
     })
 }
 
-/// Dump local (pre-SDK) messages when conversion fails.
-pub fn dump_local_messages_on_error(local_messages: &[Value], error: &str) {
-    if !dump_enabled() && !crate::services::api::api_trace::trace_level().is_enabled() {
-        return;
-    }
-    if !dump_enabled() {
-        return;
-    }
-    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let file_path = get_dump_prompts_path(None);
-    let payload = json!({
-        "type": "local_messages_error",
-        "timestamp": ts,
-        "error": error,
-        "messages": crate::services::api::api_trace::redact_value(Value::Array(local_messages.to_vec())),
-    });
-    if let Ok(line) = serde_json::to_string(&payload) {
-        append_entries(&file_path, &[line]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
