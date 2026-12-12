@@ -197,10 +197,9 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
                 content: vec![
-                    AssistantContent::Thinking {
-                        text: "ignored".to_string(),
-                        signature: String::new(),
-                    },
+                    AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+                        "ignored", "",
+                    )),
                     AssistantContent::Text("recent".to_string().into()),
                 ],
                 model: None,

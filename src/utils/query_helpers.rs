@@ -679,9 +679,7 @@ pub(crate) fn assistant_content_value(
     match content {
         // CC's SDK output is `message: _.message` (`queryHelpers.ts:101-117`).
         AssistantContent::Text(text) => Some(text.to_block()),
-        AssistantContent::Thinking { text, signature } => Some(serde_json::json!({
-            "type":"thinking", "thinking":text, "signature":signature
-        })),
+        AssistantContent::Thinking(thinking) => Some(thinking.to_block()),
         AssistantContent::RedactedThinking { data } => {
             Some(serde_json::json!({"type":"redacted_thinking","data":data}))
         }
@@ -1070,6 +1068,24 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&assistant_content_value(&content).unwrap()).unwrap(),
             kept
+        );
+    }
+
+    /// A thinking block is output as it is held (`queryHelpers.ts:101-117`):
+    /// its `signature` `null` too, and its other keys, in order.
+    #[test]
+    fn an_sdk_thinking_block_has_the_keys_it_came_with() {
+        let raw = r#"{"type":"thinking","thinking":"t","signature":null,"k":1}"#;
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let content = crate::types::message::AssistantContent::Thinking(
+            crate::types::message::ThinkingBlockParam::with_block_keys(
+                "t".to_string(),
+                value.as_object().unwrap(),
+            ),
+        );
+        assert_eq!(
+            serde_json::to_string(&assistant_content_value(&content).unwrap()).unwrap(),
+            raw
         );
     }
 

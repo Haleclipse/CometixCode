@@ -12081,9 +12081,11 @@ mod tests {
             stop_reason: Some(StopReason::EndTurn),
             usage: None,
         };
-        let thinking = || AssistantContent::Thinking {
-            text: "reasoning".to_string(),
-            signature: "sig".to_string(),
+        let thinking = || {
+            AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+                "reasoning",
+                "sig",
+            ))
         };
         let text = || AssistantContent::Text("visible".to_string().into());
         let rendered = assistant(vec![thinking(), text()]);
@@ -24667,10 +24669,9 @@ mod tests {
         .await;
 
         let mut thinking = crate::utils::messages::create_assistant_message(String::new());
-        thinking.content = vec![crate::types::message::AssistantContent::Thinking {
-            text: "LIVE_THOUGHT".to_string(),
-            signature: String::new(),
-        }];
+        thinking.content = vec![crate::types::message::AssistantContent::Thinking(
+            crate::types::message::ThinkingBlockParam::new("LIVE_THOUGHT", ""),
+        )];
         query_events
             .send(QueryEvent::Message(Message::Assistant(thinking)))
             .await

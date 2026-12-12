@@ -1265,19 +1265,13 @@ fn transcript_assistant_content_blocks(
                         block.as_object()?,
                     ),
                 )),
-                Some("thinking") => Some(crate::types::message::AssistantContent::Thinking {
-                    text: block
-                        .get("thinking")
-                        .or_else(|| block.get("text"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    signature: block
-                        .get("signature")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                }),
+                // CC reads the block back as written: its `signature` (`null`
+                // or left out too) and other keys with it.
+                Some("thinking") => Some(crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::from_transcript_block(
+                        block.as_object()?,
+                    ),
+                )),
                 Some("redacted_thinking") => {
                     Some(crate::types::message::AssistantContent::RedactedThinking {
                         data: block
@@ -5111,9 +5105,7 @@ fn typed_message_entry(
                 .map(|block| match block {
                     // CC writes `...message` (`sessionStorage.ts:1038-1062`).
                     AssistantContent::Text(text) => text.to_block(),
-                    AssistantContent::Thinking { text, signature } => serde_json::json!({
-                        "type":"thinking","thinking":text,"signature":signature
-                    }),
+                    AssistantContent::Thinking(thinking) => thinking.to_block(),
                     AssistantContent::RedactedThinking { data } => serde_json::json!({
                         "type":"redacted_thinking","data":data
                     }),
@@ -6479,6 +6471,53 @@ mod tests {
         );
     }
 
+    /// A thinking block goes through the transcript as it is held
+    /// (`sessionStorage.ts:1039-1062`, `:3614-3646`): its `signature` a
+    /// string, `null` or left out, and its other keys, in order, read back
+    /// by both readers.
+    #[test]
+    fn a_thinking_block_s_keys_go_through_the_transcript() {
+        use crate::types::message::{AssistantContent, ThinkingBlockParam};
+        for raw in [
+            r#"{"type":"thinking","thinking":"t","signature":null,"k":1}"#,
+            r#"{"type":"thinking","thinking":"t","k":1}"#,
+        ] {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let content = AssistantContent::Thinking(ThinkingBlockParam::with_block_keys(
+                "t".to_string(),
+                value.as_object().unwrap(),
+            ));
+            let message = crate::types::message::Message::Assistant(
+                crate::types::message::AssistantMessage {
+                    uuid: Uuid::new_v4().to_string(),
+                    timestamp: chrono::Utc::now(),
+                    content: vec![content.clone()],
+                    model: Some("claude-test".to_string()),
+                    stop_reason: None,
+                    usage: None,
+                },
+            );
+            let (entry, _) = typed_message_entry(&message).unwrap();
+            assert_eq!(
+                serde_json::to_string(&entry["message"]["content"][0]).unwrap(),
+                raw
+            );
+            assert_eq!(
+                transcript_assistant_content_blocks(&entry["message"]["content"]),
+                vec![content.clone()]
+            );
+            let restored = crate::utils::conversation::into_typed_messages(vec![entry]);
+            assert!(
+                matches!(
+                    restored.as_slice(),
+                    [crate::types::message::Message::Assistant(assistant)]
+                        if assistant.content.first() == Some(&content)
+                ),
+                "{restored:?}"
+            );
+        }
+    }
+
     /// CC writes a user message as it holds it (`sessionStorage.ts:1039-1062`)
     /// and reads it back unchanged: a text block, meta or not, keeps its other
     /// keys in order through the transcript, read back by both readers.
@@ -7179,10 +7218,9 @@ mod tests {
         let messages = vec![
             make(
                 "assistant-thinking",
-                crate::types::message::AssistantContent::Thinking {
-                    text: "reasoning".to_string(),
-                    signature: "sig".to_string(),
-                },
+                crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("reasoning", "sig"),
+                ),
             ),
             make(
                 "assistant-text",
@@ -7226,10 +7264,9 @@ mod tests {
     /// to `text`.
     #[test]
     fn a_signature_only_thinking_block_round_trips_through_the_transcript() {
-        let thinking = crate::types::message::AssistantContent::Thinking {
-            text: String::new(),
-            signature: "sig_only".to_string(),
-        };
+        let thinking = crate::types::message::AssistantContent::Thinking(
+            crate::types::message::ThinkingBlockParam::new("", "sig_only"),
+        );
         let message =
             crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
                 uuid: "assistant-signature-only".to_string(),

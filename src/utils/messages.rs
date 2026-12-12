@@ -1990,8 +1990,8 @@ pub fn streaming_thinking_from_message(
         return None;
     };
     assistant.content.iter().find_map(|block| match block {
-        crate::types::message::AssistantContent::Thinking { text, .. } => Some(StreamingThinking {
-            thinking: text.clone(),
+        crate::types::message::AssistantContent::Thinking(block) => Some(StreamingThinking {
+            thinking: block.thinking.clone(),
             is_streaming: false,
             streaming_ended_at: Some(now_ms),
         }),
@@ -4442,10 +4442,9 @@ mod tests {
 
         let messages = vec![
             assistant_row(vec![AssistantContent::Text("   ".to_string().into())]),
-            assistant_row(vec![AssistantContent::Thinking {
-                text: "hidden".to_string(),
-                signature: String::new(),
-            }]),
+            assistant_row(vec![AssistantContent::Thinking(
+                crate::types::message::ThinkingBlockParam::new("hidden", ""),
+            )]),
             user_row("continue"),
         ];
 
@@ -4491,10 +4490,10 @@ mod tests {
 
         let blank_plus_thinking = assistant_row(vec![
             AssistantContent::Text("\n\n".to_string().into()),
-            AssistantContent::Thinking {
-                text: "reasoning".to_string(),
-                signature: String::new(),
-            },
+            AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+                "reasoning",
+                "",
+            )),
         ]);
         let two_blanks = assistant_row(vec![
             AssistantContent::Text("\n\n".to_string().into()),
@@ -4518,10 +4517,10 @@ mod tests {
         use crate::types::message::AssistantContent;
 
         let mixed = assistant_row(vec![
-            AssistantContent::Thinking {
-                text: "reasoning".to_string(),
-                signature: String::new(),
-            },
+            AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+                "reasoning",
+                "",
+            )),
             AssistantContent::Text("answer".to_string().into()),
         ]);
         let redacted_only = assistant_row(vec![AssistantContent::RedactedThinking {
@@ -4557,9 +4556,11 @@ mod tests {
                 ),
             )
         };
-        let thinking = || AssistantContent::Thinking {
-            text: "reasoning".to_string(),
-            signature: "sig".to_string(),
+        let thinking = || {
+            AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+                "reasoning",
+                "sig",
+            ))
         };
         let redacted = || AssistantContent::RedactedThinking {
             data: "opaque".to_string(),
@@ -5241,10 +5242,8 @@ mod tests {
     #[test]
     fn the_request_trims_trailing_thinking_and_fills_empty_assistants_like_official() {
         use crate::types::message::AssistantContent;
-        let thinking = || AssistantContent::Thinking {
-            text: "r".to_string(),
-            signature: "s".to_string(),
-        };
+        let thinking =
+            || AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new("r", "s"));
         let envelope = || {
             AssistantContent::MessageIdentity(crate::types::message::AssistantMessageIdentity::new(
                 None,
@@ -5840,10 +5839,9 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    crate::types::message::AssistantContent::Thinking {
-                        text: "hidden reasoning".to_string(),
-                        signature: String::new(),
-                    },
+                    crate::types::message::AssistantContent::Thinking(
+                        crate::types::message::ThinkingBlockParam::new("hidden reasoning", ""),
+                    ),
                     crate::types::message::AssistantContent::RedactedThinking {
                         data: "redacted".to_string(),
                     },
@@ -7357,10 +7355,9 @@ mod attachment_completion_tests {
                 ),
             )
         };
-        let thinking = streamed(crate::types::message::AssistantContent::Thinking {
-            text: "pondering".to_string(),
-            signature: "sig".to_string(),
-        });
+        let thinking = streamed(crate::types::message::AssistantContent::Thinking(
+            crate::types::message::ThinkingBlockParam::new("pondering", "sig"),
+        ));
         let normalized = normalize_messages_for_api(vec![
             user_with("u0", vec![UserContent::Text("first".into())]),
             thinking,

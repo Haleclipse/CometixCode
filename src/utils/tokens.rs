@@ -94,7 +94,7 @@ pub fn get_assistant_message_content_length(message: &AssistantMessage) -> usize
         .iter()
         .map(|content| match content {
             AssistantContent::Text(text) => text.len(),
-            AssistantContent::Thinking { text, .. } => text.len(),
+            AssistantContent::Thinking(thinking) => thinking.thinking.len(),
             AssistantContent::RedactedThinking { data } => data.len(),
             AssistantContent::ToolUse(tool_use) => tool_use.input.to_string().len(),
             AssistantContent::ServerToolUse(_)

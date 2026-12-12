@@ -284,7 +284,9 @@ fn rough_token_count_estimation_for_block(block: RoughTokenBlock<'_>) -> i64 {
         },
         RoughTokenBlock::Assistant(content) => match content {
             AssistantContent::Text(text) => rough_token_count_estimation(text),
-            AssistantContent::Thinking { text, .. } => rough_token_count_estimation(text),
+            AssistantContent::Thinking(thinking) => {
+                rough_token_count_estimation(&thinking.thinking)
+            }
             AssistantContent::RedactedThinking { data } => rough_token_count_estimation(data),
             AssistantContent::ToolUse(tool_use) => {
                 rough_token_count_estimation(&format!("{}{}", tool_use.name, tool_use.input))

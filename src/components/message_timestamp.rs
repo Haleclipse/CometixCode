@@ -87,10 +87,9 @@ mod tests {
         let no_text = Message::Assistant(AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![AssistantContent::Thinking {
-                text: "thought".to_string(),
-                signature: String::new(),
-            }],
+            content: vec![AssistantContent::Thinking(
+                crate::types::message::ThinkingBlockParam::new("thought", ""),
+            )],
             model: None,
             stop_reason: None,
             usage: None,

@@ -1139,10 +1139,10 @@ mod tests {
             usage: None,
         };
         let text = |text: &str| AssistantContent::Text(text.to_string().into());
-        let thinking = AssistantContent::Thinking {
-            text: "pondering".to_string(),
-            signature: String::new(),
-        };
+        let thinking = AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+            "pondering",
+            "",
+        ));
 
         assert_eq!(
             last_assistant_message_text(&[], &[assistant(vec![text("\n\nDone.\n")])]).as_deref(),

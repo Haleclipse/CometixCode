@@ -744,20 +744,156 @@ mod text_block_param_serde {
     }
 }
 
+/// Maps to: CC's assistant thinking block, as the API sends it
+/// (`BetaThinkingBlock`, SDK `resources/beta/messages/messages.d.ts`) and as
+/// CC sends it back (`ThinkingBlockParam`). A streamed one is
+/// `{...content_block_start's block, thinking: '', signature: ''}` with its
+/// deltas (`claude.ts:2030-2037`, `:2127-2162`); a whole one, from a
+/// non-streaming response, is the block as it came
+/// (`normalizeContentFromAPI`'s `default`, `utils/messages.ts:2651`), its
+/// `signature` a string, `null` or left out. Here `thinking` is the thinking
+/// and `rest` holds the block's other keys (all but `type` and `thinking`),
+/// `signature` among them as it came, in the order received (a block the
+/// SDK's types read has `signature` first, then its undeclared keys: the
+/// wire's order through the SDK is W4's).
+///
+/// It has no `Serialize` of its own, so a site that writes a thinking block
+/// chooses what it writes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThinkingBlockParam {
+    pub thinking: String,
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ThinkingBlockParam {
+    /// A block with this thinking and this signature, and no other keys.
+    pub fn new(thinking: impl Into<String>, signature: impl Into<String>) -> Self {
+        let mut rest = serde_json::Map::new();
+        rest.insert(
+            "signature".to_string(),
+            serde_json::Value::String(signature.into()),
+        );
+        Self {
+            thinking: thinking.into(),
+            rest,
+        }
+    }
+
+    /// `thinking`, with the other keys of the block it came in (all but
+    /// `type` and `thinking`), as an API or transcript block has them.
+    pub fn with_block_keys(
+        thinking: String,
+        block: &serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        let rest = block
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "type" | "thinking"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Self { thinking, rest }
+    }
+
+    /// A transcript's thinking block, read back as written. A block without
+    /// a string `thinking` takes its `text` instead (a form the port wrote
+    /// before; that key is then not one of the block's own).
+    pub fn from_transcript_block(block: &serde_json::Map<String, serde_json::Value>) -> Self {
+        match block.get("thinking").and_then(serde_json::Value::as_str) {
+            Some(thinking) => Self::with_block_keys(thinking.to_string(), block),
+            None => {
+                let mut read = Self::with_block_keys(
+                    block
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    block,
+                );
+                read.rest.shift_remove("text");
+                read
+            }
+        }
+    }
+
+    /// The signature when the block has a string one; `""` when it is `null`
+    /// or left out.
+    pub fn signature(&self) -> &str {
+        self.rest
+            .get("signature")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    }
+
+    /// `contentBlock.signature = delta.signature` (`claude.ts:2146`): in
+    /// place when the block has the key, last otherwise.
+    pub fn set_signature(&mut self, signature: String) {
+        self.rest.insert(
+            "signature".to_string(),
+            serde_json::Value::String(signature),
+        );
+    }
+
+    /// The block as CC writes and sends it: `type`, `thinking`, then the
+    /// other keys in the order received.
+    pub fn to_block(&self) -> serde_json::Value {
+        let mut block = serde_json::Map::with_capacity(self.rest.len() + 2);
+        block.insert("type".to_string(), serde_json::Value::from("thinking"));
+        block.insert(
+            "thinking".to_string(),
+            serde_json::Value::from(self.thinking.as_str()),
+        );
+        for (key, value) in &self.rest {
+            block.insert(key.clone(), value.clone());
+        }
+        serde_json::Value::Object(block)
+    }
+}
+
+/// The derived serde form of `AssistantContent::Thinking`, which no file or
+/// request uses: `{"text": …}` and the block's other keys, the form it has
+/// always had (`{"text", "signature"}` for a block with only its signature);
+/// read back the same way.
+mod thinking_block_param_serde {
+    use serde::ser::SerializeMap;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::ThinkingBlockParam;
+
+    pub fn serialize<S: Serializer>(
+        block: &ThinkingBlockParam,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(block.rest.len() + 1))?;
+        map.serialize_entry("text", &block.thinking)?;
+        for (key, value) in &block.rest {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ThinkingBlockParam, D::Error> {
+        #[derive(Deserialize)]
+        struct Form {
+            text: String,
+            #[serde(flatten)]
+            rest: serde_json::Map<String, serde_json::Value>,
+        }
+        let Form { text, rest } = Form::deserialize(deserializer)?;
+        Ok(ThinkingBlockParam {
+            thinking: text,
+            rest,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssistantContent {
     Text(#[serde(with = "text_block_param_serde")] TextBlockParam),
-    /// Maps to Anthropic `ThinkingBlock` / `ThinkingBlockParam`.
-    ///
-    /// `signature` is required when replaying assistant thinking into the next
-    /// request (CC `assistantMessageToMessageParam` spreads the whole block).
-    /// Stream start may omit it; CC initializes `signature: ''` and fills via
-    /// `signature_delta`. `#[serde(default)]` keeps old sessions loadable.
-    Thinking {
-        text: String,
-        #[serde(default)]
-        signature: String,
-    },
+    /// Maps to Anthropic `ThinkingBlock` / `ThinkingBlockParam`, held as
+    /// [`ThinkingBlockParam`]: CC `assistantMessageToMessageParam` spreads the
+    /// whole block into the next request.
+    Thinking(#[serde(with = "thinking_block_param_serde")] ThinkingBlockParam),
     RedactedThinking {
         data: String,
     },
@@ -2150,6 +2286,74 @@ mod tests {
             );
         }
         assert!(serde_json::from_value::<AssistantContent>(json!({"Text": {"text": 1}})).is_err());
+    }
+
+    /// The thinking carrier holds the block's other keys as they came, its
+    /// `signature` a string, `null` or left out among them, and writes
+    /// `type`, `thinking`, then them in order; a signature delta replaces the
+    /// key in place, or adds it last (`{...cb, signature}`).
+    #[test]
+    fn a_thinking_block_keeps_its_signature_and_keys_as_they_came() {
+        use serde_json::json;
+        let block = |raw: &str| -> serde_json::Value { serde_json::from_str(raw).unwrap() };
+        let read = |raw: &str| {
+            let value = block(raw);
+            ThinkingBlockParam::with_block_keys(
+                value["thinking"].as_str().unwrap().to_string(),
+                value.as_object().unwrap(),
+            )
+        };
+        let written =
+            |carrier: &ThinkingBlockParam| serde_json::to_string(&carrier.to_block()).unwrap();
+        for raw in [
+            r#"{"type":"thinking","thinking":"t","signature":"s","k":1}"#,
+            r#"{"type":"thinking","thinking":"t","signature":null,"k":1}"#,
+            r#"{"type":"thinking","thinking":"t","k":1}"#,
+        ] {
+            assert_eq!(written(&read(raw)), raw);
+        }
+        assert_eq!(
+            read(r#"{"type":"thinking","thinking":"t","signature":null}"#).signature(),
+            ""
+        );
+
+        let mut started = read(r#"{"type":"thinking","thinking":"t","signature":"s","k":1}"#);
+        started.set_signature("sig".to_string());
+        assert_eq!(
+            written(&started),
+            r#"{"type":"thinking","thinking":"t","signature":"sig","k":1}"#
+        );
+        let mut unsigned = read(r#"{"type":"thinking","thinking":"t","k":1}"#);
+        unsigned.set_signature("sig".to_string());
+        assert_eq!(
+            written(&unsigned),
+            r#"{"type":"thinking","thinking":"t","k":1,"signature":"sig"}"#
+        );
+
+        // A transcript block the port wrote with `text` reads it as the thinking.
+        let legacy = ThinkingBlockParam::from_transcript_block(
+            block(r#"{"type":"thinking","text":"old","signature":"s"}"#)
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(
+            written(&legacy),
+            r#"{"type":"thinking","thinking":"old","signature":"s"}"#
+        );
+
+        // The derived form, which nothing persists, is the one it has had.
+        let plain = AssistantContent::Thinking(ThinkingBlockParam::new("t", "s"));
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"Thinking": {"text": "t", "signature": "s"}})
+        );
+        assert_eq!(
+            serde_json::from_value::<AssistantContent>(
+                json!({"Thinking": {"text": "t", "signature": "s"}})
+            )
+            .unwrap(),
+            plain
+        );
     }
 
     /// `UserContent`'s derived serde form for both text variants, which

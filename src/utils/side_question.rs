@@ -201,10 +201,9 @@ mod tests {
             Message::Assistant(AssistantMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Thinking {
-                    text: "plan".into(),
-                    signature: String::new(),
-                }],
+                content: vec![AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("plan", ""),
+                )],
                 model: None,
                 stop_reason: None,
                 usage: None,

@@ -6087,10 +6087,9 @@ mod tests {
             tool_use_named("read-1", "toolu_read", "Read", "src/lib.rs"),
             RenderableMessage::assistant_block(
                 "thinking",
-                crate::types::message::AssistantContent::Thinking {
-                    text: "thinking".to_string(),
-                    signature: String::new(),
-                },
+                crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("thinking", ""),
+                ),
             ),
             tool_result("result-read", "toolu_read", ToolResultStatus::Error),
             RenderableMessage::assistant_block(
@@ -6321,10 +6320,9 @@ mod tests {
             },
             RenderableMessage::assistant_block(
                 "thinking",
-                crate::types::message::AssistantContent::Thinking {
-                    text: "skip".to_string(),
-                    signature: String::new(),
-                },
+                crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("skip", ""),
+                ),
             ),
             RenderableMessage::assistant_block(
                 "a1",
@@ -6341,10 +6339,9 @@ mod tests {
     fn thinking_row(uuid: &str, text: &str) -> RenderableMessage {
         RenderableMessage::assistant_block(
             uuid,
-            crate::types::message::AssistantContent::Thinking {
-                text: text.to_string(),
-                signature: String::new(),
-            },
+            crate::types::message::AssistantContent::Thinking(
+                crate::types::message::ThinkingBlockParam::new(text, ""),
+            ),
         )
     }
 

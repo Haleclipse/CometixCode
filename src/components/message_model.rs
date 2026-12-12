@@ -61,10 +61,9 @@ mod tests {
             content: if has_text {
                 vec![AssistantContent::Text("hello".to_string().into())]
             } else {
-                vec![AssistantContent::Thinking {
-                    text: "thought".to_string(),
-                    signature: String::new(),
-                }]
+                vec![AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("thought", ""),
+                )]
             },
             model: model.map(ToString::to_string),
             stop_reason: Some(StopReason::EndTurn),

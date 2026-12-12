@@ -333,7 +333,10 @@ fn count_message_breakdown(messages: &[Message]) -> ContextMessageBreakdown {
                             text,
                             ..
                         })
-                        | AssistantContent::Thinking { text, .. } => {
+                        | AssistantContent::Thinking(crate::types::message::ThinkingBlockParam {
+                            thinking: text,
+                            ..
+                        }) => {
                             breakdown.assistant_message_tokens +=
                                 crate::services::token_estimation::rough_token_count_estimation(
                                     text,

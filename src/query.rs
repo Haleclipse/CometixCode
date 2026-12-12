@@ -1614,8 +1614,8 @@ where
                         }
                         continue;
                     }
-                    crate::services::api::claude::ClaudeStreamItem::Thinking { text, .. } => {
-                        if text.is_empty() {
+                    crate::services::api::claude::ClaudeStreamItem::Thinking(block) => {
+                        if block.thinking.is_empty() {
                             continue;
                         }
                         // Maps to CC `utils/messages.ts` thinking_delta handling:
@@ -4446,8 +4446,8 @@ fn claude_stream_item_to_assistant_content(
         crate::services::api::claude::ClaudeStreamItem::Text(text) => {
             Some(crate::types::message::AssistantContent::Text(text.into()))
         }
-        crate::services::api::claude::ClaudeStreamItem::Thinking { text, signature } => {
-            Some(crate::types::message::AssistantContent::Thinking { text, signature })
+        crate::services::api::claude::ClaudeStreamItem::Thinking(block) => {
+            Some(crate::types::message::AssistantContent::Thinking(block))
         }
         crate::services::api::claude::ClaudeStreamItem::RedactedThinking(data) => {
             Some(crate::types::message::AssistantContent::RedactedThinking { data })
@@ -4654,9 +4654,9 @@ fn assistant_content_to_source_event_kind_with_status(
                 is_api_error_message: false,
             })
         }
-        crate::types::message::AssistantContent::Thinking { text, .. } => {
+        crate::types::message::AssistantContent::Thinking(block) => {
             Some(QuerySourceEventKind::AssistantThinking {
-                text,
+                text: block.thinking,
                 expanded: false,
             })
         }
@@ -4945,10 +4945,9 @@ impl QuerySourceEvent {
             }
             QuerySourceEventKind::AssistantThinking { text, expanded: _ } => assistant_message(
                 self.uuid,
-                vec![crate::types::message::AssistantContent::Thinking {
-                    text,
-                    signature: String::new(),
-                }],
+                vec![crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new(text, ""),
+                )],
             ),
             QuerySourceEventKind::AssistantRedactedThinking => assistant_message(
                 self.uuid,
@@ -5520,10 +5519,9 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    crate::types::message::AssistantContent::Thinking {
-                        text: "signed thinking".to_string(),
-                        signature: "sig".to_string(),
-                    },
+                    crate::types::message::AssistantContent::Thinking(
+                        crate::types::message::ThinkingBlockParam::new("signed thinking", "sig"),
+                    ),
                     crate::types::message::AssistantContent::Text("visible".to_string().into()),
                     crate::types::message::AssistantContent::RedactedThinking {
                         data: "signature".to_string(),
@@ -6439,10 +6437,12 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![
-                            crate::types::message::AssistantContent::Thinking {
-                                text: "signed thinking".to_string(),
-                                signature: "sig".to_string(),
-                            },
+                            crate::types::message::AssistantContent::Thinking(
+                                crate::types::message::ThinkingBlockParam::new(
+                                    "signed thinking",
+                                    "sig",
+                                ),
+                            ),
                             crate::types::message::AssistantContent::Text(
                                 "visible".to_string().into(),
                             ),
@@ -6638,10 +6638,12 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![
-                            crate::types::message::AssistantContent::Thinking {
-                                text: "signed thinking".to_string(),
-                                signature: "sig".to_string(),
-                            },
+                            crate::types::message::AssistantContent::Thinking(
+                                crate::types::message::ThinkingBlockParam::new(
+                                    "signed thinking",
+                                    "sig",
+                                ),
+                            ),
                             crate::types::message::AssistantContent::Text(
                                 "visible".to_string().into(),
                             ),
@@ -7079,10 +7081,9 @@ mod tests {
             let signal = signal.clone();
             Box::pin(async move {
                 tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                    crate::services::api::claude::ClaudeStreamItem::Thinking {
-                        text: "half a thought".to_string(),
-                        signature: String::new(),
-                    },
+                    crate::services::api::claude::ClaudeStreamItem::Thinking(
+                        crate::types::message::ThinkingBlockParam::new("half a thought", ""),
+                    ),
                 ))
                 .await
                 .ok();
@@ -12699,10 +12700,9 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![
-                            crate::types::message::AssistantContent::Thinking {
-                                text: "plan first".to_string(),
-                                signature: "sig".to_string(),
-                            },
+                            crate::types::message::AssistantContent::Thinking(
+                                crate::types::message::ThinkingBlockParam::new("plan first", "sig"),
+                            ),
                             crate::types::message::AssistantContent::Text(
                                 "I will read a file.".to_string().into(),
                             ),

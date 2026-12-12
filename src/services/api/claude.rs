@@ -130,15 +130,10 @@ pub enum ClaudeStreamItem {
     /// A text delta's preview, or a stopped text block with the keys it
     /// came with.
     Text(crate::types::message::TextBlockParam),
-    /// Thinking text (+ optional signature).
-    ///
-    /// Delta preview items use `signature: ""`. Completed blocks from
-    /// `content_block_stop` carry the signature accumulated from
-    /// `signature_delta` (CC `services/api/claude.ts`).
-    Thinking {
-        text: String,
-        signature: String,
-    },
+    /// A thinking delta's preview (`signature: ""`, no other keys), or a
+    /// stopped thinking block with the keys it came with and the signature
+    /// its `signature_delta`s set (CC `services/api/claude.ts`).
+    Thinking(crate::types::message::ThinkingBlockParam),
     RedactedThinking(String),
     ToolUse {
         id: String,
@@ -947,16 +942,10 @@ pub fn assistant_message_to_message_param(
             let mut block = match *content {
                 // CC sends the block back as it came (`utils/messages.ts:2241`).
                 AssistantContent::Text(text) => text.to_block(),
-                AssistantContent::Thinking { text, signature } => {
-                    // Maps to CC `assistantMessageToMessageParam`: spread the
-                    // full thinking block so `signature` is replayed on the
-                    // next request (even when empty after stream start init).
-                    serde_json::json!({
-                        "type": "thinking",
-                        "thinking": text,
-                        "signature": signature,
-                    })
-                }
+                // Maps to CC `assistantMessageToMessageParam`: the whole
+                // thinking block, its `signature` (empty after a stream's
+                // start, `null` or left out in a whole one) as it holds it.
+                AssistantContent::Thinking(thinking) => thinking.to_block(),
                 AssistantContent::RedactedThinking { data } => {
                     serde_json::json!({
                         "type": "redacted_thinking",
@@ -2891,10 +2880,9 @@ fn stream_item_for_delta(
         Delta::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
             // Preview-only; signature arrives via SignatureDelta on the active
             // block and is attached at content_block_stop.
-            Some(ClaudeStreamItem::Thinking {
-                text: thinking.clone(),
-                signature: String::new(),
-            })
+            Some(ClaudeStreamItem::Thinking(
+                crate::types::message::ThinkingBlockParam::new(thinking.clone(), ""),
+            ))
         }
         _ => None,
     }
@@ -2903,10 +2891,7 @@ fn stream_item_for_delta(
 #[derive(Debug)]
 enum ActiveClaudeStreamBlock {
     Text(crate::types::message::TextBlockParam),
-    Thinking {
-        thinking: String,
-        signature: String,
-    },
+    Thinking(crate::types::message::ThinkingBlockParam),
     RedactedThinking(String),
     ToolUse {
         id: String,
@@ -2952,17 +2937,24 @@ impl ActiveClaudeStreamBlock {
                 rest.extend(additional_properties);
                 Self::Text(crate::types::message::TextBlockParam { text, rest })
             }
-            // CC keeps a whole block's `signature` as it came, `null` or left
-            // out; the typed thinking carrier has no such state and holds
-            // `""` for both.
+            // CC keeps a whole block as it came (`normalizeContentFromAPI`'s
+            // `default`): its `signature` a string, `null` or left out, and
+            // any key the SDK's type does not declare.
             Block::Thinking {
                 thinking,
                 signature,
-                ..
-            } => Self::Thinking {
-                thinking,
-                signature: signature.into_option().unwrap_or_default(),
-            },
+                additional_properties,
+            } => {
+                let mut rest = serde_json::Map::new();
+                if !signature.is_unset() {
+                    rest.insert(
+                        "signature".to_string(),
+                        serde_json::to_value(&signature).unwrap_or(JsonValue::Null),
+                    );
+                }
+                rest.extend(additional_properties);
+                Self::Thinking(crate::types::message::ThinkingBlockParam { thinking, rest })
+            }
             Block::RedactedThinking { data, .. } => Self::RedactedThinking(data),
             Block::ToolUse {
                 id, input, name, ..
@@ -3017,10 +3009,13 @@ impl ActiveClaudeStreamBlock {
                 }
                 None => text("text").into(),
             }),
-            Some("thinking") => Self::Thinking {
-                thinking: text("thinking"),
-                signature: text("signature"),
-            },
+            Some("thinking") => Self::Thinking(match block.as_object() {
+                Some(object) => crate::types::message::ThinkingBlockParam::with_block_keys(
+                    text("thinking"),
+                    object,
+                ),
+                None => crate::types::message::ThinkingBlockParam::new(text("thinking"), ""),
+            }),
             // CC keeps it as it came (`default`), and every check of CC's
             // that excludes thinking reads its `type` (`claude.ts:659-661`,
             // `utils/messages.ts`); the port's checks read the variant.
@@ -3047,10 +3042,13 @@ impl ActiveClaudeStreamBlock {
                 text: String::new(),
                 rest: block.rest,
             }),
-            Self::Thinking { .. } => Self::Thinking {
-                thinking: String::new(),
-                signature: String::new(),
-            },
+            // `{...part.content_block, thinking: '', signature: ''}`
+            // (`claude.ts:2030-2037`): the start block's other keys kept.
+            Self::Thinking(mut block) => {
+                block.thinking.clear();
+                block.set_signature(String::new());
+                Self::Thinking(block)
+            }
             Self::ToolUse {
                 id,
                 name,
@@ -3100,21 +3098,21 @@ impl ActiveClaudeStreamBlock {
             }
             (_, Delta::TextDelta { .. }) => anyhow::bail!("Content block is not a text block"),
             (
-                Self::Thinking { thinking, .. },
+                Self::Thinking(block),
                 Delta::ThinkingDelta {
                     thinking: delta, ..
                 },
             ) => {
-                thinking.push_str(&delta);
+                block.thinking.push_str(&delta);
             }
             (
-                Self::Thinking { signature, .. },
+                Self::Thinking(block),
                 Delta::SignatureDelta {
                     signature: delta, ..
                 },
             ) => {
                 // Maps to CC: `contentBlock.signature = delta.signature`
-                *signature = delta;
+                block.set_signature(delta);
             }
             (_, Delta::ThinkingDelta { .. } | Delta::SignatureDelta { .. }) => {
                 anyhow::bail!("Content block is not a thinking block")
@@ -3164,13 +3162,7 @@ impl ActiveClaudeStreamBlock {
             Self::Text(text) => Some(ClaudeStreamItem::Text(text)),
             // CC yields every stopped block (`claude.ts:2171-2211`): a thinking
             // block with a signature and no text goes back to the API too.
-            Self::Thinking {
-                thinking,
-                signature,
-            } => Some(ClaudeStreamItem::Thinking {
-                text: thinking,
-                signature,
-            }),
+            Self::Thinking(block) => Some(ClaudeStreamItem::Thinking(block)),
             Self::RedactedThinking(data) => Some(ClaudeStreamItem::RedactedThinking(data)),
             Self::ToolUse {
                 id,
@@ -3234,8 +3226,8 @@ fn claude_stream_item_to_assistant_content(
         ClaudeStreamItem::Text(text) => {
             Some(crate::types::message::AssistantContent::Text(text.into()))
         }
-        ClaudeStreamItem::Thinking { text, signature } => {
-            Some(crate::types::message::AssistantContent::Thinking { text, signature })
+        ClaudeStreamItem::Thinking(block) => {
+            Some(crate::types::message::AssistantContent::Thinking(block))
         }
         ClaudeStreamItem::RedactedThinking(data) => {
             Some(crate::types::message::AssistantContent::RedactedThinking { data })
@@ -6084,10 +6076,9 @@ mod tests {
     #[test]
     fn content_block_stop_creates_distinct_typed_envelopes_with_shared_api_identity() {
         let first = assistant_message_for_completed_block(
-            crate::types::message::AssistantContent::Thinking {
-                text: "reasoning".to_string(),
-                signature: "sig".to_string(),
-            },
+            crate::types::message::AssistantContent::Thinking(
+                crate::types::message::ThinkingBlockParam::new("reasoning", "sig"),
+            ),
             Some("claude-test".to_string()),
             Some("req-shared".to_string()),
             Some("msg-shared".to_string()),
@@ -6892,10 +6883,9 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                crate::types::message::AssistantContent::Thinking {
-                    text: "internal reasoning".to_string(),
-                    signature: "sig_abc".to_string(),
-                },
+                crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("internal reasoning", "sig_abc"),
+                ),
                 crate::types::message::AssistantContent::Text("answer".to_string().into()),
             ],
             model: Some("claude-sonnet-4-20250514".to_string()),
@@ -6939,10 +6929,9 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                crate::types::message::AssistantContent::Thinking {
-                    text: "internal reasoning".to_string(),
-                    signature: String::new(),
-                },
+                crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("internal reasoning", ""),
+                ),
                 crate::types::message::AssistantContent::Text("answer".to_string().into()),
             ],
             model: Some("claude-sonnet-4-20250514".to_string()),
@@ -9864,7 +9853,8 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 started.into_item(),
-                Some(ClaudeStreamItem::Thinking { text, signature }) if text == "pondered" && signature == "sig"
+                Some(ClaudeStreamItem::Thinking(block))
+                    if block.thinking == "pondered" && block.signature() == "sig"
             ));
         }
 
@@ -12260,10 +12250,9 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>(),
             vec![
-                crate::types::message::AssistantContent::Thinking {
-                    text: "weighing".to_string(),
-                    signature: "sig_w".to_string(),
-                },
+                crate::types::message::AssistantContent::Thinking(
+                    crate::types::message::ThinkingBlockParam::new("weighing", "sig_w"),
+                ),
                 crate::types::message::AssistantContent::Raw(serde_json::json!(
                     { "type": "compaction", "content": "earlier turns" }
                 )),
@@ -12300,8 +12289,8 @@ mod tests {
             ActiveClaudeStreamBlock::started(block(serde_json::json!(
                 {"type": "thinking", "thinking": "x", "signature": "y"}
             ))),
-            ActiveClaudeStreamBlock::Thinking { thinking, signature }
-                if thinking.is_empty() && signature.is_empty()
+            ActiveClaudeStreamBlock::Thinking(block)
+                if block.thinking.is_empty() && block.signature().is_empty()
         ));
         // The `default` arm keeps the block as it came.
         assert!(matches!(
@@ -12370,6 +12359,107 @@ mod tests {
         ));
     }
 
+    /// A thinking block keeps the keys it came with. Streamed, it is
+    /// `{...start, thinking: '', signature: ''}` and its deltas
+    /// (`claude.ts:2030-2037`, `:2127-2162`); whole, from a non-streaming
+    /// response, it is as it came (`normalizeContentFromAPI`'s `default`),
+    /// its `signature` `null` or left out too; either goes back to the API
+    /// as it is held (`claude.ts:656-666`).
+    #[test]
+    fn a_thinking_block_keeps_the_keys_it_came_with_like_official() {
+        let as_written = |content: &crate::types::message::AssistantContent| match content {
+            crate::types::message::AssistantContent::Thinking(block) => {
+                serde_json::to_string(&block.to_block()).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        let mut streamed = ActiveClaudeStreamBlock::started(sdk_block(serde_json::json!(
+            {"type": "thinking", "thinking": "x", "signature": "y", "k": 1}
+        )));
+        streamed
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "thinking_delta", "thinking": "a"}),
+            ))
+            .unwrap();
+        streamed
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "signature_delta", "signature": "sig"}),
+            ))
+            .unwrap();
+        let streamed =
+            claude_stream_item_to_assistant_content(streamed.into_item().unwrap()).unwrap();
+        assert_eq!(
+            as_written(&streamed),
+            r#"{"type":"thinking","thinking":"a","signature":"sig","k":1}"#
+        );
+        // A start block without a signature gets it last, as the spread's
+        // added key.
+        let mut unsigned = ActiveClaudeStreamBlock::started(sdk_block(serde_json::json!(
+            {"type": "thinking", "thinking": "", "k": 1}
+        )));
+        unsigned
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "signature_delta", "signature": "sig"}),
+            ))
+            .unwrap();
+        let unsigned =
+            claude_stream_item_to_assistant_content(unsigned.into_item().unwrap()).unwrap();
+        assert_eq!(
+            as_written(&unsigned),
+            r#"{"type":"thinking","thinking":"","k":1,"signature":"sig"}"#
+        );
+
+        let whole = [
+            r#"{"type":"thinking","thinking":"t","signature":null,"k":1}"#,
+            r#"{"type":"thinking","thinking":"u"}"#,
+        ];
+        let response = serde_json::json!({
+            "id": "msg_whole", "type": "message", "role": "assistant",
+            "model": "claude-fallback",
+            "content": whole
+                .iter()
+                .map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap())
+                .chain([serde_json::json!({"type": "text", "text": "done"})])
+                .collect::<Vec<_>>(),
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        let assistant =
+            sdk_message_response_to_assistant_message(response, &[], None, None).unwrap();
+        assert_eq!(as_written(&assistant.content[0]), whole[0]);
+        assert_eq!(as_written(&assistant.content[1]), whole[1]);
+
+        let messages = vec![
+            Message::Assistant(assistant),
+            Message::User(crate::utils::messages::create_user_message(
+                "next".to_string(),
+            )),
+        ];
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let body = build_sdk_message_create_params(
+            &messages,
+            &Vec::new(),
+            &ThinkingConfig::Disabled,
+            &[],
+            &options,
+        )
+        .unwrap();
+        let sent = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "thinking")
+            .map(|block| serde_json::to_string(block).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(sent, whole, "{body:#}");
+    }
+
     /// CC `claude.ts:2171-2211`: a stopped thinking block is yielded with
     /// whatever it holds — a signature and no text included.
     #[test]
@@ -12390,8 +12480,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             block.into_item(),
-            Some(ClaudeStreamItem::Thinking { text, signature })
-                if text.is_empty() && signature == "sig_only"
+            Some(ClaudeStreamItem::Thinking(block))
+                if block.thinking.is_empty() && block.signature() == "sig_only"
         ));
         // The fallback's whole block too.
         let response = serde_json::json!({
@@ -12408,8 +12498,8 @@ mod tests {
             sdk_message_response_to_assistant_message(response, &[], None, None).unwrap();
         assert!(matches!(
             &assistant.content[0],
-            crate::types::message::AssistantContent::Thinking { text, signature }
-                if text.is_empty() && signature == "sig_only"
+            crate::types::message::AssistantContent::Thinking(block)
+                if block.thinking.is_empty() && block.signature() == "sig_only"
         ));
     }
 

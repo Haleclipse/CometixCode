@@ -398,7 +398,10 @@ fn render_assistant_block(
             )
         }
         .into_any(),
-        AssistantContent::Thinking { text, .. } => {
+        AssistantContent::Thinking(crate::types::message::ThinkingBlockParam {
+            thinking: text,
+            ..
+        }) => {
             // CC `:453-462`: on the transcript screen only the last thinking
             // block shows.
             let is_last_thinking = last_thinking_block_id

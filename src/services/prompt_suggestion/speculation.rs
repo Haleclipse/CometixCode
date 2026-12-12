@@ -1380,10 +1380,9 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![
-                    AssistantContent::Thinking {
-                        text: "draft".to_string(),
-                        signature: String::new(),
-                    },
+                    AssistantContent::Thinking(crate::types::message::ThinkingBlockParam::new(
+                        "draft", "",
+                    )),
                     AssistantContent::ToolUse(ToolUseBlock {
                         id: ToolUseId("ok".to_string()),
                         name: "Read".to_string(),

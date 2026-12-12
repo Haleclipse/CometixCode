@@ -994,20 +994,11 @@ fn parse_assistant_content_block(block: &serde_json::Value) -> Option<AssistantC
                 crate::types::message::TextBlockParam::with_block_keys(text, block.as_object()?),
             ))
         }
-        "thinking" => {
-            let text = block
-                .get("thinking")
-                .or_else(|| block.get("text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let signature = block
-                .get("signature")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            Some(AssistantContent::Thinking { text, signature })
-        }
+        // CC reads the block back as written (`sessionStorage.ts:3614-3646`):
+        // its `signature` (`null` or left out too) and other keys with it.
+        "thinking" => Some(AssistantContent::Thinking(
+            crate::types::message::ThinkingBlockParam::from_transcript_block(block.as_object()?),
+        )),
         "redacted_thinking" => {
             let data = block
                 .get("data")
