@@ -705,6 +705,7 @@ pub(crate) fn assistant_content_value(
             "tool_use_id":tool_use_id.0,
             "content":content
         })),
+        AssistantContent::Raw(block) => Some(block.clone()),
         AssistantContent::MessageIdentity(_) => None,
     }
 }
@@ -1059,6 +1060,18 @@ mod tests {
             ),
         );
         assert_eq!(assistant_content_value(&content), Some(block));
+    }
+
+    /// A block kept as it came is output as it is, key order included.
+    #[test]
+    fn an_sdk_kept_block_is_output_as_it_came() {
+        let kept = r#"{"type":"mcp_tool_use","z":null,"id":"mcptoolu_1","a":[1]}"#;
+        let content =
+            crate::types::message::AssistantContent::Raw(serde_json::from_str(kept).unwrap());
+        assert_eq!(
+            serde_json::to_string(&assistant_content_value(&content).unwrap()).unwrap(),
+            kept
+        );
     }
 
     /// CC `queryHelpers.ts:286-312`: a history that already holds the tool

@@ -10095,9 +10095,20 @@ mod tests {
         assert_eq!(result["result"], "", "{result:#}");
     }
 
-    /// A beta block with no Rust assistant content (`compaction`) no longer
-    /// fails the response: CC keeps it (`claude.ts:2041-2048`), the port
-    /// leaves it out and goes on.
+    /// The `content` blocks of the assistant messages in `emitted`.
+    fn emitted_assistant_blocks(emitted: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        emitted
+            .iter()
+            .filter(|message| message["type"] == "assistant")
+            .filter_map(|message| message["message"]["content"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// A beta block with no typed assistant content (`compaction`) does not
+    /// fail the response: CC keeps it (`claude.ts:2041-2048`) and outputs it
+    /// as it came (`queryHelpers.ts:101-117`).
     #[test]
     fn a_beta_only_block_does_not_fail_the_response() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -10121,12 +10132,17 @@ mod tests {
         assert_eq!(result["is_error"], false, "{result:#}");
         assert_eq!(result["result"], "after", "{result:#}");
         assert_eq!(result["stop_reason"], "compaction", "{result:#}");
+        assert!(
+            emitted_assistant_blocks(&emitted)
+                .contains(&serde_json::json!({"type": "compaction", "content": "earlier turns"})),
+            "{emitted:#?}"
+        );
     }
 
     /// A block type and a stop reason the SDK's 0.74.0 unions do not list
-    /// no longer fail the response: TS's SDK hands them on unvalidated, CC
-    /// keeps the block (`claude.ts:2041-2048`, which the port still leaves
-    /// out) and the stop reason as it came.
+    /// do not fail the response: TS's SDK hands them on unvalidated, CC
+    /// keeps the block (`claude.ts:2041-2048`) and outputs it, and the stop
+    /// reason, as they came.
     #[test]
     fn values_the_sdks_unions_do_not_list_do_not_fail_the_response() {
         crate::utils::process_runtime::initialize_test_process_runtime();
@@ -10150,6 +10166,79 @@ mod tests {
         assert_eq!(result["is_error"], false, "{result:#}");
         assert_eq!(result["result"], "after", "{result:#}");
         assert_eq!(result["stop_reason"], "brand_new_reason", "{result:#}");
+        assert!(
+            emitted_assistant_blocks(&emitted).contains(&serde_json::json!(
+                {"type": "advisor_tool_result", "tool_use_id": "t", "content": {"k": 1}}
+            )),
+            "{emitted:#?}"
+        );
+    }
+
+    /// A kept block goes back to the API on the next turn as it came
+    /// (`utils/messages.ts:2241`), and a kept `mcp_tool_use` whose result is
+    /// not in its message is stripped first (`utils/messages.ts:5235-5241`).
+    #[test]
+    fn a_kept_block_goes_back_on_the_next_turn() {
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fixture = PrintResumeFixture::new("kept-block-next-turn");
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let kept = r#"{"type":"compaction","z_new":null,"content":"earlier turns"}"#;
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let emitted = run_scripted_ask(CliConfig::default(), move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Read it.".to_string())
+            } else {
+                ApiReply::Blocks(vec![
+                    serde_json::from_str(kept).unwrap(),
+                    serde_json::json!({
+                        "type": "mcp_tool_use", "id": "mcptoolu_1", "name": "q",
+                        "server_name": "s", "input": {}
+                    }),
+                    serde_json::json!({
+                        "type": "tool_use", "id": "toolu_kept", "name": "Read",
+                        "input": {"file_path": "README.md"}
+                    }),
+                ])
+            }
+        });
+        assert_eq!(
+            emitted.last().unwrap()["result"],
+            "Read it.",
+            "{emitted:#?}"
+        );
+
+        let tool_round = requests.lock().unwrap().last().cloned().unwrap();
+        let sent: Vec<_> = tool_round["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .cloned()
+            .collect();
+        // Key order through the SDK's typed parse is W4's.
+        assert_eq!(
+            sent.iter()
+                .filter(|block| block["type"] == "compaction")
+                .cloned()
+                .collect::<Vec<_>>(),
+            [serde_json::from_str::<serde_json::Value>(kept).unwrap()],
+            "{tool_round:#}"
+        );
+        assert!(
+            sent.iter().all(|block| block["type"] != "mcp_tool_use"),
+            "{tool_round:#}"
+        );
+        assert!(
+            sent.iter().any(|block| block["id"] == "toolu_kept"),
+            "{tool_round:#}"
+        );
     }
 
     /// A Write the default mode asks about, for a file in the fixture's cwd.

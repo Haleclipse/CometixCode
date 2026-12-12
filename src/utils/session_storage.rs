@@ -1301,22 +1301,31 @@ fn transcript_assistant_content_blocks(
                         transcript_tool_use_block(block),
                     ))
                 }
+                // One the typed shape cannot hold is read back as written.
                 Some("web_search_tool_result") => Some(
-                    crate::types::message::AssistantContent::WebSearchToolResult {
-                        tool_use_id: crate::types::ids::ToolUseId(
-                            block
-                                .get("tool_use_id")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                        ),
-                        content: block
-                            .get("content")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null),
+                    match (
+                        block.get("tool_use_id").and_then(|value| value.as_str()),
+                        block.get("content"),
+                    ) {
+                        (Some(tool_use_id), Some(content)) => {
+                            crate::types::message::AssistantContent::WebSearchToolResult {
+                                tool_use_id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
+                                content: content.clone(),
+                            }
+                        }
+                        _ => crate::types::message::AssistantContent::Raw(block.clone()),
                     },
                 ),
-                _ => None,
+                // CC `AdvisorToolResultBlock` (`utils/advisor.ts:16-32`); a
+                // block the typed shape cannot hold is read back as written.
+                Some("advisor_tool_result") => Some(
+                    crate::types::message::AssistantContent::from_advisor_block(block),
+                ),
+                // CC's message is the row as written, so a block of a type the
+                // port has no variant for comes back unchanged
+                // (`claude.ts:2037-2050`).
+                Some(_) => Some(crate::types::message::AssistantContent::Raw(block.clone())),
+                None => None,
             },
         )
         .collect()
@@ -5135,6 +5144,7 @@ fn typed_message_entry(
                         "tool_use_id":tool_use_id.0,
                         "content":content
                     }),
+                    AssistantContent::Raw(block) => block.clone(),
                     AssistantContent::MessageIdentity(_) => {
                         unreachable!("assistant identity was filtered from transcript content")
                     }
@@ -6418,6 +6428,61 @@ mod tests {
                 [crate::types::message::AssistantContent::Text(text)] if text.to_block() == block
             ),
             "{read:?}"
+        );
+    }
+
+    /// A block kept as it came is written as it is, key order included, and
+    /// read back unchanged by both readers; so is an advisor result the typed
+    /// shape cannot hold, which the subagent reader used to drop, and a web
+    /// search result without its id, which it gave an empty one.
+    #[test]
+    fn a_kept_block_goes_through_the_transcript_as_it_came() {
+        use crate::types::message::AssistantContent;
+        let kept = r#"{"type":"compaction","z":null,"content":"earlier","a":[1]}"#;
+        let odd_advisor =
+            json!({"type": "advisor_tool_result", "tool_use_id": "s", "content": {"k": 1}});
+        let idless_search = json!({"type": "web_search_tool_result", "content": []});
+        let message =
+            crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+                uuid: Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![
+                    AssistantContent::Raw(serde_json::from_str(kept).unwrap()),
+                    AssistantContent::Raw(odd_advisor.clone()),
+                    AssistantContent::Raw(idless_search.clone()),
+                ],
+                model: Some("claude-test".to_string()),
+                stop_reason: None,
+                usage: None,
+            });
+        let (entry, _) = typed_message_entry(&message).unwrap();
+        assert_eq!(
+            serde_json::to_string(&entry["message"]["content"][0]).unwrap(),
+            kept
+        );
+        assert_eq!(entry["message"]["content"][1], odd_advisor);
+        assert_eq!(entry["message"]["content"][2], idless_search);
+
+        let expected = vec![
+            AssistantContent::Raw(serde_json::from_str(kept).unwrap()),
+            AssistantContent::Raw(odd_advisor),
+            AssistantContent::Raw(idless_search),
+        ];
+        assert_eq!(
+            transcript_assistant_content_blocks(&entry["message"]["content"]),
+            expected
+        );
+        let restored = crate::utils::conversation::into_typed_messages(vec![entry]);
+        assert!(
+            matches!(
+                restored.as_slice(),
+                [crate::types::message::Message::Assistant(assistant)]
+                    if assistant.content.iter()
+                        .filter(|content| !matches!(content, AssistantContent::MessageIdentity(_)))
+                        .cloned()
+                        .collect::<Vec<_>>() == expected
+            ),
+            "{restored:?}"
         );
     }
 

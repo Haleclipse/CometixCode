@@ -156,6 +156,8 @@ pub enum ClaudeStreamItem {
         tool_use_id: String,
         content: crate::types::message::AdvisorResult,
     },
+    /// A stopped block CC keeps as it came (`claude.ts:2037-2050`).
+    Raw(JsonValue),
 }
 
 // ---------------------------------------------------------------------------
@@ -993,40 +995,19 @@ pub fn assistant_message_to_message_param(
                         "content": content,
                     })
                 }
+                // CC has two paths (claude.ts:1303-1306): without the advisor
+                // beta header `stripAdvisorBlocks` has removed these, and with
+                // it they reach the API unchanged.
                 AssistantContent::Advisor {
+                    tool_use_id,
                     content: adv_content,
-                    ..
-                } => {
-                    // KNOWN DEVIATION (#25). CC has exactly two paths
-                    // (claude.ts:1303-1306): without the advisor beta header
-                    // `stripAdvisorBlocks` removes these outright, and with it
-                    // they reach the API unchanged. Degrading to text is a
-                    // third path CC does not have — it drops the
-                    // `advisor_result` / `advisor_redacted_result` /
-                    // `advisor_tool_result_error` discriminant, and redacted
-                    // and error results carry no text at all, so they ship as
-                    // EMPTY text blocks.
-                    //
-                    // What blocked the faithful version was a layer CC does
-                    // not have: the request's messages went through the SDK's
-                    // typed `ContentBlockParam`, whose variant list has no
-                    // `advisor_tool_result`, so the whole request failed to
-                    // build. CC says its own SDK lacks the type too
-                    // (utils/advisor.ts:7-8) and casts past it. The messages
-                    // now go to the wire as built, so nothing stands in the
-                    // way of sending these blocks unchanged; what remains is
-                    // an assistant carrier that keeps them.
-                    //
-                    // The three sibling gaps are NOT affected and stay fixed:
-                    // pairing (`server_tool_result_id` exhaustive match),
-                    // assistant-side lookup, and whole-block token estimation
-                    // are general rules CC applies to every server tool result;
-                    // advisor merely exposed them.
-                    serde_json::json!({
-                        "type": "text",
-                        "text": adv_content.text().unwrap_or_default(),
-                    })
-                }
+                } => serde_json::json!({
+                    "type": "advisor_tool_result",
+                    "tool_use_id": tool_use_id.0,
+                    "content": adv_content,
+                }),
+                // CC sends the block it kept back as it came.
+                AssistantContent::Raw(block) => block.clone(),
                 AssistantContent::MessageIdentity(_) => {
                     unreachable!("assistant envelope identity was filtered before API projection")
                 }
@@ -2884,7 +2865,7 @@ pub async fn query_model_streaming_items(
             }
             Event::ContentBlockDelta { delta, index, .. } => {
                 if let Some(block) = blocks.get_mut(&index) {
-                    block.push_delta(delta);
+                    block.push_delta(delta)?;
                 }
             }
             Event::ContentBlockStop { index, .. } => {
@@ -3046,6 +3027,10 @@ impl ActiveClaudeStreamBlock {
                 thinking: text("thinking"),
                 signature: text("signature"),
             },
+            // CC keeps it as it came (`default`), and every check of CC's
+            // that excludes thinking reads its `type` (`claude.ts:659-661`,
+            // `utils/messages.ts`); the port's checks read the variant.
+            Some("redacted_thinking") => Self::RedactedThinking(text("data")),
             Some(kind @ ("tool_use" | "server_tool_use")) => Self::ToolUse {
                 id: text("id"),
                 name: text("name"),
@@ -3106,16 +3091,20 @@ impl ActiveClaudeStreamBlock {
 
     /// Maps to CC `claude.ts:2050-2163` `content_block_delta`. A citations
     /// delta is CC's TODO and a compaction delta has no arm there: both
-    /// change nothing.
+    /// change nothing. A text, thinking, signature or input JSON delta for a
+    /// block of another type throws (`:2087-2160`), and the stream falls back
+    /// to a non-streaming request like any streaming error — a block kept as
+    /// it came is never left holding part of its content.
     fn push_delta(
         &mut self,
         delta: anthropic_sdk::resources::beta::messages::BetaContentBlockDelta,
-    ) {
+    ) -> anyhow::Result<()> {
         use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
         match (self, delta) {
             (Self::Text(text), Delta::TextDelta { text: delta, .. }) => {
                 text.push_str(&delta);
             }
+            (_, Delta::TextDelta { .. }) => anyhow::bail!("Content block is not a text block"),
             (
                 Self::Thinking { thinking, .. },
                 Delta::ThinkingDelta {
@@ -3133,11 +3122,21 @@ impl ActiveClaudeStreamBlock {
                 // Maps to CC: `contentBlock.signature = delta.signature`
                 *signature = delta;
             }
+            (_, Delta::ThinkingDelta { .. } | Delta::SignatureDelta { .. }) => {
+                anyhow::bail!("Content block is not a thinking block")
+            }
             (Self::ToolUse { input_json, .. }, Delta::InputJsonDelta { partial_json, .. }) => {
                 input_json.push_str(&partial_json);
             }
-            _ => {}
+            (_, Delta::InputJsonDelta { .. }) => {
+                anyhow::bail!("Content block is not a input_json block")
+            }
+            (
+                _,
+                Delta::CitationsDelta { .. } | Delta::CompactionDelta { .. } | Delta::Unknown(_),
+            ) => {}
         }
+        Ok(())
     }
 
     /// L1 carrier for CC normalizeContentFromAPI([contentBlock], tools, agentId).
@@ -3197,32 +3196,23 @@ impl ActiveClaudeStreamBlock {
                 tool_use_id,
                 content,
             }),
-            // An advisor result has its carrier, as the transcript reads it
-            // (`conversation.rs`); CC renders it (`Message.tsx:467`).
-            Self::Raw(block)
-                if block["type"] == "advisor_tool_result"
-                    && let Some(content) = block
-                        .get("content")
-                        .cloned()
-                        .and_then(|content| serde_json::from_value(content).ok()) =>
-            {
-                Some(ClaudeStreamItem::Advisor {
-                    tool_use_id: block["tool_use_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                    content,
-                })
-            }
-            Self::Raw(block) => {
-                // CC yields it as the assistant's content; without a carrier
-                // the port leaves it out rather than fail the response.
-                crate::utils::debug::log_for_debugging(&format!(
-                    "Dropping {} content block: no assistant content carries it",
-                    block["type"].as_str().unwrap_or("unknown")
-                ));
-                None
-            }
+            // An advisor result the typed shape holds has its carrier, as the
+            // transcript reads it (`conversation.rs`); CC renders it
+            // (`Message.tsx:467`).
+            Self::Raw(block) if block["type"] == "advisor_tool_result" => Some(
+                match crate::types::message::AssistantContent::from_advisor_block(&block) {
+                    crate::types::message::AssistantContent::Advisor {
+                        tool_use_id,
+                        content,
+                    } => ClaudeStreamItem::Advisor {
+                        tool_use_id: tool_use_id.0,
+                        content,
+                    },
+                    _ => ClaudeStreamItem::Raw(block),
+                },
+            ),
+            // CC yields it as an assistant of its own, as it came.
+            Self::Raw(block) => Some(ClaudeStreamItem::Raw(block)),
         }
     }
 }
@@ -3291,6 +3281,7 @@ fn claude_stream_item_to_assistant_content(
             tool_use_id: crate::types::ids::ToolUseId(tool_use_id),
             content,
         }),
+        ClaudeStreamItem::Raw(block) => Some(crate::types::message::AssistantContent::Raw(block)),
     }
 }
 
@@ -4557,7 +4548,7 @@ async fn drain_sdk_message_stream_to_channel(
                 Event::ContentBlockDelta { delta, index, .. } => {
                     let delta_item = stream_item_for_delta(&delta);
                     if let Some(block) = blocks.get_mut(&index) {
-                        block.push_delta(delta);
+                        block.push_delta(delta)?;
                     }
                     if let Some(item) = delta_item {
                         if tx.send(QueryModelStreamItem::Content(item)).await.is_err() {
@@ -7563,25 +7554,24 @@ mod tests {
         .expect("SDK params build");
         let value = serde_json::to_value(params).expect("params serialize");
 
-        // Pins the CURRENT deviation, not CC's behaviour. CC ships the block
-        // whole under the beta header (claude.ts:1303-1306); Cometix flattens
-        // it because `anthropic_sdk::ContentBlockParam` has no
-        // `advisor_tool_result` variant. The test previously carried a name
-        // promising the block was preserved while asserting `["text"]` — an
-        // earlier attempt at the real fix read that failure as evidence the
-        // fix was wrong. See #25.
+        // CC ships the block whole under the beta header
+        // (`claude.ts:1303-1306`); as the last block, and not a thinking one,
+        // it takes the cache breakpoint (`claude.ts:656-666`).
         assert_eq!(
-            value["messages"][0]["content"][0]["text"],
-            serde_json::json!("private advisor output")
+            value["messages"][0]["content"][0],
+            serde_json::json!({
+                "type": "advisor_tool_result",
+                "tool_use_id": "toolu_advisor",
+                "content": {"type": "advisor_result", "text": "private advisor output"},
+                "cache_control": {"type": "ephemeral"}
+            })
         );
     }
 
-    /// The cost of that flattening, pinned so it is visible: a redacted result
-    /// has no text, so it reaches the API as an EMPTY block — the model loses
-    /// both the payload and the fact that one was withheld. CC never produces
-    /// this shape. Flip this assertion when #25 lands.
+    /// A redacted result goes back whole as well, its encrypted payload with
+    /// it (`claude.ts:1303-1306`).
     #[test]
-    fn sdk_params_flatten_redacted_advisor_to_an_empty_block_pending_25() {
+    fn sdk_params_send_a_redacted_advisor_result_whole_like_official() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         crate::utils::process_env::remove("ANTHROPIC_BETAS");
         let messages = vec![Message::Assistant(AssistantMessage {
@@ -7614,10 +7604,96 @@ mod tests {
         let value = serde_json::to_value(params).expect("params serialize");
 
         assert_eq!(
-            value["messages"][0]["content"][0]["text"],
-            serde_json::json!(""),
-            "the encrypted payload is dropped entirely"
+            value["messages"][0]["content"][0],
+            serde_json::json!({
+                "type": "advisor_tool_result",
+                "tool_use_id": "toolu_advisor",
+                "content": {"type": "advisor_redacted_result", "encrypted_content": "AAAA"},
+                "cache_control": {"type": "ephemeral"}
+            })
         );
+    }
+
+    /// CC sends a block back as it holds it (`utils/messages.ts:2241`): a
+    /// block kept as it came goes back with its keys, in their order, its
+    /// `null`s with them.
+    #[test]
+    fn sdk_params_send_a_kept_block_back_as_it_came() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_env::remove("ANTHROPIC_BETAS");
+        let kept = r#"{"type":"compaction","content":"earlier turns","z_new":null,"a_new":[1]}"#;
+        let messages = vec![Message::Assistant(AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![
+                crate::types::message::AssistantContent::Raw(serde_json::from_str(kept).unwrap()),
+                crate::types::message::AssistantContent::Text("after".into()),
+            ],
+            model: Some("claude-sonnet-4-20250514".to_string()),
+            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+            usage: None,
+        })];
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+
+        let value = build_sdk_message_create_params(
+            &messages,
+            &Vec::new(),
+            &ThinkingConfig::Disabled,
+            &[],
+            &options,
+        )
+        .expect("SDK params build");
+
+        assert_eq!(
+            serde_json::to_string(&value["messages"][0]["content"][0]).unwrap(),
+            kept
+        );
+    }
+
+    /// An advisor result the typed shape cannot hold is kept as it came, so
+    /// it follows CC's rule as it is: sent back whole under the advisor beta,
+    /// stripped without it (`claude.ts:1303-1306`).
+    #[test]
+    fn sdk_params_treat_a_kept_advisor_block_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_env::remove("ANTHROPIC_BETAS");
+        let kept = serde_json::json!(
+            {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_a", "content": {"k": 1}}
+        );
+        let messages = vec![Message::Assistant(AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content: vec![crate::types::message::AssistantContent::Raw(kept.clone())],
+            model: Some("claude-sonnet-4-20250514".to_string()),
+            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+            usage: None,
+        })];
+        let build = |options: &Options| {
+            build_sdk_message_create_params(
+                &messages,
+                &Vec::new(),
+                &ThinkingConfig::Disabled,
+                &[],
+                options,
+            )
+            .expect("SDK params build")
+        };
+        let mut options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+
+        assert_eq!(
+            build(&options)["messages"][0]["content"][0]["text"],
+            "[Advisor response]"
+        );
+        options.advisor_model = Some("claude-opus-4-20250514".to_string());
+        let mut sent = kept;
+        sent["cache_control"] = serde_json::json!({"type": "ephemeral"});
+        assert_eq!(build(&options)["messages"][0]["content"][0], sent);
     }
 
     #[test]
@@ -9678,13 +9754,17 @@ mod tests {
         let mut streamed = ActiveClaudeStreamBlock::started(sdk_block(
             serde_json::json!({"type": "text", "text": "repeated", "citations": null}),
         ));
-        streamed.push_delta(sdk_delta(
-            serde_json::json!({"type": "text_delta", "text": "hi"}),
-        ));
+        streamed
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "text_delta", "text": "hi"}),
+            ))
+            .unwrap();
         // A citations delta changes nothing (CC's TODO, `claude.ts:2084-2086`).
-        streamed.push_delta(sdk_delta(
-            serde_json::json!({"type": "citations_delta", "citation": citation.clone()}),
-        ));
+        streamed
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "citations_delta", "citation": citation.clone()}),
+            ))
+            .unwrap();
         assert_eq!(
             as_block(&content(streamed)),
             serde_json::json!({"type": "text", "text": "hi", "citations": null})
@@ -9694,9 +9774,11 @@ mod tests {
         let mut unread = ActiveClaudeStreamBlock::started(sdk_block(
             serde_json::json!({"type": "text", "text": "", "citations": {}}),
         ));
-        unread.push_delta(sdk_delta(
-            serde_json::json!({"type": "text_delta", "text": "y"}),
-        ));
+        unread
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "text_delta", "text": "y"}),
+            ))
+            .unwrap();
         assert_eq!(
             as_block(&content(unread)),
             serde_json::json!({"type": "text", "text": "y", "citations": {}})
@@ -9734,7 +9816,7 @@ mod tests {
     /// CC builds a block by its `type` whatever its shape
     /// (`claude.ts:1995-2049`): a listed type the SDK's types did not read is
     /// still that block, takes its deltas and is yielded; any other type is
-    /// CC's `default` arm, kept as it came (and left out here).
+    /// CC's `default` arm, kept and yielded as it came.
     #[test]
     fn a_block_the_sdks_types_did_not_read_is_built_by_its_type() {
         use anthropic_sdk::resources::beta::messages::BetaContentBlock;
@@ -9749,12 +9831,16 @@ mod tests {
             sdk_block(serde_json::json!({"type": "thinking", "thinking": "", "signature": null})),
         ] {
             let mut started = ActiveClaudeStreamBlock::started(block);
-            started.push_delta(sdk_delta(
-                serde_json::json!({"type": "thinking_delta", "thinking": "pondered"}),
-            ));
-            started.push_delta(sdk_delta(
-                serde_json::json!({"type": "signature_delta", "signature": "sig"}),
-            ));
+            started
+                .push_delta(sdk_delta(
+                    serde_json::json!({"type": "thinking_delta", "thinking": "pondered"}),
+                ))
+                .unwrap();
+            started
+                .push_delta(sdk_delta(
+                    serde_json::json!({"type": "signature_delta", "signature": "sig"}),
+                ))
+                .unwrap();
             assert!(matches!(
                 started.into_item(),
                 Some(ClaudeStreamItem::Thinking { text, signature }) if text == "pondered" && signature == "sig"
@@ -9765,31 +9851,46 @@ mod tests {
         let mut started = ActiveClaudeStreamBlock::started(sdk_block(
             serde_json::json!({"type": "text", "text": "", "citations": {}}),
         ));
-        started.push_delta(sdk_delta(
-            serde_json::json!({"type": "text_delta", "text": "hi"}),
-        ));
+        started
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "text_delta", "text": "hi"}),
+            ))
+            .unwrap();
         assert!(matches!(started.into_item(), Some(ClaudeStreamItem::Text(text)) if text == "hi"));
 
         // A tool use without its input.
         let mut started = ActiveClaudeStreamBlock::started(sdk_block(
             serde_json::json!({"type": "tool_use", "id": "toolu_1", "name": "Read"}),
         ));
-        started.push_delta(sdk_delta(
-            serde_json::json!({"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a\"}"}),
-        ));
+        started
+            .push_delta(sdk_delta(
+                serde_json::json!({"type": "input_json_delta", "partial_json": "{\"file_path\":\"/a\"}"}),
+            ))
+            .unwrap();
         assert!(matches!(
             started.into_item(),
             Some(ClaudeStreamItem::ToolUse { id, name, input, is_server: false })
                 if id == "toolu_1" && name == "Read" && input == serde_json::json!({"file_path": "/a"})
         ));
 
+        // A redacted thinking block without its data is still one, so the
+        // checks that pass over thinking pass over it.
+        let block = sdk_block(serde_json::json!({"type": "redacted_thinking", "data": null}));
+        assert!(matches!(block, BetaContentBlock::Unknown(_)), "{block:?}");
+        assert_eq!(
+            ActiveClaudeStreamBlock::started(block).into_item(),
+            Some(ClaudeStreamItem::RedactedThinking(String::new()))
+        );
+
         // A type the union does not list.
-        assert!(
+        assert_eq!(
             ActiveClaudeStreamBlock::started(sdk_block(
                 serde_json::json!({"type": "new_block", "k": 1})
             ))
-            .into_item()
-            .is_none()
+            .into_item(),
+            Some(ClaudeStreamItem::Raw(
+                serde_json::json!({"type": "new_block", "k": 1})
+            ))
         );
     }
 
@@ -9819,6 +9920,20 @@ mod tests {
                 content: crate::types::message::AdvisorResult::Result { text },
             }) if tool_use_id == "srvtoolu_1" && text == "advice"
         ));
+        // One the typed shape cannot hold — no `tool_use_id`, or a content
+        // of no known shape — is kept as it came, not given a key.
+        for kept in [
+            serde_json::json!({
+                "type": "advisor_tool_result",
+                "content": {"type": "advisor_result", "text": "advice"}
+            }),
+            serde_json::json!({"type": "advisor_tool_result", "tool_use_id": "s", "content": {"k": 1}}),
+        ] {
+            assert_eq!(
+                ActiveClaudeStreamBlock::started(sdk_block(kept.clone())).into_item(),
+                Some(ClaudeStreamItem::Raw(kept))
+            );
+        }
     }
 
     // -- verify_api_key stub --
@@ -10585,6 +10700,9 @@ mod tests {
         RejectedJsonMessage,
         /// A stream that sends `message_start` and `message_stop` only.
         EmptyMessage,
+        /// A stream whose `mcp_tool_use` block, kept as it came, is sent an
+        /// `input_json_delta`, then stops as if complete.
+        MismatchedDeltaMessage,
     }
 
     impl StubReply {
@@ -10705,6 +10823,25 @@ mod tests {
                             };
                             format!(
                                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{quota}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        StubReply::MismatchedDeltaMessage => {
+                            let body = [
+                                serde_json::json!({"type":"message_start","message":{"id":"msg_retry_stub","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
+                                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"mcp_tool_use","id":"mcptoolu_1","name":"q","server_name":"s","input":{}}}),
+                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
+                                serde_json::json!({"type":"content_block_stop","index":0}),
+                                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
+                                serde_json::json!({"type":"message_stop"}),
+                            ]
+                            .iter()
+                            .map(|event| {
+                                format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
+                            })
+                            .collect::<String>();
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nrequest-id: req_retry_stub\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                                 body.len()
                             )
                         }
@@ -11576,6 +11713,101 @@ mod tests {
         );
     }
 
+    /// CC `claude.ts:2087-2100`: an input JSON delta for a block that is not
+    /// a tool use throws, and the stream falls back to non-streaming
+    /// (`:2505-2551`) — the kept `mcp_tool_use` is never yielded without
+    /// its input.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delta_for_a_block_of_another_type_falls_back_like_official() {
+        let _env_guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config_dir = std::env::temp_dir().join(format!(
+            "cometix-retry-pipeline-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let mut stub = RetryStub::start(vec![
+            StubReply::MismatchedDeltaMessage,
+            StubReply::JsonMessage,
+        ])
+        .await;
+        let _guards = retry_stub_env(&stub.base_url, &config_dir, None);
+
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let mut rx = stub.open(&options).await;
+        let seen = read_retry_pipeline(&stub, &mut rx).await;
+        drop(stub);
+        let _ = std::fs::remove_dir_all(&config_dir);
+        crate::utils::config::set_test_global_config(None);
+
+        assert_eq!(seen, ["streaming fallback", "assistant"]);
+    }
+
+    /// Each delta CC checks throws for a block of another type, with CC's
+    /// message (`claude.ts:2087-2160`); a citations delta and one CC has no
+    /// arm for change nothing.
+    #[test]
+    fn a_delta_for_a_block_of_another_type_is_an_error_like_official() {
+        let block = |value| serde_json::from_value(value).unwrap();
+        let started = |value| ActiveClaudeStreamBlock::started(block(value));
+        let mcp = serde_json::json!(
+            {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "q", "server_name": "s", "input": {}}
+        );
+        let text = serde_json::json!({"type": "text", "text": ""});
+        let thinking = serde_json::json!({"type": "thinking", "thinking": "", "signature": ""});
+        for (start, delta, message) in [
+            (
+                mcp.clone(),
+                serde_json::json!({"type": "input_json_delta", "partial_json": "{}"}),
+                "Content block is not a input_json block",
+            ),
+            (
+                text.clone(),
+                serde_json::json!({"type": "input_json_delta", "partial_json": "{}"}),
+                "Content block is not a input_json block",
+            ),
+            (
+                mcp.clone(),
+                serde_json::json!({"type": "text_delta", "text": "x"}),
+                "Content block is not a text block",
+            ),
+            (
+                thinking.clone(),
+                serde_json::json!({"type": "text_delta", "text": "x"}),
+                "Content block is not a text block",
+            ),
+            (
+                text.clone(),
+                serde_json::json!({"type": "thinking_delta", "thinking": "x"}),
+                "Content block is not a thinking block",
+            ),
+            (
+                mcp.clone(),
+                serde_json::json!({"type": "signature_delta", "signature": "s"}),
+                "Content block is not a thinking block",
+            ),
+        ] {
+            let error = started(start.clone())
+                .push_delta(sdk_delta(delta.clone()))
+                .unwrap_err();
+            assert_eq!(error.to_string(), message, "{start} {delta}");
+        }
+
+        let mut kept = started(mcp.clone());
+        for delta in [
+            serde_json::json!({"type": "citations_delta", "citation": {"type": "char_location"}}),
+            serde_json::json!({"type": "compaction_delta", "content": "x"}),
+            serde_json::json!({"type": "brand_new_delta", "x": 1}),
+        ] {
+            kept.push_delta(sdk_delta(delta)).unwrap();
+        }
+        assert_eq!(kept.into_item(), Some(ClaudeStreamItem::Raw(mcp)));
+    }
+
     /// CC `claude.ts:1983`, `modelCost.ts:147-152`: the stream's raw usage is
     /// priced, so Opus 4.6's `speed: "fast"` selects `COST_TIER_30_150`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11968,8 +12200,8 @@ mod tests {
 
     /// The fallback response is the beta message (`claude.ts:841`): a
     /// beta-only stop reason or block parses, where the non-beta type failed
-    /// the whole fallback, and a whole thinking block keeps its text and
-    /// signature.
+    /// the whole fallback, the beta-only block is kept as it came, and a
+    /// whole thinking block keeps its text and signature.
     #[test]
     fn non_streaming_fallback_reads_the_beta_message_like_official() {
         let response = serde_json::json!({
@@ -12011,6 +12243,9 @@ mod tests {
                     text: "weighing".to_string(),
                     signature: "sig_w".to_string(),
                 },
+                crate::types::message::AssistantContent::Raw(serde_json::json!(
+                    { "type": "compaction", "content": "earlier turns" }
+                )),
                 crate::types::message::AssistantContent::Text("cut".to_string().into()),
             ]
         );
@@ -12061,15 +12296,20 @@ mod tests {
             ActiveClaudeStreamBlock::WebSearchToolResult { tool_use_id, content }
                 if tool_use_id == "srvtoolu_1" && content == serde_json::json!([])
         ));
-        // A beta block with no assistant content stays as it came and is
-        // left out of the response, which goes on.
+        // A beta block with no typed assistant content stays as it came and is
+        // yielded as it came (`claude.ts:2041-2048`, `:2171-2211`).
         let raw = ActiveClaudeStreamBlock::started(block(serde_json::json!(
             {"type": "container_upload", "file_id": "file_1"}
         )));
         assert!(
             matches!(&raw, ActiveClaudeStreamBlock::Raw(value) if value["file_id"] == "file_1")
         );
-        assert!(raw.into_item().is_none());
+        assert_eq!(
+            raw.into_item(),
+            Some(ClaudeStreamItem::Raw(serde_json::json!(
+                {"type": "container_upload", "file_id": "file_1"}
+            )))
+        );
     }
 
     /// CC `claude.ts:2041-2048` keeps the block as it came: the SDK's types
@@ -12119,12 +12359,14 @@ mod tests {
             ))
             .unwrap(),
         );
-        block.push_delta(
-            serde_json::from_value(serde_json::json!(
-                {"type": "signature_delta", "signature": "sig_only"}
-            ))
-            .unwrap(),
-        );
+        block
+            .push_delta(
+                serde_json::from_value(serde_json::json!(
+                    {"type": "signature_delta", "signature": "sig_only"}
+                ))
+                .unwrap(),
+            )
+            .unwrap();
         assert!(matches!(
             block.into_item(),
             Some(ClaudeStreamItem::Thinking { text, signature })

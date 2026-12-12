@@ -508,6 +508,7 @@ fn render_assistant_block(
         // `render_assistant` filters the out-of-band block before the map.
         AssistantContent::ServerToolUse(_)
         | AssistantContent::WebSearchToolResult { .. }
+        | AssistantContent::Raw(_)
         | AssistantContent::MessageIdentity(_) => element! { View(height: 0u32) {} }.into_any(),
     }
 }

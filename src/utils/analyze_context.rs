@@ -348,6 +348,11 @@ fn count_message_breakdown(messages: &[Message]) -> ContextMessageBreakdown {
                         AssistantContent::WebSearchToolResult { content, .. } => {
                             breakdown.assistant_message_tokens += estimate_json(content);
                         }
+                        // CC `analyzeContext.ts:782-801`: any block but a tool
+                        // use counts its `jsonStringify(block)` as assistant.
+                        AssistantContent::Raw(block) => {
+                            breakdown.assistant_message_tokens += estimate_json(block);
+                        }
                         AssistantContent::MessageIdentity(_) => {}
                     }
                 }
@@ -913,6 +918,28 @@ mod tests {
         assert_eq!(breakdown.tool_calls_by_type[0].name, "Read");
         assert!(breakdown.tool_calls_by_type[0].call_tokens > 0);
         assert!(breakdown.tool_calls_by_type[0].result_tokens > 0);
+    }
+
+    /// CC `analyzeContext.ts:782-801`: a block that is not a `tool_use` — one
+    /// kept as it came among them — counts its `jsonStringify(block)` as
+    /// assistant message tokens.
+    #[test]
+    fn a_kept_block_counts_as_assistant_message_tokens() {
+        let kept = serde_json::json!({"type":"mcp_tool_use","id":"mcptoolu_1","name":"q",
+            "server_name":"s","input":{"q":"x".repeat(400)}});
+        let messages = vec![Message::Assistant(
+            crate::types::message::AssistantMessage {
+                uuid: uuid::Uuid::new_v4().to_string(),
+                timestamp: chrono::Utc::now(),
+                content: vec![AssistantContent::Raw(kept.clone())],
+                model: None,
+                stop_reason: None,
+                usage: None,
+            },
+        )];
+        let breakdown = count_message_breakdown(&messages);
+        assert_eq!(breakdown.assistant_message_tokens, estimate_json(&kept));
+        assert!(breakdown.tool_calls_by_type.is_empty());
     }
 
     /// CC `analyzeContext.ts:652-656` estimates each tool from `await

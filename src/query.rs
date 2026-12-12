@@ -4487,6 +4487,9 @@ fn claude_stream_item_to_assistant_content(
             tool_use_id: crate::types::ids::ToolUseId(tool_use_id),
             content,
         }),
+        crate::services::api::claude::ClaudeStreamItem::Raw(block) => {
+            Some(crate::types::message::AssistantContent::Raw(block))
+        }
     }
 }
 
@@ -4683,6 +4686,7 @@ fn assistant_content_to_source_event_kind_with_status(
         }
         crate::types::message::AssistantContent::ServerToolUse(_)
         | crate::types::message::AssistantContent::WebSearchToolResult { .. }
+        | crate::types::message::AssistantContent::Raw(_)
         | crate::types::message::AssistantContent::MessageIdentity(_) => None,
         crate::types::message::AssistantContent::Advisor {
             tool_use_id,

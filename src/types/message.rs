@@ -778,9 +778,36 @@ pub enum AssistantContent {
         tool_use_id: ToolUseId,
         content: AdvisorResult,
     },
+    /// Maps to: CC `content_block_start`'s `default` arm
+    /// (`claude.ts:2037-2050`): a block the port has no content for — a type
+    /// the SDK's union does not list, or a beta block such as `compaction`,
+    /// `mcp_tool_use`, a code execution or fetch result, `container_upload`
+    /// — kept as it came, and sent back, written and output as it is.
+    Raw(serde_json::Value),
     /// Out-of-band Rust carrier for the CC assistant transcript envelope.
     /// It is not an Anthropic API content block.
     MessageIdentity(AssistantMessageIdentity),
+}
+
+impl AssistantContent {
+    /// An `advisor_tool_result` block as the API or a transcript has it: the
+    /// typed [`Self::Advisor`] when its `tool_use_id` is a string and its
+    /// `content` one of the three shapes, otherwise [`Self::Raw`] — CC holds
+    /// the block as it came either way, so a block the typed shape cannot
+    /// hold is not given a key it did not have.
+    pub fn from_advisor_block(block: &serde_json::Value) -> Self {
+        let tool_use_id = block.get("tool_use_id").and_then(|id| id.as_str());
+        let content = block
+            .get("content")
+            .and_then(|content| serde_json::from_value(content.clone()).ok());
+        match (tool_use_id, content) {
+            (Some(tool_use_id), Some(content)) => Self::Advisor {
+                tool_use_id: ToolUseId(tool_use_id.to_string()),
+                content,
+            },
+            _ => Self::Raw(block.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

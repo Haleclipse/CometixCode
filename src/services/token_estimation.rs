@@ -327,6 +327,9 @@ fn rough_token_count_estimation_for_block(block: RoughTokenBlock<'_>) -> i64 {
                 })
                 .to_string(),
             ),
+            // The same catch-all (tokenEstimation.ts:430-434) for a block kept
+            // as it came.
+            AssistantContent::Raw(block) => rough_token_count_estimation(&block.to_string()),
             AssistantContent::MessageIdentity(_) => 0,
         },
     }
@@ -467,6 +470,15 @@ mod tests {
         assert_eq!(
             rough_token_count_estimation_for_block(RoughTokenBlock::User(&block)),
             rough_token_count_estimation(&serde_json::to_string(&search).unwrap())
+        );
+        // An assistant block kept as it came (`mcp_tool_use`, ...) too.
+        let mcp = serde_json::json!({"type":"mcp_tool_use","id":"mcptoolu_1","name":"q",
+            "server_name":"s","input":{"q":"x".repeat(400)}});
+        assert_eq!(
+            rough_token_count_estimation_for_block(RoughTokenBlock::Assistant(
+                &AssistantContent::Raw(mcp.clone())
+            )),
+            rough_token_count_estimation(&serde_json::to_string(&mcp).unwrap())
         );
     }
 

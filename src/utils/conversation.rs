@@ -1037,29 +1037,27 @@ fn parse_assistant_content_block(block: &serde_json::Value) -> Option<AssistantC
                 Some(AssistantContent::ToolUse(tool_use))
             }
         }
-        "web_search_tool_result" => Some(AssistantContent::WebSearchToolResult {
-            tool_use_id: ToolUseId(block.get("tool_use_id")?.as_str()?.to_string()),
-            content: block
-                .get("content")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        }),
+        // One the typed shape cannot hold is read back as written.
+        "web_search_tool_result" => Some(
+            match (
+                block.get("tool_use_id").and_then(|id| id.as_str()),
+                block.get("content"),
+            ) {
+                (Some(tool_use_id), Some(content)) => AssistantContent::WebSearchToolResult {
+                    tool_use_id: ToolUseId(tool_use_id.to_string()),
+                    content: content.clone(),
+                },
+                _ => AssistantContent::Raw(block.clone()),
+            },
+        ),
         // CC `AdvisorToolResultBlock` (utils/advisor.ts:16-32): `content` is a
         // union of `advisor_result{text}` / `advisor_redacted_result` /
         // `advisor_tool_result_error`; render dispatch at Message.tsx:467.
-        // The text extraction mirrors the retired recovery parser's
-        // `block_content_text` (redacted/error payloads yield an empty string).
-        "advisor_tool_result" => Some(AssistantContent::Advisor {
-            tool_use_id: crate::types::ids::ToolUseId(
-                block
-                    .get("tool_use_id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-            content: serde_json::from_value(block.get("content")?.clone()).ok()?,
-        }),
-        _ => None,
+        // A block the typed shape cannot hold is read back as written.
+        "advisor_tool_result" => Some(AssistantContent::from_advisor_block(block)),
+        // CC's message is the row as written, so a block of a type the port
+        // has no variant for comes back unchanged (`claude.ts:2037-2050`).
+        _ => Some(AssistantContent::Raw(block.clone())),
     }
 }
 
@@ -1077,6 +1075,40 @@ mod tests {
         assert!(
             matches!(&read[..], [AssistantContent::Text(text)] if text.to_block() == block),
             "{read:?}"
+        );
+    }
+
+    /// A block of a type the port has no variant for, and an advisor or web
+    /// search result the typed shape cannot hold, come back as written; one
+    /// the typed shape holds is read into it.
+    #[test]
+    fn a_transcript_block_without_a_variant_is_read_as_written() {
+        let compaction = json!({"type": "compaction", "content": "earlier", "z": null});
+        let odd_advisor =
+            json!({"type": "advisor_tool_result", "tool_use_id": "s", "content": {"k": 1}});
+        let idless_advisor = json!({"type": "advisor_tool_result",
+            "content": {"type": "advisor_result", "text": "advice"}});
+        let idless_search = json!({"type": "web_search_tool_result", "content": []});
+        let advisor = json!({"type": "advisor_tool_result", "tool_use_id": "s",
+            "content": {"type": "advisor_result", "text": "advice"}});
+        let read = parse_assistant_content(&json!({"message": {"content": [
+            compaction.clone(), odd_advisor.clone(), idless_advisor.clone(),
+            idless_search.clone(), advisor
+        ]}}));
+        assert_eq!(
+            read,
+            [
+                AssistantContent::Raw(compaction),
+                AssistantContent::Raw(odd_advisor),
+                AssistantContent::Raw(idless_advisor),
+                AssistantContent::Raw(idless_search),
+                AssistantContent::Advisor {
+                    tool_use_id: crate::types::ids::ToolUseId("s".to_string()),
+                    content: crate::types::message::AdvisorResult::Result {
+                        text: "advice".to_string()
+                    },
+                },
+            ]
         );
     }
 

@@ -1453,6 +1453,9 @@ pub(crate) fn server_tool_result_id(
     match content {
         AssistantContent::WebSearchToolResult { tool_use_id, .. }
         | AssistantContent::Advisor { tool_use_id, .. } => Some(tool_use_id.0.as_str()),
+        // `'tool_use_id' in c && typeof c.tool_use_id === 'string'`
+        // (:5207-5211): any kept block that names one.
+        AssistantContent::Raw(block) => block.get("tool_use_id").and_then(|id| id.as_str()),
         AssistantContent::Text(_)
         | AssistantContent::Thinking { .. }
         | AssistantContent::RedactedThinking { .. }
@@ -1522,6 +1525,19 @@ pub fn ensure_tool_result_pairing(
                 }
                 AssistantContent::ServerToolUse(block) => {
                     if server_result_ids.contains(&block.id.0) {
+                        final_content.push(content);
+                    }
+                }
+                // CC strips an `mcp_tool_use` (or a kept `server_tool_use`)
+                // whose result is not in this message too (:5235-5241).
+                AssistantContent::Raw(block)
+                    if matches!(
+                        block.get("type").and_then(|kind| kind.as_str()),
+                        Some("mcp_tool_use" | "server_tool_use")
+                    ) =>
+                {
+                    let id = block.get("id").and_then(|id| id.as_str());
+                    if id.is_some_and(|id| server_result_ids.contains(id)) {
                         final_content.push(content);
                     }
                 }
@@ -1651,6 +1667,15 @@ pub fn strip_advisor_blocks(
             assistant.content.retain(|content| match content {
                 AssistantContent::Advisor { .. } => false,
                 AssistantContent::ServerToolUse(block) if block.name == "advisor" => false,
+                // CC `isAdvisorBlock` reads the block's own `type`/`name`
+                // (`utils/advisor.ts:36-42`), so a kept-as-is block counts too.
+                AssistantContent::Raw(block) => !matches!(
+                    (
+                        block.get("type").and_then(|kind| kind.as_str()),
+                        block.get("name").and_then(|name| name.as_str()),
+                    ),
+                    (Some("advisor_tool_result"), _) | (Some("server_tool_use"), Some("advisor"))
+                ),
                 _ => true,
             });
             if assistant.content.len() == original_len {
@@ -5496,6 +5521,111 @@ mod tests {
                     )
                 ]
         ));
+    }
+
+    fn assistant_of(
+        content: Vec<crate::types::message::AssistantContent>,
+    ) -> crate::types::message::Message {
+        crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
+            uuid: uuid::Uuid::new_v4().to_string(),
+            timestamp: chrono::Utc::now(),
+            content,
+            model: None,
+            stop_reason: Some(crate::types::message::StopReason::EndTurn),
+            usage: None,
+        })
+    }
+
+    fn assistant_content_of(
+        message: &crate::types::message::Message,
+    ) -> &[crate::types::message::AssistantContent] {
+        match message {
+            crate::types::message::Message::Assistant(assistant) => &assistant.content,
+            other => panic!("expected an assistant, got {other:?}"),
+        }
+    }
+
+    /// CC strips an `mcp_tool_use` whose result is not in the same message
+    /// (`utils/messages.ts:5235-5241`), and a block with a `tool_use_id` —
+    /// a kept `mcp_tool_result` among them — resolves it (`:5207-5211`).
+    #[test]
+    fn a_kept_mcp_tool_use_needs_its_result_like_official() {
+        use crate::types::message::AssistantContent;
+        let call = |id: &str| {
+            AssistantContent::Raw(serde_json::json!(
+                {"type": "mcp_tool_use", "id": id, "name": "q", "server_name": "s", "input": {}}
+            ))
+        };
+        let result = AssistantContent::Raw(serde_json::json!(
+            {"type": "mcp_tool_result", "tool_use_id": "mcptoolu_2", "is_error": false, "content": []}
+        ));
+        let after = AssistantContent::Text("after".into());
+
+        // CC's rule reads the block's `type`, so a `server_tool_use` held as
+        // it came is held to it too (no reader yields one today; the arm is
+        // defensive).
+        let server_call = AssistantContent::Raw(serde_json::json!(
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search"}
+        ));
+
+        let repaired = ensure_tool_result_pairing(vec![
+            assistant_of(vec![call("mcptoolu_1"), after.clone()]),
+            assistant_of(vec![call("mcptoolu_2"), result.clone()]),
+            assistant_of(vec![server_call, after.clone()]),
+        ]);
+
+        assert_eq!(assistant_content_of(&repaired[0]), [after.clone()]);
+        assert_eq!(
+            assistant_content_of(&repaired[1]),
+            [call("mcptoolu_2"), result]
+        );
+        assert_eq!(assistant_content_of(&repaired[2]), [after]);
+
+        // Left with nothing, the message gets CC's placeholder.
+        let repaired = ensure_tool_result_pairing(vec![assistant_of(vec![call("mcptoolu_3")])]);
+        assert_eq!(
+            assistant_content_of(&repaired[0]),
+            [AssistantContent::Text(
+                crate::types::message::TextBlockParam::placeholder("[Tool use interrupted]")
+            )]
+        );
+    }
+
+    /// CC's `isAdvisorBlock` reads a block's own `type` and `name`
+    /// (`utils/advisor.ts:36-42`): an advisor result kept as it came is
+    /// stripped too, a kept block of another type stays, and it is not one of
+    /// the blocks that call for the placeholder (`utils/messages.ts:5476-5490`).
+    #[test]
+    fn strip_advisor_blocks_strips_a_kept_advisor_block_like_official() {
+        use crate::types::message::AssistantContent;
+        let advisor = AssistantContent::Raw(serde_json::json!(
+            {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_a", "content": {"k": 1}}
+        ));
+        let server_call = |name: &str| {
+            AssistantContent::Raw(serde_json::json!(
+                {"type": "server_tool_use", "id": "srvtoolu_a", "name": name, "input": {}}
+            ))
+        };
+        let compaction =
+            AssistantContent::Raw(serde_json::json!({"type": "compaction", "content": "earlier"}));
+
+        let stripped = strip_advisor_blocks(vec![
+            assistant_of(vec![advisor.clone()]),
+            assistant_of(vec![server_call("advisor"), advisor, compaction.clone()]),
+            assistant_of(vec![compaction.clone(), server_call("web_search")]),
+        ]);
+
+        assert_eq!(
+            assistant_content_of(&stripped[0]),
+            [AssistantContent::Text(
+                crate::types::message::TextBlockParam::placeholder("[Advisor response]")
+            )]
+        );
+        assert_eq!(assistant_content_of(&stripped[1]), [compaction.clone()]);
+        assert_eq!(
+            assistant_content_of(&stripped[2]),
+            [compaction, server_call("web_search")]
+        );
     }
 
     #[test]

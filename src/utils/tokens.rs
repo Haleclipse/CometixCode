@@ -100,6 +100,7 @@ pub fn get_assistant_message_content_length(message: &AssistantMessage) -> usize
             AssistantContent::ServerToolUse(_)
             | AssistantContent::WebSearchToolResult { .. }
             | AssistantContent::Advisor { .. }
+            | AssistantContent::Raw(_)
             | AssistantContent::MessageIdentity(_) => 0,
         })
         .sum()
@@ -303,13 +304,17 @@ mod tests {
         let assistant = AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::ServerToolUse(
-                crate::types::message::ToolUseBlock {
+            content: vec![
+                AssistantContent::ServerToolUse(crate::types::message::ToolUseBlock {
                     id: crate::types::ids::ToolUseId("srvu_1".to_string()),
                     name: "web_search".to_string(),
                     input: serde_json::json!({"query":"rust"}),
-                },
-            )],
+                }),
+                // A block kept as it came is none of CC's four types either.
+                AssistantContent::Raw(serde_json::json!(
+                    {"type":"mcp_tool_use","id":"mcptoolu_1","name":"q","input":{"q":"rust"}}
+                )),
+            ],
             model: None,
             stop_reason: Some(crate::types::message::StopReason::EndTurn),
             usage: None,

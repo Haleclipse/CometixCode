@@ -265,6 +265,7 @@ fn make_output_from_search_response(
             | crate::types::message::AssistantContent::RedactedThinking { .. }
             | crate::types::message::AssistantContent::ToolUse(_)
             | crate::types::message::AssistantContent::Advisor { .. }
+            | crate::types::message::AssistantContent::Raw(_)
             | crate::types::message::AssistantContent::MessageIdentity(_) => {}
         }
     }
