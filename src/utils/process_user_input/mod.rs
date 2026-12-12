@@ -912,6 +912,50 @@ mod tests {
         );
     }
 
+    /// The command's preceding text block keeps its other keys, as CC's block
+    /// pushed as it is (`processUserInput.ts:318-344`); the command's own text
+    /// is only a string to CC (`inputString`), its keys not on the row's new
+    /// block (`prepareUserContent`, `messages.ts:538-541`).
+    #[test]
+    fn a_block_inputs_command_keeps_its_preceding_text_block_s_keys_like_official() {
+        let keys = serde_json::json!({"cache_control": {"type": "ephemeral"}});
+        let block = |text: &str| {
+            let mut block = serde_json::json!({"type": "text", "text": text});
+            block
+                .as_object_mut()
+                .unwrap()
+                .extend(keys.as_object().unwrap().clone());
+            block
+        };
+        let mut input = params("unused");
+        input.input = PromptValue::Blocks(vec![block("before"), block("/does-not-exist")]);
+        let result = process_user_input_base(input);
+
+        let rows = result
+            .messages
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RenderableMessageKind::User { message } => Some(message.content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows[1],
+            vec![
+                crate::types::message::UserContent::Text(
+                    crate::types::message::TextBlockParam::with_block_keys(
+                        "before".to_string(),
+                        block("before").as_object().unwrap()
+                    )
+                ),
+                crate::types::message::UserContent::Text(
+                    "Unknown skill: does-not-exist".to_string().into()
+                ),
+            ],
+            "{rows:?}"
+        );
+    }
+
     #[test]
     fn skip_slash_commands_keeps_bridge_input_as_text() {
         let mut input = params("/plain-text");

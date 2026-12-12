@@ -803,13 +803,11 @@ pub fn user_message_to_message_param(
             .iter()
             .enumerate()
             .map(|(i, content)| {
+                // `{..._}` (`claude.ts:612`): the block as held; the last
+                // one's `cache_control` below replaces any it came with, in
+                // place, as the spread's later key does.
                 let mut block = match content {
-                    UserContent::Text(text) | UserContent::MetaText(text) => {
-                        serde_json::json!({
-                            "type": "text",
-                            "text": text.as_str(),
-                        })
-                    }
+                    UserContent::Text(text) | UserContent::MetaText(text) => text.to_block(),
                     UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
                         block.clone()
                     }
@@ -871,13 +869,9 @@ pub fn user_message_to_message_param(
     let blocks: Vec<serde_json::Value> = message
         .content
         .iter()
+        // `[...content]` (`claude.ts:625-629`): each block as held.
         .map(|content| match content {
-            UserContent::Text(text) | UserContent::MetaText(text) => {
-                serde_json::json!({
-                    "type": "text",
-                    "text": text.as_str(),
-                })
-            }
+            UserContent::Text(text) | UserContent::MetaText(text) => text.to_block(),
             UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
                 block.clone()
             }
@@ -1383,19 +1377,19 @@ pub fn add_cache_breakpoints(
     pinned_edits: &[CachedMcPinnedEdit],
     skip_cache_write: bool,
 ) -> Vec<MessageParam> {
-    let marker_index = if skip_cache_write && messages.len() >= 2 {
-        messages.len() - 2
-    } else if !messages.is_empty() {
-        messages.len() - 1
+    // `skipCacheWrite ? messages.length - 2 : messages.length - 1`
+    // (`claude.ts:3089`): -1 marks no message.
+    let marker_index = if skip_cache_write {
+        messages.len().checked_sub(2)
     } else {
-        0
+        messages.len().checked_sub(1)
     };
 
     let mut result: Vec<MessageParam> = messages
         .iter()
         .enumerate()
         .map(|(index, msg_ref)| {
-            let add_cache = index == marker_index;
+            let add_cache = Some(index) == marker_index;
             match msg_ref {
                 MessageRef::User(msg) => user_message_to_message_param(
                     msg,
@@ -7377,6 +7371,21 @@ mod tests {
                 .get("cache_control")
                 .is_none()
         );
+
+        // With one message, `messages.length - 2` is -1: no message has the
+        // breakpoint (`claude.ts:3089-3090`).
+        let value = build_sdk_message_create_params(
+            &messages[..1],
+            &Vec::new(),
+            &ThinkingConfig::Disabled,
+            &[],
+            &options,
+        )
+        .expect("SDK params build");
+        assert_eq!(
+            value["messages"][0]["content"],
+            serde_json::json!([{"type": "text", "text": "one"}])
+        );
     }
 
     #[test]
@@ -13004,6 +13013,52 @@ mod raw_image_tests {
             serde_json::to_value(sdk).unwrap()["content"][0]["content"][0]["source"],
             image["source"]
         );
+    }
+
+    /// CC `userMessageToMessageParam` (`claude.ts:588-631`) sends a user text
+    /// block as it holds it: every key, in order, `[...content]` off the
+    /// breakpoint; on it, `{..._}` keeps a block's own `cache_control` except
+    /// the last one's, which the marker replaces in place when caching is on
+    /// and leaves as it was when off.
+    #[test]
+    fn user_text_blocks_reach_the_api_as_held() {
+        let first = r#"{"type":"text","text":"a","cache_control":{"type":"ephemeral","ttl":"5m"},"citations":null}"#;
+        let last =
+            r#"{"type":"text","text":"b","cache_control":{"type":"ephemeral","ttl":"5m"},"z":1}"#;
+        let carrier = |block: &str| {
+            let object: serde_json::Value = serde_json::from_str(block).unwrap();
+            crate::types::message::TextBlockParam::with_block_keys(
+                object["text"].as_str().unwrap().to_string(),
+                object.as_object().unwrap(),
+            )
+        };
+        let mut user = crate::utils::messages::create_user_message(String::new());
+        user.content = vec![
+            UserContent::MetaText(carrier(first)),
+            UserContent::Text(carrier(last)),
+        ];
+        let marker = serde_json::to_string(&get_cache_control(None, None)).unwrap();
+        let marked_last = format!(r#"{{"type":"text","text":"b","cache_control":{marker},"z":1}}"#);
+        for (add_cache, caching, expected_last) in [
+            (false, false, last.to_string()),
+            (false, true, last.to_string()),
+            (true, false, last.to_string()),
+            (true, true, marked_last),
+        ] {
+            let value = serde_json::to_value(user_message_to_message_param(
+                &user, add_cache, caching, None,
+            ))
+            .unwrap();
+            let written = |index: usize| serde_json::to_string(&value["content"][index]).unwrap();
+            assert_eq!(written(0), first, "add_cache {add_cache} caching {caching}");
+            assert_eq!(
+                written(1),
+                expected_last,
+                "add_cache {add_cache} caching {caching}"
+            );
+        }
+        // The marker is on the request's copy: the message keeps its own.
+        assert_eq!(user.content[1], UserContent::Text(carrier(last)));
     }
 
     /// CC `processTextPrompt.ts:89-94` keeps a user message's blocks as sent

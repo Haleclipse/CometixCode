@@ -2767,6 +2767,35 @@ mod tests {
         );
     }
 
+    /// A prompt command puts the blocks before its name into its meta message
+    /// as they are (`processSlashCommand.tsx:1212-1215`, `:1242-1245`): a
+    /// text block keeps its other keys there, now meta.
+    #[test]
+    fn a_prompt_command_s_meta_message_keeps_a_preceding_text_block_s_keys_like_official() {
+        let keyed = crate::types::message::TextBlockParam::with_block_keys(
+            "before".to_string(),
+            serde_json::json!({"cache_control": {"type": "ephemeral"}})
+                .as_object()
+                .unwrap(),
+        );
+        let init = commands::find_command("init", get_commands())
+            .unwrap()
+            .clone();
+        let prompt = process_slash_command_with_context(
+            "/init",
+            Some("u1".to_string()),
+            &[init],
+            &crate::tool::ToolUseContext::default(),
+            Vec::new(),
+            vec![UserContent::Text(keyed.clone())],
+        );
+        assert!(prompt.should_query);
+        let RenderableMessageKind::User { message } = &prompt.messages[1].kind else {
+            panic!("{:?}", prompt.messages[1]);
+        };
+        assert_eq!(message.content.first(), Some(&UserContent::MetaText(keyed)));
+    }
+
     /// A block input's blocks before its command text, and the row CC makes
     /// of them and a `local` command's input (`processSlashCommand.tsx:
     /// 860-867`: `prepareUserContent({inputString: formatCommandInput(

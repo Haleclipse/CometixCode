@@ -1192,18 +1192,12 @@ fn transcript_user_content_blocks(
         .iter()
         .filter_map(
             |block| match block.get("type").and_then(|value| value.as_str()) {
-                Some("text") => {
-                    let text = block
-                        .get("text")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    Some(if is_meta {
-                        crate::types::message::UserContent::MetaText(text.into())
-                    } else {
-                        crate::types::message::UserContent::Text(text.into())
-                    })
-                }
+                // CC reads the block back as written: its other keys with
+                // it, and one whose `text` is not a string whole.
+                Some("text") => Some(crate::types::message::UserContent::from_content_block(
+                    block.clone(),
+                    is_meta,
+                )),
                 Some("image") => Some(crate::types::message::UserContent::from_image_block(block.clone(), is_meta)),
                 // A plain base64 document as the typed variants; any other
                 // (URL, text or content source, extra fields) whole.
@@ -4997,9 +4991,8 @@ fn typed_message_entry(
                 .content
                 .iter()
                 .map(|block| match block {
-                    UserContent::Text(text) | UserContent::MetaText(text) => {
-                        serde_json::json!({"type":"text","text":text.as_str()})
-                    }
+                    // CC writes `...message` (`sessionStorage.ts:1039-1062`).
+                    UserContent::Text(text) | UserContent::MetaText(text) => text.to_block(),
                     UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
                         block.clone()
                     }
@@ -6484,6 +6477,59 @@ mod tests {
             ),
             "{restored:?}"
         );
+    }
+
+    /// CC writes a user message as it holds it (`sessionStorage.ts:1039-1062`)
+    /// and reads it back unchanged: a text block, meta or not, keeps its other
+    /// keys in order through the transcript, read back by both readers.
+    #[test]
+    fn a_user_text_block_s_keys_go_through_the_transcript() {
+        use crate::types::message::{TextBlockParam, UserContent};
+        let block =
+            r#"{"type":"text","text":"hi","cache_control":{"type":"ephemeral"},"citations":null}"#;
+        let object: serde_json::Value = serde_json::from_str(block).unwrap();
+        let carrier =
+            TextBlockParam::with_block_keys("hi".to_string(), object.as_object().unwrap());
+        for content in [
+            UserContent::Text(carrier.clone()),
+            UserContent::MetaText(carrier.clone()),
+        ] {
+            let is_meta = matches!(content, UserContent::MetaText(_));
+            let mut user = crate::utils::messages::create_user_message("x".to_string());
+            user.content = vec![content.clone()];
+            let message = crate::types::message::Message::User(user);
+            let (entry, _) = typed_message_entry(&message).unwrap();
+            assert_eq!(
+                serde_json::to_string(&entry["message"]["content"][0]).unwrap(),
+                block
+            );
+            assert_eq!(
+                transcript_user_content_blocks(&entry["message"]["content"], is_meta),
+                vec![content.clone()]
+            );
+            let restored = crate::utils::conversation::into_typed_messages(vec![entry]);
+            assert!(
+                matches!(
+                    restored.as_slice(),
+                    [crate::types::message::Message::User(user)] if user.content == vec![content.clone()]
+                ),
+                "{restored:?}"
+            );
+        }
+        // One whose `text` is not a string is read back whole, as the main
+        // reader reads it.
+        for odd in [
+            json!({"type": "text", "text": 5, "k": 1}),
+            json!({"type": "text"}),
+        ] {
+            assert_eq!(
+                transcript_user_content_blocks(&json!([odd.clone()]), true),
+                vec![UserContent::RawBlock {
+                    block: odd,
+                    is_meta: true
+                }]
+            );
+        }
     }
 
     #[test]

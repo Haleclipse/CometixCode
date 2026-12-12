@@ -2412,7 +2412,8 @@ fn queued_command_replay_value(
 /// `message` is the message as `createUserMessage` made it, `{role, content}`
 /// (`messages.ts:504-507`): for the submitted prompt, the value it was
 /// created from (`submitted_content`); otherwise read back from the port's
-/// blocks — a lone text block was a string content.
+/// blocks — a lone text block without other keys was a string content (one
+/// with them can only have come from an array).
 fn replay_ack_value(
     user: &crate::types::message::UserMessage,
     submitted_content: Option<&serde_json::Value>,
@@ -2420,7 +2421,7 @@ fn replay_ack_value(
     let content = submitted_content
         .cloned()
         .unwrap_or_else(|| match user.content.as_slice() {
-            [crate::types::message::UserContent::Text(text)] => {
+            [crate::types::message::UserContent::Text(text)] if text.rest.is_empty() => {
                 serde_json::Value::String(text.text.clone())
             }
             blocks => serde_json::Value::Array(
@@ -3659,6 +3660,23 @@ mod tests {
                 {"type": "text", "text": "please SCEN_TEXT"},
                 {"type": "text", "text": "more"}
             ])
+        );
+
+        // A lone text block with other keys came from block content, and is
+        // echoed as it is held.
+        let block = serde_json::json!(
+            {"type": "text", "text": "cached", "cache_control": {"type": "ephemeral"}}
+        );
+        let mut keyed = user.clone();
+        keyed.content = vec![crate::types::message::UserContent::Text(
+            crate::types::message::TextBlockParam::with_block_keys(
+                "cached".to_string(),
+                block.as_object().unwrap(),
+            ),
+        )];
+        assert_eq!(
+            replay_ack_value(&keyed, None)["message"]["content"],
+            serde_json::json!([block])
         );
     }
 

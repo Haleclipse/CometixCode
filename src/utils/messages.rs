@@ -527,13 +527,15 @@ impl MessageNormalizer {
                 // isVirtual, timestamp, imagePasteIds, origin) and drops the
                 // rest (sourceToolAssistantUUID, permissionMode,
                 // summarizeMetadata). The wire string/array distinction is
-                // erased at the Rust seam; a lone Text-family block is the
-                // only shape the string path can produce, so it stands in for
-                // the spread.
+                // erased at the Rust seam; a lone Text-family block without
+                // other keys is the only shape the string path can produce,
+                // so it stands in for the spread (one with them came from an
+                // array).
                 let spread_survivors = user.content.len() == 1
                     && matches!(
                         user.content.first(),
-                        Some(UserContent::Text(_) | UserContent::MetaText(_))
+                        Some(UserContent::Text(text) | UserContent::MetaText(text))
+                            if text.rest.is_empty()
                     );
                 // CC :796-804: imagePasteIds splits by image position — each
                 // split image message carries exactly its own paste id.
@@ -1616,12 +1618,27 @@ pub fn ensure_tool_result_pairing(
                 }
                 true
             }));
-            user.content = if patched_content.is_empty() {
-                vec![UserContent::Text(NO_CONTENT_MESSAGE.to_string().into())]
+            if patched_content.is_empty() {
+                // `createUserMessage({content: NO_CONTENT_MESSAGE, isMeta:
+                // true})` (`:5381-5386`): a new meta message, not the one
+                // whose content was stripped.
+                result.push(Message::User(create_user_message_with_meta(
+                    NO_CONTENT_MESSAGE.to_string(),
+                    true,
+                )));
             } else {
-                patched_content
-            };
-            result.push(Message::User(user));
+                user.content = patched_content;
+                // `:5367-5373`: the synthetic results put before the content
+                // can make a `[tool_result, text]` sibling the normalization's
+                // smoosh never saw, so this one message is smooshed again.
+                if crate::services::analytics::growthbook::check_statsig_feature_gate_cached_may_be_stale(
+                    "tengu_chair_sermon",
+                ) {
+                    result.extend(smoosh_system_reminder_siblings(vec![Message::User(user)]));
+                } else {
+                    result.push(Message::User(user));
+                }
+            }
             i += 2;
         } else {
             if !patched_content.is_empty() {
@@ -2023,13 +2040,16 @@ pub fn extract_text_content(
 /// message's content: string content as it is; block content's text blocks
 /// joined by newlines (`extractTextContent(content, '\n')`), trimmed, and
 /// `None` when that leaves nothing. The wire string/array distinction is
-/// erased at the Rust seam, so a lone text block stands in for string content
-/// (the user arm of [`MessageNormalizer::push`] does the same). CC builds
+/// erased at the Rust seam, so a lone text block without other keys stands in
+/// for string content (the user arm of [`MessageNormalizer::push`] does the
+/// same); one with them can only have come from block content. CC builds
 /// block content with one text block too, but the only such user message
 /// that reaches its callers, `createUserInterruptionMessage`
 /// (`messages.ts:545-559`), has no surrounding whitespace to trim.
 pub fn get_content_text(content: &[UserContent]) -> Option<String> {
-    if let [UserContent::Text(text) | UserContent::MetaText(text)] = content {
+    if let [UserContent::Text(text) | UserContent::MetaText(text)] = content
+        && text.rest.is_empty()
+    {
         return Some(text.text.clone());
     }
     let text = content
@@ -3021,17 +3041,13 @@ fn create_tool_result_message<E>(
     map_result: impl FnOnce() -> Result<Value, E>,
 ) -> UserMessage {
     let content = match map_result() {
+        // `content: result.content as ContentBlockParam[]` (`:4300-4303`):
+        // every block as the tool mapped it, meta.
         Ok(Value::Array(blocks)) if blocks.iter().any(|block| block["type"] == "image") => {
             let mut message = create_user_message(String::new());
             message.content = blocks
                 .into_iter()
-                .filter_map(|block| match block["type"].as_str() {
-                    Some("text") => Some(UserContent::MetaText(
-                        block["text"].as_str()?.to_owned().into(),
-                    )),
-                    Some("image") => Some(UserContent::from_image_block(block.clone(), true)),
-                    _ => None,
-                })
+                .map(|block| UserContent::from_content_block(block, true))
                 .collect();
             return message;
         }
@@ -4207,6 +4223,24 @@ mod tests {
             super::get_content_text(&[UserContent::Text("  ".to_string().into()), image()]),
             None
         );
+        // A lone block with other keys came from block content: trimmed, and
+        // `null` when that leaves nothing.
+        let keyed = |text: &str| {
+            crate::types::message::TextBlockParam::with_block_keys(
+                text.to_string(),
+                serde_json::json!({"cache_control": {"type": "ephemeral"}})
+                    .as_object()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            super::get_content_text(&[UserContent::Text(keyed("  a  "))]).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            super::get_content_text(&[UserContent::MetaText(keyed(" "))]),
+            None
+        );
     }
     #[test]
     fn create_user_message_matches_official_empty_content() {
@@ -4754,6 +4788,38 @@ mod tests {
                 message.content[0],
                 AssistantContent::MessageIdentity(_)
             ));
+        }
+    }
+
+    /// CC spreads a string content's envelope onto its one normalized message
+    /// (`:781-793`) and rebuilds an array content's with a copy list
+    /// (`:806-817`): a lone text block with other keys came from an array,
+    /// so it does not carry the spread's survivors; one without them stands
+    /// in for the string and does.
+    #[test]
+    fn normalize_messages_reads_a_lone_keyed_text_block_as_array_content() {
+        use crate::types::message::{Message, RenderableMessageKind, TextBlockParam, UserContent};
+        let user = |text: TextBlockParam| {
+            let mut user = super::create_user_message("x".to_string());
+            user.content = vec![UserContent::Text(text)];
+            user.permission_mode = Some("plan".to_string());
+            Message::User(user)
+        };
+        let keyed = TextBlockParam::with_block_keys(
+            "hi".to_string(),
+            serde_json::json!({"cache_control": {"type": "ephemeral"}})
+                .as_object()
+                .unwrap(),
+        );
+        for (message, survives) in [(user("hi".into()), true), (user(keyed), false)] {
+            let rows = normalize_messages(std::slice::from_ref(&message));
+            let [row] = rows.as_slice() else {
+                panic!("{rows:?}");
+            };
+            let RenderableMessageKind::User { message } = &row.kind else {
+                panic!("{row:?}");
+            };
+            assert_eq!(message.permission_mode.is_some(), survives);
         }
     }
 
@@ -5644,6 +5710,100 @@ mod tests {
         );
     }
 
+    /// CC `:5375-5386`: when stripping orphaned results leaves the next user
+    /// message empty, a new meta message with NO_CONTENT_MESSAGE takes its
+    /// place — not the stripped one with its envelope.
+    #[test]
+    fn an_emptied_user_message_is_a_new_meta_no_content_message_like_official() {
+        use crate::types::message::{AssistantContent, Message, UserContent};
+        let mut stripped = super::create_user_message("x".to_string());
+        stripped.content = vec![UserContent::ToolResult(crate::types::message::ToolResult {
+            tool_use_id: crate::types::ids::ToolUseId("toolu_orphan".to_string()),
+            content: "orphan".to_string(),
+            is_error: false,
+            content_blocks: Vec::new(),
+            tool_use_result: None,
+        })];
+        stripped.permission_mode = Some("plan".to_string());
+
+        let repaired = ensure_tool_result_pairing(vec![
+            assistant_of(vec![AssistantContent::Text("hi".into())]),
+            Message::User(stripped.clone()),
+        ]);
+
+        let [_, Message::User(placeholder)] = repaired.as_slice() else {
+            panic!("{repaired:?}");
+        };
+        assert_eq!(
+            placeholder.content,
+            [UserContent::MetaText(NO_CONTENT_MESSAGE.into())]
+        );
+        assert_ne!(placeholder.uuid, stripped.uuid);
+        assert_eq!(placeholder.permission_mode, None);
+    }
+
+    /// CC `:5367-5373`: the synthetic result put before a system-reminder
+    /// text makes a `[tool_result, text]` sibling, which the patched message
+    /// is smooshed again for under `tengu_chair_sermon` — the text, its keys
+    /// gone, into the result; with the gate off it stays as it is.
+    #[test]
+    fn a_patched_user_message_is_smooshed_again_under_the_gate_like_official() {
+        use crate::types::message::{AssistantContent, Message, ToolUseBlock, UserContent};
+        let _lock = crate::utils::test_env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = crate::utils::config::replace_test_global_config(Some(Default::default()));
+        crate::services::analytics::growthbook::reset_growth_book();
+        let reminder =
+            UserContent::MetaText(crate::types::message::TextBlockParam::with_block_keys(
+                "<system-reminder>\nhook\n</system-reminder>".to_string(),
+                serde_json::json!({"cache_control": {"type": "ephemeral"}})
+                    .as_object()
+                    .unwrap(),
+            ));
+        for enabled in [false, true] {
+            crate::utils::config::set_test_global_config(Some(
+                crate::utils::config::GlobalConfig {
+                    cached_growth_book_features: Some(std::collections::HashMap::from([(
+                        "tengu_chair_sermon".into(),
+                        serde_json::json!(enabled),
+                    )])),
+                    ..Default::default()
+                },
+            ));
+            let mut next = super::create_user_message("x".to_string());
+            next.content = vec![reminder.clone()];
+            let repaired = ensure_tool_result_pairing(vec![
+                assistant_of(vec![AssistantContent::ToolUse(ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("toolu_1".to_string()),
+                    name: "Read".to_string(),
+                    input: serde_json::json!({}),
+                })]),
+                Message::User(next),
+            ]);
+            let [_, Message::User(patched)] = repaired.as_slice() else {
+                panic!("{repaired:?}");
+            };
+            match patched.content.as_slice() {
+                [UserContent::ToolResult(result)] if enabled => {
+                    assert_eq!(
+                        result.content,
+                        format!(
+                            "{SYNTHETIC_TOOL_RESULT_PLACEHOLDER}\n\n<system-reminder>\nhook\n</system-reminder>"
+                        )
+                    );
+                }
+                [UserContent::ToolResult(result), kept] if !enabled => {
+                    assert_eq!(result.content, SYNTHETIC_TOOL_RESULT_PLACEHOLDER);
+                    assert_eq!(kept, &reminder);
+                }
+                other => panic!("gate {enabled}: {other:?}"),
+            }
+        }
+        crate::utils::config::replace_test_global_config(previous);
+        crate::services::analytics::growthbook::reset_growth_book();
+    }
+
     #[test]
     fn strip_advisor_blocks_replaces_advisor_only_content_like_official() {
         let messages = vec![crate::types::message::Message::Assistant(
@@ -6445,6 +6605,60 @@ mod reminder_normalization_tests {
         assert_eq!(ensure_system_reminder_wrap(wrapped.clone()), wrapped);
     }
 
+    /// A user text block's other keys through the API normalization, as CC's:
+    /// the system-reminder wraps keep them (`{...b, text}`, `:1810`, `:3117`),
+    /// the seam of a merge keeps the earlier block's (`{...lastA, text}`,
+    /// `:2512`), and the smoosh into a tool result drops them (`:2558-2567`).
+    #[test]
+    fn user_text_block_keys_follow_the_api_normalization_like_official() {
+        let keys = serde_json::json!({"cache_control": {"type": "ephemeral"}});
+        let keyed = |text: &str| {
+            crate::types::message::TextBlockParam::with_block_keys(
+                text.to_string(),
+                keys.as_object().unwrap(),
+            )
+        };
+        let wrapped_note = "<system-reminder>\nnote\n</system-reminder>";
+
+        let wrapped = ensure_system_reminder_wrap(user(vec![UserContent::MetaText(keyed("note"))]));
+        assert_eq!(
+            wrapped.content,
+            [UserContent::MetaText(keyed(wrapped_note))]
+        );
+        let wrapped =
+            wrap_messages_in_system_reminder(vec![user(vec![UserContent::Text(keyed("note"))])]);
+        assert_eq!(wrapped[0].content, [UserContent::Text(keyed(wrapped_note))]);
+
+        let merged = super::merge_user_messages(
+            user(vec![UserContent::Text(keyed("a"))]),
+            user(vec![UserContent::Text(keyed("b"))]),
+        );
+        assert_eq!(
+            merged.content,
+            [
+                UserContent::Text(keyed("a\n")),
+                UserContent::Text(keyed("b"))
+            ]
+        );
+
+        let smooshed = smoosh_system_reminder_siblings(vec![Message::User(user(vec![
+            tool_result("t", "out", vec![], false),
+            UserContent::MetaText(keyed(wrapped_note)),
+        ]))]);
+        let Message::User(smooshed) = &smooshed[0] else {
+            panic!("user message")
+        };
+        assert_eq!(
+            smooshed.content,
+            [tool_result(
+                "t",
+                &format!("out\n\n{wrapped_note}"),
+                vec![],
+                false
+            )]
+        );
+    }
+
     #[test]
     fn smoosh_system_reminder_siblings_matches_official_last_result_and_merge_path() {
         // CC :1848-1869 folds only SR-prefixed text into the LAST tool result.
@@ -7242,6 +7456,65 @@ mod attachment_completion_tests {
         assert_eq!(metadata.error, Some(json!("invalid_request")));
         assert_eq!(metadata.error_details.as_deref(), Some("detail"));
     }
+    /// CC `createToolResultMessage` (`:4296-4303`) hands an image-bearing
+    /// result's content over as it is, meta: every block, a text block with
+    /// its other keys, a block of any other type whole.
+    #[test]
+    fn a_tool_result_message_keeps_every_block_like_official() {
+        let image = json!({"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}});
+        let text =
+            json!({"type": "text", "text": "caption", "cache_control": {"type": "ephemeral"}});
+        let document = json!({"type": "document", "source": {"type": "url", "url": "https://example.invalid/a.pdf"}});
+        let odd_text = json!({"type": "text", "text": 1});
+        let mapped = create_tool_result_message("Read", || {
+            Ok::<_, ()>(json!([image, text, document, odd_text]))
+        });
+        assert_eq!(
+            mapped.content,
+            [
+                UserContent::RawImage {
+                    block: image,
+                    is_meta: true
+                },
+                UserContent::MetaText(crate::types::message::TextBlockParam::with_block_keys(
+                    "caption".to_string(),
+                    text.as_object().unwrap()
+                )),
+                UserContent::RawBlock {
+                    block: document,
+                    is_meta: true
+                },
+                UserContent::RawBlock {
+                    block: odd_text,
+                    is_meta: true
+                },
+            ]
+        );
+    }
+
+    /// CC joins a queued prompt's text into a new block for the API
+    /// (`:3757-3775`): the text blocks' other keys are not on it.
+    #[test]
+    fn a_queued_prompt_s_text_is_a_new_block_like_official() {
+        let messages = normalized(json!({"type": "queued_command", "isMeta": true, "prompt": [
+            {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "b", "citations": null}
+        ]}));
+        let texts = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|content| match content {
+                UserContent::Text(text) | UserContent::MetaText(text) => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!texts.is_empty(), "{messages:?}");
+        assert!(
+            texts.iter().all(|text| text.rest.is_empty()),
+            "{messages:?}"
+        );
+    }
+
     #[test]
     fn queued_raw_images_match_official_url_metadata_and_tool_result_smoosh() {
         // CC queued_command keeps every image block unchanged; the universal

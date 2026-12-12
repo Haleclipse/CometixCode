@@ -714,9 +714,8 @@ pub(crate) fn assistant_content_value(
 pub(crate) fn user_content_value(content: &crate::types::message::UserContent) -> Value {
     use crate::types::message::UserContent;
     match content {
-        UserContent::Text(text) | UserContent::MetaText(text) => {
-            serde_json::json!({"type":"text","text":text.as_str()})
-        }
+        // CC outputs the message as held (`queryHelpers.ts:203-218`).
+        UserContent::Text(text) | UserContent::MetaText(text) => text.to_block(),
         UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => block.clone(),
         UserContent::Image { media_type, data } | UserContent::MetaImage { media_type, data } => {
             serde_json::json!({
@@ -1072,6 +1071,27 @@ mod tests {
             serde_json::to_string(&assistant_content_value(&content).unwrap()).unwrap(),
             kept
         );
+    }
+
+    /// A user text block, meta or not, is output as it is held
+    /// (`queryHelpers.ts:203-218`): its other keys with it, in order.
+    #[test]
+    fn an_sdk_user_text_block_has_the_keys_it_came_with() {
+        let block = r#"{"type":"text","text":"hi","cache_control":{"type":"ephemeral"},"z":null}"#;
+        let object: serde_json::Value = serde_json::from_str(block).unwrap();
+        let carrier = crate::types::message::TextBlockParam::with_block_keys(
+            "hi".to_string(),
+            object.as_object().unwrap(),
+        );
+        for content in [
+            crate::types::message::UserContent::Text(carrier.clone()),
+            crate::types::message::UserContent::MetaText(carrier),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&user_content_value(&content)).unwrap(),
+                block
+            );
+        }
     }
 
     /// CC `queryHelpers.ts:286-312`: a history that already holds the tool

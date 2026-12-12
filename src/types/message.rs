@@ -345,23 +345,22 @@ impl UserContent {
 
     /// Representation-only ContentBlockParam adapter for a user message's
     /// blocks as sent: text as text (its other fields — `cache_control`,
-    /// `citations` — are not carried), an image through
+    /// `citations` — with it), an image through
     /// [`Self::from_image_block`], a document whose every field the base64
     /// variants encode as one of them, and anything else whole as
     /// [`Self::RawBlock`]. A `tool_result` is the caller's to parse first: as
     /// a `RawBlock` it would not pair with its tool use.
     pub(crate) fn from_content_block(block: serde_json::Value, is_meta: bool) -> Self {
         match block.get("type").and_then(serde_json::Value::as_str) {
-            Some("text") => {
-                let text = block
-                    .get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+            Some("text") if block.get("text").is_some_and(serde_json::Value::is_string) => {
+                let text = TextBlockParam::with_block_keys(
+                    block["text"].as_str().unwrap_or_default().to_string(),
+                    block.as_object().expect("a block with a type is an object"),
+                );
                 if is_meta {
-                    Self::MetaText(text.into())
+                    Self::MetaText(text)
                 } else {
-                    Self::Text(text.into())
+                    Self::Text(text)
                 }
             }
             Some("image") => Self::from_image_block(block, is_meta),

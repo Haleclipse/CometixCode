@@ -12841,6 +12841,83 @@ mod tests {
         assert_eq!(results(&written).len(), 1, "{written:#?}");
     }
 
+    /// An SDK prompt's text blocks keep their other keys (`processTextPrompt.ts:89-94`):
+    /// the first request, whose breakpoint is the prompt, replaces the last
+    /// block's `cache_control` on its copy and keeps the first block's
+    /// (`claude.ts:611-618`); the next, whose breakpoint has moved on, sends
+    /// both blocks as they were sent (`:621-630`), the user's own marker with
+    /// them.
+    #[test]
+    fn an_sdk_prompt_s_text_block_keys_reach_each_request_like_official() {
+        use crate::utils::message_queue_manager as queue;
+        crate::utils::process_runtime::initialize_test_process_runtime();
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue = queue::TEST_QUEUE_LOCK.lock().unwrap();
+        queue::reset_command_queue();
+        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
+        let (_fixture, runtime) = session_fixture("sdk-block-keys");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let (_api, server) = spawn_scripted_messages_api(&runtime, move |request| {
+            seen.lock().unwrap().push(request.clone());
+            if request.to_string().contains("tool_result") {
+                ApiReply::Text("Done.".to_string())
+            } else {
+                ApiReply::Blocks(vec![serde_json::json!({
+                    "type": "tool_use", "id": "toolu_keys", "name": "Read",
+                    "input": {"file_path": "README.md"}
+                })])
+            }
+        });
+        let (mut session, input, _output) = headless_session(CliConfig::default());
+        let first = r#"{"type":"text","text":"first","cache_control":{"type":"ephemeral","ttl":"5m"},"citations":null}"#;
+        let last = r#"{"type":"text","text":"read it","cache_control":{"type":"ephemeral","ttl":"5m"},"z":1}"#;
+        let content: Vec<serde_json::Value> = [first, last]
+            .iter()
+            .map(|block| serde_json::from_str(block).unwrap())
+            .collect();
+        input
+            .try_send(sdk_user_line(serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": content}})))
+            .unwrap();
+        input.close();
+        let outcome = runtime.block_on(session.read_input());
+        server.abort();
+        outcome.unwrap();
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:#?}");
+        let prompt_blocks = |request: &serde_json::Value| -> Vec<String> {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|block| block["text"] == "first" || block["text"] == "read it")
+                .map(|block| serde_json::to_string(block).unwrap())
+                .collect()
+        };
+        let sent = prompt_blocks(&requests[0]);
+        assert_eq!(sent.len(), 2, "{:#}", requests[0]);
+        assert_eq!(sent[0], first);
+        let marked: serde_json::Value = serde_json::from_str(&sent[1]).unwrap();
+        assert_eq!(
+            marked.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["type", "text", "cache_control", "z"]
+        );
+        assert_ne!(marked["cache_control"], content[1]["cache_control"]);
+        assert_eq!(
+            prompt_blocks(&requests[1]),
+            [first, last],
+            "{:#}",
+            requests[1]
+        );
+    }
+
     /// A user line the reader counts is one print's loop takes: a line with
     /// a top-level `content` of an image alone has no `message` and no text,
     /// and is asked, leaving no count behind — a count left over would make

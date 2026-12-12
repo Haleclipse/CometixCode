@@ -265,7 +265,12 @@ fn resolve_skill_file_path(base_dir: &Path, rel_path: &str) -> std::io::Result<P
 fn prepend_base_dir(mut blocks: Vec<UserContent>, base_dir: &Path) -> Vec<UserContent> {
     let prefix = format!("Base directory for this skill: {}\n\n", base_dir.display());
     match blocks.first_mut() {
-        Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.insert_str(0, &prefix),
+        // `{ type: 'text', text: prefix + blocks[0].text }`: a new block,
+        // without the first one's other keys.
+        Some(UserContent::Text(text) | UserContent::MetaText(text)) => {
+            text.insert_str(0, &prefix);
+            text.rest.clear();
+        }
         _ => blocks.insert(0, UserContent::Text(prefix.into())),
     }
     blocks
@@ -525,6 +530,29 @@ mod tests {
         assert_eq!(
             prepend_base_dir(vec![UserContent::MetaText("meta".to_string().into())], dir),
             [UserContent::MetaText(format!("{prefix}meta").into())]
+        );
+        // `{ type: 'text', text: prefix + blocks[0].text }` is a new block:
+        // the first one's other keys are not on it; the rest stay as they are.
+        let keyed = |text: &str| {
+            crate::types::message::TextBlockParam::with_block_keys(
+                text.to_string(),
+                serde_json::json!({"cache_control": {"type": "ephemeral"}})
+                    .as_object()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            prepend_base_dir(
+                vec![
+                    UserContent::Text(keyed("body")),
+                    UserContent::Text(keyed("more"))
+                ],
+                dir
+            ),
+            [
+                text(&format!("{prefix}body")),
+                UserContent::Text(keyed("more"))
+            ]
         );
     }
 

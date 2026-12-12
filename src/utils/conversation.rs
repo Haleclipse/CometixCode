@@ -774,18 +774,16 @@ pub(crate) fn parse_user_content_block(
 ) -> Option<UserContent> {
     let block_type = block.get("type")?.as_str()?;
     match block_type {
-        "text" => {
-            let text = block.get("text")?.as_str()?.to_string();
-            if enclosing_message
+        // CC keeps the block as it came (`processTextPrompt.ts:89-94`,
+        // `sessionStorage.ts:3614-3646`): every other key with it, and one
+        // whose `text` is not a string whole.
+        "text" => Some(UserContent::from_content_block(
+            block.clone(),
+            enclosing_message
                 .get("isMeta")
-                .and_then(|value| value.as_bool())
-                == Some(true)
-            {
-                Some(UserContent::MetaText(text.into()))
-            } else {
-                Some(UserContent::Text(text.into()))
-            }
-        }
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+        )),
         "image" => Some(UserContent::from_image_block(
             block.clone(),
             enclosing_message
@@ -1076,6 +1074,42 @@ mod tests {
             matches!(&read[..], [AssistantContent::Text(text)] if text.to_block() == block),
             "{read:?}"
         );
+    }
+
+    /// A user text block is read back as written too, meta or not
+    /// (`sessionStorage.ts:3614-3646`): its other keys with it, in order.
+    #[test]
+    fn a_transcript_user_text_block_is_read_with_its_keys() {
+        let block = r#"{"type":"text","text":"hi","cache_control":{"type":"ephemeral"},"citations":null,"z":[1]}"#;
+        let block: serde_json::Value = serde_json::from_str(block).unwrap();
+        for is_meta in [false, true] {
+            let read = parse_user_content(&json!({
+                "type": "user", "isMeta": is_meta,
+                "message": {"role": "user", "content": [block.clone()]}
+            }));
+            let [UserContent::Text(text) | UserContent::MetaText(text)] = &read[..] else {
+                panic!("{read:?}");
+            };
+            assert_eq!(matches!(read[0], UserContent::MetaText(_)), is_meta);
+            assert_eq!(
+                serde_json::to_string(&text.to_block()).unwrap(),
+                serde_json::to_string(&block).unwrap()
+            );
+        }
+        // One whose `text` is not a string is read back whole.
+        for odd in [
+            json!({"type": "text", "text": 5, "k": 1}),
+            json!({"type": "text"}),
+        ] {
+            assert_eq!(
+                parse_user_content(&json!({"type": "user",
+                    "message": {"role": "user", "content": [odd.clone()]}})),
+                [UserContent::RawBlock {
+                    block: odd,
+                    is_meta: false
+                }]
+            );
+        }
     }
 
     /// A block of a type the port has no variant for, and an advisor or web
