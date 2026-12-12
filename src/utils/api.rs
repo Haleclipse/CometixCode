@@ -111,7 +111,7 @@ pub fn prepend_user_context(
     result.push(Message::User(UserMessage {
         uuid: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now(),
-        content: vec![UserContent::Text(reminder)],
+        content: vec![UserContent::Text(reminder.into())],
         is_compact_summary: false,
         plan_content: None,
         image_paste_ids: None,
@@ -774,7 +774,7 @@ mod tests {
         let messages = vec![Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("hello".to_string())],
+            content: vec![UserContent::Text("hello".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,

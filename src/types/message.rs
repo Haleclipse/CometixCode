@@ -262,11 +262,13 @@ impl UserMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UserContent {
-    Text(String),
+    /// Maps to: CC's user text block (`TextBlockParam`,
+    /// `resources/messages/messages.d.ts:540`), held as [`TextBlockParam`].
+    Text(#[serde(with = "text_block_param_serde")] TextBlockParam),
     /// Rust discriminant carrier for CC `UserMessage.isMeta` text messages.
     /// API/session adapters serialize this as an ordinary text block while
     /// preserving `isMeta: true` on the JSONL envelope.
-    MetaText(String),
+    MetaText(#[serde(with = "text_block_param_serde")] TextBlockParam),
     Image {
         media_type: String,
         data: String,
@@ -357,9 +359,9 @@ impl UserContent {
                     .unwrap_or_default()
                     .to_string();
                 if is_meta {
-                    Self::MetaText(text)
+                    Self::MetaText(text.into())
                 } else {
-                    Self::Text(text)
+                    Self::Text(text.into())
                 }
             }
             Some("image") => Self::from_image_block(block, is_meta),
@@ -574,9 +576,14 @@ impl AdvisorResult {
 /// SDK `resources/beta/messages/messages.d.ts:1250`) and as CC sends it back
 /// (`TextBlockParam`, `resources/messages/messages.d.ts:540`). CC never
 /// rebuilds it (`claude.ts:2019-2028`, `utils/messages.ts:2241`), so every
-/// key it came with goes back. Here `text` is the text and `rest` holds the
-/// block's other keys (all but `type` and `text`) in the order received, for
-/// the readers of a block to fill; a block built from a string has none.
+/// key it came with goes back. Also CC's user text block
+/// (`UserContent::Text`/`MetaText`), which CC keeps as it came except where
+/// it builds a new one (`prepareUserContent`, `utils/messages.ts:538-541`;
+/// the smoosh into a tool result, `:2589`; `prependBaseDir`,
+/// `skills/bundledSkills.ts:208-220`). Here `text` is the text and `rest`
+/// holds the block's other keys (all but `type` and `text`) in the order
+/// received, for the readers of a block to fill; a block built from a string
+/// has none.
 ///
 /// It reads as its text (`Deref<Target = String>`, comparison with strings,
 /// `From` both ways). It has no `Serialize` of its own, so a site that
@@ -691,7 +698,8 @@ impl PartialEq<TextBlockParam> for String {
     }
 }
 
-/// The derived serde form of `AssistantContent::Text`, which no file or
+/// The derived serde form of `AssistantContent::Text` and
+/// `UserContent::Text`/`MetaText`, which no file or
 /// request uses: the text alone when the block has no other keys (the form
 /// it has always had), the whole block otherwise; both are read back. It is
 /// not the API's or the transcript's block form, which has `type` (that key
@@ -1593,6 +1601,7 @@ impl RenderableMessage {
     }
 
     pub fn user(uuid: impl Into<String>, content: impl Into<String>) -> Self {
+        let content: String = content.into();
         Self::user_block(uuid, UserContent::Text(content.into()))
     }
 
@@ -2142,6 +2151,51 @@ mod tests {
             );
         }
         assert!(serde_json::from_value::<AssistantContent>(json!({"Text": {"text": 1}})).is_err());
+    }
+
+    /// `UserContent`'s derived serde form for both text variants, which
+    /// nothing persists either: the text alone without other keys, the whole
+    /// block with them, and both come back as they went.
+    #[test]
+    fn a_user_text_block_s_derived_form_is_its_text_until_it_has_other_keys() {
+        use serde_json::json;
+        let cached = || TextBlockParam {
+            text: "hi".into(),
+            rest: json!({"cache_control": {"type": "ephemeral"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        for (tag, plain, keyed) in [
+            (
+                "Text",
+                UserContent::Text("hi".into()),
+                UserContent::Text(cached()),
+            ),
+            (
+                "MetaText",
+                UserContent::MetaText("hi".into()),
+                UserContent::MetaText(cached()),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&plain).unwrap(), json!({tag: "hi"}));
+            let written = serde_json::to_value(&keyed).unwrap();
+            assert_eq!(
+                written,
+                json!({tag: {"text": "hi", "cache_control": {"type": "ephemeral"}}})
+            );
+            for (value, content) in [
+                (json!({tag: "hi"}), plain.clone()),
+                (json!({tag: {"text": "hi"}}), plain),
+                (written, keyed),
+            ] {
+                assert_eq!(
+                    serde_json::from_value::<UserContent>(value).unwrap(),
+                    content
+                );
+            }
+            assert!(serde_json::from_value::<UserContent>(json!({tag: {"text": 1}})).is_err());
+        }
     }
 
     /// A user message's blocks as sent: text as text, images and plain

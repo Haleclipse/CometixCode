@@ -1199,9 +1199,9 @@ fn transcript_user_content_blocks(
                         .unwrap_or_default()
                         .to_string();
                     Some(if is_meta {
-                        crate::types::message::UserContent::MetaText(text)
+                        crate::types::message::UserContent::MetaText(text.into())
                     } else {
-                        crate::types::message::UserContent::Text(text)
+                        crate::types::message::UserContent::Text(text.into())
                     })
                 }
                 Some("image") => Some(crate::types::message::UserContent::from_image_block(block.clone(), is_meta)),
@@ -4998,7 +4998,7 @@ fn typed_message_entry(
                 .iter()
                 .map(|block| match block {
                     UserContent::Text(text) | UserContent::MetaText(text) => {
-                        serde_json::json!({"type":"text","text":text})
+                        serde_json::json!({"type":"text","text":text.as_str()})
                     }
                     UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => {
                         block.clone()
@@ -6678,7 +6678,7 @@ mod tests {
         let user = Message::User(UserMessage {
             uuid: "user-uuid".to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("hi".to_string())],
+            content: vec![UserContent::Text("hi".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -6755,7 +6755,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::MetaText(
-                "hidden command expansion".to_string(),
+                "hidden command expansion".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,
@@ -7727,7 +7727,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "materialize".to_string(),
+                        "materialize".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -8177,7 +8177,7 @@ mod tests {
                 uuid: "agent-prompt-uuid".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "inspect the worktree".to_string(),
+                    "inspect the worktree".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -8406,7 +8406,9 @@ mod tests {
         crate::types::message::Message::User(crate::types::message::UserMessage {
             uuid: uuid.to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text(text.to_string())],
+            content: vec![crate::types::message::UserContent::Text(
+                text.to_string().into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,

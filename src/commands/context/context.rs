@@ -81,7 +81,7 @@ mod tests {
         context.messages = vec![Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("hello context".to_string())],
+            content: vec![UserContent::Text("hello context".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,

@@ -28,7 +28,9 @@ mod tests {
             crate::types::message::UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text("kept".to_string())],
+                content: vec![crate::types::message::UserContent::Text(
+                    "kept".to_string().into(),
+                )],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,

@@ -2527,7 +2527,7 @@ where
                         // `MetaText` serializes to the same Anthropic text
                         // block as `Text`.
                         content: vec![crate::types::message::UserContent::MetaText(
-                            MAX_OUTPUT_TOKENS_RECOVERY_MESSAGE.to_string(),
+                            MAX_OUTPUT_TOKENS_RECOVERY_MESSAGE.to_string().into(),
                         )],
                         is_compact_summary: false,
                         plan_content: None,
@@ -2650,7 +2650,7 @@ where
                     // CC `createUserMessage({ content: decision.nudgeMessage,
                     // isMeta: true })` (query.ts:1324-1327).
                     content: vec![crate::types::message::UserContent::MetaText(
-                        decision.nudge_message,
+                        decision.nudge_message.into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -4753,7 +4753,7 @@ fn legacy_model_messages_from_params(params: &QueryParams) -> Vec<crate::types::
         messages.push(Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(params.input.clone())],
+            content: vec![UserContent::Text(params.input.clone().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -5445,7 +5445,9 @@ mod tests {
             Message::User(crate::types::message::UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text(text.to_string())],
+                content: vec![crate::types::message::UserContent::Text(
+                    text.to_string().into(),
+                )],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,
@@ -5490,7 +5492,7 @@ mod tests {
             .flat_map(|message| {
                 message.content.iter().filter_map(|content| match content {
                     crate::types::message::UserContent::Text(text)
-                    | crate::types::message::UserContent::MetaText(text) => Some(text.clone()),
+                    | crate::types::message::UserContent::MetaText(text) => Some(text.text.clone()),
                     _ => None,
                 })
             })
@@ -5936,7 +5938,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::Text(
-                "extra model-visible follow-up".to_string(),
+                "extra model-visible follow-up".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,
@@ -6083,7 +6085,7 @@ mod tests {
                                 uuid: uuid::Uuid::new_v4().to_string(),
                                 timestamp: chrono::Utc::now(),
                                 content: vec![crate::types::message::UserContent::Text(
-                                    "compact summary".to_string(),
+                                    "compact summary".to_string().into(),
                                 )],
                                 is_compact_summary: true,
                                 plan_content: None,
@@ -6142,7 +6144,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "hello".to_string(),
+                        "hello".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -6294,7 +6296,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "host read cache".to_string(),
+                        "host read cache".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -6420,7 +6422,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "hello".to_string(),
+                        "hello".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -6619,7 +6621,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "hello".to_string(),
+                        "hello".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -6812,7 +6814,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "hello".to_string(),
+                        "hello".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -7378,7 +7380,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "hello".to_string(),
+                        "hello".to_string().into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -10023,7 +10025,9 @@ mod tests {
         crate::types::message::Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text(text.to_string())],
+            content: vec![crate::types::message::UserContent::Text(
+                text.to_string().into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -10275,7 +10279,9 @@ mod tests {
                 ),
                 RenderableMessage::user_block(
                     "meta-init",
-                    UserContent::MetaText("hidden model-facing command expansion".to_string()),
+                    UserContent::MetaText(
+                        "hidden model-facing command expansion".to_string().into(),
+                    ),
                 ),
             ],
             model_messages: Vec::new(),
@@ -10828,7 +10834,7 @@ mod tests {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
                     content: vec![crate::types::message::UserContent::Text(
-                        "x".repeat(1_000_000),
+                        "x".repeat(1_000_000).into(),
                     )],
                     is_compact_summary: false,
                     plan_content: None,
@@ -10920,7 +10926,7 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![crate::types::message::UserContent::Text(
-                            "microcompact marker".to_string(),
+                            "microcompact marker".to_string().into(),
                         )],
                         is_compact_summary: true,
                         plan_content: None,
@@ -10978,7 +10984,7 @@ mod tests {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
                         content: vec![crate::types::message::UserContent::Text(
-                            "autocompact marker".to_string(),
+                            "autocompact marker".to_string().into(),
                         )],
                         is_compact_summary: true,
                         plan_content: None,

@@ -2421,7 +2421,7 @@ fn replay_ack_value(
         .cloned()
         .unwrap_or_else(|| match user.content.as_slice() {
             [crate::types::message::UserContent::Text(text)] => {
-                serde_json::Value::String(text.clone())
+                serde_json::Value::String(text.text.clone())
             }
             blocks => serde_json::Value::Array(
                 blocks
@@ -3577,12 +3577,12 @@ mod tests {
                 summarize_metadata: None,
             })
         };
-        let text = |text: &str| user(UserContent::Text(text.to_string()));
+        let text = |text: &str| user(UserContent::Text(text.to_string().into()));
 
         assert!(replayable_user_message(&text("please fix the bug")));
         // Meta messages (synthetic caveats) skip.
         assert!(!replayable_user_message(&user(UserContent::MetaText(
-            "caveat".to_string()
+            "caveat".to_string().into()
         ))));
         // Tool results skip.
         assert!(!replayable_user_message(&user(UserContent::ToolResult(
@@ -3650,7 +3650,9 @@ mod tests {
         let mut blocks = user.clone();
         blocks
             .content
-            .push(crate::types::message::UserContent::Text("more".to_string()));
+            .push(crate::types::message::UserContent::Text(
+                "more".to_string().into(),
+            ));
         assert_eq!(
             replay_ack_value(&blocks, None)["message"]["content"],
             serde_json::json!([
@@ -3712,7 +3714,9 @@ mod tests {
         let plain = Message::User(crate::types::message::UserMessage {
             uuid: "user-plain".to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text("hi".to_string())],
+            content: vec![crate::types::message::UserContent::Text(
+                "hi".to_string().into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,

@@ -384,7 +384,7 @@ fn get_prompt_for_command(
         sections.push(format!("## User Request\n\n{args}"));
     }
 
-    Ok(vec![UserContent::Text(sections.join("\n\n"))])
+    Ok(vec![UserContent::Text(sections.join("\n\n").into())])
 }
 
 /// Maps to: CC `markdownTable` (`:332-339`).

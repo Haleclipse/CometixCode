@@ -228,7 +228,7 @@ fn get_prompt_for_command(
     );
     let prompt = js_replace(&prompt, "{{userDescriptionBlock}}", &user_description_block);
 
-    Ok(vec![UserContent::Text(prompt)])
+    Ok(vec![UserContent::Text(prompt.into())])
 }
 
 #[cfg(test)]
@@ -257,7 +257,7 @@ mod tests {
             let mut user = create_user_message(String::new());
             user.content = blocks
                 .iter()
-                .map(|block| UserContent::Text(block.as_str().unwrap().to_string()))
+                .map(|block| UserContent::Text(block.as_str().unwrap().to_string().into()))
                 .collect();
             Message::User(user)
         } else if spec.get("user_image").is_some() {

@@ -158,7 +158,7 @@ mod tests {
         )
         .expect("the prompt");
         match blocks.as_slice() {
-            [UserContent::Text(text)] => text.clone(),
+            [UserContent::Text(text)] => text.text.clone(),
             other => panic!("{}: {other:?}", command.name),
         }
     }

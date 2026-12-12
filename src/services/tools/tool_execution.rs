@@ -2592,7 +2592,7 @@ fn append_accept_feedback_to_tool_result(
     if let Some(message) = tool_result.as_mut() {
         message
             .content
-            .push(UserContent::Text(feedback.to_string()));
+            .push(UserContent::Text(feedback.to_string().into()));
     }
     tool_result
 }
@@ -2609,7 +2609,7 @@ fn append_permission_content_blocks(
         .content
         .extend(response.content_blocks.iter().map(|block| match block {
             crate::types::permissions::PermissionContentBlock::Text { text } => {
-                UserContent::Text(text.clone())
+                UserContent::Text(text.clone().into())
             }
             crate::types::permissions::PermissionContentBlock::Image { source } => {
                 UserContent::Image {
@@ -7765,7 +7765,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![UserContent::MetaText(
-                "Follow the guidance in @reference.txt".to_string(),
+                "Follow the guidance in @reference.txt".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,
@@ -7824,7 +7824,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![UserContent::MetaText(
-                "Follow the guidance in @reference.txt".to_string(),
+                "Follow the guidance in @reference.txt".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,

@@ -274,7 +274,7 @@ fn get_prompt_for_command(
 ) -> anyhow::Result<Vec<UserContent>> {
     let lang = detect_language();
     let prompt = build_prompt(lang, args);
-    Ok(vec![UserContent::Text(prompt)])
+    Ok(vec![UserContent::Text(prompt.into())])
 }
 
 #[cfg(test)]
@@ -361,7 +361,7 @@ mod tests {
     fn prompt(args: &str) -> String {
         let blocks = get_prompt_for_command(args, &crate::tool::ToolUseContext::default()).unwrap();
         match blocks.as_slice() {
-            [UserContent::Text(text)] => text.clone(),
+            [UserContent::Text(text)] => text.text.clone(),
             other => panic!("{other:?}"),
         }
     }

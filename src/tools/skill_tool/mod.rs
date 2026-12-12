@@ -1225,7 +1225,8 @@ mod tests {
         };
         assert!(
             text.contains(&format!("Dir: {}", agent_dir.display())),
-            "{text}"
+            "{}",
+            text.as_str()
         );
     }
 

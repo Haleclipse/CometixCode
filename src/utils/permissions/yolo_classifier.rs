@@ -360,7 +360,9 @@ pub fn build_transcript_entries(messages: &[Message]) -> Vec<TranscriptEntry> {
                     .iter()
                     .filter_map(|block| match block {
                         UserContent::Text(text) | UserContent::MetaText(text) => {
-                            Some(TranscriptBlock::Text { text: text.clone() })
+                            Some(TranscriptBlock::Text {
+                                text: text.text.clone(),
+                            })
                         }
                         UserContent::Image { .. }
                         | UserContent::MetaImage { .. }
@@ -1319,7 +1321,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
                 content: vec![
-                    UserContent::Text("hello".to_string()),
+                    UserContent::Text("hello".to_string().into()),
                     UserContent::Image {
                         media_type: "image/png".to_string(),
                         data: "...".to_string(),

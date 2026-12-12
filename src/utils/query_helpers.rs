@@ -715,7 +715,7 @@ pub(crate) fn user_content_value(content: &crate::types::message::UserContent) -
     use crate::types::message::UserContent;
     match content {
         UserContent::Text(text) | UserContent::MetaText(text) => {
-            serde_json::json!({"type":"text","text":text})
+            serde_json::json!({"type":"text","text":text.as_str()})
         }
         UserContent::RawImage { block, .. } | UserContent::RawBlock { block, .. } => block.clone(),
         UserContent::Image { media_type, data } | UserContent::MetaImage { media_type, data } => {
@@ -1438,7 +1438,7 @@ mod tests {
                     content_blocks: Vec::new(),
                     tool_use_result: Some(raw.clone()),
                 }),
-                UserContent::Text("Use tabs.".to_string()),
+                UserContent::Text("Use tabs.".to_string().into()),
             ],
             is_compact_summary: false,
             plan_content: None,
@@ -1467,8 +1467,8 @@ mod tests {
             uuid: "user-0000-0000-0000-0000-000000000000".to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![
-                UserContent::Text("one".to_string()),
-                UserContent::Text("two".to_string()),
+                UserContent::Text("one".to_string().into()),
+                UserContent::Text("two".to_string().into()),
             ],
             is_compact_summary: false,
             plan_content: None,

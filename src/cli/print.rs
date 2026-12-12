@@ -8028,7 +8028,7 @@ mod tests {
             metadata.content,
             vec![UserContent::Text(format!(
                 "<command-message>mcp__{SERVER}__daily</command-message>\n<command-name>/mcp__{SERVER}__daily</command-name>"
-            ))]
+            ).into())]
         );
         assert!(matches!(
             &history[start + 1],
@@ -8141,7 +8141,7 @@ mod tests {
             matches!(
                 &history[start + 3],
                 Message::User(user) if user.content == vec![UserContent::MetaText(
-                    "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]".to_string()
+                    "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]".to_string().into()
                 )]
             ),
             "{history:#?}"
@@ -8219,7 +8219,7 @@ mod tests {
                 &history[last],
                 Message::User(user) if user.content == vec![
                     crate::types::message::UserContent::MetaText(
-                        "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]".to_string()
+                        "[Image: original 2500x500, displayed at 2000x400. Multiply coordinates by 1.25 to map to original image.]".to_string().into()
                     )
                 ]
             ),

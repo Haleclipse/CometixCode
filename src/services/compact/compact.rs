@@ -42,21 +42,25 @@ pub fn strip_images_from_messages(messages: &[Message]) -> Vec<Message> {
                     .content
                     .into_iter()
                     .map(|block| match block {
-                        UserContent::Image { .. } => UserContent::Text("[image]".to_string()),
+                        UserContent::Image { .. } => {
+                            UserContent::Text("[image]".to_string().into())
+                        }
                         UserContent::MetaImage { .. } => {
-                            UserContent::MetaText("[image]".to_string())
+                            UserContent::MetaText("[image]".to_string().into())
                         }
                         UserContent::MetaDocument { .. } => {
-                            UserContent::MetaText("[document]".to_string())
+                            UserContent::MetaText("[document]".to_string().into())
                         }
                         UserContent::RawImage { is_meta, .. } => {
                             if is_meta {
-                                UserContent::MetaText("[image]".to_string())
+                                UserContent::MetaText("[image]".to_string().into())
                             } else {
-                                UserContent::Text("[image]".to_string())
+                                UserContent::Text("[image]".to_string().into())
                             }
                         }
-                        UserContent::Document { .. } => UserContent::Text("[document]".to_string()),
+                        UserContent::Document { .. } => {
+                            UserContent::Text("[document]".to_string().into())
+                        }
                         // `:162-164`: a document whatever its source; any
                         // other block stays.
                         UserContent::RawBlock { block, is_meta }
@@ -64,9 +68,9 @@ pub fn strip_images_from_messages(messages: &[Message]) -> Vec<Message> {
                                 == Some("document") =>
                         {
                             if is_meta {
-                                UserContent::MetaText("[document]".to_string())
+                                UserContent::MetaText("[document]".to_string().into())
                             } else {
-                                UserContent::Text("[document]".to_string())
+                                UserContent::Text("[document]".to_string().into())
                             }
                         }
                         UserContent::ToolResult(mut result) => {
@@ -173,7 +177,7 @@ fn truncate_head_for_ptl_retry_with_gap(
             Message::User(UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
-                content: vec![UserContent::MetaText(PTL_RETRY_MARKER.to_string())],
+                content: vec![UserContent::MetaText(PTL_RETRY_MARKER.to_string().into())],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,
@@ -636,7 +640,7 @@ pub async fn compact_conversation(
         let summary_request = UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![UserContent::Text(compact_prompt)],
+            content: vec![UserContent::Text(compact_prompt.into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -1364,7 +1368,8 @@ fn finalize_compaction_result(
                 suppress_follow_up_questions,
                 transcript_path,
                 false,
-            ),
+            )
+            .into(),
         )],
         is_compact_summary: true,
         plan_content: None,
@@ -1575,7 +1580,7 @@ mod tests {
             Message::User(UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
-                content: vec![UserContent::Text(text.to_string())],
+                content: vec![UserContent::Text(text.to_string().into())],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,
@@ -1677,7 +1682,7 @@ mod tests {
         let summary_request = UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![UserContent::Text("summarize".to_string())],
+            content: vec![UserContent::Text("summarize".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -1745,7 +1750,7 @@ mod tests {
         let summary = UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
-            content: vec![UserContent::Text("summary".to_string())],
+            content: vec![UserContent::Text("summary".to_string().into())],
             is_compact_summary: true,
             plan_content: None,
             image_paste_ids: None,
@@ -1807,7 +1812,7 @@ mod tests {
                 Message::User(UserMessage {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: Utc::now(),
-                    content: vec![UserContent::Text(format!("message {i}"))],
+                    content: vec![UserContent::Text(format!("message {i}").into())],
                     is_compact_summary: false,
                     plan_content: None,
                     image_paste_ids: None,
@@ -1880,7 +1885,7 @@ mod tests {
                 Message::User(UserMessage {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: Utc::now(),
-                    content: vec![UserContent::Text(format!("message {i}"))],
+                    content: vec![UserContent::Text(format!("message {i}").into())],
                     is_compact_summary: false,
                     plan_content: None,
                     image_paste_ids: None,

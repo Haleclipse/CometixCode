@@ -129,6 +129,7 @@ mod tests {
     use crate::types::message::UserContent;
 
     fn user_text(text: impl Into<String>) -> Message {
+        let text: String = text.into();
         Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),

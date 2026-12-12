@@ -105,7 +105,7 @@ fn teammate_user_message(content: String) -> Message {
     Message::User(UserMessage {
         uuid: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now(),
-        content: vec![UserContent::Text(content)],
+        content: vec![UserContent::Text(content.into())],
         is_compact_summary: false,
         plan_content: None,
         image_paste_ids: None,
@@ -3283,7 +3283,7 @@ mod tests {
                 .content
                 .iter()
                 .filter_map(|block| match block {
-                    UserContent::Text(text) => Some(text.clone()),
+                    UserContent::Text(text) => Some(text.text.clone()),
                     _ => None,
                 })
                 .collect(),

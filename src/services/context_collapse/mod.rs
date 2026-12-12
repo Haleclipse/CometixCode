@@ -153,7 +153,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "before overflow".to_string(),
+                    "before overflow".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -182,7 +182,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "before collapse".to_string(),
+                    "before collapse".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,

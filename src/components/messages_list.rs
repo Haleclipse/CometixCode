@@ -2361,7 +2361,7 @@ mod tests {
     fn drop_text_in_brief_turns_matches_official_turn_scoping() {
         use crate::types::message::{AssistantContent, ToolUseBlock, UserContent};
         let user = |uuid: &str, text: &str| {
-            RenderableMessage::user_block(uuid, UserContent::Text(text.to_string()))
+            RenderableMessage::user_block(uuid, UserContent::Text(text.to_string().into()))
         };
         let assistant_text = |uuid: &str, text: &str| {
             RenderableMessage::assistant_block(
@@ -2510,7 +2510,7 @@ mod tests {
                     tool_use_result: None,
                 }),
             ),
-            RenderableMessage::user_block("m1", UserContent::MetaText("tick".to_string())),
+            RenderableMessage::user_block("m1", UserContent::MetaText("tick".to_string().into())),
             RenderableMessage::system("s1", "compacted"),
             RenderableMessage {
                 uuid: "s2".to_string(),
@@ -4653,8 +4653,8 @@ mod tests {
             RenderableMessage::user_blocks(
                 "u6",
                 vec![
-                    UserContent::Text(INTERRUPT_MESSAGE_FOR_TOOL_USE.to_string()),
-                    UserContent::Text("more".to_string()),
+                    UserContent::Text(INTERRUPT_MESSAGE_FOR_TOOL_USE.to_string().into()),
+                    UserContent::Text("more".to_string().into()),
                 ],
             ),
             RenderableMessage::assistant_block("a1", AssistantContent::Text(String::new().into())),

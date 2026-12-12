@@ -109,7 +109,7 @@ fn get_prompt_for_command(
 ) -> anyhow::Result<Vec<UserContent>> {
     let trimmed = args.js_trim();
     if trimmed.is_empty() {
-        return Ok(vec![UserContent::Text(usage_message())]);
+        return Ok(vec![UserContent::Text(usage_message().into())]);
     }
-    Ok(vec![UserContent::Text(build_prompt(trimmed))])
+    Ok(vec![UserContent::Text(build_prompt(trimmed).into())])
 }

@@ -79,7 +79,7 @@ Simply answer the question with the information you have.</system-reminder>
     let prompt_messages = vec![Message::User(UserMessage {
         uuid: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now(),
-        content: vec![UserContent::Text(wrapped_question)],
+        content: vec![UserContent::Text(wrapped_question.into())],
         is_compact_summary: false,
         plan_content: None,
         image_paste_ids: None,

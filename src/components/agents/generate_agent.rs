@@ -295,7 +295,7 @@ pub fn production_agent_generator_runtime() -> AgentGeneratorRuntime {
                     let message = Message::User(UserMessage {
                         uuid: uuid::Uuid::new_v4().to_string(),
                         timestamp: chrono::Utc::now(),
-                        content: vec![UserContent::Text(user)],
+                        content: vec![UserContent::Text(user.into())],
                         is_compact_summary: false,
                         plan_content: None,
                         image_paste_ids: None,

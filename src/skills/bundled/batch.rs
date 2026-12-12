@@ -140,13 +140,15 @@ fn get_prompt_for_command(
     let instruction = args.js_trim();
     if instruction.is_empty() {
         return Ok(vec![UserContent::Text(
-            MISSING_INSTRUCTION_MESSAGE.to_string(),
+            MISSING_INSTRUCTION_MESSAGE.to_string().into(),
         )]);
     }
 
     if !crate::utils::git::get_is_git(&crate::utils::cwd::get_cwd()) {
-        return Ok(vec![UserContent::Text(NOT_A_GIT_REPO_MESSAGE.to_string())]);
+        return Ok(vec![UserContent::Text(
+            NOT_A_GIT_REPO_MESSAGE.to_string().into(),
+        )]);
     }
 
-    Ok(vec![UserContent::Text(build_prompt(instruction))])
+    Ok(vec![UserContent::Text(build_prompt(instruction).into())])
 }

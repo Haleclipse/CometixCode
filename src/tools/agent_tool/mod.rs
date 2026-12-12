@@ -883,7 +883,9 @@ fn agent_prompt_messages(prompt: &str) -> Vec<crate::types::message::Message> {
         crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text(prompt.to_string())],
+            content: vec![crate::types::message::UserContent::Text(
+                prompt.to_string().into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -1611,7 +1613,7 @@ fn build_agent_spawn_plan(
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    fork_subagent::build_worktree_notice(parent_cwd, worktree_path),
+                    fork_subagent::build_worktree_notice(parent_cwd, worktree_path).into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -3544,7 +3546,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "is the gate wired up".to_string(),
+                    "is the gate wired up".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -3751,6 +3753,7 @@ mod tests {
             notice.content,
             vec![crate::types::message::UserContent::Text(
                 fork_subagent::build_worktree_notice("/repo", "/repo/.worktrees/agent-1234abcd")
+                    .into()
             )]
         );
         // Without isolation CC pushes nothing (`:867` `isForkPath &&
@@ -3804,7 +3807,7 @@ mod tests {
             Some(crate::types::message::Message::User(user))
                 if user.content
                     == vec![crate::types::message::UserContent::Text(
-                        "review the migration".to_string()
+                        "review the migration".to_string().into()
                     )]
         ));
     }
@@ -5097,7 +5100,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "inspect the worktree".to_string(),
+                    "inspect the worktree".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -5687,7 +5690,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    fork_subagent::build_child_message("audit the branch"),
+                    fork_subagent::build_child_message("audit the branch").into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -5765,7 +5768,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "This session is being continued from a previous conversation. Summary: the worker audited the branch.".to_string(),
+                    "This session is being continued from a previous conversation. Summary: the worker audited the branch.".to_string().into(),
                 )],
                 is_compact_summary: true,
                 plan_content: None,

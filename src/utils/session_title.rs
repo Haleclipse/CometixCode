@@ -176,8 +176,8 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: Utc::now(),
                 content: vec![
-                    UserContent::Text("u".repeat(1_100)),
-                    UserContent::MetaText("hidden init expansion".to_string()),
+                    UserContent::Text("u".repeat(1_100).into()),
+                    UserContent::MetaText("hidden init expansion".to_string().into()),
                     UserContent::Image {
                         media_type: "image/png".to_string(),
                         data: "ignored".to_string(),
@@ -238,14 +238,21 @@ mod tests {
             })
         };
         let messages = vec![
-            user(UserContent::Text("fix the login".to_string()), None),
+            user(UserContent::Text("fix the login".to_string().into()), None),
             user(
-                UserContent::Text("<task-notification>done</task-notification>".to_string()),
+                UserContent::Text(
+                    "<task-notification>done</task-notification>"
+                        .to_string()
+                        .into(),
+                ),
                 Some(serde_json::json!({"kind": "task-notification"})),
             ),
-            user(UserContent::MetaText("scheduled tick".to_string()), None),
             user(
-                UserContent::Text("typed by hand".to_string()),
+                UserContent::MetaText("scheduled tick".to_string().into()),
+                None,
+            ),
+            user(
+                UserContent::Text("typed by hand".to_string().into()),
                 Some(serde_json::json!({"kind": "human"})),
             ),
         ];

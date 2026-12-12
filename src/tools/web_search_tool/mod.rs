@@ -622,9 +622,9 @@ impl crate::tool::ToolCall for WebSearchTool {
                 crate::types::message::Message::User(crate::types::message::UserMessage {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::UserContent::Text(format!(
-                        "Perform a web search for the query: {query}"
-                    ))],
+                    content: vec![crate::types::message::UserContent::Text(
+                        format!("Perform a web search for the query: {query}").into(),
+                    )],
                     is_compact_summary: false,
                     plan_content: None,
                     image_paste_ids: None,

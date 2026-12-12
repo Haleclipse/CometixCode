@@ -400,7 +400,9 @@ mod tests {
         let messages = vec![Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text("x".repeat(90_000))],
+            content: vec![crate::types::message::UserContent::Text(
+                "x".repeat(90_000).into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -483,7 +485,9 @@ mod tests {
         let messages = vec![Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text("x".repeat(90_000))],
+            content: vec![crate::types::message::UserContent::Text(
+                "x".repeat(90_000).into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -539,10 +543,9 @@ mod tests {
                 Message::User(crate::types::message::UserMessage {
                     uuid: uuid::Uuid::new_v4().to_string(),
                     timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::UserContent::Text(format!(
-                        "message {i} {}",
-                        "x".repeat(15_000)
-                    ))],
+                    content: vec![crate::types::message::UserContent::Text(
+                        format!("message {i} {}", "x".repeat(15_000)).into(),
+                    )],
                     is_compact_summary: false,
                     plan_content: None,
                     image_paste_ids: None,
@@ -589,7 +592,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::Text(
-                "before autocompact".to_string(),
+                "before autocompact".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,

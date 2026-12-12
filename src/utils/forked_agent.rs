@@ -315,7 +315,7 @@ pub fn prepare_forked_command_context(
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::Text(
-                skill_content.clone(),
+                skill_content.clone().into(),
             )],
             is_compact_summary: false,
             plan_content: None,
@@ -1483,7 +1483,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "question".to_string(),
+                    "question".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,

@@ -266,7 +266,7 @@ fn prepend_base_dir(mut blocks: Vec<UserContent>, base_dir: &Path) -> Vec<UserCo
     let prefix = format!("Base directory for this skill: {}\n\n", base_dir.display());
     match blocks.first_mut() {
         Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.insert_str(0, &prefix),
-        _ => blocks.insert(0, UserContent::Text(prefix)),
+        _ => blocks.insert(0, UserContent::Text(prefix.into())),
     }
     blocks
 }
@@ -280,7 +280,7 @@ mod tests {
         args: &str,
         _context: &crate::tool::ToolUseContext,
     ) -> anyhow::Result<Vec<UserContent>> {
-        Ok(vec![UserContent::Text(format!("prompt {args}"))])
+        Ok(vec![UserContent::Text(format!("prompt {args}").into())])
     }
 
     fn always_on() -> bool {
@@ -298,7 +298,7 @@ mod tests {
     }
 
     fn text(value: &str) -> UserContent {
-        UserContent::Text(value.to_string())
+        UserContent::Text(value.to_string().into())
     }
 
     /// CC `:75-98`: a registered skill is a prompt command from the
@@ -523,8 +523,8 @@ mod tests {
         );
         assert_eq!(prepend_base_dir(Vec::new(), dir), [text(prefix)]);
         assert_eq!(
-            prepend_base_dir(vec![UserContent::MetaText("meta".to_string())], dir),
-            [UserContent::MetaText(format!("{prefix}meta"))]
+            prepend_base_dir(vec![UserContent::MetaText("meta".to_string().into())], dir),
+            [UserContent::MetaText(format!("{prefix}meta").into())]
         );
     }
 

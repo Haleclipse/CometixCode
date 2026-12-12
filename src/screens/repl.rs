@@ -16408,7 +16408,7 @@ mod tests {
         let caveat = match crate::utils::messages::create_synthetic_user_caveat_message()
             .first_content_block()
         {
-            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.text.clone(),
             other => panic!("caveat text, got {other:?}"),
         };
         assert_eq!(
@@ -17675,7 +17675,9 @@ mod tests {
         let seeded_model = vec![Message::User(crate::types::message::UserMessage {
             uuid: "seed-user".to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text("hi".to_string())],
+            content: vec![crate::types::message::UserContent::Text(
+                "hi".to_string().into(),
+            )],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -17693,7 +17695,7 @@ mod tests {
                 uuid: "live-user".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "follow-up".to_string(),
+                    "follow-up".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -17829,7 +17831,7 @@ mod tests {
                 uuid: "m1".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "model-only".to_string(),
+                    "model-only".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -17845,7 +17847,7 @@ mod tests {
                 uuid: "u2".to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "second".to_string(),
+                    "second".to_string().into(),
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -27981,7 +27983,7 @@ mod tests {
                 .content
                 .iter()
                 .filter_map(|content| match content {
-                    crate::types::message::UserContent::Text(text) => Some(text.clone()),
+                    crate::types::message::UserContent::Text(text) => Some(text.text.clone()),
                     _ => None,
                 })
                 .collect(),

@@ -108,7 +108,8 @@ fn get_prompt_for_command(
     if !args.is_empty() && (parsed.is_nan() || parsed <= 0.0) {
         return Ok(vec![UserContent::Text(
             "Invalid token count. Please provide a positive number (e.g., /lorem-ipsum 10000)."
-                .to_string(),
+                .to_string()
+                .into(),
         )]);
     }
 
@@ -123,17 +124,20 @@ fn get_prompt_for_command(
     let capped_tokens = target_tokens.min(500_000.0);
 
     if capped_tokens < target_tokens {
-        return Ok(vec![UserContent::Text(format!(
-            "Requested {} tokens, but capped at 500,000 for safety.\n\n{}",
-            ryu_js::Buffer::new().format(target_tokens),
-            generate_lorem_ipsum(capped_tokens as u64)
-        ))]);
+        return Ok(vec![UserContent::Text(
+            format!(
+                "Requested {} tokens, but capped at 500,000 for safety.\n\n{}",
+                ryu_js::Buffer::new().format(target_tokens),
+                generate_lorem_ipsum(capped_tokens as u64)
+            )
+            .into(),
+        )]);
     }
 
     let lorem_text = generate_lorem_ipsum(capped_tokens as u64);
 
     // Just dump the lorem ipsum text into the conversation
-    Ok(vec![UserContent::Text(lorem_text)])
+    Ok(vec![UserContent::Text(lorem_text.into())])
 }
 
 #[cfg(test)]

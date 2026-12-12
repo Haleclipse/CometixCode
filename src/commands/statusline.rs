@@ -19,7 +19,7 @@ pub fn get_prompt_for_command(
     };
     Ok(vec![UserContent::Text(format!(
         "Create an {AGENT_TOOL_NAME} with subagent_type \"statusline-setup\" and the prompt \"{prompt}\""
-    ))])
+    ).into())])
 }
 
 /// Maps to: CC `commands/statusline.tsx:5-29#statusline` descriptor.
@@ -112,7 +112,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_prompt_for_command(&command, args, &context).unwrap(),
-                vec![UserContent::Text(expected.to_string())],
+                vec![UserContent::Text(expected.to_string().into())],
                 "args={args:?}"
             );
         }

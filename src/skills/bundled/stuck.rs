@@ -88,7 +88,7 @@ fn get_prompt_for_command(
     if !args.is_empty() {
         prompt.push_str(&format!("\n## User-provided context\n\n{args}\n"));
     }
-    Ok(vec![UserContent::Text(prompt)])
+    Ok(vec![UserContent::Text(prompt.into())])
 }
 
 #[cfg(test)]

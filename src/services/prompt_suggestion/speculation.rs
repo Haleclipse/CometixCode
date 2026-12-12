@@ -500,7 +500,7 @@ where
             prompt_messages: vec![Message::User(UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![UserContent::Text(suggestion_text.clone())],
+                content: vec![UserContent::Text(suggestion_text.clone().into())],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,
@@ -583,7 +583,7 @@ where
         augmented.push(Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(suggestion_text)],
+            content: vec![UserContent::Text(suggestion_text.into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -1410,7 +1410,7 @@ mod tests {
                         content_blocks: Vec::new(),
                         tool_use_result: None,
                     }),
-                    UserContent::Text(crate::utils::messages::INTERRUPT_MESSAGE.to_string()),
+                    UserContent::Text(crate::utils::messages::INTERRUPT_MESSAGE.to_string().into()),
                 ],
                 is_compact_summary: false,
                 plan_content: None,

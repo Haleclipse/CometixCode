@@ -499,7 +499,7 @@ pub(crate) fn add_image_metadata_message(
             uuid::Uuid::new_v4().to_string(),
             image_metadata_texts
                 .into_iter()
-                .map(crate::types::message::UserContent::MetaText)
+                .map(|text| crate::types::message::UserContent::MetaText(text.into()))
                 .collect(),
         ));
     }
@@ -900,14 +900,14 @@ mod tests {
                     is_meta: false,
                 },
                 crate::types::message::UserContent::Text(
-                    "Unknown skill: does-not-exist".to_string()
+                    "Unknown skill: does-not-exist".to_string().into()
                 ),
             ]
         );
         assert_eq!(
             rows[2],
             vec![crate::types::message::UserContent::MetaText(
-                "[Image: a]".to_string()
+                "[Image: a]".to_string().into()
             )]
         );
     }
@@ -967,7 +967,7 @@ mod tests {
         assert_eq!(
             message.content,
             vec![crate::types::message::UserContent::Text(
-                "hello".to_string()
+                "hello".to_string().into()
             )]
         );
     }

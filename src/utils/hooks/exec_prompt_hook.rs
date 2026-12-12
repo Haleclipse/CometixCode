@@ -113,7 +113,7 @@ fn message_from_prompt(prompt: String) -> Message {
     Message::User(UserMessage {
         uuid: uuid::Uuid::new_v4().to_string(),
         timestamp: Utc::now(),
-        content: vec![UserContent::Text(prompt)],
+        content: vec![UserContent::Text(prompt.into())],
         is_compact_summary: false,
         plan_content: None,
         image_paste_ids: None,

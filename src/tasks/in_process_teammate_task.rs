@@ -746,7 +746,7 @@ pub fn inject_user_message_to_teammate(
         let user_message = Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(message.clone())],
+            content: vec![UserContent::Text(message.clone().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,

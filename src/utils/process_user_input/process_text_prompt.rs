@@ -39,7 +39,7 @@ pub fn process_text_prompt(
         match input {
             super::PromptValue::Text(input) => {
                 if !input.js_trim().is_empty() {
-                    content.push(UserContent::Text(input));
+                    content.push(UserContent::Text(input.into()));
                 }
             }
             super::PromptValue::Blocks(blocks) => content.extend(input_content(blocks)),

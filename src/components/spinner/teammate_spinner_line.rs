@@ -774,7 +774,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::Text(
-                "a prompt the teammate received".to_string(),
+                "a prompt the teammate received".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,

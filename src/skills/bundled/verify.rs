@@ -48,7 +48,7 @@ fn get_prompt_for_command(
     if !args.is_empty() {
         parts.push(format!("## User Request\n\n{args}"));
     }
-    Ok(vec![UserContent::Text(parts.join("\n\n"))])
+    Ok(vec![UserContent::Text(parts.join("\n\n").into())])
 }
 
 #[cfg(test)]

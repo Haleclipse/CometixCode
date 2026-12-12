@@ -191,7 +191,7 @@ Remember that settings are in:
         settings_path(SettingSource::Project),
         settings_path(SettingSource::Local),
     );
-    Ok(vec![UserContent::Text(prompt)])
+    Ok(vec![UserContent::Text(prompt.into())])
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ pub fn extract_first_message_text(messages: &[Message]) -> String {
         .content
         .iter()
         .find_map(|block| match block {
-            UserContent::Text(text) | UserContent::MetaText(text) => Some(text.clone()),
+            UserContent::Text(text) | UserContent::MetaText(text) => Some(text.text.clone()),
             _ => None,
         })
         .unwrap_or_default()
@@ -99,10 +99,10 @@ mod tests {
                     media_type: "image/png".to_string(),
                     data: "abc".to_string(),
                 },
-                UserContent::Text("hello world".to_string()),
-                UserContent::Text("second block".to_string()),
+                UserContent::Text("hello world".to_string().into()),
+                UserContent::Text("second block".to_string().into()),
             ]),
-            user(vec![UserContent::Text("later".to_string())]),
+            user(vec![UserContent::Text("later".to_string().into())]),
         ];
         assert_eq!(extract_first_message_text(&messages), "hello world");
         assert_eq!(extract_first_message_text(&[]), "");

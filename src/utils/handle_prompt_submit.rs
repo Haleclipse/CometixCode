@@ -649,7 +649,7 @@ mod tests {
                         crate::types::message::Message::User(user) => {
                             user.content.iter().find_map(|content| match content {
                                 crate::types::message::UserContent::Text(text) => {
-                                    Some(text.clone())
+                                    Some(text.text.clone())
                                 }
                                 _ => None,
                             })
@@ -1100,7 +1100,7 @@ mod tests {
         let processed = ProcessUserInputBaseResult {
             messages: vec![RenderableMessage::user_block(
                 "cmd-1",
-                UserContent::MetaText("MCP prompt body".to_string()),
+                UserContent::MetaText("MCP prompt body".to_string().into()),
             )],
             should_query: true,
             allowed_tools: Some(vec!["Read(/repo/**)".to_string()]),

@@ -4242,9 +4242,14 @@ mod tests {
             text.contains(
                 "A message arrived from plugin:telegram:telegram while you were working:\n<channel source=\"plugin:telegram:telegram\">\nhello\n</channel>"
             ),
-            "{text}"
+            "{}",
+            text.as_str()
         );
-        assert!(text.contains("This is NOT from your user"), "{text}");
+        assert!(
+            text.contains("This is NOT from your user"),
+            "{}",
+            text.as_str()
+        );
     }
 
     /// CC `isMeta: _.isMeta` (:1079) leaves the field undefined when the
@@ -4380,9 +4385,9 @@ mod tests {
             history.push(Message::User(crate::types::message::UserMessage {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text(format!(
-                    "turn {index}"
-                ))],
+                content: vec![crate::types::message::UserContent::Text(
+                    format!("turn {index}").into(),
+                )],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,
@@ -4399,7 +4404,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::Text(
-                "fifth turn".to_string(),
+                "fifth turn".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,

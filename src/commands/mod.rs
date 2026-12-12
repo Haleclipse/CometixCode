@@ -2419,9 +2419,9 @@ mod tests {
         args: &str,
         _context: &crate::tool::ToolUseContext,
     ) -> anyhow::Result<Vec<crate::types::message::UserContent>> {
-        Ok(vec![crate::types::message::UserContent::Text(format!(
-            "fixture {args}"
-        ))])
+        Ok(vec![crate::types::message::UserContent::Text(
+            format!("fixture {args}").into(),
+        )])
     }
 
     /// CC `commands.ts:449-469`: bundled skills head the table, then the
@@ -2482,7 +2482,7 @@ mod tests {
         assert_eq!(
             blocks,
             [crate::types::message::UserContent::Text(
-                "fixture x".to_string()
+                "fixture x".to_string().into()
             )]
         );
         assert!(

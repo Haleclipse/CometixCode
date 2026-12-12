@@ -497,7 +497,7 @@ fn get_prompt_for_command(
         if !req.is_empty() {
             prompt.push_str(&format!("\n\n## Task\n\n{req}"));
         }
-        return Ok(vec![UserContent::Text(prompt)]);
+        return Ok(vec![UserContent::Text(prompt.into())]);
     }
 
     // Generate schema dynamically to stay in sync with types
@@ -512,5 +512,5 @@ fn get_prompt_for_command(
         prompt.push_str(&format!("\n\n## User Request\n\n{args}"));
     }
 
-    Ok(vec![UserContent::Text(prompt)])
+    Ok(vec![UserContent::Text(prompt.into())])
 }

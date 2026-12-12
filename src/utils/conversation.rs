@@ -755,9 +755,9 @@ fn parse_user_content(value: &serde_json::Value) -> Vec<UserContent> {
     match content {
         Some(serde_json::Value::String(s)) => {
             vec![if is_meta {
-                UserContent::MetaText(s.clone())
+                UserContent::MetaText(s.clone().into())
             } else {
-                UserContent::Text(s.clone())
+                UserContent::Text(s.clone().into())
             }]
         }
         Some(serde_json::Value::Array(arr)) => arr
@@ -781,9 +781,9 @@ pub(crate) fn parse_user_content_block(
                 .and_then(|value| value.as_bool())
                 == Some(true)
             {
-                Some(UserContent::MetaText(text))
+                Some(UserContent::MetaText(text.into()))
             } else {
-                Some(UserContent::Text(text))
+                Some(UserContent::Text(text.into()))
             }
         }
         "image" => Some(UserContent::from_image_block(

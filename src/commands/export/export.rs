@@ -140,7 +140,7 @@ mod tests {
         // separate empty-content → NO_CONTENT_MESSAGE normalization.
         let message = |text: &str| {
             let mut user = create_user_message(text.to_string());
-            user.content = vec![UserContent::Text(text.to_string())];
+            user.content = vec![UserContent::Text(text.to_string().into())];
             Message::User(user)
         };
         assert_eq!(extract_first_prompt(&[]), "");

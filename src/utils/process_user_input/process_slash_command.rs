@@ -1653,7 +1653,7 @@ pub(crate) fn call_init(
     _context: &crate::tool::ToolUseContext,
 ) -> anyhow::Result<Vec<UserContent>> {
     Ok(vec![UserContent::Text(
-        commands::init::get_prompt_for_command().to_string(),
+        commands::init::get_prompt_for_command().to_string().into(),
     )])
 }
 
@@ -1669,11 +1669,11 @@ pub(crate) fn call_skill_prompt(
         );
     };
     let session_id = crate::bootstrap::state::get_session_id();
-    Ok(vec![UserContent::Text(skill.get_prompt_for_command(
-        Some(args),
-        &session_id,
-        context,
-    )?)])
+    Ok(vec![UserContent::Text(
+        skill
+            .get_prompt_for_command(Some(args), &session_id, context)?
+            .into(),
+    )])
 }
 
 pub fn process_slash_command(
@@ -2215,7 +2215,7 @@ mod tests {
         };
         let caveat = crate::utils::messages::create_synthetic_user_caveat_message();
         let caveat_text = match caveat.first_content_block() {
-            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.text.clone(),
             other => panic!("caveat text, got {other:?}"),
         };
         assert_eq!(
@@ -2248,9 +2248,9 @@ mod tests {
         command.name = "callback-probe".into();
         command.is_enabled = Some(|| false);
         command.get_prompt_for_command = Some(|_, args, _| {
-            Ok(vec![UserContent::Text(format!(
-                "Loaded {args}; preserve <command-message> in prompt content"
-            ))])
+            Ok(vec![UserContent::Text(
+                format!("Loaded {args}; preserve <command-message> in prompt content").into(),
+            )])
         });
         let mut context = crate::tool::ToolUseContext::default();
         context.agent_id = Some(format!("callback-probe-{}", Uuid::new_v4()));
@@ -2319,8 +2319,10 @@ mod tests {
         assert_eq!(
             message.content,
             vec![
-                crate::types::message::UserContent::MetaText("Read README.md".to_string()),
-                crate::types::message::UserContent::MetaText("Summarize key points".to_string()),
+                crate::types::message::UserContent::MetaText("Read README.md".to_string().into()),
+                crate::types::message::UserContent::MetaText(
+                    "Summarize key points".to_string().into()
+                ),
             ]
         );
         assert!(matches!(
@@ -2365,7 +2367,7 @@ mod tests {
         };
         let caveat = crate::utils::messages::create_synthetic_user_caveat_message();
         let caveat_text = match caveat.first_content_block() {
-            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.clone(),
+            Some(UserContent::Text(text) | UserContent::MetaText(text)) => text.text.clone(),
             other => panic!("caveat text, got {other:?}"),
         };
         assert_eq!(
@@ -2696,7 +2698,7 @@ mod tests {
         };
         let led = |text: &str| {
             let mut blocks = preceding();
-            blocks.push(UserContent::Text(text.to_string()));
+            blocks.push(UserContent::Text(text.to_string().into()));
             blocks
         };
         let context = crate::tool::ToolUseContext::default();
@@ -2776,7 +2778,9 @@ mod tests {
             is_meta: false,
         }];
         let mut row = preceding.clone();
-        row.push(UserContent::Text(format_command_input_tags(name, args)));
+        row.push(UserContent::Text(
+            format_command_input_tags(name, args).into(),
+        ));
         (preceding, row)
     }
 
@@ -2931,7 +2935,7 @@ mod tests {
         assert_eq!(
             user_message.content,
             vec![crate::types::message::UserContent::Text(
-                "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>".to_string()
+                "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>".to_string().into()
             )]
         );
         let rows = local_text_command_result(user_message.clone(), Ok(String::new()));
@@ -3009,7 +3013,9 @@ mod tests {
         assert_eq!(
             stdout.content,
             vec![UserContent::Text(
-                "<local-command-stdout>Compacted (ctrl+o)</local-command-stdout>".to_string()
+                "<local-command-stdout>Compacted (ctrl+o)</local-command-stdout>"
+                    .to_string()
+                    .into()
             )]
         );
         assert!(stdout.timestamp >= before + chrono::Duration::milliseconds(100));
@@ -3222,7 +3228,7 @@ mod tests {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::Text(
-                "context history".to_string(),
+                "context history".to_string().into(),
             )],
             is_compact_summary: false,
             plan_content: None,
@@ -3856,7 +3862,9 @@ mod local_jsx_completion_tests {
                 message.content,
                 vec![
                     UserContent::Text("preceding input".into()),
-                    UserContent::Text(format_command_input_tags("reload-plugins", "ignored args")),
+                    UserContent::Text(
+                        format_command_input_tags("reload-plugins", "ignored args").into()
+                    ),
                 ]
             );
             assert!(matches!(&result.messages[2].kind,
@@ -3879,7 +3887,7 @@ mod local_jsx_completion_tests {
         assert!(matches!(dispatch.local_action,
         Some(SlashCommandAction::ReloadPlugins { user_message, .. })
         if user_message.content == vec![UserContent::Text(
-            format_command_input_tags("reload-plugins", "ignored args"),
+            format_command_input_tags("reload-plugins", "ignored args").into(),
         )]));
     }
     #[test]

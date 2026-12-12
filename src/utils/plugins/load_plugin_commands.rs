@@ -457,7 +457,9 @@ pub fn get_prompt_for_command(
         &format!("/{}", command.name),
         skill.shell,
     )?;
-    Ok(vec![crate::types::message::UserContent::Text(content)])
+    Ok(vec![crate::types::message::UserContent::Text(
+        content.into(),
+    )])
 }
 
 // Source metadata's conditional object spreads. This is representation glue,
@@ -973,7 +975,7 @@ mod tests {
         let output =
             get_prompt_for_command(command, args, &crate::tool::ToolUseContext::default()).unwrap();
         match &output[0] {
-            crate::types::message::UserContent::Text(text) => text.clone(),
+            crate::types::message::UserContent::Text(text) => text.text.clone(),
             _ => panic!("source returns text"),
         }
     }

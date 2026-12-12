@@ -173,7 +173,7 @@ pub fn build_forked_messages(
             })
         })
         .collect::<Vec<_>>();
-    content.push(UserContent::Text(build_child_message(directive)));
+    content.push(UserContent::Text(build_child_message(directive).into()));
 
     vec![
         full_assistant_message,
@@ -198,7 +198,7 @@ fn user_text_message(text: String) -> UserMessage {
     UserMessage {
         uuid: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now(),
-        content: vec![UserContent::Text(text)],
+        content: vec![UserContent::Text(text.into())],
         is_compact_summary: false,
         plan_content: None,
         image_paste_ids: None,

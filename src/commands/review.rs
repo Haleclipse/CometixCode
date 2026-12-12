@@ -36,7 +36,7 @@ pub fn get_prompt_for_command(
     args: &str,
     _context: &crate::tool::ToolUseContext,
 ) -> anyhow::Result<Vec<UserContent>> {
-    Ok(vec![UserContent::Text(local_review_prompt(args))])
+    Ok(vec![UserContent::Text(local_review_prompt(args).into())])
 }
 pub fn command() -> super::Command {
     super::Command::prompt("review", "Review a pull request")

@@ -667,9 +667,9 @@ mod tests {
         let message = RenderableMessage::user_block(
             "prompt",
             if is_meta {
-                crate::types::message::UserContent::MetaText(text.to_string())
+                crate::types::message::UserContent::MetaText(text.to_string().into())
             } else {
-                crate::types::message::UserContent::Text(text.to_string())
+                crate::types::message::UserContent::Text(text.to_string().into())
             },
         );
         // A prompt row reads AppState (UserPromptMessage's brief layout).
@@ -738,7 +738,7 @@ mod tests {
         let _kairos = crate::utils::test_env::KairosActiveGuard::set(true);
         let message = RenderableMessage::user_block(
             "prompt",
-            crate::types::message::UserContent::Text("hello".to_string()),
+            crate::types::message::UserContent::Text("hello".to_string().into()),
         );
         let mut state = crate::state::app_state_store::AppState::default();
         state.is_brief_only = true;

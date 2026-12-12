@@ -1128,7 +1128,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "queued".to_string()
+                    "queued".to_string().into()
                 )],
                 is_compact_summary: false,
                 plan_content: None,
@@ -1334,7 +1334,7 @@ mod tests {
                 uuid: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 content: vec![crate::types::message::UserContent::Text(
-                    "appended prompt".to_string()
+                    "appended prompt".to_string().into()
                 )],
                 is_compact_summary: false,
                 plan_content: None,

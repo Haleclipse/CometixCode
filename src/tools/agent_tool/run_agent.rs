@@ -804,7 +804,7 @@ pub async fn run_agent(mut input: RunAgentInput<'_>) -> anyhow::Result<RunAgentO
         vec![Message::User(crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(input.prompt.to_string())],
+            content: vec![UserContent::Text(input.prompt.to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -2728,7 +2728,7 @@ mod tests {
         let user_result = Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("tool result".to_string())],
+            content: vec![UserContent::Text("tool result".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -3756,7 +3756,7 @@ mod tests {
         let prompt = Message::User(UserMessage {
             uuid: "prompt-uuid".to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("do the thing".to_string())],
+            content: vec![UserContent::Text("do the thing".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -4096,7 +4096,7 @@ mod tests {
         Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(text.to_string())],
+            content: vec![UserContent::Text(text.to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -4900,7 +4900,7 @@ mod tests {
         let prompt = Message::User(UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("investigate".to_string())],
+            content: vec![UserContent::Text("investigate".to_string().into())],
             is_compact_summary: false,
             plan_content: None,
             image_paste_ids: None,
@@ -5073,7 +5073,7 @@ mod tests {
             Message::User(UserMessage {
                 uuid: uuid.to_string(),
                 timestamp: chrono::Utc::now(),
-                content: vec![UserContent::Text(text.to_string())],
+                content: vec![UserContent::Text(text.to_string().into())],
                 is_compact_summary: false,
                 plan_content: None,
                 image_paste_ids: None,
@@ -5735,7 +5735,7 @@ mod input_contract_tests {
         ) -> anyhow::Result<Vec<UserContent>> {
             assert_eq!(args, "", "source preload passes an empty arguments string");
             Ok(vec![
-                UserContent::Text(format!("callback:{}", command.name)),
+                UserContent::Text(format!("callback:{}", command.name).into()),
                 UserContent::Image {
                     media_type: "image/png".into(),
                     data: "fixture-image".into(),
