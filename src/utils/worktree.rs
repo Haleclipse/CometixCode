@@ -480,7 +480,7 @@ pub async fn create_worktree_for_session(
     // into the project config for cross-restart recovery.
     let persisted = session.clone();
     let _ = crate::utils::config::save_current_project_config(move |config| {
-        config.active_worktree_session = Some(persisted);
+        config.active_worktree_session = Some(persisted.clone());
     });
     Ok(session)
 }
@@ -894,7 +894,7 @@ mod tests {
         hook_session.hook_based = Some(true);
         restore_worktree_session(Some(hook_session.clone()));
         let _ = crate::utils::config::save_current_project_config(|config| {
-            config.active_worktree_session = Some(hook_session);
+            config.active_worktree_session = Some(hook_session.clone());
         });
         assert!(
             crate::utils::config::get_current_project_config()

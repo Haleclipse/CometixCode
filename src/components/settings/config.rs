@@ -693,7 +693,7 @@ fn revert_changes(handles: &ConfigHandles, snapshot: &RevertSnapshot) {
     let initial_config = snapshot.initial_config.clone();
     if let Err(error) = crate::utils::config::save_global_config(move |config| {
         let projects = std::mem::take(&mut config.projects);
-        *config = initial_config;
+        *config = initial_config.clone();
         config.projects = projects;
     }) {
         tracing::warn!(%error, "failed to restore the global config on /config escape");
@@ -807,7 +807,7 @@ fn global_config_string_field(
     })
 }
 
-fn save_global_config_logged(update: impl FnOnce(&mut crate::utils::config::GlobalConfig)) {
+fn save_global_config_logged(update: impl FnMut(&mut crate::utils::config::GlobalConfig)) {
     if let Err(error) = crate::utils::config::save_global_config(update) {
         tracing::warn!(%error, "failed to save the global config from /config");
     }
@@ -1002,7 +1002,7 @@ fn apply_enum_setting_change(handles: &ConfigHandles, id: &str, value: &str) {
     if let Some(field) = global_config_string_field(id) {
         let saved = value.to_string();
         let shown = value.to_string();
-        save_global_config_logged(move |config| *field(config) = Some(saved));
+        save_global_config_logged(move |config| *field(config) = Some(saved.clone()));
         handles.refresh_global_config(move |config| *field(config) = Some(shown));
         return;
     }
@@ -1105,7 +1105,7 @@ fn apply_enum_setting_change(handles: &ConfigHandles, id: &str, value: &str) {
             clear_cli_teammate_mode_override(mode);
             let saved = value.to_string();
             let shown = value.to_string();
-            save_global_config_logged(move |config| config.teammate_mode = Some(saved));
+            save_global_config_logged(move |config| config.teammate_mode = Some(saved.clone()));
             handles.refresh_global_config(move |config| config.teammate_mode = Some(shown));
         }
         // CC `:1103-1142`: 'default' deletes the key; AppState follows the
@@ -1890,7 +1890,7 @@ pub fn Config<'a>(props: &mut ConfigProps<'a>, mut hooks: Hooks) -> impl Into<An
                                 teammate_handles.mark_dirty();
                                 let saved = model.clone();
                                 save_global_config_logged(move |config| {
-                                    config.teammate_default_model = Some(saved);
+                                    config.teammate_default_model = Some(saved.clone());
                                 });
                                 let shown = model.clone();
                                 teammate_handles.refresh_global_config(move |config| {
@@ -4731,8 +4731,10 @@ mod tests {
         // global config and nowhere else.
         let save_theme: ThemeSaveHandler = std::sync::Arc::new(|setting: ThemeSetting| {
             let value = setting.setting_value().to_string();
-            crate::utils::config::save_global_config(move |config| config.theme = Some(value))
-                .unwrap();
+            crate::utils::config::save_global_config(move |config| {
+                config.theme = Some(value.clone())
+            })
+            .unwrap();
         });
         element! {
             ContextProvider(value: Context::owned(keybinding_runtime)) {

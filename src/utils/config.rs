@@ -1585,12 +1585,17 @@ fn create_config_backup(path: &Path) {
 /// 5. the update, nothing written when it changes nothing, else the backup,
 ///    the write and the cache written through; the lock released on return.
 ///
-/// `cached` is CC's `globalConfigCache.config`, as the save began. An error
-/// before the update leaves `updater` in place for the fallback.
+/// `cached` is CC's `globalConfigCache.config`, as the save began. The
+/// updater may run again in the caller's fallback, as CC's pure updater does.
+///
+/// Deviation: CC's `release()` in `finally` (`:1324-1328`) can throw after
+/// the write, sending a written save to the fallback, which runs the updater
+/// over the written file a second time; the port's release drops its error
+/// (`LockRelease`'s `Drop`), so a written save is never redone.
 fn save_config_with_lock(
     path: &Path,
     cached: &GlobalConfig,
-    updater: &mut Option<impl FnOnce(&mut GlobalConfig)>,
+    updater: &mut impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
     let start_time = current_time_millis();
     let mut lockfile_path = path.as_os_str().to_owned();
@@ -1657,9 +1662,7 @@ fn save_config_with_lock(
         return Ok(());
     }
 
-    if let Some(updater) = updater.take() {
-        updater(&mut current_config);
-    }
+    updater(&mut current_config);
     let output_value = filtered_config_value_preserving_unknown_fields(
         original_disk_value.clone(),
         &current_config,
@@ -1669,6 +1672,10 @@ fn save_config_with_lock(
     }
 
     create_config_backup(path);
+    #[cfg(test)]
+    if FAIL_NEXT_LOCKED_WRITE_FOR_TEST.swap(false, Ordering::SeqCst) {
+        anyhow::bail!("EIO: i/o error, write (injected)");
+    }
     write_config_value(path, &output_value)?;
     write_through_global_config_cache(path, current_config);
     Ok(())
@@ -1752,7 +1759,7 @@ fn save_config_without_lock(
     path: &Path,
     cached: &GlobalConfig,
     caller: &str,
-    updater: impl FnOnce(&mut GlobalConfig),
+    mut updater: impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
     // Fall back to non-locked version on error. This fallback is a race
     // window: if another process is mid-write (or the file got truncated),
@@ -1921,24 +1928,22 @@ pub fn clear_global_config_cache_for_testing() {
     CONFIG_CACHE_MISSES.store(0, Ordering::Relaxed);
 }
 
-/// Maps to: CC `utils/config.ts:797-866` `saveGlobalConfig`.
-pub fn save_global_config(updater: impl FnOnce(&mut GlobalConfig)) -> anyhow::Result<()> {
+/// Maps to: CC `utils/config.ts:797-866` `saveGlobalConfig`. The updater is
+/// CC's `(current) => GlobalConfig`, which may run twice: once in the locked
+/// save and again in the fallback, over the config read again.
+pub fn save_global_config(updater: impl FnMut(&mut GlobalConfig)) -> anyhow::Result<()> {
     save_global_config_as("saveGlobalConfig", updater)
 }
 
 /// `saveGlobalConfig`'s shape, which `saveCurrentProjectConfig` repeats
 /// (`:1625-1690`) with its own name in the fallback's log: the locked save
 /// ([`save_config_with_lock`]), and when that fails — a held lock, a file not
-/// created yet — the error logged and the unlocked one
-/// ([`save_config_without_lock`]).
-///
-/// The updater is `FnOnce`: when the locked save fails after updating (the
-/// serialization or the write fails), the error is returned. CC's fallback
-/// runs the updater again and does both again, where the serialization fails
-/// the same way and the write mostly does.
+/// created yet, a write that fails after the update — the error logged and
+/// the unlocked one ([`save_config_without_lock`]), which reads the file
+/// again and runs the updater over it again (`:834-865`).
 fn save_global_config_as(
     caller: &str,
-    updater: impl FnOnce(&mut GlobalConfig),
+    updater: impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
     if !is_write_enabled() {
         tracing::info!(
@@ -2018,9 +2023,8 @@ fn save_global_config_from(
     path: &Path,
     cached_config: &GlobalConfig,
     caller: &str,
-    updater: impl FnOnce(&mut GlobalConfig),
+    mut updater: impl FnMut(&mut GlobalConfig),
 ) -> anyhow::Result<()> {
-    let mut updater = Some(updater);
     let error = match save_config_with_lock(path, cached_config, &mut updater) {
         Ok(()) => return Ok(()),
         Err(error) => error,
@@ -2032,11 +2036,14 @@ fn save_global_config_from(
         ),
         crate::utils::debug::DebugLogLevel::Error,
     );
-    let Some(updater) = updater else {
-        return Err(error);
-    };
     save_config_without_lock(path, cached_config, caller, updater)
 }
+
+/// Fails the next locked save's write after its update, once, so a test
+/// can see the fallback run the update again.
+#[cfg(test)]
+static FAIL_NEXT_LOCKED_WRITE_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Maps to CC `utils/config.ts:1602-1623` `getCurrentProjectConfig`.
 pub fn get_current_project_config() -> ProjectConfig {
@@ -2046,7 +2053,9 @@ pub fn get_current_project_config() -> ProjectConfig {
 }
 
 /// Maps to CC `utils/config.ts:1625-1690` `saveCurrentProjectConfig`.
-pub fn save_current_project_config(updater: impl FnOnce(&mut ProjectConfig)) -> anyhow::Result<()> {
+pub fn save_current_project_config(
+    mut updater: impl FnMut(&mut ProjectConfig),
+) -> anyhow::Result<()> {
     let key = get_project_path_for_config();
 
     save_global_config_as("saveCurrentProjectConfig", |config| {
@@ -2082,7 +2091,7 @@ pub fn get_or_create_user_id() -> String {
     let new_id = generate_official_user_id();
     let persisted = new_id.clone();
     let _ = save_global_config(|config| {
-        config.user_id = Some(persisted);
+        config.user_id = Some(persisted.clone());
     });
     // CC `saveGlobalConfig` always write-throughs the in-memory config
     // (test: `TEST_GLOBAL_CONFIG_FOR_TESTING`; prod: `globalConfigCache`).
@@ -2815,8 +2824,50 @@ mod tests {
         }
     }
 
-    fn set_theme(theme: &'static str) -> impl FnOnce(&mut GlobalConfig) {
+    fn set_theme(theme: &'static str) -> impl FnMut(&mut GlobalConfig) {
         move |config| config.theme = Some(theme.to_string())
+    }
+
+    /// CC `config.ts:834-865`: a locked save that fails after its update — a
+    /// write that fails — is caught like any other, and the unlocked fallback
+    /// reads the file again and runs the update over it again, so the update
+    /// lands once, from what is on disk. The port's updater used to be spent
+    /// by then, and the save ended with the error.
+    #[test]
+    fn a_locked_write_that_fails_runs_the_update_again_unlocked() {
+        let _env = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = SaveFixture::new("failed-write");
+        fs::write(&fixture.file, r#"{"theme":"light","numStartups":4}"#).unwrap();
+
+        let mut runs = 0;
+        FAIL_NEXT_LOCKED_WRITE_FOR_TEST.store(true, Ordering::SeqCst);
+        save_global_config(|config| {
+            runs += 1;
+            config.num_startups += 1;
+        })
+        .unwrap();
+
+        assert_eq!(runs, 2, "the fallback runs the update again");
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&fixture.file).unwrap()).unwrap();
+        assert_eq!(
+            written["numStartups"], 5,
+            "the update lands once: {written}"
+        );
+        assert!(!fixture.lock.exists(), "the locked save released its lock");
+        assert!(!FAIL_NEXT_LOCKED_WRITE_FOR_TEST.load(Ordering::SeqCst));
+        assert_eq!(
+            fixture.backups(),
+            1,
+            "the locked save backed up before its write failed; the fallback does not"
+        );
+        assert_eq!(
+            load_global_config().num_startups,
+            5,
+            "the fallback writes the cache through (`:864`)"
+        );
     }
 
     /// CC `config.ts:1169-1177`, `:834-865`: the lock is proper-lockfile's

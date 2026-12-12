@@ -1465,10 +1465,11 @@ pub(crate) fn call_vim(
 ) -> ProcessUserInputBaseResult {
     // The command row before `call` (`:862`, `:872`).
     let user_message = local_command_input_row(command, args, uuid, preceding_input_blocks);
-    // Seam: CC's `saveGlobalConfig` logs a failed write and returns
-    // (`utils/config.ts:810-835`), so `vim.ts` never throws; the port's
-    // `save_global_config` returns the error, which lands where CC's catch
-    // would put a thrown one (`:935-946`, `String(e)`).
+    // CC's `saveGlobalConfig` catches a failed locked save and saves again
+    // unlocked (`utils/config.ts:834-865`), whose own failed write throws
+    // out of `vim.ts`; the port's `save_global_config` returns that error,
+    // which lands where CC's catch puts the thrown one (`:935-946`,
+    // `String(e)`).
     let output = commands::vim::call()
         .map(|change| change.output)
         .map_err(|error| format!("Error: {error}"));

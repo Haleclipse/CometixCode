@@ -110,23 +110,24 @@ pub fn restore_cost_state_for_session(session_id: &str) -> bool {
 /// `lastFpsAverage`/`lastFpsLow1Pct` are `undefined`, as on CC's calls that
 /// pass none.
 pub fn save_current_session_costs() -> anyhow::Result<()> {
-    let model_usage = get_model_usage()
-        .into_iter()
-        .map(|(model, usage)| {
-            (
-                model,
-                crate::utils::config::ModelUsageStats {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cache_read_input_tokens: usage.cache_read_input_tokens,
-                    cache_creation_input_tokens: usage.cache_creation_input_tokens,
-                    web_search_requests: usage.web_search_requests,
-                    cost_usd: usage.cost_usd,
-                },
-            )
-        })
-        .collect();
     crate::utils::config::save_current_project_config(|project| {
+        // Read in the updater, as CC's `lastModelUsage` (`:160`) is.
+        let model_usage = get_model_usage()
+            .into_iter()
+            .map(|(model, usage)| {
+                (
+                    model,
+                    crate::utils::config::ModelUsageStats {
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_input_tokens: usage.cache_read_input_tokens,
+                        cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                        web_search_requests: usage.web_search_requests,
+                        cost_usd: usage.cost_usd,
+                    },
+                )
+            })
+            .collect();
         project.last_cost = Some(get_total_cost());
         project.last_api_duration = Some(get_total_api_duration() as f64);
         project.last_api_duration_without_retries =

@@ -886,7 +886,7 @@ pub fn store_oauth_account_info(info: &StoreOAuthAccountInfo) -> anyhow::Result<
                 && stored.subscription_created_at == account_info.subscription_created_at
         });
         if !same {
-            current.oauth_account = Some(account_info);
+            current.oauth_account = Some(account_info.clone());
         }
     })
 }

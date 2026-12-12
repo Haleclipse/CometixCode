@@ -39,7 +39,7 @@ pub fn call() -> anyhow::Result<VimModeChange> {
     let change = next_editor_mode(config.editor_mode.as_deref());
     let mode = change.mode.clone();
     crate::utils::config::save_global_config(move |config| {
-        config.editor_mode = Some(mode);
+        config.editor_mode = Some(mode.clone());
     })?;
     Ok(change)
 }

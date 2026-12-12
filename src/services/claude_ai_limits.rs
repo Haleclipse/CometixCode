@@ -369,7 +369,7 @@ fn cache_extra_usage_disabled_reason(headers: &HashMap<String, String>) {
     let current = crate::utils::config::load_global_config().cached_extra_usage_disabled_reason;
     if current != reason {
         if let Err(error) = crate::utils::config::save_global_config(|config| {
-            config.cached_extra_usage_disabled_reason = reason;
+            config.cached_extra_usage_disabled_reason = reason.clone();
         }) {
             crate::utils::debug::log_for_debugging(&format!(
                 "Failed to cache extra usage disabled reason: {error}"

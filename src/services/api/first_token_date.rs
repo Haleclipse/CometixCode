@@ -71,7 +71,7 @@ async fn fetch_and_store() -> anyhow::Result<()> {
     match date_to_store(&data) {
         Ok(first_token_date) => {
             crate::utils::config::save_global_config(|current| {
-                current.claude_code_first_token_date = Some(first_token_date);
+                current.claude_code_first_token_date = Some(first_token_date.clone());
             })?;
         }
         // Don't save invalid dates

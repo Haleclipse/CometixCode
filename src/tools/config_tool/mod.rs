@@ -511,17 +511,27 @@ fn write_config_setting_value(
             // the struct does not model is preserved rather than dropped. A
             // value that contradicts a modeled field's type is the one real
             // failure, and it surfaces as serde's own message below.
-            let mut object: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
-                serde_json::to_value(crate::utils::config::load_global_config())
-                    .map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
-            object.insert(key.clone(), value.clone());
-            let updated: crate::utils::config::GlobalConfig =
-                serde_json::from_value(serde_json::Value::Object(object))
-                    .map_err(|error| error.to_string())?;
-            crate::utils::config::save_global_config(|config| *config = updated)
-                .map_err(|error| error.to_string())
+            //
+            // The spread is over `prev`, the config the save reads (again, in
+            // its fallback), so another writer's keys and the projects stay;
+            // the value is first checked against the config as it is now, so
+            // that failure is the tool's.
+            let spread = |config: &crate::utils::config::GlobalConfig| {
+                let mut object: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_value(serde_json::to_value(config)?)?;
+                object.insert(key.clone(), value.clone());
+                serde_json::from_value::<crate::utils::config::GlobalConfig>(
+                    serde_json::Value::Object(object),
+                )
+            };
+            spread(&crate::utils::config::load_global_config())
+                .map_err(|error| error.to_string())?;
+            crate::utils::config::save_global_config(|config| {
+                if let Ok(updated) = spread(config) {
+                    *config = updated;
+                }
+            })
+            .map_err(|error| error.to_string())
         }
         supported_settings::SettingSource::Settings => {
             // CC `buildNestedObject` (:455-467): an empty path yields `{}`,
@@ -1188,6 +1198,48 @@ mod tests {
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(written.get("remoteControlAtStartup"), None);
+    }
+
+    /// Maps to: CC `ConfigTool.ts:326-329` — `saveGlobalConfig(prev =>
+    /// ({...prev, [key]: finalValue}))` spreads over the config the save
+    /// reads, so what another writer put on disk since this process last
+    /// read it stays (`numStartups`, a project's entry); the port used to
+    /// write a whole config built from its own earlier read.
+    #[tokio::test]
+    async fn config_global_set_spreads_over_the_config_the_save_reads() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        let _fixture = IsolatedModelOptions::new(serde_json::json!({}));
+        use_real_global_config_file();
+        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
+        let path = crate::utils::env::get_global_claude_file();
+
+        // What this process read earlier, and what is on disk now.
+        crate::utils::config::set_test_global_config(Some(
+            crate::utils::config::GlobalConfig::default(),
+        ));
+        std::fs::write(
+            &path,
+            r#"{"numStartups":7,"projects":{"/elsewhere":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+
+        // Not "dark", the default, which the save leaves out.
+        let output = super::config_output(
+            &serde_json::json!({"setting": "theme", "value": "light"}),
+            &crate::tool::ToolUseContext::default(),
+        )
+        .await;
+        crate::utils::config::set_test_global_config(None);
+        assert!(output.success, "{:?}", output.error);
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["theme"], "light", "{written}");
+        assert_eq!(written["numStartups"], 7, "{written}");
+        assert_eq!(
+            written["projects"]["/elsewhere"]["hasTrustDialogAccepted"], true,
+            "{written}"
+        );
     }
 
     /// Maps to: CC `ConfigTool.ts:162-171` and `:367-381` — the two copies of
