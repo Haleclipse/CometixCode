@@ -1262,12 +1262,14 @@ fn transcript_assistant_content_blocks(
         .filter_map(
             |block| match block.get("type").and_then(|value| value.as_str()) {
                 Some("text") => Some(crate::types::message::AssistantContent::Text(
-                    block
-                        .get("text")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string()
-                        .into(),
+                    crate::types::message::TextBlockParam::with_block_keys(
+                        block
+                            .get("text")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        block.as_object()?,
+                    ),
                 )),
                 Some("thinking") => Some(crate::types::message::AssistantContent::Thinking {
                     text: block
@@ -5105,9 +5107,8 @@ fn typed_message_entry(
                 .iter()
                 .filter(|block| !matches!(block, AssistantContent::MessageIdentity(_)))
                 .map(|block| match block {
-                    AssistantContent::Text(text) => {
-                        serde_json::json!({"type":"text","text":text.as_str()})
-                    }
+                    // CC writes `...message` (`sessionStorage.ts:1038-1062`).
+                    AssistantContent::Text(text) => text.to_block(),
                     AssistantContent::Thinking { text, signature } => serde_json::json!({
                         "type":"thinking","thinking":text,"signature":signature
                     }),
@@ -6381,6 +6382,44 @@ mod tests {
     use serde_json::{Value, json};
     use std::fs;
     use uuid::Uuid;
+
+    /// CC writes the message as it is (`sessionStorage.ts:1038-1062`) and
+    /// reads it back unchanged: an assistant text block keeps its other
+    /// keys through the transcript, read back by the subagent reader too.
+    #[test]
+    fn a_text_block_s_keys_go_through_the_transcript() {
+        let block = json!({"type": "text", "text": "cited", "citations": [{
+            "type": "char_location", "cited_text": "c", "document_index": 0,
+            "document_title": null, "end_char_index": 1, "file_id": null,
+            "start_char_index": 0
+        }]});
+        let content = crate::types::message::AssistantContent::Text(
+            crate::types::message::TextBlockParam::with_block_keys(
+                "cited".to_string(),
+                block.as_object().unwrap(),
+            ),
+        );
+        let message = crate::types::message::Message::Assistant(
+            crate::services::api::claude::assistant_message_for_completed_block(
+                content,
+                None,
+                None,
+                Some("msg_cited".to_string()),
+                None,
+                None,
+            ),
+        );
+        let (entry, _) = typed_message_entry(&message).unwrap();
+        assert_eq!(entry["message"]["content"][0], block);
+        let read = transcript_assistant_content_blocks(&entry["message"]["content"]);
+        assert!(
+            matches!(
+                &read[..],
+                [crate::types::message::AssistantContent::Text(text)] if text.to_block() == block
+            ),
+            "{read:?}"
+        );
+    }
 
     #[test]
     fn save_agent_color_matches_official_target_cache_and_error_order() {

@@ -989,9 +989,12 @@ fn parse_assistant_content(value: &serde_json::Value) -> Vec<AssistantContent> {
 fn parse_assistant_content_block(block: &serde_json::Value) -> Option<AssistantContent> {
     let block_type = block.get("type")?.as_str()?;
     match block_type {
+        // CC reads the block back as written (`sessionStorage.ts:3614-3646`).
         "text" => {
             let text = block.get("text")?.as_str()?.to_string();
-            Some(AssistantContent::Text(text.into()))
+            Some(AssistantContent::Text(
+                crate::types::message::TextBlockParam::with_block_keys(text, block.as_object()?),
+            ))
         }
         "thinking" => {
             let text = block
@@ -1064,6 +1067,18 @@ fn parse_assistant_content_block(block: &serde_json::Value) -> Option<AssistantC
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// CC reads the message back as written (`sessionStorage.ts:3614-3646`):
+    /// an assistant text block keeps its other keys, a `null` among them.
+    #[test]
+    fn a_transcript_text_block_is_read_with_its_keys() {
+        let block = json!({"type": "text", "text": "cited", "citations": null, "new_key": [1]});
+        let read = parse_assistant_content(&json!({"message": {"content": [block.clone()]}}));
+        assert!(
+            matches!(&read[..], [AssistantContent::Text(text)] if text.to_block() == block),
+            "{read:?}"
+        );
+    }
 
     fn user_text(id: &str, text: &str) -> serde_json::Value {
         json!({

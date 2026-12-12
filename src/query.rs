@@ -6973,7 +6973,7 @@ mod tests {
 
     fn text_delta(text: &str) -> crate::services::api::claude::QueryModelStreamItem {
         crate::services::api::claude::QueryModelStreamItem::Content(
-            crate::services::api::claude::ClaudeStreamItem::Text(text.to_string()),
+            crate::services::api::claude::ClaudeStreamItem::Text(text.into()),
         )
     }
 
@@ -7337,7 +7337,7 @@ mod tests {
                     .await
                     .ok();
                     tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                        crate::services::api::claude::ClaudeStreamItem::Text("partial".to_string()),
+                        crate::services::api::claude::ClaudeStreamItem::Text("partial".into()),
                     ))
                     .await
                     .ok();
@@ -9594,7 +9594,7 @@ mod tests {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
                 for delta in ["partial words ", "more words"] {
                     tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                        crate::services::api::claude::ClaudeStreamItem::Text(delta.to_string()),
+                        crate::services::api::claude::ClaudeStreamItem::Text(delta.into()),
                     ))
                     .await
                     .ok();
@@ -11567,20 +11567,18 @@ mod tests {
                 Box::pin(async move {
                     let (tx, rx) = tokio::sync::mpsc::channel(8);
                     tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                        crate::services::api::claude::ClaudeStreamItem::Text("hel".to_string()),
+                        crate::services::api::claude::ClaudeStreamItem::Text("hel".into()),
                     ))
                     .await
                     .ok();
                     tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                        crate::services::api::claude::ClaudeStreamItem::Text("lo".to_string()),
+                        crate::services::api::claude::ClaudeStreamItem::Text("lo".into()),
                     ))
                     .await
                     .ok();
                     tx.send(
                         crate::services::api::claude::QueryModelStreamItem::CompletedContent(
-                            crate::services::api::claude::ClaudeStreamItem::Text(
-                                "hello".to_string(),
-                            ),
+                            crate::services::api::claude::ClaudeStreamItem::Text("hello".into()),
                         ),
                     )
                     .await
@@ -12753,7 +12751,7 @@ mod tests {
             "turn-sdk-completed",
             vec![
                 crate::services::api::claude::QueryModelStreamItem::CompletedContent(
-                    crate::services::api::claude::ClaudeStreamItem::Text("hello".to_string()),
+                    crate::services::api::claude::ClaudeStreamItem::Text("hello".into()),
                 ),
                 crate::services::api::claude::QueryModelStreamItem::Assistant(
                     crate::types::message::AssistantMessage {
@@ -13758,9 +13756,7 @@ mod tests {
                         .ok();
                     } else {
                         tx.send(crate::services::api::claude::QueryModelStreamItem::Content(
-                            crate::services::api::claude::ClaudeStreamItem::Text(
-                                "done".to_string(),
-                            ),
+                            crate::services::api::claude::ClaudeStreamItem::Text("done".into()),
                         ))
                         .await
                         .ok();

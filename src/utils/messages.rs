@@ -1533,7 +1533,7 @@ pub fn ensure_tool_result_pairing(
             .any(|content| !matches!(content, AssistantContent::MessageIdentity(_)))
         {
             final_content.push(AssistantContent::Text(
-                "[Tool use interrupted]".to_string().into(),
+                crate::types::message::TextBlockParam::placeholder("[Tool use interrupted]"),
             ));
         }
         assistant.content = final_content;
@@ -1668,7 +1668,7 @@ pub fn strip_advisor_blocks(
                 });
             if only_invisible_or_blank {
                 assistant.content.push(AssistantContent::Text(
-                    "[Advisor response]".to_string().into(),
+                    crate::types::message::TextBlockParam::placeholder("[Advisor response]"),
                 ));
             }
             Message::Assistant(assistant)
@@ -2441,7 +2441,9 @@ fn filter_trailing_thinking_from_last_assistant(mut messages: Vec<Message>) -> V
     if remaining == 0 {
         last.content.insert(
             0,
-            AssistantContent::Text("[No message content]".to_string().into()),
+            AssistantContent::Text(crate::types::message::TextBlockParam::placeholder(
+                "[No message content]",
+            )),
         );
     }
     messages
@@ -2467,7 +2469,9 @@ fn ensure_non_empty_assistant_content(mut messages: Vec<Message>) -> Vec<Message
         );
         assistant.content.insert(
             0,
-            crate::types::message::AssistantContent::Text(NO_CONTENT_MESSAGE.to_string().into()),
+            crate::types::message::AssistantContent::Text(
+                crate::types::message::TextBlockParam::placeholder(NO_CONTENT_MESSAGE),
+            ),
         );
     }
     messages
@@ -5188,7 +5192,7 @@ mod tests {
         assert_eq!(
             blocks(all_thinking.last().unwrap()),
             [AssistantContent::Text(
-                "[No message content]".to_string().into()
+                crate::types::message::TextBlockParam::placeholder("[No message content]")
             )]
         );
 
@@ -5201,7 +5205,7 @@ mod tests {
         assert_eq!(
             blocks(&empty[1]),
             [AssistantContent::Text(
-                NO_CONTENT_MESSAGE.to_string().into()
+                crate::types::message::TextBlockParam::placeholder(NO_CONTENT_MESSAGE)
             )]
         );
         assert!(blocks(empty.last().unwrap()).is_empty(), "{empty:#?}");
@@ -5486,7 +5490,9 @@ mod tests {
             crate::types::message::Message::Assistant(assistant)
                 if assistant.content == vec![
                     crate::types::message::AssistantContent::Text(
-                        "[Tool use interrupted]".to_string().into()
+                        crate::types::message::TextBlockParam::placeholder(
+                            "[Tool use interrupted]"
+                        )
                     )
                 ]
         ));
@@ -5516,7 +5522,7 @@ mod tests {
             &stripped[0],
             crate::types::message::Message::Assistant(assistant)
                 if assistant.content == vec![crate::types::message::AssistantContent::Text(
-                    "[Advisor response]".to_string().into()
+                    crate::types::message::TextBlockParam::placeholder("[Advisor response]")
                 )]
         ));
     }

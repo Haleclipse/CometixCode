@@ -587,6 +587,51 @@ pub struct TextBlockParam {
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
+impl TextBlockParam {
+    /// `text`, with the other keys of the block it came in (all but `type`
+    /// and `text`), as an API or transcript block has them.
+    pub fn with_block_keys(
+        text: String,
+        block: &serde_json::Map<String, serde_json::Value>,
+    ) -> Self {
+        let rest = block
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "type" | "text"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Self { text, rest }
+    }
+
+    /// The block as CC writes and sends it: `type`, `text`, then the other
+    /// keys in the order received.
+    pub fn to_block(&self) -> serde_json::Value {
+        let mut block = serde_json::Map::with_capacity(self.rest.len() + 2);
+        block.insert("type".to_string(), serde_json::Value::from("text"));
+        block.insert(
+            "text".to_string(),
+            serde_json::Value::from(self.text.as_str()),
+        );
+        for (key, value) in &self.rest {
+            block.insert(key.clone(), value.clone());
+        }
+        serde_json::Value::Object(block)
+    }
+
+    /// A placeholder block CC adds itself, with `citations: []`
+    /// (`utils/messages.ts:4816`, `:4967`, `:5254`, `:5488`).
+    pub fn placeholder(text: &str) -> Self {
+        let mut rest = serde_json::Map::new();
+        rest.insert(
+            "citations".to_string(),
+            serde_json::Value::Array(Vec::new()),
+        );
+        Self {
+            text: text.to_string(),
+            rest,
+        }
+    }
+}
+
 impl std::ops::Deref for TextBlockParam {
     type Target = String;
 
@@ -2030,6 +2075,19 @@ mod tests {
         assert_eq!(block.as_str(), "hi!");
         assert!(block.rest.is_empty());
         assert_eq!(String::from(block), "hi!");
+    }
+
+    /// A text block is written `type`, `text`, then its other keys in the
+    /// order it had them (a `Value` compares keys in any order, so the text
+    /// is compared).
+    #[test]
+    fn a_text_block_is_written_type_text_then_its_keys_in_order() {
+        let block = serde_json::json!({"b": 1, "type": "text", "a": null, "text": "t", "c": []});
+        let text = TextBlockParam::with_block_keys("t".to_string(), block.as_object().unwrap());
+        assert_eq!(
+            serde_json::to_string(&text.to_block()).unwrap(),
+            r#"{"type":"text","text":"t","b":1,"a":null,"c":[]}"#
+        );
     }
 
     /// `AssistantContent`'s derived serde form, which nothing persists: the

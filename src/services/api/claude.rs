@@ -127,7 +127,9 @@ use crate::entrypoints::sdk::sdk_utility_types::{CacheCreation, ServerToolUse};
 /// the model requested, but does not run tools or write sessions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaudeStreamItem {
-    Text(String),
+    /// A text delta's preview, or a stopped text block with the keys it
+    /// came with.
+    Text(crate::types::message::TextBlockParam),
     /// Thinking text (+ optional signature).
     ///
     /// Delta preview items use `signature: ""`. Completed blocks from
@@ -947,12 +949,8 @@ pub fn assistant_message_to_message_param(
         .enumerate()
         .map(|(i, content)| {
             let mut block = match *content {
-                AssistantContent::Text(text) => {
-                    serde_json::json!({
-                        "type": "text",
-                        "text": text.as_str(),
-                    })
-                }
+                // CC sends the block back as it came (`utils/messages.ts:2241`).
+                AssistantContent::Text(text) => text.to_block(),
                 AssistantContent::Thinking { text, signature } => {
                     // Maps to CC `assistantMessageToMessageParam`: spread the
                     // full thinking block so `signature` is replayed on the
@@ -2772,7 +2770,7 @@ pub async fn query_model_streaming_text(
     Ok(items
         .into_iter()
         .filter_map(|item| match item {
-            ClaudeStreamItem::Text(text) => Some(text),
+            ClaudeStreamItem::Text(text) => Some(text.text),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -2913,7 +2911,7 @@ fn stream_item_for_delta(
     use anthropic_sdk::resources::beta::messages::BetaContentBlockDelta as Delta;
     match delta {
         Delta::TextDelta { text, .. } if !text.is_empty() => {
-            Some(ClaudeStreamItem::Text(text.clone()))
+            Some(ClaudeStreamItem::Text(text.clone().into()))
         }
         Delta::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
             // Preview-only; signature arrives via SignatureDelta on the active
@@ -2929,7 +2927,7 @@ fn stream_item_for_delta(
 
 #[derive(Debug)]
 enum ActiveClaudeStreamBlock {
-    Text(String),
+    Text(crate::types::message::TextBlockParam),
     Thinking {
         thinking: String,
         signature: String,
@@ -2962,7 +2960,23 @@ impl ActiveClaudeStreamBlock {
     ) -> Self {
         use anthropic_sdk::resources::beta::messages::BetaContentBlock as Block;
         match block {
-            Block::Text { text, .. } => Self::Text(text),
+            // CC keeps the block as it came: its `citations` (`null` too)
+            // and any key the SDK's type does not declare.
+            Block::Text {
+                text,
+                citations,
+                additional_properties,
+            } => {
+                let mut rest = serde_json::Map::new();
+                if !citations.is_unset() {
+                    rest.insert(
+                        "citations".to_string(),
+                        serde_json::to_value(&citations).unwrap_or(JsonValue::Null),
+                    );
+                }
+                rest.extend(additional_properties);
+                Self::Text(crate::types::message::TextBlockParam { text, rest })
+            }
             // CC keeps a whole block's `signature` as it came, `null` or left
             // out; the typed thinking carrier has no such state and holds
             // `""` for both.
@@ -3022,7 +3036,12 @@ impl ActiveClaudeStreamBlock {
                 .to_string()
         };
         match block.get("type").and_then(JsonValue::as_str) {
-            Some("text") => Self::Text(text("text")),
+            Some("text") => Self::Text(match block.as_object() {
+                Some(object) => {
+                    crate::types::message::TextBlockParam::with_block_keys(text("text"), object)
+                }
+                None => text("text").into(),
+            }),
             Some("thinking") => Self::Thinking {
                 thinking: text("thinking"),
                 signature: text("signature"),
@@ -3044,7 +3063,11 @@ impl ActiveClaudeStreamBlock {
     /// a delta), thinking and its signature, a tool's input.
     fn started(block: anthropic_sdk::resources::beta::messages::BetaContentBlock) -> Self {
         match Self::from_content_block(block) {
-            Self::Text(_) => Self::Text(String::new()),
+            // `{...part.content_block, text: ''}` (`claude.ts:2019-2028`).
+            Self::Text(block) => Self::Text(crate::types::message::TextBlockParam {
+                text: String::new(),
+                rest: block.rest,
+            }),
             Self::Thinking { .. } => Self::Thinking {
                 thinking: String::new(),
                 signature: String::new(),
@@ -6126,7 +6149,7 @@ mod tests {
     async fn query_model_without_streaming_collector_returns_final_assistant() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         tx.send(QueryModelStreamItem::Content(ClaudeStreamItem::Text(
-            "partial".to_string(),
+            "partial".into(),
         )))
         .await
         .unwrap();
@@ -7495,6 +7518,11 @@ mod tests {
         assert_eq!(
             value["messages"][0]["content"][0]["text"],
             serde_json::json!("[Advisor response]")
+        );
+        // CC's placeholder has `citations: []` (`utils/messages.ts:5488`).
+        assert_eq!(
+            value["messages"][0]["content"][0]["citations"],
+            serde_json::json!([])
         );
         assert_ne!(
             value["messages"][0]["content"][0]["text"],
@@ -9616,6 +9644,91 @@ mod tests {
         delta: JsonValue,
     ) -> anthropic_sdk::resources::beta::messages::BetaContentBlockDelta {
         serde_json::from_value(delta).unwrap()
+    }
+
+    /// CC never rebuilds an assistant text block (`claude.ts:2019-2028`,
+    /// `utils/messages.ts:2241`): a whole block, a streamed one (`{...start,
+    /// text: ''}` plus its deltas) and one the SDK's types did not read keep
+    /// the keys they came with, and the next request sends them back.
+    #[test]
+    fn a_text_block_goes_back_with_the_keys_it_came_with_like_official() {
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
+        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
+        let content = |block: ActiveClaudeStreamBlock| {
+            claude_stream_item_to_assistant_content(block.into_item().unwrap()).unwrap()
+        };
+        let as_block = |content: &crate::types::message::AssistantContent| match content {
+            crate::types::message::AssistantContent::Text(text) => text.to_block(),
+            other => panic!("{other:?}"),
+        };
+        let citation = serde_json::json!({
+            "type": "web_search_result_location", "cited_text": "c",
+            "encrypted_index": "e", "title": null, "url": "https://a.example"
+        });
+        let whole = serde_json::json!(
+            {"type": "text", "text": "cited", "citations": [citation], "new_key": 1}
+        );
+        let whole_content = content(ActiveClaudeStreamBlock::from_content_block(sdk_block(
+            whole.clone(),
+        )));
+        assert_eq!(as_block(&whole_content), whole);
+
+        let mut streamed = ActiveClaudeStreamBlock::started(sdk_block(
+            serde_json::json!({"type": "text", "text": "repeated", "citations": null}),
+        ));
+        streamed.push_delta(sdk_delta(
+            serde_json::json!({"type": "text_delta", "text": "hi"}),
+        ));
+        // A citations delta changes nothing (CC's TODO, `claude.ts:2084-2086`).
+        streamed.push_delta(sdk_delta(
+            serde_json::json!({"type": "citations_delta", "citation": citation.clone()}),
+        ));
+        assert_eq!(
+            as_block(&content(streamed)),
+            serde_json::json!({"type": "text", "text": "hi", "citations": null})
+        );
+
+        // `citations` that are not an array: the SDK reads no text block.
+        let mut unread = ActiveClaudeStreamBlock::started(sdk_block(
+            serde_json::json!({"type": "text", "text": "", "citations": {}}),
+        ));
+        unread.push_delta(sdk_delta(
+            serde_json::json!({"type": "text_delta", "text": "y"}),
+        ));
+        assert_eq!(
+            as_block(&content(unread)),
+            serde_json::json!({"type": "text", "text": "y", "citations": {}})
+        );
+
+        let messages = vec![
+            Message::User(crate::utils::messages::create_user_message("q".to_string())),
+            Message::Assistant(assistant_message_for_completed_block(
+                whole_content,
+                None,
+                None,
+                Some("msg_cited".to_string()),
+                Some(crate::types::message::StopReason::EndTurn),
+                None,
+            )),
+            Message::User(crate::utils::messages::create_user_message(
+                "more".to_string(),
+            )),
+        ];
+        let options = Options::new(
+            "claude-sonnet-4-20250514".to_string(),
+            "repl_main_thread".to_string(),
+        );
+        let body = build_sdk_message_create_params(
+            &messages,
+            &Vec::new(),
+            &ThinkingConfig::Disabled,
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert_eq!(body["messages"][1]["content"][0], whole);
     }
 
     /// CC builds a block by its `type` whatever its shape

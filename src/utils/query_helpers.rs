@@ -677,9 +677,8 @@ pub(crate) fn assistant_content_value(
 ) -> Option<Value> {
     use crate::types::message::AssistantContent;
     match content {
-        AssistantContent::Text(text) => {
-            Some(serde_json::json!({"type":"text","text":text.as_str()}))
-        }
+        // CC's SDK output is `message: _.message` (`queryHelpers.ts:101-117`).
+        AssistantContent::Text(text) => Some(text.to_block()),
         AssistantContent::Thinking { text, signature } => Some(serde_json::json!({
             "type":"thinking", "thinking":text, "signature":signature
         })),
@@ -1047,6 +1046,20 @@ pub(crate) async fn handle_orphaned_permission(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// CC's SDK output is the message as it is (`queryHelpers.ts:101-117`):
+    /// an assistant text block keeps the keys it came with.
+    #[test]
+    fn an_sdk_text_block_has_the_keys_it_came_with() {
+        let block = json!({"type": "text", "text": "cited", "citations": [], "new_key": true});
+        let content = crate::types::message::AssistantContent::Text(
+            crate::types::message::TextBlockParam::with_block_keys(
+                "cited".to_string(),
+                block.as_object().unwrap(),
+            ),
+        );
+        assert_eq!(assistant_content_value(&content), Some(block));
+    }
 
     /// CC `queryHelpers.ts:286-312`: a history that already holds the tool
     /// use (a resumed session) does not get the assistant message again —
