@@ -60,15 +60,22 @@ pub enum InternalCapability {
 }
 
 /// The audience this binary was built for. Constant in production; in tests
-/// the latest live `test_env::AudienceOverrideGuard` takes precedence.
+/// the latest live `test_env::AudienceOverrideGuard` takes precedence, and
+/// without one `COMETIX_TEST_DEFAULT_AUDIENCE=ant` (`just test-ant`) makes the
+/// default the internal audience.
 #[inline]
+#[cfg_attr(test, track_caller)]
 pub fn build_audience() -> BuildAudience {
     #[cfg(test)]
     if let Some(audience) = crate::utils::test_env::audience_override() {
         return audience;
     }
     #[cfg(test)]
-    crate::utils::test_env::note_unguarded_audience_read();
+    crate::utils::test_env::note_unguarded_audience_read(std::panic::Location::caller());
+    #[cfg(test)]
+    if crate::utils::process_env::test_default_audience_is_internal() {
+        return BuildAudience::AnthropicInternal;
+    }
     if cfg!(feature = "anthropic_internal") {
         BuildAudience::AnthropicInternal
     } else {
@@ -86,6 +93,7 @@ pub const fn audience_has_internal_capability(
 
 /// Returns whether this binary includes the requested internal capability.
 #[inline]
+#[cfg_attr(test, track_caller)]
 pub fn has_internal_capability(capability: InternalCapability) -> bool {
     audience_has_internal_capability(build_audience(), capability)
 }
@@ -98,7 +106,9 @@ mod tests {
     fn external_is_the_safe_default_unless_internal_cargo_feature_is_enabled() {
         assert_eq!(
             build_audience(),
-            if cfg!(feature = "anthropic_internal") {
+            if cfg!(feature = "anthropic_internal")
+                || crate::utils::process_env::test_default_audience_is_internal()
+            {
                 BuildAudience::AnthropicInternal
             } else {
                 BuildAudience::External

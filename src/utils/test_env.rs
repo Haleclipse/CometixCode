@@ -157,8 +157,11 @@ pub(crate) const AUDIENCE_AUDIT_FILE: &str =
 /// exercises one branch only; a phase validation collects the list and
 /// converts those tests (`docs/PHASE_VALIDATION_CHECKLIST.md` AU-1). Expected
 /// entries: `build_profile`'s own tests, which read it unguarded on purpose, and
-/// reads after a test's guard has dropped (runtime teardown).
-pub(crate) fn note_unguarded_audience_read() {
+/// reads after a test's guard has dropped (runtime teardown). Each line is
+/// `<test name>\t<file:line of the read>`: the production call site that
+/// first asked for the audience in that process (`build_audience` and
+/// `has_internal_capability` are `track_caller` in test builds).
+pub(crate) fn note_unguarded_audience_read(caller: &'static std::panic::Location<'static>) {
     static NOTED: std::sync::Once = std::sync::Once::new();
     NOTED.call_once(|| {
         if !std::path::Path::new(AUDIENCE_AUDIT_FILE).is_file() {
@@ -176,7 +179,7 @@ pub(crate) fn note_unguarded_audience_read() {
         use std::io::Write;
         // One write per line, so concurrent test processes do not interleave.
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(AUDIENCE_AUDIT_FILE) {
-            let _ = file.write_all(format!("{name}\n").as_bytes());
+            let _ = file.write_all(format!("{name}\t{caller}\n").as_bytes());
         }
     });
 }

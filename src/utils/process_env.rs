@@ -184,6 +184,24 @@ impl EnvSnapshot {
     }
 }
 
+/// Test-only harness switch: whether `COMETIX_TEST_DEFAULT_AUDIENCE=ant` was
+/// in the test process's real environment. `build_profile::build_audience`
+/// answers the internal audience for every read no `AudienceOverrideGuard`
+/// covers, so `just test-ant` runs the default test binary once more for the
+/// internal audience instead of building another one. Read once from the real
+/// environment, outside the carrier: the answer must not depend on what a test
+/// later writes through `EnvVarGuard`, and the read must not be one of the
+/// carrier's global reads, which assert outside an open update.
+#[cfg(test)]
+pub(crate) fn test_default_audience_is_internal() -> bool {
+    static INTERNAL: LazyLock<bool> = LazyLock::new(|| {
+        #[allow(clippy::disallowed_methods)] // Harness switch, see above.
+        let value = std::env::var_os("COMETIX_TEST_DEFAULT_AUDIENCE");
+        value.as_deref() == Some(OsStr::new("ant"))
+    });
+    *INTERNAL
+}
+
 /// Test-only token for restoring one entry without replacing unrelated state.
 #[cfg(test)]
 pub(crate) struct EnvEntryRestore {
