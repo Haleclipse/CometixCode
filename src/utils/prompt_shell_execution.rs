@@ -424,25 +424,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A 1x1 PNG as a data URI, and what `resizeShellImageOutput`
-    /// (`BashTool/utils.ts:110-131`) makes of it — the stdout `call` returns.
-    fn png_data_uri_and_resized() -> (String, String) {
-        use base64::Engine as _;
-        use image::ImageEncoder as _;
-
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&[255, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-            .unwrap();
-        let uri = format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&png)
-        );
-        let resized =
-            crate::tools::bash_tool::utils::resize_shell_image_output(&uri, None, None).unwrap();
-        (uri, resized)
-    }
-
     /// CC `formatBashOutput` (`promptShellExecution.ts:145-165`) trims with
     /// ECMAScript `trim()`: a BOM goes (a BOM-only stderr is no part at
     /// all), a NEL stays.

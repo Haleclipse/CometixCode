@@ -219,23 +219,6 @@ fn display_edits(edits: &[FileEdit]) -> Vec<DisplayEdit<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
-
-    fn temp_file(name: &str, content: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "cometix-file-edit-diff-{name}-{}",
-            std::process::id()
-        ));
-        std::fs::write(&path, content).unwrap();
-        path
-    }
-
-    fn patch_lines(data: &DiffData) -> Vec<&str> {
-        data.patch
-            .iter()
-            .flat_map(|hunk| hunk.lines.iter().map(String::as_str))
-            .collect()
-    }
 
     #[test]
     fn find_actual_string_uses_normalized_char_offset_for_curly_prefixes() {

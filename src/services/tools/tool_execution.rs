@@ -4038,7 +4038,6 @@ mod tests {
     use crate::utils::test_env::{
         EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir, TEST_ENV_LOCK,
     };
-    use std::collections::HashMap;
 
     /// What a tool's `inputSchema.parse` does with a key outside its shape is
     /// decided by the root object kind — `z.strictObject` rejects it,
@@ -8528,13 +8527,10 @@ fn attach_model_content_blocks(
 #[cfg(test)]
 mod executor_tests {
     use super::*;
-    use crate::tools::tool_search_tool::tool_search_matches;
     use crate::types::permissions::PermissionMode;
-    use crate::utils::cron_tasks::reset_cron_tasks_for_test;
     use crate::utils::permissions::permissions::{
         mock_permission_request, mock_permission_request_with_input,
     };
-    use crate::utils::tasks::TASK_TOOL_STORE;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     struct CwdStateGuard {

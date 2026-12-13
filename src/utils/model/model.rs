@@ -549,11 +549,7 @@ pub fn get_marketing_name_for_model(model_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     /// CC reads exactly one env name per helper (`model.ts:36-38,131-138`),
     /// and `process.env.X || fallback` treats an empty value as unset.

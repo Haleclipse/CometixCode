@@ -1398,9 +1398,7 @@ fn handle_shutdown_approvals(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::teammate::{
-        DynamicTeamContext, clear_dynamic_team_context, set_dynamic_team_context,
-    };
+    use crate::utils::teammate::clear_dynamic_team_context;
 
     fn base_team_context() -> InboxPollerTeamContext {
         let mut teammates = BTreeMap::new();
@@ -1443,35 +1441,6 @@ mod tests {
             color: None,
             summary: None,
         }
-    }
-
-    fn register_reviewer_task(store: &AppStore) -> String {
-        let task_id = "task-reviewer".to_string();
-        crate::tasks::in_process_teammate_task::register_in_process_teammate_task(
-            crate::tasks::in_process_teammate_task::RegisterInProcessTeammateParams {
-                task_id: task_id.clone(),
-                identity: crate::tasks::in_process_teammate_task::TeammateIdentity {
-                    agent_id: "reviewer@alpha".to_string(),
-                    agent_name: "reviewer".to_string(),
-                    team_name: "alpha".to_string(),
-                    color: None,
-                    plan_mode_required: true,
-                    parent_session_id: "session-parent".to_string(),
-                },
-                description: "reviewer teammate".to_string(),
-                prompt: "review".to_string(),
-                selected_agent: None,
-                model: None,
-                permission_mode: PermissionMode::Plan,
-                tool_use_id: None,
-                abort_controller: crate::tool::AbortController::default(),
-                unregister_cleanup: None,
-                spinner_verb: None,
-                past_tense_verb: None,
-            },
-            store,
-        );
-        task_id
     }
 
     fn write_message(recipient: &str, from: &str, text: impl Into<String>) {
@@ -1576,22 +1545,6 @@ mod tests {
             assert_eq!(gone.team_context, before.team_context);
             assert_eq!(task_status(&gone), task_status(&before));
         }
-    }
-
-    /// An `onSubmitMessage` that records what it is given and answers
-    /// `accept`.
-    fn submit_recorder(
-        accept: bool,
-    ) -> (
-        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        impl Fn(String) -> bool,
-    ) {
-        let submitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorder = std::sync::Arc::clone(&submitted);
-        (submitted, move |formatted| {
-            recorder.lock().unwrap().push(formatted);
-            accept
-        })
     }
 
     /// CC `useInboxPoller.ts:897-907`, `:926-941`: the idle delivery drops

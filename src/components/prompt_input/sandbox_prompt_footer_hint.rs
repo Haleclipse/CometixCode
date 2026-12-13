@@ -233,7 +233,6 @@ pub fn SandboxPromptFooterHint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
 
     /// Serializes tests that manipulate the module-global
     /// `SANDBOX_HINT_RECENT` atomic so parallel scheduling cannot interleave

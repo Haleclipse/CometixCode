@@ -832,24 +832,11 @@ pub fn BashPermissionRequestInner(
 mod tests {
     use super::*;
     use crate::types::permissions::{
-        PermissionBehavior, PermissionMode, PermissionRuleSource, PermissionRuleValue,
-        PermissionUpdate, PermissionUpdateDestination,
+        PermissionBehavior, PermissionMode, PermissionRuleValue, PermissionUpdate,
+        PermissionUpdateDestination,
     };
-    use crate::utils::permissions::permission_explainer::{PermissionExplanation, RiskLevel};
-    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use futures::StreamExt;
-    use std::sync::{Arc, Mutex};
-
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
-
-    fn ctrl_key(code: KeyCode) -> TerminalEvent {
-        let mut event = KeyEvent::new(KeyEventKind::Press, code);
-        event.modifiers = KeyModifiers::CONTROL;
-        TerminalEvent::Key(event)
-    }
 
     fn bash_request(command: &str, description: &str) -> PermissionRequestData {
         PermissionRequestData {
@@ -1196,19 +1183,6 @@ mod tests {
             }
             last
         })
-    }
-
-    fn typed(text: &str, wanted: &'static str) -> Vec<(TerminalEvent, &'static str)> {
-        let count = text.chars().count();
-        text.chars()
-            .enumerate()
-            .map(|(index, ch)| {
-                (
-                    key(KeyCode::Char(ch)),
-                    if index + 1 == count { wanted } else { "" },
-                )
-            })
-            .collect()
     }
 
     /// CC `:222-243`: a compound command with one backend Bash rule seeds the

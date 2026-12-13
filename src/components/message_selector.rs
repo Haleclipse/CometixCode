@@ -1428,44 +1428,4 @@ mod tests {
                 .is_empty()
         );
     }
-
-    #[derive(Default, Props)]
-    struct RecordingSelectorProps {
-        messages: Arc<Vec<Message>>,
-        on_restore_message: Option<RestoreCodeCallback>,
-        on_summarize: Option<SummarizeCallback>,
-        calls: Arc<std::sync::Mutex<Vec<String>>>,
-    }
-
-    /// MessageSelector recording its pre-restore and close calls in `calls`
-    /// and drawing how often it has closed: the close follows an awaited
-    /// restore or summarize, after the key's frame.
-    #[component]
-    fn RecordingSelector(
-        props: &RecordingSelectorProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let mut closed = hooks.use_state(|| 0usize);
-        let pre = props.calls.clone();
-        let close = props.calls.clone();
-        element! {
-            View(flex_direction: FlexDirection::Column, width: 100pct) {
-                MessageSelector(
-                    messages: props.messages.clone(),
-                    on_restore_message: props.on_restore_message.clone(),
-                    on_summarize: props.on_summarize.clone(),
-                    on_pre_restore: move |_| pre.lock().unwrap().push("pre".into()),
-                    on_close: move |_| {
-                        close.lock().unwrap().push("close".into());
-                        closed.set(closed.get() + 1);
-                    },
-                )
-                Text(content: format!("closed={}", closed.get()))
-            }
-        }
-    }
-
-    fn press(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
 }

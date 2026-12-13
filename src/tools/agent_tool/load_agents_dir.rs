@@ -997,8 +997,7 @@ mod tests {
     use super::*;
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, HOME_VAR, TEST_ENV_LOCK,
-        TestEnvGuard, audience_tests,
+        AudienceOverrideGuard, EnvVarGuard, HOME_VAR, TEST_ENV_LOCK, audience_tests,
     };
     use std::fs;
     use std::io::Write;
@@ -1451,53 +1450,6 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("Plan: carefully across files\n")
         );
-    }
-
-    /// Pins what the snapshot tests load through: the project walk stops at
-    /// `home`, auto memory is forced on, and user-scope `get_agent_memory_dir`
-    /// resolves under `config_home` (`agent_memory.rs:41`, `:170-174`).
-    /// Without the last two the snapshot copy would land in whatever config
-    /// home the run inherited.
-    struct SnapshotEnv {
-        _loader: [EnvVarGuard; 4],
-        _remote_memory: EnvVarGuard,
-        _auto_memory: EnvVarGuard,
-        _feature: Option<FeatureOverrideGuard>,
-        _lock: TestEnvGuard<'static>,
-    }
-
-    /// The snapshot tests' environment, in a build with AGENT_MEMORY_SNAPSHOT
-    /// on: the production build has it off (SrcRef `scripts/build.ts:79`).
-    fn pin_snapshot_env(home: &Path, config_home: &Path) -> SnapshotEnv {
-        pin_snapshot_env_in_build(home, config_home, true)
-    }
-
-    fn pin_snapshot_env_in_build(home: &Path, config_home: &Path, feature: bool) -> SnapshotEnv {
-        let lock = TEST_ENV_LOCK.lock().unwrap();
-        SnapshotEnv {
-            _loader: pin_loader_env(home, config_home),
-            _remote_memory: EnvVarGuard::unset("CLAUDE_CODE_REMOTE_MEMORY_DIR"),
-            _auto_memory: EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false"),
-            _feature: feature.then(|| {
-                FeatureOverrideGuard::set(
-                    crate::utils::feature_flags::FeatureFlag::AgentMemorySnapshot,
-                    true,
-                )
-            }),
-            _lock: lock,
-        }
-    }
-
-    fn write_snapshot(cwd: &Path, agent_type: &str, updated_at: &str, payload: &str) {
-        let snapshot_dir = cwd
-            .join(".claude")
-            .join("agent-memory-snapshots")
-            .join(agent_type);
-        write_file(
-            &snapshot_dir.join("snapshot.json"),
-            &format!("{{\"updatedAt\":\"{updated_at}\"}}"),
-        );
-        write_file(&snapshot_dir.join("MEMORY.md"), payload);
     }
 }
 

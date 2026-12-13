@@ -5073,9 +5073,8 @@ mod tests {
         PermissionPromptChoice, PermissionPromptResponse, PermissionRequest,
     };
     use crate::utils::build_profile::BuildAudience;
-    use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK,
     };
 
     /// An ask the test answers through `answer` (or never, to leave it
@@ -5165,10 +5164,6 @@ mod tests {
         (can_use_tool, asks)
     }
 
-    fn queued(value: &str, mode: &str) -> crate::utils::message_queue_manager::QueuedCommand {
-        crate::utils::message_queue_manager::QueuedCommand::new(value, mode)
-    }
-
     /// Maps to: CC `REPL.tsx:3496` append-all — a nonvisual tool_use block
     /// (ToolSearch, TodoWrite, …) still yields a seam event and lands in
     /// history; hiding is the render-list filter's job. Gating it at the seam
@@ -5221,24 +5216,7 @@ mod tests {
         );
     }
 
-    use crate::types::message::{
-        AssistantContent, RenderableMessageKind, ToolResultStatus, ToolUseProgressMessage,
-        ToolUseStatus,
-    };
-
-    /// A2.3 test extractors: rows carry the real `AssistantMessage`; these read
-    /// the row's first non-identity block the way the renderer does.
-    fn row_assistant_tool_use(
-        message: &RenderableMessage,
-    ) -> Option<&crate::types::message::ToolUseBlock> {
-        match &message.kind {
-            RenderableMessageKind::Assistant { message } => match message.first_content_block() {
-                Some(AssistantContent::ToolUse(tool_use)) => Some(tool_use),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
+    use crate::types::message::{AssistantContent, RenderableMessageKind, ToolResultStatus};
 
     /// Test extractors: user rows carry the real `UserMessage`; these read
     /// the row's first block the way the renderer does.
@@ -8586,114 +8564,6 @@ mod tests {
         );
     }
 
-    /// Runs a turn whose microcompact queues a cache edit for
-    /// `toolu_cached_old`; returns the terminal, the requests and the events.
-    fn run_cached_microcompact_turn() -> (
-        transitions::Terminal,
-        Vec<crate::query::deps::CallModelRequest>,
-        Vec<QueryEvent>,
-    ) {
-        #[derive(Clone, Debug)]
-        struct CachedMcDeps {
-            seen_requests:
-                std::sync::Arc<std::sync::Mutex<Vec<crate::query::deps::CallModelRequest>>>,
-        }
-
-        impl crate::query::deps::QueryDeps for CachedMcDeps {
-            fn microcompact(
-                &self,
-                messages_for_query: Vec<crate::types::message::Message>,
-                _tool_use_context: &crate::tool::ToolUseContext,
-                _query_source: &QuerySource,
-            ) -> crate::query::deps::MicrocompactResult {
-                crate::query::deps::MicrocompactResult {
-                    messages: messages_for_query,
-                    boundary_messages: Vec::new(),
-                    compaction_info: Some(
-                        crate::services::compact::micro_compact::MicrocompactCompactionInfo {
-                            pending_cache_edits: Some(
-                                crate::services::compact::micro_compact::PendingCacheEdits::auto(
-                                    vec!["toolu_cached_old".to_string()],
-                                    10,
-                                ),
-                            ),
-                        },
-                    ),
-                }
-            }
-
-            fn call_model(
-                &self,
-                request: crate::query::deps::CallModelRequest,
-            ) -> crate::query::deps::CallModelStreamFuture {
-                self.seen_requests.lock().unwrap().push(request);
-                Box::pin(async move {
-                    let (tx, rx) = tokio::sync::mpsc::channel(4);
-                    tx.send(
-                        crate::services::api::claude::QueryModelStreamItem::Assistant(
-                            crate::types::message::AssistantMessage {
-                                uuid: uuid::Uuid::new_v4().to_string(),
-                                timestamp: chrono::Utc::now(),
-                                content: vec![crate::types::message::AssistantContent::Text(
-                                    "done".to_string().into(),
-                                )],
-                                model: None,
-                                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                                usage: Some(crate::types::message::TokenUsage {
-                                    cache_deleted_input_tokens: 42,
-                                    ..Default::default()
-                                }),
-                            },
-                        ),
-                    )
-                    .await
-                    .ok();
-                    Ok(rx)
-                })
-            }
-        }
-
-        let params = QueryParams {
-            turn_id: "turn-cached-mc".to_string(),
-            input: "hello".to_string(),
-            messages: vec![RenderableMessage::user("u1", "hello")],
-            model_messages: Vec::new(),
-            system_prompt: Vec::new(),
-            user_context: std::collections::BTreeMap::new(),
-            system_context: std::collections::BTreeMap::new(),
-            query_source: QuerySource::Prompt,
-            token_budget: None,
-            task_budget: None,
-            max_turns: None,
-            fallback_model: None,
-            max_output_tokens_override: None,
-            skip_cache_write: false,
-            tool_use_context: crate::tool::ToolUseContext::default(),
-        };
-        let (event_tx, event_rx) = async_channel::unbounded();
-        let (_command_tx, command_rx) = async_channel::unbounded();
-        let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        let terminal = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(run_query_actor(
-                params,
-                CachedMcDeps {
-                    seen_requests: seen_requests.clone(),
-                },
-                event_tx,
-                command_rx,
-            ));
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(event);
-        }
-        let requests = std::mem::take(&mut *seen_requests.lock().unwrap());
-        (terminal, requests, events)
-    }
-
     /// CC's engine records what the prompt leg of `canUseTool` answers
     /// (`QueryEngine.ts:261-268`). Under the engine's wrapper a denied answer
     /// is recorded once, whether the tool runs after the stream or on the
@@ -8954,115 +8824,6 @@ mod tests {
                 "tool_input": input,
             })]
         );
-    }
-
-    /// What a `+1k` turn left behind: the terminal, each request's messages,
-    /// the actor's events and each request's query tracking.
-    type TokenBudgetTurn = (
-        transitions::Terminal,
-        Vec<Vec<crate::types::message::Message>>,
-        Vec<QueryEvent>,
-        Vec<Option<crate::services::api::claude::QueryChainTracking>>,
-    );
-
-    /// Runs a turn whose prompt asks for 1k output tokens and whose first
-    /// answer spends 500.
-    fn run_token_budget_turn() -> TokenBudgetTurn {
-        #[derive(Clone, Debug)]
-        struct BudgetDeps {
-            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-            seen_messages:
-                std::sync::Arc<std::sync::Mutex<Vec<Vec<crate::types::message::Message>>>>,
-            seen_tracking: std::sync::Arc<
-                std::sync::Mutex<Vec<Option<crate::services::api::claude::QueryChainTracking>>>,
-            >,
-        }
-
-        impl crate::query::deps::QueryDeps for BudgetDeps {
-            fn call_model(
-                &self,
-                request: crate::query::deps::CallModelRequest,
-            ) -> crate::query::deps::CallModelStreamFuture {
-                let messages = request.messages;
-                self.seen_messages.lock().unwrap().push(messages);
-                self.seen_tracking
-                    .lock()
-                    .unwrap()
-                    .push(request.options.query_tracking.clone());
-                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async move {
-                    let (tx, rx) = tokio::sync::mpsc::channel(4);
-                    let output_tokens = if call == 0 { 500 } else { 600 };
-                    tx.send(
-                        crate::services::api::claude::QueryModelStreamItem::Assistant(
-                            crate::types::message::AssistantMessage {
-                                uuid: uuid::Uuid::new_v4().to_string(),
-                                timestamp: chrono::Utc::now(),
-                                content: vec![crate::types::message::AssistantContent::Text(
-                                    format!("answer {call}").into(),
-                                )],
-                                model: None,
-                                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                                usage: Some(crate::types::message::TokenUsage {
-                                    input_tokens: 0,
-                                    output_tokens,
-                                    cache_creation_input_tokens: 0,
-                                    cache_read_input_tokens: 0,
-                                    ..Default::default()
-                                }),
-                            },
-                        ),
-                    )
-                    .await
-                    .ok();
-                    Ok(rx)
-                })
-            }
-        }
-
-        let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen_tracking = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let params = QueryParams {
-            turn_id: "turn-token-budget".to_string(),
-            input: "+1k keep working".to_string(),
-            messages: vec![RenderableMessage::user("u1", "+1k keep working")],
-            model_messages: Vec::new(),
-            system_prompt: Vec::new(),
-            user_context: std::collections::BTreeMap::new(),
-            system_context: std::collections::BTreeMap::new(),
-            query_source: QuerySource::Prompt,
-            token_budget: Some(1_000),
-            task_budget: None,
-            max_turns: None,
-            fallback_model: None,
-            max_output_tokens_override: None,
-            skip_cache_write: false,
-            tool_use_context: crate::tool::ToolUseContext::default(),
-        };
-        let (event_tx, event_rx) = async_channel::unbounded();
-        let (_command_tx, command_rx) = async_channel::unbounded();
-
-        let terminal = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(run_query_actor(
-                params,
-                BudgetDeps {
-                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    seen_messages: seen_messages.clone(),
-                    seen_tracking: seen_tracking.clone(),
-                },
-                event_tx,
-                command_rx,
-            ));
-        let mut events = Vec::new();
-        while let Ok(event) = event_rx.try_recv() {
-            events.push(event);
-        }
-        let seen = std::mem::take(&mut *seen_messages.lock().unwrap());
-        let tracking = std::mem::take(&mut *seen_tracking.lock().unwrap());
-        (terminal, seen, events, tracking)
     }
 
     /// CC `query.ts:1300` sets `stopHookActive: true` on the blocking
@@ -10449,7 +10210,6 @@ mod tests {
         model: String,
         effort_value: Option<crate::utils::effort::EffortValue>,
         permission_context: ToolPermissionContext,
-        tools: Vec<String>,
     }
 
     impl ToolUsesThenDoneDeps {
@@ -10480,7 +10240,6 @@ mod tests {
                 model: request.options.model.clone(),
                 effort_value: request.options.effort_value.clone(),
                 permission_context: request.permission_context.clone(),
-                tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
             });
             if call == 0 {
                 if let Some(during_first_request) = &self.during_first_request {

@@ -162,13 +162,10 @@ pub fn ClaudeInChromeOnboarding<'a>(
 mod tests {
     use super::*;
     use crate::keybindings::keybinding_context::KeybindingRuntime;
-    use crate::services::analytics::queued_events_for_test;
     use crate::utils::config::{clear_global_config_cache_for_testing, load_global_config};
-    use crate::utils::race;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
-    use crate::utils::test_render::{KeyBatch, SCRIPT_EXIT_KEY, ScriptExit, play_keys};
+    use crate::utils::test_render::play_keys;
     use crate::utils::theme;
-    use futures::StreamExt;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -201,34 +198,6 @@ mod tests {
                 _lock: lock,
             }
         }
-
-        /// Installs the extension in Chrome's default profile, at CC
-        /// `common.ts` `CHROMIUM_BROWSERS.chrome`'s data path for this host.
-        fn install_extension(&self) {
-            let chrome = if cfg!(target_os = "macos") {
-                self.root
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Google")
-                    .join("Chrome")
-            } else if cfg!(windows) {
-                self.root
-                    .join("AppData")
-                    .join("Local")
-                    .join("Google")
-                    .join("Chrome")
-                    .join("User Data")
-            } else {
-                self.root.join(".config").join("google-chrome")
-            };
-            std::fs::create_dir_all(
-                chrome
-                    .join("Default")
-                    .join("Extensions")
-                    .join("fcoeoabgfenejglbffodgkkbkcdhcgfn"),
-            )
-            .unwrap();
-        }
     }
 
     impl Drop for ChromeHome {
@@ -253,10 +222,6 @@ mod tests {
         .into_any()
     }
 
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
-
     /// One message per extension check the dialog finished, sent from its
     /// thread after the result, so a test can wait for the result to have
     /// been handed over.
@@ -265,9 +230,8 @@ mod tests {
         async_channel::Receiver<()>,
     )> = std::sync::LazyLock::new(async_channel::unbounded);
 
-    /// CC :19-25: on mount, the dialog is logged as shown, once, and the
-    /// onboarding is recorded as completed (writes on in the scratch config
-    /// home).
+    /// CC :19-25: on mount, the onboarding is recorded as completed (writes on
+    /// in the scratch config home).
     #[test]
     fn chrome_onboarding_logs_and_records_completion_on_mount() {
         let _home = ChromeHome::new();

@@ -1,7 +1,7 @@
 //! Source-derived capability matrix: CC utils/fsOperations.ts:384-631.
 use super::*;
 use futures::StreamExt;
-use std::{io, path::Path, sync::Arc};
+use std::{io, path::Path};
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]

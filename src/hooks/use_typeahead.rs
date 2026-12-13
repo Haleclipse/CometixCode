@@ -2004,54 +2004,6 @@ mod tests {
     }
 
     #[component]
-    fn SuppressionLifecycle(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut suppressed = hooks.use_state(|| false);
-        let commands = hooks.use_const(|| {
-            let mut second = crate::commands::help::command();
-            second.name = "resume".into();
-            Arc::new(vec![crate::commands::help::command(), second])
-        });
-        let typeahead = use_typeahead(
-            &mut hooks,
-            "/",
-            1,
-            commands,
-            Arc::new(std::collections::BTreeMap::new()),
-            Arc::new(Vec::new()),
-            false,
-            suppressed.get(),
-        );
-        let mut selected = typeahead.selected;
-        hooks.use_terminal_events(move |event| {
-            if let TerminalEvent::Key(event) = event {
-                match event.code {
-                    KeyCode::Down => selected.set(1),
-                    KeyCode::F(2) => suppressed.set(true),
-                    KeyCode::F(3) => suppressed.set(false),
-                    _ => {}
-                }
-            }
-        });
-        // CC `applyCommandSuggestion(suggestion, false /* tab */)` text for
-        // the selected row, so the test can watch selection regeneration.
-        let accept = typeahead
-            .suggestions
-            .get(selected.get().max(0) as usize)
-            .map(|item| format!("{} ", item.command_text));
-        element!(
-            Text(
-                content: format!(
-                    "suppressed={} count={} selected={} accept={:?}",
-                    suppressed.get(),
-                    typeahead.suggestions.len(),
-                    selected.get(),
-                    accept,
-                ),
-            )
-        )
-    }
-
-    #[component]
     fn MaxColumnWidthLifecycle(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let mut is_command = hooks.use_state(|| true);
         let commands = hooks.use_const(|| Arc::new(vec![crate::commands::help::command()]));
@@ -2104,47 +2056,6 @@ mod tests {
             "{canvases:?}"
         );
         assert!(settled.contains("width=None"), "{settled}");
-    }
-
-    #[component]
-    fn ClearSuggestionsLifecycle(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        // A non-`file` producer result: `clearSuggestions` must drop it too.
-        let file_result = hooks.use_state(|| FileSuggestionResult {
-            query: "src".into(),
-            input_snapshot: "/add-dir src".into(),
-            items: vec![SuggestionItem {
-                id: "/tmp/src".into(),
-                display_text: "src/".into(),
-                tag: None,
-                command_text: String::new(),
-                description: "directory".into(),
-                metadata: Some(serde_json::json!({"type":"directory"})),
-                color: None,
-            }],
-            kind: SuggestionKind::Directory,
-            revision: 7,
-            source_key: "src".into(),
-        });
-        hooks.use_terminal_events(move |event| {
-            if let TerminalEvent::Key(event) = event {
-                if event.code == KeyCode::F(2) {
-                    clear_suggestions(file_result);
-                    // Already-empty state must be a no-op (no revision bump).
-                    clear_suggestions(file_result);
-                }
-            }
-        });
-        let current = file_result.read().clone();
-        element!(
-            Text(
-                content: format!(
-                    "kind={:?} items={} revision={}",
-                    current.kind,
-                    current.items.len(),
-                    current.revision,
-                ),
-            )
-        )
     }
 
     fn command_item(name: &str) -> SuggestionItem {

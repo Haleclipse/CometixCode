@@ -2149,11 +2149,8 @@ pub fn is_pro_subscriber() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// CC `auth.ts:435-450`: `parseInt(envTtl, 10)`, kept when not NaN and
     /// `>= 0`, else the five-minute default.
@@ -2189,24 +2186,6 @@ mod tests {
     impl Drop for CurrentDirGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous);
-        }
-    }
-
-    struct FlagSettingsPathGuard {
-        previous: Option<std::path::PathBuf>,
-    }
-
-    impl FlagSettingsPathGuard {
-        fn set(path: Option<std::path::PathBuf>) -> Self {
-            let previous = crate::utils::settings::get_flag_settings_path();
-            crate::utils::settings::set_flag_settings_path(path);
-            Self { previous }
-        }
-    }
-
-    impl Drop for FlagSettingsPathGuard {
-        fn drop(&mut self) {
-            crate::utils::settings::set_flag_settings_path(self.previous.clone());
         }
     }
 

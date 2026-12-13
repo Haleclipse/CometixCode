@@ -1319,10 +1319,7 @@ mod tests {
     use super::*;
     use crate::types::ids::ToolUseId;
     use crate::types::message::{AssistantMessage, ToolUseBlock, UserMessage};
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use chrono::Utc;
 
     #[test]
@@ -1526,14 +1523,6 @@ mod tests {
                 crate::bootstrap::state::get_last_classifier_requests(),
                 vars,
             )
-        }
-        fn set_config(config: Value) {
-            let mut global = crate::utils::config::load_global_config();
-            global
-                .cached_growth_book_features
-                .get_or_insert_with(HashMap::new)
-                .insert("tengu_auto_mode_config".into(), config);
-            crate::utils::config::set_test_global_config(Some(global));
         }
     }
     impl Drop for ConfigGuard {

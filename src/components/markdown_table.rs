@@ -798,7 +798,6 @@ fn normalize_vertical_table_value(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
 
     #[test]
     fn markdown_table_wrapping_preserves_ansi_style_across_lines() {

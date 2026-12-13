@@ -248,23 +248,6 @@ struct OAuthServiceCleanup(Arc<OAuthService>);
 static LAST_OAUTH_SERVICE: std::sync::Mutex<Option<Arc<OAuthService>>> =
     std::sync::Mutex::new(None);
 
-/// The update channel of the screen mounted last, for tests of the states
-/// the closed OAuth gate keeps the flow from reaching (a success).
-#[cfg(test)]
-static LAST_FLOW_UPDATES: std::sync::Mutex<Option<async_channel::Sender<FlowUpdate>>> =
-    std::sync::Mutex::new(None);
-
-/// Sends `status` to the screen mounted last as its flow would.
-#[cfg(test)]
-pub(crate) fn send_flow_status_for_test(status: OAuthStatus) {
-    let sender = LAST_FLOW_UPDATES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .expect("a ConsoleOAuthFlow is mounted");
-    sender.try_send(FlowUpdate::Status(status)).unwrap();
-}
-
 impl Hook for OAuthServiceCleanup {}
 
 impl Drop for OAuthServiceCleanup {
@@ -490,12 +473,6 @@ pub(crate) fn ConsoleOAuthFlow(
     // The flow's updates, applied while the screen is mounted.
     let (updates_sender, updates) = hooks.use_const(|| {
         let (sender, receiver) = async_channel::unbounded();
-        #[cfg(test)]
-        {
-            *LAST_FLOW_UPDATES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender.clone());
-        }
         (sender, Arc::new(receiver))
     });
     let paste_prompt_timer = hooks.use_async_handler(move |(): ()| async move {
@@ -1064,12 +1041,10 @@ mod tests {
         mode: ConsoleOAuthMode,
         force_login_method: Option<ForceLoginMethod>,
         done: Option<Arc<AtomicUsize>>,
-        /// The status F3 sends to the screen as its flow would.
-        inject: Option<OAuthStatus>,
     }
 
     /// The flow under the keybinding runtime it mounts with, and a line
-    /// counting its onDone calls; F2 unmounts it, F3 sends it `inject`.
+    /// counting its onDone calls; F2 unmounts it.
     #[component]
     fn FlowHarness(props: &FlowHarnessProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let runtime = crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
@@ -1077,18 +1052,12 @@ mod tests {
             KeybindingRuntime::with_default_bindings(),
         );
         let mut mounted = hooks.use_state(|| true);
-        let inject = props.inject.clone();
         hooks.use_terminal_events(move |event| {
             let TerminalEvent::Key(key) = event else {
                 return;
             };
-            if key.kind != KeyEventKind::Press {
-                return;
-            }
-            match key.code {
-                KeyCode::F(2) => mounted.set(false),
-                KeyCode::F(3) => send_flow_status_for_test(inject.clone().unwrap()),
-                _ => {}
+            if key.kind == KeyEventKind::Press && key.code == KeyCode::F(2) {
+                mounted.set(false);
             }
         });
         let done = props.done.clone().unwrap_or_default();
@@ -1134,29 +1103,6 @@ mod tests {
             }
         }
         .into_any()
-    }
-
-    fn injecting_harness(mode: ConsoleOAuthMode, inject: OAuthStatus) -> AnyElement<'static> {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
-                    FlowHarness(mode: mode, inject: Some(inject))
-                }
-            }
-        }
-        .into_any()
-    }
-
-    /// The `tengu_oauth_*` events logged so far, in order.
-    fn oauth_events() -> Vec<(String, serde_json::Value)> {
-        crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name.starts_with("tengu_oauth"))
-            .collect()
-    }
-
-    fn event_names(events: &[(String, serde_json::Value)]) -> Vec<&str> {
-        events.iter().map(|(name, _)| name.as_str()).collect()
     }
 
     /// A callback socket the flow's listener takes instead of binding one
@@ -1296,14 +1242,6 @@ mod tests {
         assert!(listener.is_closed_for_test());
     }
 
-    /// The automatic flow URL the browser was given, the one launch the flow
-    /// made (test builds record it instead of starting the browser).
-    fn launched_url() -> String {
-        let launched = crate::utils::browser::launched_for_test();
-        assert_eq!(launched.len(), 1, "{launched:?}");
-        launched[0].last().unwrap().to_string_lossy().into_owned()
-    }
-
     /// CC `:195-276`, `:420-495`, `:598-615`, the gate open against the
     /// loopback stand-in: choosing the Claude account opens the browser at
     /// the stand-in's authorization page, the pasted code is exchanged, the
@@ -1411,18 +1349,5 @@ mod tests {
                 .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name())
                 .exists()
         );
-    }
-
-    fn render_message(props: OAuthStatusMessageProps) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                OAuthStatusMessage(
-                    oauth_status: props.oauth_status,
-                    mode: props.mode,
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string()
     }
 }

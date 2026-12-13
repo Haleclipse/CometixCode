@@ -60,13 +60,12 @@ pub fn init_bundled_skills() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{Command, find_command, get_commands};
-    use crate::skills::bundled_skills::{clear_bundled_skills, get_bundled_skills};
+    use crate::commands::{Command, find_command};
+    use crate::skills::bundled_skills::get_bundled_skills;
     use crate::types::message::UserContent;
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, TempProjectDir,
-        audience_tests,
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, TempProjectDir, audience_tests,
     };
     use serde_json::Value;
 

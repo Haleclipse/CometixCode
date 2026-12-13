@@ -476,7 +476,6 @@ pub fn parse_cli_config(argv: &[String]) -> CliConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
 
     fn argv(args: &[&str]) -> Vec<String> {
         std::iter::once("cometix".to_string())
@@ -601,18 +600,4 @@ mod tests {
         assert!(config.strict_mcp_config);
         assert!(config.unimplemented_reasons().is_empty());
     }
-
-    /// Each fast-path word with its build feature (`cli.tsx:171-252`).
-    const FAST_PATH_WORDS: &[(&str, FeatureFlag)] = &[
-        ("daemon", FeatureFlag::Daemon),
-        ("ps", FeatureFlag::BgSessions),
-        ("logs", FeatureFlag::BgSessions),
-        ("attach", FeatureFlag::BgSessions),
-        ("kill", FeatureFlag::BgSessions),
-        ("new", FeatureFlag::Templates),
-        ("list", FeatureFlag::Templates),
-        ("reply", FeatureFlag::Templates),
-        ("environment-runner", FeatureFlag::ByocEnvironmentRunner),
-        ("self-hosted-runner", FeatureFlag::SelfHostedRunner),
-    ];
 }

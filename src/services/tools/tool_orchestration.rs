@@ -416,17 +416,7 @@ mod tests {
     use crate::tool::ToolPermissionContext;
     use crate::types::message::RenderableMessage;
     use crate::types::message::{AssistantContent, StopReason};
-    use crate::types::permissions::PermissionRuleValue;
     use crate::utils::test_env::TempProjectDir;
-    use std::collections::HashMap;
-
-    fn typed_bash_block() -> ToolUseBlock {
-        ToolUseBlock {
-            id: crate::types::ids::ToolUseId("toolu_typed".to_string()),
-            name: "Bash".to_string(),
-            input: serde_json::json!({ "command": "printf permission-gated" }),
-        }
-    }
 
     fn assistant_with_block(block: ToolUseBlock) -> AssistantMessage {
         AssistantMessage {

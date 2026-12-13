@@ -714,35 +714,6 @@ pub(crate) fn output_to_value(output: &super::BashOutput) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    fn render_background_hint(
-        runtime: Option<crate::keybindings::keybinding_context::KeybindingRuntime>,
-    ) -> iocraft::Canvas {
-        use iocraft::prelude::*;
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let hint = element! {
-            ContextProvider(value: Context::owned(store)) {
-                BackgroundHint
-            }
-        }
-        .into_any();
-        let hint = match runtime {
-            Some(runtime) => element! {
-                ContextProvider(value: Context::owned(runtime)) { #(Some(hint)) }
-            }
-            .into_any(),
-            None => hint,
-        };
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                #(Some(hint))
-            }
-        }
-        .render(Some(80))
-    }
-
     fn shell_output(stdout: &str, stderr: &str) -> super::super::BashOutput {
         super::super::BashOutput {
             stdout: stdout.to_string(),

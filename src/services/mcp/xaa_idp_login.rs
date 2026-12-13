@@ -668,7 +668,6 @@ mod runtime {
     #[cfg(test)]
     mod runtime_tests {
         use super::*;
-        use tokio::io::AsyncReadExt as _;
 
         #[tokio::test]
         async fn oidc_discovery_url_is_joined_like_official() {

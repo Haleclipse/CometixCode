@@ -378,8 +378,7 @@ pub fn create_resolve_once<T>() -> ResolveOnce<T> {
 mod tests {
     use super::*;
     use crate::types::permissions::{
-        PermissionBehavior, PermissionMode, PermissionRequest, PermissionRuleSource,
-        PermissionRuleValue, PermissionUpdateDestination,
+        PermissionBehavior, PermissionRuleSource, PermissionRuleValue, PermissionUpdateDestination,
     };
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
@@ -421,28 +420,6 @@ mod tests {
             drop(self.previous_write.take());
             let _ = std::fs::remove_dir_all(&self.temporary);
         }
-    }
-
-    fn request(id: &str) -> ToolUseConfirm {
-        ToolUseConfirm::new(PermissionRequest {
-            permission_result: None,
-            id: format!("perm-{id}"),
-            tool_use_id: id.to_string(),
-            tool_name: "Bash".to_string(),
-            mcp_info: None,
-            decision_reason: None,
-            description: String::new(),
-            message: String::new(),
-            input_summary: "echo permission-gated".to_string(),
-            input: serde_json::json!({ "command": "echo permission-gated" }),
-            call_input: None,
-            rule: PermissionRuleValue::new("Bash", Some("echo permission-gated".to_string())),
-            suggestions: Vec::new(),
-            blocked_path: None,
-            metadata: None,
-            is_compound_command: false,
-            mode: PermissionMode::Default,
-        })
     }
 
     #[test]

@@ -416,24 +416,9 @@ pub fn parse_slash_command_tools_from_frontmatter(
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     use super::*;
-
-    struct AllowedSourcesGuard(Vec<String>);
-
-    impl AllowedSourcesGuard {
-        fn capture() -> Self {
-            Self(crate::bootstrap::state::get_allowed_setting_sources())
-        }
-    }
-
-    impl Drop for AllowedSourcesGuard {
-        fn drop(&mut self) {
-            crate::bootstrap::state::set_allowed_setting_sources(self.0.clone());
-        }
-    }
 
     fn temp_dir(prefix: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));

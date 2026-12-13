@@ -194,38 +194,4 @@ mod tests {
             frames[1]
         );
     }
-
-    /// Sends one key per frame and returns the frame after the last one.
-    fn run(keys_in_order: Vec<KeyCode>) -> String {
-        futures::executor::block_on(async move {
-            let (keys, events) = async_channel::unbounded();
-            let mut app = element!(CommandHarness(results: Some(Arc::new(Mutex::new(Vec::new())))));
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(100, 40),
-            ));
-            let mut sent = 0;
-            let mut last = String::new();
-            while let Some(canvas) = render_loop.next().await {
-                last = canvas.to_string();
-                assert!(
-                    last.contains("keys="),
-                    "the echo stopped rendering:\n{last}"
-                );
-                if !last.contains(&format!("keys={sent} ")) {
-                    continue;
-                }
-                let Some(code) = keys_in_order.get(sent) else {
-                    break;
-                };
-                keys.send(TerminalEvent::Key(KeyEvent::new(
-                    KeyEventKind::Press,
-                    *code,
-                )))
-                .await
-                .unwrap();
-                sent += 1;
-            }
-            last
-        })
-    }
 }

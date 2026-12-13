@@ -842,9 +842,8 @@ fn should_use_global_cache_scope() -> bool {
 mod tests {
     use super::*;
     use crate::utils::build_profile::BuildAudience;
-    use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
     };
 
     // Test-only RAII fixture; no runtime counterpart or additional dependency.
@@ -871,12 +870,6 @@ mod tests {
 
     const FORK_COPY_HEAD: &str = "Calling Agent without a subagent_type creates a fork,";
     const DELEGATION_COPY_HEAD: &str = "Use the Agent tool with specialized agents";
-
-    fn agent_tool_guidance() -> String {
-        let enabled_tools =
-            HashSet::from([crate::tools::agent_tool::constants::AGENT_TOOL_NAME.to_string()]);
-        get_session_specific_guidance_section(&enabled_tools, &[]).expect("agent tool bullet")
-    }
 
     const SHELL_HINT_HEAD: &str = "If you need the user to run a shell command themselves";
 

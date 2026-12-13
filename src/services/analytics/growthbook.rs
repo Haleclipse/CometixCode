@@ -184,8 +184,7 @@ pub fn reset_growth_book() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::TEST_ENV_LOCK;
     use std::collections::HashMap;
 
     fn reset_test_state() {

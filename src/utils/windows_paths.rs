@@ -200,22 +200,6 @@ pub fn find_git_bash_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    /// Two existing files to name in `CLAUDE_CODE_GIT_BASH_PATH`.
-    fn bash_stand_ins() -> (PathBuf, PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-git-bash-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let [first, second] = ["first-bash.exe", "second-bash.exe"].map(|name| {
-            let path = root.join(name);
-            std::fs::write(&path, "").unwrap();
-            path
-        });
-        (root, first, second)
-    }
 
     #[test]
     fn windows_and_posix_path_conversions_match_official_examples() {

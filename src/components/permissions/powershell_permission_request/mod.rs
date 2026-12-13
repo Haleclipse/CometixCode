@@ -702,14 +702,11 @@ pub fn PowerShellPermissionRequest(
 mod tests {
     use super::*;
     use crate::types::permissions::{
-        PermissionBehavior, PermissionMode, PermissionPromptChoice, PermissionRuleSource,
-        PermissionRuleValue, PermissionUpdateDestination,
+        PermissionBehavior, PermissionMode, PermissionRuleValue, PermissionUpdateDestination,
     };
-    use crate::utils::permissions::permission_explainer::{PermissionExplanation, RiskLevel};
-    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use futures::{FutureExt, StreamExt};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -1124,92 +1121,6 @@ mod tests {
             )],
         }];
         request
-    }
-
-    fn render_powershell(props: PowerShellPermissionRequestProps) -> String {
-        element! {
-            // The dialog writes AppState (`usePermissionRequestLogging`).
-            ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PowerShellPermissionRequest(
-                    request: props.request,
-                    worker_badge: props.worker_badge,
-                    explainer_visible: props.explainer_visible,
-                    explainer_load_state: props.explainer_load_state,
-                    yes_input_mode: props.yes_input_mode,
-                    no_input_mode: props.no_input_mode,
-                    current_cwd: props.current_cwd,
-                )
-            }
-            }
-        }
-        .render(Some(120))
-        .to_string()
-    }
-
-    /// Shows the answer `on_select` received, and the store's escape count,
-    /// so a test can wait for the frame that carries them.
-    #[component]
-    fn PowerShellSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            )
-        });
-        let runtime = hooks.use_const(
-            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
-        );
-        let result = hooks.use_state(|| None::<PermissionPromptResponse>);
-        let shown = result.read().as_ref().map(|response| {
-            format!(
-                "selected={:?} feedback={:?} escapes={}",
-                response.choice,
-                response.feedback,
-                store.get().attribution.escape_count,
-            )
-        });
-        element! {
-            ContextProvider(value: Context::owned(store.clone())) {
-                ContextProvider(value: Context::owned(runtime.clone())) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        View(flex_direction: FlexDirection::Column) {
-                            PowerShellPermissionRequest(
-                                request: Some(powershell_request("Get-Process", "List processes")),
-                                on_select: move |response: PermissionPromptResponse| {
-                                    let mut result = result;
-                                    result.set(Some(response));
-                                },
-                            )
-                            #(shown.map(|text| element! { Text(content: text) }))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Sends each key once the previous step's frame has shown what it
-    /// waits for, and returns the last frame. Every step is a visible change.
-    fn drive_powershell(steps: Vec<(TerminalEvent, &'static str)>) -> String {
-        let (keys, events) = futures::channel::mpsc::unbounded();
-        futures::executor::block_on(async move {
-            let mut app = element!(PowerShellSelectHarness);
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(120, 30),
-            ));
-            let mut last = String::new();
-            while !last.contains("Do you want to proceed?") {
-                last = frames.next().await.expect("a frame").to_string();
-            }
-            for (key, wanted) in steps {
-                keys.unbounded_send(key).expect("send the key");
-                while !last.contains(wanted) {
-                    last = frames.next().await.expect("a frame").to_string();
-                }
-            }
-            last
-        })
     }
 
     #[test]

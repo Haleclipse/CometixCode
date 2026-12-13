@@ -166,8 +166,6 @@ pub async fn generate_session_title(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{AssistantMessage, StopReason, UserMessage};
-    use chrono::Utc;
 
     #[test]
     fn extract_conversation_text_counts_astral_characters_as_utf16_units() {

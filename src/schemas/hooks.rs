@@ -506,7 +506,7 @@ pub fn hooks_schema() -> &'static Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::zod::{safe_parse, to_json_schema};
+    use crate::utils::zod::safe_parse;
     use serde_json::json;
 
     #[test]

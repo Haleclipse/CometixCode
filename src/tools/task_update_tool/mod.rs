@@ -620,20 +620,6 @@ impl crate::tool::ToolCall for TaskUpdateTool {
 mod tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
 
-    fn blocking_task_completed_config() -> crate::services::hooks::RegisteredHooks {
-        let config: crate::services::hooks::HooksConfig = serde_json::from_value(serde_json::json!({
-            "TaskCompleted": [{
-                "matcher": "*",
-                "hooks": [{
-                    "command": "printf '%s' '{\"decision\":\"block\",\"reason\":\"verify first\"}'",
-                    "timeout": 5
-                }]
-            }]
-        }))
-        .unwrap();
-        crate::services::hooks::test_support::registered_config(&config)
-    }
-
     fn seed_task(status: &str) {
         let mut tasks = crate::utils::tasks::TASK_TOOL_STORE.lock().unwrap();
         tasks.clear();

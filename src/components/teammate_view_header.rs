@@ -78,21 +78,6 @@ mod tests {
     use crate::tasks::types::TaskState;
     use std::sync::Arc;
 
-    fn render(state: AppState) -> Canvas {
-        let store = AppStore::new(state, None);
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store),
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        TeammateViewHeader
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(100))
-    }
-
     fn with_task(task: TaskState, viewing: bool) -> AppState {
         let mut state = AppState::default();
         let id = task.id().to_string();

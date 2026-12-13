@@ -1516,24 +1516,6 @@ mod tests {
         crate::tasks::types::TaskState::InProcessTeammate(task)
     }
 
-    fn dream(id: &str) -> crate::tasks::types::TaskState {
-        crate::tasks::types::TaskState::Dream(crate::tasks::dream_task::DreamTaskState {
-            id: id.to_string(),
-            task_type: "dream".to_string(),
-            status: "running".to_string(),
-            description: "dreaming".to_string(),
-            notified: false,
-            start_time: 1,
-            end_time: None,
-            phase: crate::tasks::dream_task::DreamPhase::Starting,
-            sessions_reviewing: 2,
-            files_touched: Vec::new(),
-            turns: Vec::new(),
-            abort_controller: None,
-            prior_mtime: 0,
-        })
-    }
-
     /// The footer's live dialog over `store`.
     fn live_dialog(
         store: &crate::state::store::AppStore,
@@ -1557,18 +1539,6 @@ mod tests {
     fn press(tx: &async_channel::Sender<TerminalEvent>, code: KeyCode) {
         tx.try_send(TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code)))
             .unwrap();
-    }
-
-    /// `needles` appear in `frame` in the order given, each found after the
-    /// one before it.
-    fn assert_in_order(frame: &str, needles: &[&str]) {
-        let mut from = 0;
-        for needle in needles {
-            let at = frame[from..].find(needle).unwrap_or_else(|| {
-                panic!("missing {needle:?} after byte {from} of {needles:?} in\n{frame}")
-            });
-            from += at + needle.len();
-        }
     }
 
     /// CC `InProcessTeammateDetailDialog.tsx:50-64` with the dialog's

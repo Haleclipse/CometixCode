@@ -434,36 +434,6 @@ pub fn use_tasks_v2_with_collapse_effect(hooks: &mut Hooks) -> Option<Arc<Vec<Ta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::tasks::{NewTaskData, TASK_TOOL_TEST_LOCK, TaskUpdatePatch};
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    fn create(list: &str, subject: &str, status: &str, internal: bool) -> String {
-        crate::utils::tasks::create_task(
-            list,
-            NewTaskData {
-                subject: subject.to_string(),
-                description: String::new(),
-                active_form: None,
-                status: status.to_string(),
-                owner: None,
-                blocks: Vec::new(),
-                blocked_by: Vec::new(),
-                metadata: internal.then(|| {
-                    serde_json::Map::from_iter([(
-                        "_internal".to_string(),
-                        serde_json::Value::Bool(true),
-                    )])
-                }),
-            },
-        )
-        .unwrap()
-    }
-
-    fn subjects(store: &TasksV2Store) -> Option<Vec<String>> {
-        store
-            .get_snapshot()
-            .map(|tasks| tasks.iter().map(|task| task.subject.clone()).collect())
-    }
 
     /// CC `subscribe` (`:57-79`) and `#stop` (`:186-198`): the first
     /// subscriber starts the store and the last one to leave stops it; a
@@ -489,13 +459,5 @@ mod tests {
         let again = store.subscribe(|| {});
         assert_eq!(running(&store), (true, true));
         drop(again);
-    }
-
-    #[component]
-    fn CollapseHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let tasks = use_tasks_v2_with_collapse_effect(&mut hooks);
-        element! {
-            Text(content: format!("tasks: {}", tasks.map_or(0, |tasks| tasks.len())))
-        }
     }
 }

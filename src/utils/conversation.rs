@@ -1493,14 +1493,6 @@ mod tests {
         );
     }
 
-    fn ends_complete(tool_name: &str) -> bool {
-        let result = deserialize_messages_with_interrupt_detection(vec![
-            assistant_tool("assistant-1", "msg-1", "toolu_1", tool_name),
-            user_tool_result("result-1", "toolu_1"),
-        ]);
-        matches!(result.turn_interruption_state, TurnInterruptionState::None)
-    }
-
     #[test]
     fn deserialize_strips_invalid_permission_mode() {
         let result = deserialize_messages_with_interrupt_detection(vec![json!({

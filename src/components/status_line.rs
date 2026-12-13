@@ -528,11 +528,7 @@ pub fn StatusLine(props: &StatusLineProps, mut hooks: Hooks) -> impl Into<AnyEle
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{AssistantContent, AssistantMessage, StopReason};
-    use crate::utils::settings::types::StatusLineSettings;
     use crate::utils::test_env::TEST_ENV_LOCK;
-    use crate::utils::theme;
-    use chrono::Utc;
 
     /// Maps to: CC `PromptInputFooter.tsx:176-178` — the mount is gated on the
     /// SETTINGS, never on the text.

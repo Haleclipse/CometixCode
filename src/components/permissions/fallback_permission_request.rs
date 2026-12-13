@@ -322,13 +322,7 @@ pub fn FallbackPermissionRequest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys_async};
     use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
-
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
 
     fn fallback_request() -> PermissionRequestData {
         PermissionRequestData {

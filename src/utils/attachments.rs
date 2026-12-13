@@ -2947,27 +2947,6 @@ mod tests {
         TempProjectDir, audience_tests,
     };
 
-    /// The attachment types `get_attachments` returns, in order.
-    async fn attachment_types_for(
-        input: Option<&str>,
-        queued_commands: Vec<crate::utils::message_queue_manager::QueuedCommand>,
-    ) -> Vec<String> {
-        get_attachments(GetAttachmentMessagesParams {
-            tool_use_context: &mut ToolUseContext::default(),
-            messages: &[],
-            query_source: &QuerySource::Prompt,
-            queued_commands,
-            input,
-        })
-        .await
-        .into_iter()
-        .filter_map(|attachment| match attachment.model_message {
-            Message::Attachment(attachment) => Some(attachment.attachment_type().to_string()),
-            _ => None,
-        })
-        .collect()
-    }
-
     /// The main thread after a `cd dir`: user input (and its `@`-mentions) is
     /// processed there (CC `processUserInput`), where `getCwd()` is the cwd
     /// state. The original cwd is kept; all three are restored on drop. The

@@ -162,13 +162,11 @@ pub fn use_lsp_initialization_notification(hooks: &mut Hooks) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::lsp::config::AllLspServers;
     use crate::services::lsp::manager::{
         initialize_lsp_server_manager_for_testing, reset_lsp_manager_for_testing,
         wait_for_initialization,
     };
     use crate::services::lsp::server_manager::create_lsp_server_manager_with_config_loader;
-    use crate::services::lsp::types::{LspServerConfig, ScopedLspServerConfig};
     use crate::state::app_state_store::AppState;
     use crate::state::store::AppStore;
     use crate::utils::test_env::TEST_ENV_LOCK;
@@ -225,21 +223,6 @@ mod tests {
         initialize_lsp_server_manager_for_testing(create_lsp_server_manager_with_config_loader(
             Arc::new(|| anyhow::bail!("plugin cache unreadable")),
         ));
-    }
-
-    fn server_config(extension: &str, language: &str) -> ScopedLspServerConfig {
-        ScopedLspServerConfig {
-            config: LspServerConfig {
-                command: "definitely-not-a-cometix-lsp-server".to_string(),
-                extension_to_language: [(extension.to_string(), language.to_string())]
-                    .into_iter()
-                    .collect(),
-                ..LspServerConfig::default()
-            },
-            server_name: Some(language.to_string()),
-            scope: None,
-            source: None,
-        }
     }
 
     /// CC `:110-114`, `:38-99`, `:137-140`: the poll on mount reports a

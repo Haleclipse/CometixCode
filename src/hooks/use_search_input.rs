@@ -409,31 +409,6 @@ fn is_yank_key(code: &KeyCode, modifiers: &KeyModifiers) -> bool {
         && matches!(code, KeyCode::Char('y'))
 }
 
-/// Convert a character offset to a byte index in `s`.
-#[cfg(test)]
-fn char_to_byte(s: &str, char_off: usize) -> usize {
-    s.char_indices()
-        .nth(char_off)
-        .map(|(i, _)| i)
-        .unwrap_or(s.len())
-}
-
-// Native character ↔ byte offset projection for the source Cursor delegation.
-// Word segmentation remains exclusively in utils/cursor.rs, not this hook.
-#[cfg(test)]
-fn word_before_start(s: &str, columns: usize, char_off: usize) -> usize {
-    let cursor =
-        crate::utils::cursor::Cursor::from_text(s, columns, char_to_byte(s, char_off)).prev_word();
-    cursor.text()[..cursor.offset()].chars().count()
-}
-
-#[cfg(test)]
-fn word_after_start(s: &str, columns: usize, char_off: usize) -> usize {
-    let cursor =
-        crate::utils::cursor::Cursor::from_text(s, columns, char_to_byte(s, char_off)).next_word();
-    cursor.text()[..cursor.offset()].chars().count()
-}
-
 /// Maps to: CC `useSearchInput({ initialQuery })`.
 pub fn use_search_input(hooks: &mut Hooks, initial_query: &str) -> SearchInput {
     let initial_query = initial_query.to_string();
@@ -450,26 +425,6 @@ pub fn use_search_input(hooks: &mut Hooks, initial_query: &str) -> SearchInput {
 mod tests {
     use super::*;
     use crate::utils::test_render::{KeyBatch, play_keys_async};
-
-    #[component]
-    fn SearchEditingHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut search = use_search_input(&mut hooks, "alpha\nbeta\ngamma");
-        hooks.use_effect(move || search.cursor.set(8), ());
-        hooks.use_terminal_events(move |event| {
-            if let TerminalEvent::Key(KeyEvent {
-                code,
-                modifiers,
-                kind,
-                ..
-            }) = event
-            {
-                if kind != KeyEventKind::Release {
-                    search.handle_edit_key(&code, &modifiers);
-                }
-            }
-        });
-        element! { Text(content: format!("{}|{}", search.text().replace('\n', "↵"), search.offset())) }
-    }
 
     #[derive(Default, Props)]
     struct SourceOracleProps {

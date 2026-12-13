@@ -315,9 +315,8 @@ mod tests {
         PermissionResponseCallback, TEST_PENDING_CALLBACKS_LOCK, clear_pending_callbacks_for_test,
         has_permission_callback, register_permission_callback,
     };
-    use crate::tasks::types::TaskStateOther;
     use crate::utils::session_restore::RestoredStandaloneAgentContext;
-    use crate::utils::test_env::{FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     /// `clearConversation` with no REPL around it: no messages, no
     /// conversation id, an empty read cache. The process runtime is up, as

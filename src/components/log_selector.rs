@@ -1884,11 +1884,11 @@ pub fn LogSelector<'a>(
 mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
 
     fn summary(id: &str, tag: Option<&str>, branch: Option<&str>, project_path: &str) -> LogOption {
@@ -1903,11 +1903,6 @@ mod tests {
             is_lite: Some(false),
             ..LogOption::default()
         }
-    }
-
-    fn with_modified(mut summary: LogOption, seconds: u64) -> LogOption {
-        summary.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
-        summary
     }
 
     #[test]

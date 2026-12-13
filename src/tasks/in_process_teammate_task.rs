@@ -1103,36 +1103,6 @@ mod tests {
         task_id
     }
 
-    fn record_states(
-        store: &AppStore,
-        task_id: &str,
-    ) -> (
-        Arc<std::sync::Mutex<Vec<InProcessTeammateTaskState>>>,
-        crate::state::store::Unsubscribe,
-    ) {
-        record_teammate_states(store, task_id)
-    }
-
-    /// A teammate registered the way `spawnInProcessTeammate` does: with an
-    /// exit cleanup (`spawnInProcess.ts:182-186`).
-    fn register_with_cleanup(
-        name: &str,
-        store: &AppStore,
-    ) -> (
-        String,
-        Arc<crate::utils::cleanup_registry::CleanupRegistration>,
-    ) {
-        let task_id = register(name, None, store);
-        let registration = Arc::new(crate::utils::cleanup_registry::register_cleanup(|| async {}));
-        update_task_state(&task_id, store, |task| {
-            Some(InProcessTeammateTaskState {
-                unregister_cleanup: Some(Arc::clone(&registration)),
-                ..task.clone()
-            })
-        });
-        (task_id, registration)
-    }
-
     fn idle_callbacks(task_id: &str, store: &AppStore) -> usize {
         store
             .get()

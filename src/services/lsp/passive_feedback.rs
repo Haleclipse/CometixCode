@@ -233,10 +233,6 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::lsp::diagnostic_registry::{
-        check_for_lsp_diagnostics, reset_all_lsp_diagnostic_state,
-    };
-    use crate::utils::test_env::TEST_ENV_LOCK;
 
     fn params(
         uri: &str,

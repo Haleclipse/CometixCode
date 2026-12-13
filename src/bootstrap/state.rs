@@ -1605,8 +1605,6 @@ pub fn is_session_persistence_disabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::test_env::TEST_ENV_LOCK;
-
     /// CC `state.ts:260-298`: `originalCwd`, `projectRoot` and `cwd` start as
     /// one value, the process cwd realpath'd and then NFC-normalized. The
     /// slots are lazies, so this runs in a child process whose harness pin

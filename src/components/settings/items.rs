@@ -738,10 +738,6 @@ pub fn default_items() -> Vec<SettingItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
-    };
 
     /// CC's `||` fallbacks treat an empty string as unset: `:593`
     /// `defaultMode || 'default'`, `:901-904` `editorMode || 'normal'`.

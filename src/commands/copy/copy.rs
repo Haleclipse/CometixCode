@@ -650,7 +650,7 @@ pub fn CopyPicker(props: &mut CopyPickerProps, mut hooks: Hooks) -> impl Into<An
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{AssistantMessage, StopReason, SystemMessage};
+    use crate::types::message::{AssistantMessage, StopReason};
     use crate::utils::test_env::{
         CLIPBOARD_OFF_SYSTEM, EnvVarGuard, TEST_ENV_LOCK, in_child_process,
     };

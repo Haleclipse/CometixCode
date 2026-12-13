@@ -613,12 +613,6 @@ mod tests {
     use crate::state::app_state_store::AppState;
     use crate::state::store::AppStore;
 
-    #[component]
-    fn StoreProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let verbose = use_app_state(&mut hooks, |state| state.verbose);
-        element! { Text(content: format!("verbose={verbose}")) }
-    }
-
     /// Contract C clause 1: every consumer in one frame reads the SAME root,
     /// even when a write lands between two of their reads.
     ///
@@ -944,7 +938,7 @@ mod tests {
         );
     }
 
-    /// `StoreProbe` plus the number of times it has rendered.
+    /// Draws `verbose` and the number of times it has rendered.
     ///
     /// iocraft does not emit a canvas identical to the previous one, so a probe
     /// that can only draw two states hides a render that showed the stale value

@@ -107,7 +107,7 @@ mod tests {
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::permissions::auto_mode_state;
     use crate::utils::permissions::permission_setup::transition_into_auto_mode;
-    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     #[test]
     fn cycle_out_of_auto_restores_and_sets_exit_attachment() {

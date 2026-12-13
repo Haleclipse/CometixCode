@@ -601,10 +601,7 @@ pub fn normalize_tool_input_for_api(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[test]
     fn normalize_tool_input_for_api_matches_official_bun_exit_plan_oracle() {

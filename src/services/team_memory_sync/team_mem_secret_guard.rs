@@ -34,8 +34,7 @@ pub fn check_team_mem_secrets(file_path: &Path, content: &str) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     /// `TEAMMEM` is on in the production build (SrcRef `scripts/build.ts:84`):
     /// a secret bound for team memory is refused in every audience.

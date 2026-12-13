@@ -203,19 +203,6 @@ fn coerce_semver_triplet(value: &str) -> Option<[u64; 3]> {
 mod tests {
     use super::*;
 
-    const CHANGELOG: &str = r#"# Changelog
-
-## 2.1.0 - 2026-01-02
-- Added browser automation
-- Improved MCP status
-
-## 2.0.0
-- New logo feed
-
-## 1.9.0 - 2025-12-01
-- Older note
-"#;
-
     #[test]
     fn changelog_cache_path_matches_official_cache_location() {
         assert_eq!(

@@ -142,11 +142,6 @@ pub fn should_log_no_always_allow_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::permissions::{
-        PermissionMode, PermissionPromptChoice, PermissionRequest, PermissionRuleValue,
-        PermissionUpdate, PermissionUpdateDestination,
-    };
-
     use crate::utils::test_render::{KeyBatch, play_keys};
     use iocraft::prelude::*;
 
@@ -227,27 +222,5 @@ mod tests {
         assert!(after_new_row.contains("count=2"), "frame=\n{after_new_row}");
         let last = played.frames.last().expect("a frame").to_string();
         assert!(last.contains("count=2"), "frame=\n{last}");
-    }
-
-    fn confirm(tool_name: &str) -> ToolUseConfirm {
-        ToolUseConfirm::new(PermissionRequest {
-            permission_result: None,
-            id: "msg_456".to_string(),
-            tool_use_id: "toolu_456".to_string(),
-            tool_name: tool_name.to_string(),
-            mcp_info: None,
-            decision_reason: None,
-            description: String::new(),
-            message: String::new(),
-            input_summary: String::new(),
-            input: serde_json::Value::Null,
-            call_input: None,
-            rule: PermissionRuleValue::new(tool_name, None),
-            suggestions: Vec::new(),
-            blocked_path: None,
-            metadata: None,
-            is_compound_command: false,
-            mode: PermissionMode::Default,
-        })
     }
 }

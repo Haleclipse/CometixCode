@@ -1836,36 +1836,7 @@ fn PluginComponentsDisplay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
     use std::sync::{Arc, Mutex};
-    fn plugin(name: &str, marketplace: &str) -> PluginState {
-        PluginState {
-            plugin: LoadedPlugin {
-                name: name.into(),
-                source: format!("{name}@{marketplace}"),
-                is_builtin: marketplace == "builtin",
-                manifest: crate::utils::plugins::schemas::PluginManifest {
-                    name: name.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            marketplace: marketplace.into(),
-            scope: if marketplace == "builtin" {
-                "builtin"
-            } else {
-                "user"
-            }
-            .into(),
-            pending_enable: None,
-            pending_update: false,
-        }
-    }
-    fn isolated_settings() {
-        crate::utils::settings::settings_cache::set_session_settings_cache(
-            crate::utils::settings::SettingsWithErrors::default(),
-        );
-    }
 
     #[test]
     fn search_entry_payload_matches_source_for_paste_and_js_whitespace() {

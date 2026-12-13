@@ -255,11 +255,8 @@ pub(crate) fn _clear_log_writers_for_testing() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::log::{self, AxiosErrorContext};
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, HOME_VAR, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::log;
+    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
 
     struct TempDir(PathBuf);
     impl TempDir {

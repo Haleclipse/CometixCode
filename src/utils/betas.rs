@@ -386,8 +386,7 @@ pub fn clear_betas_caches() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests};
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[test]
     fn auto_mode_config_reads_camel_case_allow_models_from_cached_shape() {

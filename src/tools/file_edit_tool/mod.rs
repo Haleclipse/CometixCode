@@ -987,12 +987,6 @@ mod tests {
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
-    fn update_read_state(context: &ToolUseContext, update: impl FnOnce(&mut ReadFileStateEntry)) {
-        let mut entries = context.read_file_state.snapshot();
-        update(&mut entries[0]);
-        context.read_file_state.replace(entries);
-    }
-
     struct TestGlobalConfigRestore(Option<crate::utils::config::GlobalConfig>);
 
     impl TestGlobalConfigRestore {

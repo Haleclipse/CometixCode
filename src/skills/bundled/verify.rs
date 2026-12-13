@@ -62,8 +62,6 @@ mod tests {
     /// `tests/fixtures/oracles/generators/bs5_ant_skills_oracle.mjs`.
     const ORACLE: &str =
         include_str!("../../../tests/fixtures/oracles/ant-skills-2.1.88/ant.jsonl");
-    const BASE_DIRECTORY: &str = "Base directory for this skill: <VERIFY_DIR>\n\n";
-
     fn cases() -> Vec<Value> {
         ORACLE
             .lines()

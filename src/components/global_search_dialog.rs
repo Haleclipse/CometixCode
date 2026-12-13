@@ -486,19 +486,6 @@ pub fn GlobalSearchDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys};
-    use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
-
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
-
-    fn modified_key(code: KeyCode, modifiers: KeyModifiers) -> TerminalEvent {
-        let mut event = KeyEvent::new(KeyEventKind::Press, code);
-        event.modifiers = modifiers;
-        TerminalEvent::Key(event)
-    }
 
     #[test]
     fn global_search_helpers_match_official_parse_filter_and_labels() {

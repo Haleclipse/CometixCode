@@ -309,17 +309,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
-    fn aliased_tool() -> Tool {
-        Tool {
-            name: "SendUserMessage".to_string(),
-            aliases: vec!["Brief".to_string()],
-            description: "Send a message to the user".to_string(),
-            input_schema: serde_json::json!({"type": "object"}),
-            strict: Some(true),
-            ..Default::default()
-        }
-    }
-
     fn prompt_options<'a>(
         tool_permission_context: &'a crate::tool::ToolPermissionContext,
         agents: &'a [crate::tools::agent_tool::load_agents_dir::AgentDefinition],

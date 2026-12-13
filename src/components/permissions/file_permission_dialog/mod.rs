@@ -462,11 +462,8 @@ pub fn FilePermissionDialog(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::permissions::{
-        PermissionBehavior, PermissionMode, PermissionPromptChoice, PermissionUpdateDestination,
-    };
     use crate::utils::test_env::{PinnedProjectDir, TempProjectDir};
-    use crate::utils::test_render::{KeyBatch, play_keys, play_keys_async};
+    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
 
@@ -474,52 +471,9 @@ mod tests {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
 
-    fn chars(text: &str) -> Vec<TerminalEvent> {
-        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
-    }
-
-    /// A session approval whose explicit update list is empty (accept-edits
-    /// mode already allows the edit, `filesystem.ts:1444-1451`), every field
-    /// spelled out.
-    fn session_answer_with_no_updates() -> PermissionPromptResponse {
-        PermissionPromptResponse {
-            choice: PermissionPromptChoice::AlwaysAllow,
-            updated_input: None,
-            permission_updates: Vec::new(),
-            feedback: None,
-            content_blocks: Vec::new(),
-            permission_updates_explicit: true,
-            decision_message: None,
-            decision_reason: None,
-            tool_use_id: None,
-            user_modified: None,
-        }
-    }
-
     /// The warning line for `file_path`, as the dialog draws it.
     fn warning_for(file_path: &str, operation_type: FileOperationType) -> Option<String> {
         symlink_target_for_dialog(file_path, operation_type).map(|target| symlink_warning(&target))
-    }
-
-    fn render_dialog(path: String, operation_type: FileOperationType) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        FilePermissionDialog(
-                            title: "Edit file".to_string(),
-                            subtitle: Some(file_permission_relative_to_cwd(&path)),
-                            question: Some(file_permission_question("Do you want to edit ", &file_permission_basename(&path))),
-                            content: Some(format!("Edit({path})")),
-                            path: path.clone(),
-                            operation_type: operation_type,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string()
     }
 
     /// CC `FilePermissionDialog.tsx:97` resolves `expandPath(path)` (`~` is the
@@ -700,12 +654,10 @@ mod tests {
         }
     }
 
-    /// What the harness drew once `batches` have been played: `settled`, the
-    /// frame after the last batch was handled (the end state), and `last`,
-    /// the final frame, whose answer list also shows an answer repeated on
-    /// the exit render.
+    /// What the harness drew once `batches` have been played: `last`, the
+    /// final frame, whose answer list also shows an answer repeated on the
+    /// exit render.
     struct Answered {
-        settled: String,
         last: String,
     }
 
@@ -720,7 +672,6 @@ mod tests {
             batches,
         );
         Answered {
-            settled: played.settled.last().expect("a frame").to_string(),
             last: played.frames.last().expect("a frame").to_string(),
         }
     }

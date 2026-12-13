@@ -246,8 +246,7 @@ pub fn get_model_pricing_string(model: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     /// Maps to: CC `utils/modelCost.ts:204-219`. The `$3`/`$0.80` split is what
     /// the model picker and ConfigTool prompt render, so pin the exact copy.

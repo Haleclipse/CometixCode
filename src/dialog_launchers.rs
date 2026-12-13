@@ -63,7 +63,7 @@ pub fn launch_resume_chooser(
 mod tests {
     use super::*;
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use std::fs;
 
     #[test]

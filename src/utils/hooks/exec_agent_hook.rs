@@ -309,7 +309,6 @@ mod tests {
     use super::*;
     use crate::query::{QueryHandle, transitions::Terminal};
     use crate::types::message::{AssistantContent, AssistantMessage, StopReason, ToolUseBlock};
-    use crate::utils::test_env::PinnedProjectDir;
     use serde_json::json;
     use std::sync::{
         Mutex,

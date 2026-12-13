@@ -578,7 +578,6 @@ impl FooterRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
     use crate::utils::auto_updater::{AutoUpdaterResult, InstallStatus};
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvGuard};
@@ -713,119 +712,6 @@ mod tests {
         }
     }
 
-    #[component]
-    fn NotificationsHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let notifications = NotificationsState {
-            current: Some(
-                Notification::text(
-                    "demo",
-                    "Mock notification visible",
-                    NotificationPriority::Medium,
-                )
-                .with_color(NotificationColor::Warning),
-            ),
-            queue: Vec::new(),
-        };
-        let state = hooks.use_state(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.notifications = std::sync::Arc::new(notifications);
-            crate::state::store::AppStore::new(initial, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(state.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        Notifications
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn SegmentedNotificationsHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let notifications = NotificationsState {
-            current: Some(
-                Notification::text(
-                    "plugin-autoupdate-restart",
-                    "Plugin updated: formatter · Run /reload-plugins to apply",
-                    NotificationPriority::Low,
-                )
-                .with_segments(vec![
-                    NotificationSegment::text("Plugin updated: formatter")
-                        .with_color(NotificationColor::Success),
-                    NotificationSegment::text(" · Run /reload-plugins to apply").with_dim(true),
-                ]),
-            ),
-            queue: Vec::new(),
-        };
-        let state = hooks.use_state(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.notifications = std::sync::Arc::new(notifications);
-            crate::state::store::AppStore::new(initial, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(state.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        Notifications
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[derive(Default, Props)]
-    struct BriefTokenWarningHarnessProps {
-        brief_only: bool,
-    }
-
-    /// Notifications over a conversation whose last response used most of
-    /// the context window, so TokenWarning has something to say.
-    #[component]
-    fn BriefTokenWarningHarness(
-        props: &BriefTokenWarningHarnessProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let brief_only = props.brief_only;
-        let state = hooks.use_state(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.is_brief_only = brief_only;
-            crate::state::store::AppStore::new(initial, None)
-        });
-        let messages = std::sync::Arc::new(vec![crate::types::message::Message::Assistant(
-            crate::types::message::AssistantMessage {
-                uuid: "a1".to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "response".to_string().into(),
-                )],
-                model: None,
-                stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                usage: Some(crate::types::message::TokenUsage {
-                    input_tokens: 190_000,
-                    ..Default::default()
-                }),
-            },
-        )]);
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(state.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        Notifications(messages: messages.clone())
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    fn shows_token_warning(text: &str) -> bool {
-        text.contains("until auto-compact") || text.contains("Context low")
-    }
-
     #[test]
     fn direct_footer_row_count_includes_memory_wake_channel() {
         assert_eq!(
@@ -942,31 +828,5 @@ mod tests {
             "a visible ⧉ ide row suppresses the success auto-updater row \
              (CC Notifications.tsx:119-122 shouldShowAutoUpdater)"
         );
-    }
-
-    fn assistant_message_with_usage(
-        input_tokens: u64,
-        output_tokens: u64,
-    ) -> crate::types::message::Message {
-        use crate::types::message::{AssistantContent, AssistantMessage, Message, TokenUsage};
-
-        Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text("hi".into())],
-            model: Some("claude".into()),
-            stop_reason: None,
-            usage: Some(TokenUsage {
-                input_tokens,
-                output_tokens,
-                ..Default::default()
-            }),
-        })
-    }
-
-    fn compact_boundary_message() -> crate::types::message::Message {
-        crate::types::message::Message::System(
-            crate::types::message::SystemMessage::compact_boundary(None),
-        )
     }
 }

@@ -609,7 +609,6 @@ pub fn clear_file_suggestion_caches() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::prompt_input::prompt_input_footer_suggestions::SuggestionItem;
 
     /// The parent-directory derivation has to survive rebased rows too, or a
     /// subdirectory session can complete `../../src/main.rs` but never

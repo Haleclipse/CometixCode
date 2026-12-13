@@ -418,23 +418,6 @@ mod tests {
         line_canvas(element, width).to_string()
     }
 
-    /// The foreground and ANSI dim of the first cell of `needle`.
-    fn style_at(canvas: &Canvas, needle: &str) -> (Option<Color>, bool, Weight) {
-        let text = canvas.to_string();
-        let (y, line) = text
-            .lines()
-            .enumerate()
-            .find(|(_, line)| line.contains(needle))
-            .unwrap_or_else(|| panic!("{needle:?} not in\n{text}"));
-        let x = UnicodeWidthStr::width(&line[..line.find(needle).unwrap()]);
-        let style = canvas
-            .cell(x, y)
-            .and_then(|cell| cell.text_style())
-            .cloned()
-            .unwrap_or_default();
-        (style.color, style.dim, style.weight)
-    }
-
     #[test]
     fn agent_line_shows_name_summary_elapsed_tokens_queued_and_hint() {
         // CC `:167-245`.

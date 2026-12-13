@@ -361,7 +361,6 @@ pub(crate) fn output_to_value(output: &Output) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
     fn unrestricted_output_numbers_render_with_javascript_number_and_label_semantics() {

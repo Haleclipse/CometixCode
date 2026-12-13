@@ -296,14 +296,6 @@ mod tests {
         codes.iter().map(|code| vec![key(*code)]).collect()
     }
 
-    /// The option label under the pointer.
-    fn pointed(text: &str) -> Option<String> {
-        text.lines().find_map(|line| {
-            line.split_once('❯')
-                .map(|(_, rest)| rest.trim().to_string())
-        })
-    }
-
     #[test]
     fn help_v2_escape_closes_once_from_the_list_and_from_the_tab_row() {
         // CC's help:dismiss (HelpV2.tsx:36) takes Esc from both; from the

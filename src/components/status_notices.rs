@@ -89,12 +89,7 @@ pub fn StatusNotices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent;
-    use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
-    use crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT;
-    use crate::utils::status_notice_helpers::AGENT_DESCRIPTIONS_THRESHOLD;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
-    use crate::utils::test_render::{KeyBatch, play_keys};
     use futures::StreamExt;
 
     /// One message per memory-file read the thread has sent on.

@@ -1006,28 +1006,6 @@ pub(crate) fn render_tool_use_message(
     )
 }
 
-#[cfg(test)]
-fn tool_use_auxiliary_message(
-    tool_name: &str,
-    status: ToolUseStatus,
-    is_classifier_checking: bool,
-    is_auto_classifier: bool,
-    is_waiting_for_permission: bool,
-    progress_messages: &[ToolUseProgressMessage],
-) -> Option<String> {
-    tool_use_auxiliary_messages(
-        tool_name,
-        status,
-        is_classifier_checking,
-        is_auto_classifier,
-        is_waiting_for_permission,
-        progress_messages,
-        ToolUseProgressOptions::default(),
-    )
-    .into_iter()
-    .next()
-}
-
 fn tool_use_auxiliary_messages(
     tool_name: &str,
     status: ToolUseStatus,
@@ -1768,7 +1746,6 @@ fn strip_ansi_sequences(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::figures::BLACK_CIRCLE;
     use crate::types::message::RenderableMessage;
     use crate::utils::test_env::{TEST_ENV_LOCK, in_child_process};
 
@@ -1792,65 +1769,6 @@ mod tests {
                 input,
             }),
         ))
-    }
-
-    fn subagent_tool_result(
-        id: &str,
-        content: &str,
-        tool_use_result: Option<serde_json::Value>,
-    ) -> ToolUseProgressMessage {
-        agent_progress(
-            RenderableMessage::user_tool_result(format!("user-{id}"), id, content, false)
-                .with_tool_use_result(tool_use_result),
-        )
-    }
-
-    /// An assistant TEXT row. CC's producer filters these out
-    /// (`AgentTool.tsx:1485-1491` forwards only tool_use/tool_result blocks),
-    /// but the RENDERER has no block filter, so a text row is what
-    /// `MessageComponent` would show if one arrived — the derivation this
-    /// exercises.
-    fn subagent_text(text: &str) -> ToolUseProgressMessage {
-        agent_progress(RenderableMessage::assistant_block(
-            format!("assistant-text-{text}"),
-            crate::types::message::AssistantContent::Text(text.to_string().into()),
-        ))
-    }
-
-    /// The collapsed in-flight Agent view with the replay re-entry's defaults —
-    /// no terminal size, no in-progress count (CC `UI.tsx:755-759` passes
-    /// neither), main screen. The Agent arm lives with its tool owner since the
-    /// #154 merge; the side-by-side Skill comparisons below keep calling it
-    /// from here.
-    ///
-    /// It RENDERS now: since the K4-G1 mount the Agent renderer is a component
-    /// (CC's `renderToolUseProgressMessage` returns a React node), so these
-    /// rows come off a canvas with the `MessageResponse` gutter stripped rather
-    /// than out of a `Vec<String>`. The Skill half below is still a string
-    /// projection, which is why only this side needs the strip.
-    fn agent_auxiliary_lines(progress: &[ToolUseProgressMessage], verbose: bool) -> Vec<String> {
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::tools::agent_tool::ui::AgentToolUseProgressMessage(
-                    progress_messages: progress.to_vec(),
-                    verbose: verbose,
-                    is_transcript_mode: false,
-                )
-            }
-        }
-        .render(Some(80));
-        canvas
-            .to_string()
-            .lines()
-            .map(|line| {
-                let line = line.trim_end();
-                line.strip_prefix("  ⎿ ")
-                    .or_else(|| line.strip_prefix("  ⎿"))
-                    .or_else(|| line.strip_prefix("    "))
-                    .unwrap_or(line)
-                    .to_string()
-            })
-            .collect()
     }
 
     fn render_tool_header_canvas(
@@ -1990,50 +1908,6 @@ mod tests {
             )
         );
         assert_eq!(hyperlink_text(&defaults, &notebook_url), notebook_path);
-    }
-
-    fn auxiliary_message(
-        tool_name: &str,
-        status: ToolUseStatus,
-        is_classifier_checking: bool,
-        is_auto_classifier: bool,
-        is_waiting_for_permission: bool,
-    ) -> Option<String> {
-        tool_use_auxiliary_message(
-            tool_name,
-            status,
-            is_classifier_checking,
-            is_auto_classifier,
-            is_waiting_for_permission,
-            &[],
-        )
-    }
-
-    fn some_message(text: &str) -> Option<String> {
-        Some(text.to_string())
-    }
-
-    fn canvas_lines(canvas: &Canvas) -> Vec<String> {
-        (0..canvas.height())
-            .map(|y| {
-                let mut line = String::new();
-                for x in 0..canvas.width() {
-                    if let Some(text) = canvas.cell(x, y).and_then(|cell| cell.text()) {
-                        line.push_str(text);
-                    } else {
-                        line.push(' ');
-                    }
-                }
-                line.trim_end().to_string()
-            })
-            .collect()
-    }
-
-    fn find_text_cell(canvas: &Canvas, needle: &str) -> Option<(usize, usize)> {
-        canvas_lines(canvas)
-            .iter()
-            .enumerate()
-            .find_map(|(row, line)| line.find(needle).map(|column| (column, row)))
     }
 
     /// CC `AgentTool/UI.tsx:472-483`: `if (!description || !prompt) return
@@ -2585,25 +2459,6 @@ mod tests {
             user_facing_name_background_color(Some(&agent_tool_use_input("", "Run tests"))),
             None
         );
-    }
-
-    /// An AppStore whose `pendingWorkerRequest` names `tool_use_id`, as a swarm
-    /// worker's store does while it waits on the leader
-    /// (swarmWorkerHandler.ts:62-65).
-    fn store_with_pending_worker_request(tool_use_id: &str) -> crate::state::store::AppStore {
-        crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState {
-                pending_worker_request: Some(std::sync::Arc::new(
-                    crate::hooks::use_inbox_poller::PendingWorkerRequest {
-                        tool_name: "Bash".to_string(),
-                        tool_use_id: tool_use_id.to_string(),
-                        description: "echo permission-gated".to_string(),
-                    },
-                )),
-                ..Default::default()
-            },
-            None,
-        )
     }
 
     #[test]

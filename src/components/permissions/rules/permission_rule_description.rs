@@ -91,7 +91,6 @@ pub fn PermissionRuleDescription(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
 
     #[test]
     fn permission_rule_description_matches_official_single_suffix_and_inherited_dim_bold() {

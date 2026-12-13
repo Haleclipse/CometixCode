@@ -272,8 +272,6 @@ pub async fn prune_removed_plugin_hooks() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::plugin::LoadedPlugin;
-    use crate::utils::plugins::schemas::PluginManifest;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use serde_json::json;
     use std::path::PathBuf;

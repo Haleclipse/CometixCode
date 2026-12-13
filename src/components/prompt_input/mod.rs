@@ -53,8 +53,6 @@ use crate::components::prompt_input::prompt_input_mode_indicator::PromptInputMod
 use crate::components::prompt_input::prompt_input_queued_commands::PromptInputQueuedCommands;
 use crate::components::prompt_input::prompt_input_stash_notice::PromptInputStashNotice;
 use crate::components::quick_open_dialog::QuickOpenDialog;
-#[cfg(test)]
-use crate::components::tasks::background_tasks_dialog::BackgroundTaskCategory;
 use crate::components::tasks::background_tasks_dialog::BackgroundTasksDialog;
 use crate::components::teams::teams_dialog::TeamsDialog;
 use crate::components::thinking_toggle::ThinkingToggle;
@@ -4109,17 +4107,10 @@ pub fn PromptInput<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::notifications::{Notification, NotificationPriority, NotificationsState};
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::cursor::Cursor;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions,
-        TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::IsolatedModelOptions;
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use futures::{StreamExt, stream};
+    use futures::StreamExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4298,134 +4289,6 @@ mod tests {
     }
 
     #[component]
-    fn PromptWithNotification(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let notifications = hooks.use_state(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.notifications = std::sync::Arc::new(NotificationsState {
-                current: Some(Notification::text(
-                    "demo",
-                    "Prompt notification visible",
-                    NotificationPriority::Medium,
-                )),
-                queue: Vec::new(),
-            });
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(notifications.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        View(width: 80u32) {
-                            PromptInput(
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                            )
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[derive(Default, Props)]
-    struct PromptFastIconHarnessProps {
-        enabled: bool,
-    }
-
-    #[component]
-    fn PromptFastIconHarness(
-        props: &PromptFastIconHarnessProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let enabled = props.enabled;
-        let store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.fast_mode = enabled;
-            crate::state::store::AppStore::new(initial, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        View(width: 80u32) {
-                            PromptInput(on_submit: move |_| {}, on_exit: move |_| {})
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn PromptWithClipboardImage() -> impl Into<AnyElement<'static>> {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        View(width: 80u32) {
-                            PromptInput(
-                                clipboard_image_override: Some(crate::utils::image_paste::ClipboardImage {
-                                    base64: "AAAA".to_string(),
-                                    media_type: "image/png".to_string(),
-                                    dimensions: None,
-                                }),
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                            )
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn PromptWithStatusIndicators(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.verbose = true;
-            crate::state::store::AppStore::new(initial, None)
-        });
-        // CC: tokenUsage derives from the messages prop (Notifications.tsx:80-83).
-        let messages = hooks.use_const(|| {
-            Arc::new(vec![crate::types::message::Message::Assistant(
-                crate::types::message::AssistantMessage {
-                    uuid: uuid::Uuid::new_v4().to_string(),
-                    timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::AssistantContent::Text("hi".into())],
-                    model: Some("claude".into()),
-                    stop_reason: None,
-                    usage: Some(crate::types::message::TokenUsage {
-                        input_tokens: 100,
-                        output_tokens: 23,
-                        ..Default::default()
-                    }),
-                },
-            )])
-        });
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        View(width: 80u32) {
-                            PromptInput(
-                                debug: true,
-                                messages: messages.clone(),
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                            )
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
     fn PromptWithMissingApiKey(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let store = hooks.use_const(|| {
             crate::state::store::AppStore::new(
@@ -4495,37 +4358,6 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[component]
-    fn PromptWithExternalEditorHint(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            )
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        View(width: 40u32) {
-                            PromptInput(
-                                api_key_status: VerificationStatus::Valid,
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                            )
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    fn prompt_after_events(is_local_command_ui_active: bool, events: Vec<TerminalEvent>) -> String {
-        prompt_with_initial_after_events(None, None, None, None, is_local_command_ui_active, events)
     }
 
     /// One key per handled frame (`play_keys`); returns the prompt's text
@@ -4620,113 +4452,6 @@ mod tests {
             .filter(|line| !line.starts_with("keys="))
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    /// The `chat:imagePaste` handler reads the clipboard on a thread, so the
-    /// image attaches a render after its key (CC `handleImagePaste`,
-    /// `:2100-2121`, awaits `getImageFromClipboard()` too): a batch after the
-    /// paste waits for its chip.
-    fn prompt_with_clipboard_image_after_batches(batches: Vec<KeyBatch>) -> String {
-        let app = crate::keybindings::keybinding_provider_setup::test_keybinding_root(
-            element!(PromptWithClipboardImage).into_any(),
-        );
-        played_prompt_text(play_keys(app, (80, 20), batches))
-    }
-
-    fn prompt_with_notification_after_events(events: Vec<TerminalEvent>) -> String {
-        let current_theme = *theme::current();
-        let app = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                PromptWithNotification
-            }
-        }
-        .into_any();
-        played_prompt_text(play_keys(app, (80, 20), KeyBatch::each(events)))
-    }
-
-    /// Sends `events` in one batch, as one terminal read.
-    fn prompt_with_external_editor_after_events(events: Vec<TerminalEvent>) -> String {
-        let app = element!(PromptWithExternalEditorHint).into_any();
-        played_prompt_text(play_keys(app, (40, 20), vec![KeyBatch::new(events)]))
-    }
-
-    /// Mounts PromptInput over `store` and plays `events` one key per handled
-    /// frame, to the end of the run.
-    fn drive_prompt_with_store(store: crate::state::store::AppStore, events: Vec<TerminalEvent>) {
-        let app = element! {
-            ContextProvider(value: Context::owned(
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-            )) {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(store),
-                        children: crate::state::app_state::ProviderChildren::new(|| element! {
-                            PromptInput(
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                            )
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-        .into_any();
-        play_keys(app, (90, 24), KeyBatch::each(events));
-    }
-
-    /// Mounts PromptInput over `store` and plays `steps`, each key sent once
-    /// a frame shows its needle (after the mount frame); returns once a frame
-    /// satisfies `until`.
-    fn drive_prompt_steps(
-        store: crate::state::store::AppStore,
-        steps: Vec<(String, TerminalEvent)>,
-        until: impl Fn(&str) -> bool,
-    ) {
-        futures::executor::block_on(async move {
-            let (keys, key_events) = async_channel::unbounded();
-            let mut app = element! {
-                ContextProvider(value: Context::owned(
-                    crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-                )) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        crate::state::app_state::AppStateProvider(
-                            prebuilt_store: Some(store),
-                            children: crate::state::app_state::ProviderChildren::new(|| element! {
-                                PromptInput(
-                                    on_submit: move |_| {},
-                                    on_exit: move |_| {},
-                                )
-                            }.into_any()),
-                        )
-                    }
-                }
-            };
-            let mut render_loop = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(key_events).with_size(90, 24),
-            ));
-            let mut text = render_loop.next().await.expect("mount frame").to_string();
-            for (needle, event) in steps {
-                if !text.contains(&needle) {
-                    eprintln!("prompt input: waiting for a frame showing {needle:?}");
-                }
-                while !text.contains(&needle) {
-                    text = render_loop
-                        .next()
-                        .await
-                        .expect("the prompt ended")
-                        .to_string();
-                }
-                keys.try_send(event).expect("event channel open");
-            }
-            eprintln!("prompt input: waiting for the final frame");
-            while !until(&text) {
-                text = render_loop
-                    .next()
-                    .await
-                    .expect("the prompt ended")
-                    .to_string();
-            }
-        });
     }
 
     /// CC runs its render-body suggestion writes (`PromptInput.tsx:1515-1544`)
@@ -5110,13 +4835,6 @@ mod tests {
         );
     }
 
-    fn rainbow_count(value: &str) -> usize {
-        combined_highlights(value, 0, &[])
-            .iter()
-            .filter(|highlight| highlight.shimmer_color.is_some())
-            .count()
-    }
-
     /// The ultrathink trigger's byte offsets become the UTF-16 indices
     /// ShimmeredInput takes: after an astral emoji and a space it starts at 3.
     #[test]
@@ -5129,142 +4847,6 @@ mod tests {
         assert_eq!(rainbow.first(), Some(&(3, 4)));
         assert_eq!(rainbow.last(), Some(&(12, 13)));
         assert_eq!(rainbow.len(), "ultrathink".len());
-    }
-
-    /// `(key, text, priority, timeout)` of the notification under `key`,
-    /// current or queued.
-    fn notification_keyed(
-        store: &crate::state::store::AppStore,
-        key: &str,
-    ) -> Option<(String, NotificationPriority, Option<u64>)> {
-        let notifications = store.get().notifications.clone();
-        notifications
-            .current
-            .iter()
-            .chain(notifications.queue.iter())
-            .find(|notification| notification.key == key)
-            .map(|notification| {
-                (
-                    notification.text.clone(),
-                    notification.priority,
-                    notification.timeout_ms,
-                )
-            })
-    }
-
-    fn typed(text: &str) -> Vec<TerminalEvent> {
-        text.chars().map(|ch| key(KeyCode::Char(ch))).collect()
-    }
-
-    fn fresh_store() -> crate::state::store::AppStore {
-        crate::state::store::AppStore::new(crate::state::app_state_store::AppState::default(), None)
-    }
-
-    /// The next frame. One that never comes leaves the test to the harness
-    /// timeout.
-    async fn next_frame<S>(frames: &mut S) -> Canvas
-    where
-        S: futures::Stream<Item = Canvas> + Unpin,
-    {
-        frames.next().await.expect("the prompt ended")
-    }
-
-    /// Frames until one satisfies `done`, as a named step printed to stderr,
-    /// so a step whose frame never comes names itself when the harness times
-    /// the test out (the panel's tick keeps drawing frames meanwhile).
-    async fn frame_until<S>(
-        frames: &mut S,
-        step: &str,
-        mut done: impl FnMut(&Canvas) -> bool,
-    ) -> Canvas
-    where
-        S: futures::Stream<Item = Canvas> + Unpin,
-    {
-        eprintln!("coordinator panel: waiting for {step}");
-        loop {
-            let frame = frames.next().await.expect("the prompt ended");
-            if done(&frame) {
-                return frame;
-            }
-        }
-    }
-
-    /// A local agent task for the coordinator panel tests, started a minute
-    /// ago plus `start` ms: a running row's elapsed time then changes every
-    /// second, so the panel's tick keeps drawing frames.
-    fn panel_agent(
-        id: &str,
-        status: &str,
-        start: u64,
-        description: &str,
-    ) -> crate::tasks::local_agent_task::LocalAgentTaskState {
-        let mut task = crate::tasks::local_agent_task::local_agent_task_state_for_test(id, status);
-        let start = crate::utils::task::framework::now_ms().saturating_sub(60_000) + start;
-        task.start_time_ms = start;
-        task.end_time_ms = (status != "running").then_some(start + 3_000);
-        task.description = description.to_string();
-        task
-    }
-
-    /// PromptInput over `store`, with `footer:close` bound to `x` in the
-    /// Footer context when `bind_close` (CC binds it nowhere by default),
-    /// counting the task dialog opens in `dialogs`.
-    fn coordinator_prompt(
-        store: crate::state::store::AppStore,
-        bind_close: bool,
-        dialogs: Arc<AtomicUsize>,
-    ) -> AnyElement<'static> {
-        let mut bindings = crate::keybindings::default_bindings::default_bindings();
-        if bind_close {
-            bindings.push(crate::keybindings::types::ParsedBinding {
-                chord: crate::keybindings::parser::parse_chord("x"),
-                action: Some("footer:close".to_string()),
-                context: crate::keybindings::types::ContextName::Footer,
-            });
-        }
-        element! {
-            ContextProvider(value: Context::owned(
-                crate::keybindings::keybinding_context::KeybindingRuntime::new(bindings)
-            )) {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(store),
-                        children: crate::state::app_state::ProviderChildren::new(move || {
-                            let dialogs = dialogs.clone();
-                            element! {
-                                PromptInput(
-                                    on_submit: move |_| {},
-                                    on_exit: move |_| {},
-                                    set_show_bashes_dialog: move |open: bool| {
-                                        if open {
-                                            dialogs.fetch_add(1, Ordering::SeqCst);
-                                        }
-                                    },
-                                )
-                            }
-                            .into_any()
-                        }),
-                    )
-                }
-            }
-        }
-        .into_any()
-    }
-
-    fn coordinator_store(
-        tasks: Vec<crate::tasks::types::TaskState>,
-        names: &[(&str, &str)],
-    ) -> crate::state::store::AppStore {
-        let mut initial = crate::state::app_state_store::AppState::default();
-        for task in tasks {
-            Arc::make_mut(&mut initial.tasks).insert(task.id().to_string(), Arc::new(task));
-        }
-        for (name, agent_id) in names {
-            Arc::make_mut(&mut initial.agent_name_registry)
-                .insert(name.to_string(), crate::types::ids::as_agent_id(*agent_id));
-        }
-        initial.footer_selection = Some(FooterItem::Tasks);
-        crate::state::store::AppStore::new(initial, None)
     }
 
     #[test]
@@ -5338,35 +4920,6 @@ mod tests {
             !rendered.contains("/old:prompt (MCP)"),
             "canvas=\n{rendered}"
         );
-    }
-
-    #[derive(Default, Props)]
-    struct PromptSuppressedDialogsHarnessProps {
-        suppressed: bool,
-    }
-
-    #[component]
-    fn PromptSuppressedDialogsHarness(
-        props: &PromptSuppressedDialogsHarnessProps,
-        hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let _ = hooks;
-        let suppressed = props.suppressed;
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        View(width: 80u32) {
-                            PromptInput(
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                                has_suppressed_dialogs: suppressed,
-                            )
-                        }
-                    }.into_any()),
-                )
-            }
-        }
     }
 
     #[test]

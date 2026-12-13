@@ -1,6 +1,5 @@
 use super::super::SugarPath;
 use super::test_utils::{assert_eq_str, p};
-use std::borrow::Cow;
 
 #[cfg(target_family = "unix")]
 #[test]

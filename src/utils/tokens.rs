@@ -128,29 +128,6 @@ mod tests {
     use crate::services::token_estimation::rough_token_count_estimation;
     use crate::types::message::UserContent;
 
-    fn user_text(text: impl Into<String>) -> Message {
-        let text: String = text.into();
-        Message::User(crate::types::message::UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(text.into())],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })
-    }
-
-    fn error_usage_is_zero(message: &Message) -> bool {
-        matches!(message, Message::Assistant(assistant)
-            if assistant.usage.as_ref().is_some_and(|usage| get_token_count_from_usage(usage) == 0))
-    }
-
     #[test]
     fn rough_token_count_estimation_uses_utf16_code_units_like_javascript() {
         assert_eq!(rough_token_count_estimation("éééééééé"), 2);

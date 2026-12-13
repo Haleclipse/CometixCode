@@ -196,20 +196,6 @@ mod tests {
     use std::path::PathBuf;
     use uuid::Uuid;
 
-    fn summary(id: &str, is_sidechain: bool, team_name: Option<&str>) -> LogOption {
-        LogOption {
-            session_id: Some(id.to_string()),
-            first_prompt: "first prompt".to_string(),
-            project_path: Some("/repo".to_string()),
-            full_path: Some(PathBuf::from(format!("/repo/{id}.jsonl"))),
-            is_sidechain,
-            team_name: team_name.map(str::to_string),
-            file_size: Some(1),
-            is_lite: Some(false),
-            ..LogOption::default()
-        }
-    }
-
     #[test]
     fn cli_session_launch_resolution_is_io_free_until_main_finishes_setup() {
         assert!(matches!(

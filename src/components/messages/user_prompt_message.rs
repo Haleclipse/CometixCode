@@ -127,10 +127,6 @@ pub fn UserPromptMessage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, UserMsgOptInGuard,
-    };
 
     #[test]
     fn prompt_truncation_counts_astral_text_like_javascript_length() {
@@ -138,59 +134,4 @@ mod tests {
         let display = truncate_prompt_for_display(&text);
         assert!(display.contains("… +0 lines …"));
     }
-
-    /// The row's view of the store: brief-only or not, an agent viewed or not.
-    #[derive(Clone, Copy, Default)]
-    struct RowView {
-        brief_only: bool,
-        viewing_agent: bool,
-        selected: bool,
-        transcript: bool,
-    }
-
-    fn render_prompt(view: RowView) -> Canvas {
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.is_brief_only = view.brief_only;
-        state.viewing_agent_task_id = view.viewing_agent.then(|| "agent-1".to_string());
-        let row = element! {
-            crate::state::app_state::AppStateProvider(
-                initial_state: Some(state),
-                children: crate::state::app_state::ProviderChildren::new(move || element! {
-                    UserPromptMessage(content: "hello".to_string(), is_transcript_mode: view.transcript)
-                }.into_any()),
-            )
-        }
-        .into_any();
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                ContextProvider(value: Context::owned(MessageActionsSelectedContext(view.selected))) {
-                    #(Some(row))
-                }
-            }
-        }
-        .render(Some(80))
-    }
-
-    /// An opted-in, entitled session (`CLAUDE_CODE_BRIEF` entitles); the
-    /// caller holds `TEST_ENV_LOCK`.
-    fn opted_in() -> (EnvVarGuard, UserMsgOptInGuard) {
-        (
-            EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1"),
-            UserMsgOptInGuard::set(true),
-        )
-    }
-
-    fn uses_brief_layout(canvas: &Canvas) -> bool {
-        let text = canvas.to_string();
-        text.contains("You") && !text.contains("❯ hello")
-    }
-
-    /// The `❯` prompt layout, positively — an empty canvas is neither.
-    fn uses_prompt_layout(canvas: &Canvas) -> bool {
-        let text = canvas.to_string();
-        text.contains("❯ hello") && !text.contains("You")
-    }
-
-    // The brief layout needs the brief-only view, the opt-in with its
-    // entitlement, the prompt screen, and no agent in view: one test each.
 }

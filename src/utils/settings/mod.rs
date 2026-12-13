@@ -702,7 +702,6 @@ fn collect_errors(
 mod tests {
     use super::*;
     use crate::utils::build_profile::BuildAudience;
-    use crate::utils::settings::constants::get_setting_source_display_name_capitalized;
     use crate::utils::test_env::{
         AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, TestEnvLock, audience_tests,
     };
@@ -976,20 +975,6 @@ mod tests {
 
     fn env_lock() -> &'static TestEnvLock {
         &TEST_ENV_LOCK
-    }
-
-    struct AllowedSourcesRestore(Vec<String>);
-
-    impl AllowedSourcesRestore {
-        fn capture() -> Self {
-            Self(crate::bootstrap::state::get_allowed_setting_sources())
-        }
-    }
-
-    impl Drop for AllowedSourcesRestore {
-        fn drop(&mut self) {
-            crate::bootstrap::state::set_allowed_setting_sources(self.0.clone());
-        }
     }
 
     fn unique_temp_dir(name: &str) -> PathBuf {

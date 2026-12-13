@@ -1075,12 +1075,8 @@ mod tests {
     use crate::components::mcp::types::mcp_client_state_from_parts;
     use crate::services::mcp::types::{ConfigScope, ScopedMcpServerConfig};
     use crate::state::app_state_store::McpState;
-    use crate::utils::test_env::{
-        CLIPBOARD_OFF_SYSTEM, EnvVarGuard, TEST_ENV_LOCK, in_child_process,
-    };
-    use futures::StreamExt;
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     struct GlobalConfigRestore(Option<crate::utils::config::GlobalConfig>);
 

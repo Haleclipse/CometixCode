@@ -476,8 +476,6 @@ impl crate::tool::ToolCall for LspTool {
 
 #[cfg(test)]
 mod tests {
-    use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
-
     #[tokio::test(flavor = "current_thread")]
     async fn lsp_validate_input_matches_official_file_checks_and_unc_bypass() {
         use crate::tool::ToolCall;

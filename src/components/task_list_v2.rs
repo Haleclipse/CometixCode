@@ -564,7 +564,6 @@ pub fn TaskListV2(props: &TaskListV2Props, mut hooks: Hooks) -> impl Into<AnyEle
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::spinner::teammate_spinner_line::test_support::ExitOnceSized;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
     use futures::StreamExt;
@@ -606,26 +605,6 @@ mod tests {
             tasks.into_iter().map(|t| t.id).collect::<Vec<_>>(),
             vec!["3b", "3a", "12"]
         );
-    }
-
-    fn running_teammate(name: &str, activity: &str) -> crate::tasks::types::TaskState {
-        let mut teammate =
-            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
-                &format!("task-{name}"),
-                name,
-                "team",
-            );
-        teammate.progress = Some(crate::tasks::local_agent_task::AgentProgress {
-            last_activity: Some(crate::tasks::local_agent_task::ToolActivity {
-                tool_name: "Bash".to_string(),
-                input: serde_json::Value::Null,
-                activity_description: Some(activity.to_string()),
-                is_search: false,
-                is_read: false,
-            }),
-            ..crate::tasks::local_agent_task::AgentProgress::default()
-        });
-        crate::tasks::types::TaskState::InProcessTeammate(teammate)
     }
 
     #[derive(Default, Props)]

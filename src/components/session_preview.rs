@@ -337,7 +337,6 @@ pub fn SessionPreview<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn preview_window_defaults_to_tail_when_bounded() {

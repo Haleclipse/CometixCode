@@ -590,20 +590,6 @@ pub fn ResumeConversation(
 mod tests {
     use super::*;
     use crate::utils::theme;
-    use std::path::PathBuf;
-
-    fn session(id: &str, pr_number: Option<u64>, is_sidechain: bool) -> LogOption {
-        LogOption {
-            session_id: Some(id.to_string()),
-            first_prompt: format!("Session {id}"),
-            pr_number,
-            is_sidechain,
-            project_path: Some("/repo".to_string()),
-            full_path: Some(PathBuf::from(format!("/repo/{id}.jsonl"))),
-            is_lite: Some(false),
-            ..LogOption::default()
-        }
-    }
 
     #[test]
     fn parse_pr_identifier_matches_official_number_and_github_url_forms() {

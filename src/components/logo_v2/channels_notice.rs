@@ -258,9 +258,7 @@ fn find_unmatched(
 mod tests {
     use super::*;
     use crate::services::mcp::channel_allowlist::ChannelAllowlistEntry;
-    use crate::utils::test_env::{
-        EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, TempProjectDir,
-    };
+    use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK, TempProjectDir};
     use crate::utils::theme;
 
     struct BootstrapChannelsGuard;
@@ -269,17 +267,6 @@ mod tests {
             crate::bootstrap::state::set_allowed_channels(Vec::new());
             crate::bootstrap::state::set_has_dev_channels(false);
         }
-    }
-
-    fn render(state: ChannelsNoticeState, flag: &str) -> String {
-        let theme = *theme::current();
-        element! {
-            ContextProvider(value: Context::owned(theme)) {
-                View { #(render_channels_notice(&state, flag, theme)) }
-            }
-        }
-        .render(Some(160))
-        .to_string()
     }
 
     /// CC `:145-208`: independent checks — a server not configured in any

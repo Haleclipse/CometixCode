@@ -486,56 +486,6 @@ mod tests {
         );
     }
 
-    struct InitialSettingsGuard {
-        previous_allowed_sources: Vec<String>,
-        previous_flag_path: Option<std::path::PathBuf>,
-        previous_flag_inline: Option<serde_json::Value>,
-        managed_root: std::path::PathBuf,
-        _managed_path_env: EnvVarGuard,
-    }
-
-    impl InitialSettingsGuard {
-        fn new() -> Self {
-            let managed_root = std::env::temp_dir().join(format!(
-                "cometix-effort-settings-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            std::fs::create_dir_all(&managed_root).expect("create isolated managed settings root");
-            let managed_path_env =
-                EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed_root);
-            let previous_allowed_sources = crate::bootstrap::state::get_allowed_setting_sources();
-            let previous_flag_path = crate::utils::settings::get_flag_settings_path();
-            let previous_flag_inline = crate::utils::settings::get_flag_settings_inline();
-            crate::bootstrap::state::set_allowed_setting_sources(Vec::new());
-            crate::utils::settings::set_flag_settings_path(None);
-            crate::utils::settings::set_flag_settings_inline(None);
-            Self {
-                previous_allowed_sources,
-                previous_flag_path,
-                previous_flag_inline,
-                managed_root,
-                _managed_path_env: managed_path_env,
-            }
-        }
-
-        fn set_effort_level(&self, effort_level: &str) {
-            crate::utils::settings::set_flag_settings_inline(Some(serde_json::json!({
-                "effortLevel": effort_level,
-            })));
-        }
-    }
-
-    impl Drop for InitialSettingsGuard {
-        fn drop(&mut self) {
-            crate::bootstrap::state::set_allowed_setting_sources(
-                self.previous_allowed_sources.clone(),
-            );
-            crate::utils::settings::set_flag_settings_path(self.previous_flag_path.clone());
-            crate::utils::settings::set_flag_settings_inline(self.previous_flag_inline.clone());
-            let _ = std::fs::remove_dir_all(&self.managed_root);
-        }
-    }
-
     #[test]
     fn effort_env_override_preserves_official_absent_auto_and_explicit_states() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();

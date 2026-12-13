@@ -8073,25 +8073,8 @@ mod tests {
         ContextOverflow,
         /// [`Self::Message`] stopping on `max_tokens`.
         MaxTokensMessage,
-        /// [`Self::Message`] stopping on the beta-only
-        /// `model_context_window_exceeded`.
-        ContextWindowExceededMessage,
-        /// [`Self::Message`] stopping on `refusal`; the response reports
-        /// model `claude-sonnet-4-20250514`.
-        RefusalMessage,
-        /// [`Self::Message`] from `claude-opus-4-6` whose `message_start`
-        /// usage says `speed: "fast"`.
-        FastMessage,
         /// [`Self::Message`] whose headers say the unified limit is rejected.
         RejectedMessage,
-        /// [`Self::JsonMessage`] whose headers say the unified limit is
-        /// rejected.
-        RejectedJsonMessage,
-        /// A stream that sends `message_start` and `message_stop` only.
-        EmptyMessage,
-        /// A stream whose `mcp_tool_use` block, kept as it came, is sent an
-        /// `input_json_delta`, then stops as if complete.
-        MismatchedDeltaMessage,
     }
 
     impl StubReply {
@@ -8193,7 +8176,7 @@ mod tests {
                         StubReply::RateLimited => {
                             error_reply("429 Too Many Requests", "rate_limit_error")
                         }
-                        StubReply::JsonMessage | StubReply::RejectedJsonMessage => {
+                        StubReply::JsonMessage => {
                             let body = serde_json::json!({
                                 "id": "msg_retry_stub",
                                 "type": "message",
@@ -8205,47 +8188,8 @@ mod tests {
                                 "usage": {"input_tokens": 1, "output_tokens": 1}
                             })
                             .to_string();
-                            let quota = if matches!(reply, StubReply::RejectedJsonMessage) {
-                                "anthropic-ratelimit-unified-status: rejected\r\n"
-                            } else {
-                                ""
-                            };
                             format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{quota}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                        }
-                        StubReply::MismatchedDeltaMessage => {
-                            let body = [
-                                serde_json::json!({"type":"message_start","message":{"id":"msg_retry_stub","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
-                                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"mcp_tool_use","id":"mcptoolu_1","name":"q","server_name":"s","input":{}}}),
-                                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}),
-                                serde_json::json!({"type":"content_block_stop","index":0}),
-                                serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
-                                serde_json::json!({"type":"message_stop"}),
-                            ]
-                            .iter()
-                            .map(|event| {
-                                format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
-                            })
-                            .collect::<String>();
-                            format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nrequest-id: req_retry_stub\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                                body.len()
-                            )
-                        }
-                        StubReply::EmptyMessage => {
-                            let body = [
-                                serde_json::json!({"type":"message_start","message":{"id":"msg_retry_stub","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}),
-                                serde_json::json!({"type":"message_stop"}),
-                            ]
-                            .iter()
-                            .map(|event| {
-                                format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())
-                            })
-                            .collect::<String>();
-                            format!(
-                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nrequest-id: req_retry_stub\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                                 body.len()
                             )
                         }
@@ -8265,29 +8209,15 @@ mod tests {
                         }
                         StubReply::Message
                         | StubReply::MaxTokensMessage
-                        | StubReply::ContextWindowExceededMessage
-                        | StubReply::RefusalMessage
-                        | StubReply::FastMessage
                         | StubReply::RejectedMessage => {
                             let stop_reason = match reply {
                                 StubReply::MaxTokensMessage => "max_tokens",
-                                StubReply::ContextWindowExceededMessage => {
-                                    "model_context_window_exceeded"
-                                }
-                                StubReply::RefusalMessage => "refusal",
                                 _ => "end_turn",
                             };
-                            let (model, usage) = if matches!(reply, StubReply::FastMessage) {
-                                (
-                                    "claude-opus-4-6",
-                                    serde_json::json!({"input_tokens":1,"output_tokens":0,"speed":"fast"}),
-                                )
-                            } else {
-                                (
-                                    "claude-sonnet-4-20250514",
-                                    serde_json::json!({"input_tokens":1,"output_tokens":0}),
-                                )
-                            };
+                            let (model, usage) = (
+                                "claude-sonnet-4-20250514",
+                                serde_json::json!({"input_tokens":1,"output_tokens":0}),
+                            );
                             let quota = if matches!(reply, StubReply::RejectedMessage) {
                                 "anthropic-ratelimit-unified-status: rejected\r\n"
                             } else {
@@ -8682,16 +8612,6 @@ mod tests {
             .filter(|(event, _)| event == name)
             .map(|(_, metadata)| metadata)
             .collect()
-    }
-
-    /// CC `tokensToUSDCost` for the stub's one input and one output token at
-    /// Sonnet 4's `COST_TIER_3_15`, in CC's order of operations.
-    fn stub_message_cost() -> f64 {
-        (1.0 / 1_000_000.0) * 3.0
-            + (1.0 / 1_000_000.0) * 15.0
-            + (0.0 / 1_000_000.0) * 0.3
-            + (0.0 / 1_000_000.0) * 3.75
-            + 0.0 * 0.01
     }
 
     /// Runs `replies` for a Claude.ai subscriber (an OAuth token, no external

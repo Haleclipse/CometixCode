@@ -644,24 +644,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
-    /// Executable stand-ins named `my-bash` and `my-zsh` in a fresh directory.
-    #[cfg(unix)]
-    fn fake_shells() -> (PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!(
-            "cometix-find-shell-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let [bash, zsh] = ["my-bash", "my-zsh"].map(|name| {
-            let path = root.join(name);
-            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        });
-        (root, bash, zsh)
-    }
-
     /// CC `Shell.ts:447-464`: a relative path resolves lexically against
     /// `relativeTo` (`..` climbs the symlink's spelling, not its target), the
     /// result is realpath'd like `pwd -P`, and the stored state is NFC.

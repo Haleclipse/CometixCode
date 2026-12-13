@@ -1903,10 +1903,6 @@ fn process_slash_command_inner(
 mod tests {
     use super::*;
     use crate::commands::declared_commands_for_tests;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
-    };
 
     fn get_commands() -> &'static [Command] {
         static COMMANDS: std::sync::LazyLock<Vec<Command>> =
@@ -2673,10 +2669,6 @@ mod tests {
             );
         };
         assert_eq!(user_message.content, row);
-    }
-
-    fn disabled() -> bool {
-        false
     }
 
     /// CC `commands/cost/cost.ts:23`: anyone who is not a Claude.ai

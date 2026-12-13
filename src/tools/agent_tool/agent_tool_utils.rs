@@ -542,13 +542,7 @@ pub fn prepend_handoff_warning(final_message: &mut String, warning: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
-    use crate::types::message::StopReason;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn tool(name: &str) -> Tool {
         Tool {
@@ -557,43 +551,6 @@ mod tests {
             strict: Some(true),
             ..Default::default()
         }
-    }
-
-    const TEAMMATE_PROBE_POOL: [&str; 5] = [
-        "TaskCreate",
-        "SendMessage",
-        "CronCreate",
-        "Agent",
-        "TaskOutput",
-    ];
-
-    /// The async filter's verdict on [`TEAMMATE_PROBE_POOL`], outside and
-    /// inside an in-process teammate's scope (CC's ALS, a task-local here).
-    async fn async_filter_outside_and_inside_a_teammate() -> (Vec<String>, Vec<String>) {
-        let _agent_teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
-        let teammate_context = crate::utils::teammate_context::create_teammate_context(
-            crate::utils::teammate_context::CreateTeammateContextConfig {
-                agent_id: "worker@team".to_string(),
-                agent_name: "worker".to_string(),
-                team_name: "team".to_string(),
-                color: None,
-                plan_mode_required: false,
-                parent_session_id: "parent-session".to_string(),
-                abort_controller: crate::tool::AbortController::default(),
-            },
-        );
-        let pool = TEAMMATE_PROBE_POOL.map(tool);
-        let names = |filtered: Vec<Tool>| -> Vec<String> {
-            filtered.into_iter().map(|tool| tool.name).collect()
-        };
-        let outside = names(filter_tools_for_agent(&pool, false, true, None));
-        let inside = names(
-            crate::utils::teammate_context::run_with_teammate_context(teammate_context, async {
-                filter_tools_for_agent(&pool, false, true, None)
-            })
-            .await,
-        );
-        (outside, inside)
     }
 
     /// An assistant turn whose Bash tool_use projects to a non-empty

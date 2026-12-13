@@ -531,8 +531,6 @@ fn parse_flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     /// CC `utils/debug.ts:234`: the session's file is
     /// `join(getClaudeConfigHomeDir(), 'debug', …)`, normalized as Node's
@@ -552,11 +550,5 @@ mod tests {
                 crate::bootstrap::state::get_session_id()
             ))
         );
-    }
-
-    fn argv(args: &[&str]) -> Vec<String> {
-        std::iter::once("cometix".to_string())
-            .chain(args.iter().map(|arg| arg.to_string()))
-            .collect()
     }
 }

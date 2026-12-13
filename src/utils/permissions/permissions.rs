@@ -2846,7 +2846,7 @@ mod tests {
     use super::*;
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
+        AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK, audience_tests,
     };
 
     /// CC `permissions.ts:1210-1222`: Bash's `checkPermissions` gets

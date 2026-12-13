@@ -39,27 +39,7 @@ pub fn group_messages_by_api_round(messages: &[Message]) -> Vec<Vec<Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{
-        AssistantMessage, AssistantMessageIdentity, UserContent, UserMessage,
-    };
-
-    fn assistant(api_id: &str, text: &str) -> Message {
-        Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![
-                AssistantContent::Text(text.to_string().into()),
-                AssistantContent::MessageIdentity(AssistantMessageIdentity {
-                    request_id: Some("req-shared".to_string()),
-                    api_message_id: Some(api_id.to_string()),
-                    ..Default::default()
-                }),
-            ],
-            model: None,
-            stop_reason: None,
-            usage: None,
-        })
-    }
+    use crate::types::message::{AssistantMessage, UserContent, UserMessage};
 
     fn user(text: &str) -> Message {
         Message::User(UserMessage {

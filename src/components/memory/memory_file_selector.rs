@@ -539,11 +539,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
-    use uuid::Uuid;
-
-    fn temp_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("cometix-memory-{label}-{}", Uuid::new_v4()))
-    }
 
     fn canvas_lines(canvas: &Canvas) -> Vec<String> {
         (0..canvas.height())
@@ -561,31 +556,10 @@ mod tests {
             .collect()
     }
 
-    fn render_memory_canvas_after(events: Vec<TerminalEvent>) -> (Canvas, usize) {
-        let mut settings = SettingsJson::default();
-        settings.auto_memory_enabled = Some(false);
-        render_memory_canvas_after_with_settings(events, settings, None)
-    }
-
-    /// Renders with `settings` as `getInitialSettings()` and `user` as the
-    /// user source's settings (where `getAutoMemPath` finds a trusted
-    /// `autoMemoryDirectory`).
-    fn render_memory_canvas_after_with_settings(
-        events: Vec<TerminalEvent>,
-        settings: SettingsJson,
-        user: Option<SettingsJson>,
-    ) -> (Canvas, usize) {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        play_memory_selector(
-            crate::utils::test_render::KeyBatch::all_at_once(events),
-            settings,
-            user,
-        )
-    }
-
-    /// The selector with `settings` and `user` seeded as in
-    /// `render_memory_canvas_after_with_settings`, played `batches`: its last
-    /// frame and the cancel count. The caller holds `TEST_ENV_LOCK`.
+    /// The selector with `settings` as `getInitialSettings()` and `user` as
+    /// the user source's settings (where `getAutoMemPath` finds a trusted
+    /// `autoMemoryDirectory`), played `batches`: its last frame and the
+    /// cancel count. The caller holds `TEST_ENV_LOCK`.
     fn play_memory_selector(
         batches: Vec<crate::utils::test_render::KeyBatch>,
         settings: SettingsJson,

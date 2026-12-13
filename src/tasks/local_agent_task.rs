@@ -974,44 +974,6 @@ pub fn enqueue_agent_notification_xml(notification: String) {
 mod tests {
     use super::*;
     use crate::tools::agent_tool::load_agents_dir::{AgentDefinition, AgentDefinitionSource};
-    use crate::types::message::{AssistantMessage, StopReason, TokenUsage, ToolUseBlock};
-    use crate::utils::test_env::TEST_ENV_LOCK;
-
-    fn store_with_active_speculation()
-    -> (crate::state::store::AppStore, crate::tool::AbortController) {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        let cache = Arc::new(crate::utils::forked_agent::CacheSafeParams {
-            system_prompt: Vec::new(),
-            user_context: Default::default(),
-            system_context: Default::default(),
-            tool_use_context: context,
-            fork_context_messages: Arc::new(Vec::new()),
-        });
-        let abort = crate::tool::AbortController::default();
-        store.replace_with(|state| {
-            state.prompt_suggestion.text = Some("run the tests".to_string());
-            state.speculation = crate::state::app_state_store::SpeculationState::Active(
-                crate::state::app_state_store::ActiveSpeculationState {
-                    id: uuid::Uuid::new_v4().simple().to_string(),
-                    abort_controller: abort.clone(),
-                    start_time: 0,
-                    messages: Arc::new(Mutex::new(Vec::new())),
-                    written_paths: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
-                    boundary: None,
-                    suggestion_length: 13,
-                    tool_use_count: 0,
-                    is_pipelined: false,
-                    cache_safe_params: cache,
-                    pipelined_suggestion: None,
-                },
-            );
-        });
-        (store, abort)
-    }
 
     #[test]
     fn register_complete_and_task_output_data_follow_local_agent_lifecycle() {
@@ -1155,11 +1117,6 @@ mod tests {
             "already backgrounded"
         );
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-    }
-
-    fn app_state_agent(store: &AppStore, task_id: &str) -> LocalAgentTaskState {
-        get_local_agent_task(task_id, store)
-            .unwrap_or_else(|| panic!("expected a local_agent entry for {task_id}"))
     }
 
     fn register_for_cleanup_test(

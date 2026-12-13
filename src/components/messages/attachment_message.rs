@@ -711,7 +711,6 @@ pub fn AttachmentMessage(
 
 #[cfg(test)]
 mod tests {
-    use super::super::user_prompt_message::UserPromptMessage;
     use super::*;
     use crate::utils::test_env::EnvVarGuard;
 
@@ -751,45 +750,4 @@ mod tests {
             "{compact}"
         );
     }
-
-    /// Renders through the real component and keeps the SGR codes, because the
-    /// thing under test is styling: a string-equality assertion cannot see bold
-    /// and is exactly what let #191 sit unnoticed. Returns `(ansi, plain)`.
-    fn render_ansi(attachment: Attachment, verbose: bool) -> (String, String) {
-        // This fixture asserts enabled ANSI spans, so provide the source
-        // terminal capability explicitly instead of inheriting a test pipe.
-        let _force = EnvVarGuard::set("FORCE_COLOR", "3");
-        let _term = EnvVarGuard::set("TERM", "dumb");
-        let canvas = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AttachmentMessage(
-                    attachment: Some(attachment),
-                    add_margin: false,
-                    verbose: verbose,
-                    is_transcript_mode: false,
-                )
-            }
-        }
-        .render(Some(80));
-        let plain = canvas.to_string().trim_end().to_string();
-        let mut bytes = Vec::new();
-        canvas.write_ansi(&mut bytes).expect("canvas ansi");
-        (String::from_utf8(bytes).expect("ansi is utf-8"), plain)
-    }
-
-    /// The SGR pair that opens and closes a bold span. Observed emission for
-    /// the fixed `hook_permission_decision` row (80 columns, default theme):
-    ///
-    /// ```text
-    /// ESC[0m ESC[38;2;153;153;153m "  ⎿ Allowed by " ESC[1m "PermissionRequest"
-    ///        ESC[22m " hook" ESC[0m ESC[K ESC[0m CRLF
-    /// ```
-    ///
-    /// The gray run spans the whole line and the bold span nests inside it —
-    /// Ink's `<Text dimColor>` wrapping `<Text bold>` (`AttachmentMessage.tsx:430-432`,
-    /// `:549-568`). Before the fix the same render emitted
-    /// `ESC[0m ESC[38;2;153;153;153m "  ⎿ Allowed by PermissionRequest hook" …`
-    /// with no `ESC[1m` anywhere.
-    const BOLD_ON: &str = "\u{1b}[1m";
-    const BOLD_OFF: &str = "\u{1b}[22m";
 }

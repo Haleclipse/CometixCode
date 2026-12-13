@@ -274,10 +274,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
 
-    fn labels(options: &[PermissionOptionWithLabel]) -> Vec<&str> {
-        options.iter().map(|option| option.label.as_str()).collect()
-    }
-
     /// CC `:88-92`: the session label shows the `chat:cycleMode` binding the
     /// loaded keybindings give.
     #[test]
@@ -302,15 +298,6 @@ mod tests {
             options[1].label,
             "Yes, allow all edits during this session (ctrl+y)"
         );
-    }
-
-    fn spans(option: &PermissionOptionWithLabel) -> Option<Vec<(String, bool)>> {
-        option.label_segments.as_ref().map(|segments| {
-            segments
-                .iter()
-                .map(|segment| (segment.text.clone(), segment.styles.bold == Some(true)))
-                .collect()
-        })
     }
 
     /// CC `:18-57`: both checks lowercase the two paths

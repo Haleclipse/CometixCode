@@ -2224,10 +2224,7 @@ pub fn run(config: crate::cli::CliConfig) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
-    };
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use futures::{StreamExt, stream};
     use std::fs;
 
@@ -2465,13 +2462,6 @@ mod tests {
             bootstrap::state::get_allowed_setting_sources(),
             vec!["userSettings".to_string(), "localSettings".to_string()]
         );
-    }
-
-    fn mcp_config_cli(server: serde_json::Value) -> crate::cli::CliConfig {
-        crate::cli::CliConfig {
-            mcp_config: vec![serde_json::json!({ "mcpServers": server }).to_string()],
-            ..crate::cli::CliConfig::default()
-        }
     }
 
     #[test]
@@ -2917,68 +2907,6 @@ mod tests {
         );
     }
 
-    /// Restores the session identity, cwd and worktree a CLI resume moves.
-    struct CliResumeRestore {
-        session_id: String,
-        project_dir: Option<std::path::PathBuf>,
-        cwd: std::path::PathBuf,
-        worktree: Option<crate::utils::worktree::WorktreeSession>,
-        root: std::path::PathBuf,
-    }
-
-    impl CliResumeRestore {
-        fn enter(label: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("cometix-{label}-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&root).unwrap();
-            let restore = Self {
-                session_id: crate::bootstrap::state::get_session_id(),
-                project_dir: crate::bootstrap::state::get_session_project_dir(),
-                cwd: std::env::current_dir().unwrap(),
-                worktree: crate::utils::worktree::get_current_worktree_session(),
-                root: fs::canonicalize(root).unwrap(),
-            };
-            crate::utils::worktree::restore_worktree_session(None);
-            crate::services::hooks::test_support::capture_no_settings_hooks();
-            restore
-        }
-
-        /// A session file of `root`'s project with one user message and `rows`.
-        fn write_session(&self, rows: &[serde_json::Value]) -> String {
-            let id = uuid::Uuid::new_v4().to_string();
-            let path = utils::session_storage::get_session_file_path(
-                &self.root.display().to_string(),
-                &id,
-            );
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let user = serde_json::json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
-                "parentUuid": null, "sessionId": id, "timestamp": "2026-11-02T00:00:00.000Z",
-                "message": {"role": "user", "content": "hello"}});
-            let mut text = format!("{user}\n");
-            for row in rows {
-                let mut row = row.clone();
-                row["sessionId"] = serde_json::json!(id);
-                text.push_str(&format!("{row}\n"));
-            }
-            fs::write(path, text).unwrap();
-            id
-        }
-    }
-
-    impl Drop for CliResumeRestore {
-        fn drop(&mut self) {
-            crate::bootstrap::state::switch_session(
-                self.session_id.clone(),
-                self.project_dir.clone(),
-            );
-            let _ = std::env::set_current_dir(&self.cwd);
-            crate::utils::worktree::restore_worktree_session(self.worktree.clone());
-            utils::session_storage::clear_session_metadata();
-            utils::session_storage::reset_session_file_pointer();
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
     #[test]
     fn extract_teammate_options_matches_official_hidden_cli_shape() {
         let options = extract_teammate_options(&argv(&[
@@ -3382,22 +3310,5 @@ mod tests {
         let program_only = vec!["--print".to_string()];
         let scanned: Vec<String> = program_only.iter().skip(1).cloned().collect();
         assert!(!compute_is_non_interactive(&scanned, true));
-    }
-
-    /// The `tengu_brief_mode_enabled` events logged so far.
-    fn brief_mode_events() -> Vec<serde_json::Value> {
-        crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_brief_mode_enabled")
-            .map(|(_, metadata)| metadata)
-            .collect()
-    }
-
-    fn launch_with_tools(tools: Option<&[&str]>) -> InteractiveLaunch {
-        let cli = crate::cli::CliConfig {
-            tools: tools.map(|tools| tools.iter().map(|tool| tool.to_string()).collect()),
-            ..crate::cli::CliConfig::default()
-        };
-        build_interactive_launch(&SettingsJson::default(), &[], true, &cli).unwrap()
     }
 }

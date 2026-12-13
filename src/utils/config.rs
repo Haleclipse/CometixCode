@@ -2311,8 +2311,7 @@ pub fn check_has_trust_dialog_accepted() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::fs;
 
     fn unique_temp_dir(name: &str) -> PathBuf {

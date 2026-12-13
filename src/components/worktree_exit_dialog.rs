@@ -204,13 +204,7 @@ pub fn WorktreeExitDialog<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
-
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
 
     fn session(tmux: bool) -> WorktreeSession {
         WorktreeSession {

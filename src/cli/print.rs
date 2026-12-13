@@ -17,8 +17,6 @@ use crate::cli::structured_io::{SdkControlBridge, create_hook_callback, request_
 use crate::query_engine::{
     QueryEngine, QueryEngineConfig, QueryEngineReplayInput, QueryEngineResumeSeed,
 };
-#[cfg(test)]
-use crate::types::message::AssistantContent;
 use crate::types::message::Message;
 use std::io::Read;
 
@@ -5765,8 +5763,7 @@ mod tests {
     use super::*;
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, IsolatedModelOptions,
-        TEST_ENV_LOCK, audience_tests,
+        AudienceOverrideGuard, EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, audience_tests,
     };
 
     /// CC `main.tsx:3683-3689`: with the policy's forceLoginOrgUUID set and
@@ -7638,64 +7635,6 @@ mod tests {
             assert_eq!(queue::get_command_queue().len(), 1);
         });
         queue::reset_command_queue();
-    }
-
-    /// A session whose transcript holds `pending`, unresolved, in which the
-    /// host's `answer` for `toolu_orphan` arrives with no request waiting:
-    /// the requests the API received and what was written.
-    fn ask_orphaned_permission(
-        runtime: &tokio::runtime::Runtime,
-        fixture: &PrintResumeFixture,
-        pending: &serde_json::Value,
-        answer: serde_json::Value,
-    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-        use crate::utils::message_queue_manager as queue;
-        let id = uuid::Uuid::new_v4().to_string();
-        crate::bootstrap::state::switch_session(id.clone(), None);
-        crate::utils::session_storage::reset_session_file_pointer();
-        let mut pending = pending.clone();
-        pending["uuid"] = serde_json::json!(format!("{id}-pending"));
-        pending["parentUuid"] = serde_json::json!(format!("{id}-user"));
-        pending["sessionId"] = serde_json::json!(id);
-        fixture.write_session(&id, &[pending]);
-        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        let (_api, server) = spawn_scripted_messages_api(runtime, move |request| {
-            seen.lock().unwrap().push(request.clone());
-            ApiReply::Text("Done.".to_string())
-        });
-        let (mut session, input, output) = headless_session(CliConfig::default());
-        let taken = process_line(
-            Ok(permission_answer_line("req-gone", "success", answer)),
-            1,
-            &SdkControlBridge::default(),
-            false,
-        )
-        .expect("the answer reaches the stdin loop");
-        assert!(take_on_arrival(
-            &taken,
-            &session.engine_control,
-            &session.suggestion
-        ));
-        input.try_send(taken).unwrap();
-        input.close();
-        let outcome = runtime.block_on(session.read_input());
-        server.abort();
-        queue::reset_command_queue();
-        outcome.unwrap();
-        let requests = requests.lock().unwrap().clone();
-        (requests, written(&output))
-    }
-
-    /// The tool result for `toolu_orphan` in the first request.
-    fn orphan_tool_result(requests: &[serde_json::Value]) -> serde_json::Value {
-        requests[0]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
-            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == "toolu_orphan")
-            .unwrap_or_else(|| panic!("{requests:#?}"))
     }
 
     /// CC `print.ts:2764-2778` → `QueryEngine.ts:397-408` →

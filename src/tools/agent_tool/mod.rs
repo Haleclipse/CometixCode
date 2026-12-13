@@ -3294,25 +3294,6 @@ mod tests {
         assert!(error.contains("from current session"));
     }
 
-    /// A context whose app state carries the team, as CC's does for a
-    /// teammate: a pane teammate's from `computeInitialTeamContext`
-    /// (`reconnection.ts:57-65`), an in-process teammate's being the leader's.
-    /// Only the fields the team-name resolution reads are set.
-    fn context_in_team(team_name: &str) -> crate::tool::ToolUseContext {
-        let state = crate::state::app_state_store::AppState {
-            team_context: Some(std::sync::Arc::new(
-                crate::hooks::use_inbox_poller::InboxPollerTeamContext {
-                    team_name: team_name.to_string(),
-                    lead_agent_id: format!("team-lead@{team_name}"),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        };
-        crate::tool::ToolUseContext::default()
-            .with_app_store(crate::state::store::AppStore::new(state, None))
-    }
-
     fn assistant_text_message(text: &str) -> crate::types::message::Message {
         crate::types::message::Message::Assistant(crate::types::message::AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
@@ -5467,32 +5448,5 @@ mod tests {
         assert_eq!(stored.content, vec!["done".to_string()]);
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
         crate::utils::message_queue_manager::clear_command_queue();
-    }
-
-    /// Pin every input to the four gate sites EXCEPT the one under test, then
-    /// hand the startup argv to the production computation.
-    ///
-    /// The env seam is unset rather than set, so the flag under test can only
-    /// come from `main.rs#apply_is_interactive` — the point of the whole
-    /// exercise is that a headless session reaches CC's branch without an env
-    /// var, the way `main.tsx:1110-1120` does it.
-    fn startup_gate_environment(
-        cli_args: &[&str],
-    ) -> (
-        fork_subagent::ForkGateEnvironment,
-        EnvVarGuard,
-        EnvVarGuard,
-        crate::bootstrap::state::IsInteractiveGuard,
-    ) {
-        let fork_env = fork_subagent::fork_gate_environment();
-        let background = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
-        let list_in_messages = EnvVarGuard::unset("CLAUDE_CODE_AGENT_LIST_IN_MESSAGES");
-        let interactive = crate::bootstrap::state::IsInteractiveGuard::capture();
-        let args: Vec<String> = cli_args.iter().map(|arg| (*arg).to_string()).collect();
-        // `stdout_is_tty: true` on purpose — under `just test` stdout is a pipe,
-        // so leaving the real handle in would make every case headless and the
-        // interactive half of the pair vacuous.
-        crate::main::apply_is_interactive(&args, true);
-        (fork_env, background, list_in_messages, interactive)
     }
 }

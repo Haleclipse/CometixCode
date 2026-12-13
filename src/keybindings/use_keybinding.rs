@@ -390,32 +390,6 @@ mod tests {
     }
 
     #[component]
-    fn MultiHandlerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let runtime = hooks.use_const(|| {
-            KeybindingRuntime::new(vec![crate::keybindings::types::ParsedBinding {
-                chord: crate::keybindings::parser::parse_chord("enter"),
-                action: Some("command:test".to_string()),
-                context: ContextName::Chat,
-            }])
-        });
-        let mut fired = hooks.use_state(|| false);
-        use_keybindings(
-            &mut hooks,
-            Some(runtime),
-            vec![(
-                "command:test".to_string(),
-                Box::new(move || {
-                    fired.set(true);
-                    true
-                }),
-            )],
-            ContextName::Chat,
-            || true,
-        );
-        element! { Text(content: if fired.get() { "multi-fired" } else { "waiting" }.to_string()) }
-    }
-
-    #[component]
     fn ChordHandlerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let runtime = crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
             &mut hooks,

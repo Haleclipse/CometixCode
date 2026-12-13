@@ -165,7 +165,6 @@ pub fn is_chrome_extension_installed_portable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::build_audience;
     use std::sync::Mutex;
 
     struct Root(PathBuf);

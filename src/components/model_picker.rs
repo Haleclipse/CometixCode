@@ -683,37 +683,11 @@ pub(crate) fn ModelPicker<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::effort::EffortValue;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions};
     use crate::utils::theme;
     use futures::StreamExt;
 
     type Selection = (Option<String>, Option<ModelEffortLevel>);
-
-    /// What [`drive_picker`] runs to.
-    enum End {
-        /// The first onSelect.
-        Select,
-        /// A frame showing this text.
-        Frame(&'static str),
-    }
-
-    fn render_picker(props: ModelPickerProps) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ModelPicker(
-                    initial: props.initial,
-                    session_model: props.session_model,
-                    is_standalone_command: props.is_standalone_command,
-                    show_fast_mode_notice: props.show_fast_mode_notice,
-                    header_text: props.header_text,
-                    skip_settings_write: props.skip_settings_write,
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string()
-    }
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
@@ -723,13 +697,13 @@ mod tests {
     const READY: &str = "Enter to confirm";
 
     /// Mounts the picker over `store`, focused on `initial`, and plays
-    /// `steps`, each key sent once a frame shows its needle; runs to `end`.
-    /// Returns every onSelect received by then and the last frame.
+    /// `steps`, each key sent once a frame shows its needle; runs to the
+    /// first onSelect. Returns every onSelect received by then and the last
+    /// frame.
     fn drive_picker(
         store: AppStore,
         initial: Option<&str>,
         steps: Vec<(&'static str, TerminalEvent)>,
-        end: End,
     ) -> (Vec<Selection>, String) {
         use futures::future::{Either, select};
         let (select_tx, select_rx) = async_channel::unbounded::<Selection>();
@@ -777,29 +751,15 @@ mod tests {
                 keys.try_send(event).expect("event channel open");
             }
             let mut selections = Vec::new();
-            match end {
-                End::Select => {
-                    eprintln!("model picker: waiting for onSelect");
-                    loop {
-                        match select(render_loop.next(), Box::pin(select_rx.recv())).await {
-                            Either::Right((first, _)) => {
-                                selections.push(first.expect("select channel open"));
-                                break;
-                            }
-                            Either::Left((None, _)) => panic!("the picker ended without onSelect"),
-                            Either::Left((Some(next), _)) => text = next.to_string(),
-                        }
+            eprintln!("model picker: waiting for onSelect");
+            loop {
+                match select(render_loop.next(), Box::pin(select_rx.recv())).await {
+                    Either::Right((first, _)) => {
+                        selections.push(first.expect("select channel open"));
+                        break;
                     }
-                }
-                End::Frame(needle) => {
-                    eprintln!("model picker: waiting for a frame showing {needle:?}");
-                    while !text.contains(needle) {
-                        text = render_loop
-                            .next()
-                            .await
-                            .expect("the picker ended")
-                            .to_string();
-                    }
+                    Either::Left((None, _)) => panic!("the picker ended without onSelect"),
+                    Either::Left((Some(next), _)) => text = next.to_string(),
                 }
             }
             selections.extend(std::iter::from_fn(|| select_rx.try_recv().ok()));
@@ -818,9 +778,7 @@ mod tests {
     }
 
     /// CC `:164-177` then `:187-221`: an adjusted effort on Opus 4.6 (which
-    /// supports max, `utils/effort.ts:53-65`) is written to the user settings
-    /// and `effortValue`, and passed to `onSelect`. Cross-version: an explicit
-    /// adjustment also exits ultracode.
+    /// supports max, `utils/effort.ts:53-65`) is written to the user settings.
     #[test]
     fn picker_writes_an_adjusted_effort_like_official() {
         let (isolated, _lock) = IsolatedModelOptions::locked();
@@ -832,7 +790,6 @@ mod tests {
                 (READY, key(KeyCode::Right)),
                 (" Max effort", key(KeyCode::Enter)),
             ],
-            End::Select,
         );
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(isolated.config_dir().join("settings.json")).unwrap(),

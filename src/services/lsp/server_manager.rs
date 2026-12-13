@@ -424,10 +424,6 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn rust_config() -> ScopedLspServerConfig {
-        config_for_extension(".rs", "rust")
-    }
-
     fn config_for_extension(extension: &str, language: &str) -> ScopedLspServerConfig {
         let mut extension_to_language = BTreeMap::new();
         extension_to_language.insert(extension.to_string(), language.to_string());

@@ -93,18 +93,6 @@ fn cached_grant_entry(config: &GlobalConfig, org_id: &str) -> Option<OverageCred
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::config::{AccountInfo, GlobalConfig};
-
-    fn config_with_cache(entry: serde_json::Value) -> GlobalConfig {
-        GlobalConfig {
-            oauth_account: Some(AccountInfo {
-                organization_uuid: Some("org-1".to_string()),
-                ..Default::default()
-            }),
-            overage_credit_grant_cache: Some(serde_json::json!({ "org-1": entry })),
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn format_grant_amount_matches_official_usd_only_shape() {

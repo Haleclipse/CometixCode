@@ -26,10 +26,6 @@ use crate::types::message::{
     Attachment, GroupedToolUseMessage, RenderableMessage, RenderableMessageKind, SystemMessage,
     ToolUseProgressMessage,
 };
-#[cfg(test)]
-use crate::types::message::{
-    CollapsedReadSearchEntry, CollapsedReadSearchGroup, RelevantMemory, StopHookInfo,
-};
 
 /// Rust-side subset of official `buildMessageLookups(...)` output.
 /// It precomputes the relationships already represented in `RenderableMessage`:
@@ -2344,12 +2340,9 @@ pub fn Messages(props: &MessagesProps) -> impl Into<AnyElement<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{SystemMessageLevel, ToolResultStatus, ToolUseStatus};
+    use crate::types::message::ToolResultStatus;
     use crate::utils::claudemd::MAX_MEMORY_CHARACTER_COUNT;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, TempProjectDir,
-    };
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TempProjectDir};
     use crate::utils::theme;
     use futures::StreamExt;
 
@@ -2388,47 +2381,6 @@ mod tests {
                 AssistantContent::Text("plain answer".to_string().into()),
             ),
         ]
-    }
-
-    /// Renders `history` through Messages under a default AppState.
-    fn render_brief_messages(
-        history: Vec<RenderableMessage>,
-        screen: Screen,
-        is_brief_only: bool,
-        streaming_text: Option<&str>,
-    ) -> String {
-        let input = Arc::new(history);
-        let tools = Arc::new(crate::tools::get_all_base_tools());
-        let streaming_text = streaming_text.map(str::to_string);
-        let current_theme = *theme::current();
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        Messages(
-                            messages: Arc::clone(&input),
-                            tools: Arc::clone(&tools),
-                            screen: screen,
-                            verbose: screen == Screen::Transcript,
-                            hide_logo: true,
-                            is_loading: streaming_text.is_some(),
-                            streaming_text: streaming_text.clone(),
-                            is_brief_only: is_brief_only,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(100))
-        .to_string()
-    }
-
-    struct TestGlobalConfigGuard(Option<crate::utils::config::GlobalConfig>);
-
-    impl Drop for TestGlobalConfigGuard {
-        fn drop(&mut self) {
-            crate::utils::config::replace_test_global_config(self.0.take());
-        }
     }
 
     fn message(id: usize) -> RenderableMessage {
@@ -3510,10 +3462,6 @@ mod tests {
         );
     }
 
-    fn tool_use(id: &str, tool_use_id: &str) -> RenderableMessage {
-        tool_use_named(id, tool_use_id, "Bash", "echo hi")
-    }
-
     fn tool_use_named(
         id: &str,
         tool_use_id: &str,
@@ -3645,75 +3593,6 @@ mod tests {
             );
         }
         rows
-    }
-
-    fn hook(id: &str, tool_use_id: &str, event: &str, name: &str) -> RenderableMessage {
-        RenderableMessage {
-            uuid: id.to_string(),
-            kind: RenderableMessageKind::Attachment(Attachment::HookSystemMessage {
-                content: String::new(),
-                hook_name: name.to_string(),
-                tool_use_id: tool_use_id.to_string(),
-                hook_event: event.to_string(),
-            }),
-        }
-    }
-
-    fn api_error(id: &str, error: &str) -> RenderableMessage {
-        RenderableMessage {
-            uuid: id.to_string(),
-            kind: RenderableMessageKind::System(SystemMessage::ApiError {
-                base: crate::types::message::SystemBase::with_uuid(id),
-                error: error.to_string(),
-                retry_in_ms: 2000,
-                retry_attempt: 1,
-                max_retries: 3,
-            }),
-        }
-    }
-
-    fn teammate_shutdown(id: &str) -> RenderableMessage {
-        RenderableMessage {
-            uuid: id.to_string(),
-            kind: RenderableMessageKind::Attachment(Attachment::TaskStatus {
-                task_id: id.to_string(),
-                task_type: "in_process_teammate".to_string(),
-                status: "completed".to_string(),
-                description: "teammate".to_string(),
-                delta_summary: None,
-                output_file_path: None,
-            }),
-        }
-    }
-
-    fn stop_hook_summary(
-        id: &str,
-        label: Option<&str>,
-        hook_count: usize,
-        prevented_continuation: bool,
-        has_output: bool,
-        total_duration_ms: Option<u64>,
-    ) -> RenderableMessage {
-        RenderableMessage {
-            uuid: id.to_string(),
-            kind: RenderableMessageKind::System(SystemMessage::StopHookSummary {
-                base: crate::types::message::SystemBase::with_uuid(id),
-                hook_label: label.map(String::from),
-                hook_count,
-                hook_infos: vec![StopHookInfo {
-                    command: Some(format!("hook-{id}")),
-                    duration_ms: total_duration_ms,
-                    ..StopHookInfo::default()
-                }],
-                hook_errors: Vec::new(),
-                prevented_continuation,
-                stop_reason: prevented_continuation.then(|| "blocked".to_string()),
-                has_output,
-                level: SystemMessageLevel::Info,
-                tool_use_id: None,
-                total_duration_ms,
-            }),
-        }
     }
 
     /// CC `Messages.tsx:553-652,923-942` caps the filtered/reordered raw list
@@ -3924,29 +3803,6 @@ mod tests {
         assert_ne!(baseline, light);
     }
 
-    fn advisor_row(
-        uuid: &str,
-        tool_use_id: &str,
-        content: crate::types::message::AdvisorResult,
-    ) -> RenderableMessage {
-        RenderableMessage {
-            uuid: uuid.to_string(),
-            kind: RenderableMessageKind::Assistant {
-                message: crate::types::message::AssistantMessage {
-                    uuid: uuid.to_string(),
-                    timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::AssistantContent::Advisor {
-                        tool_use_id: crate::types::ids::ToolUseId(tool_use_id.to_string()),
-                        content,
-                    }],
-                    model: None,
-                    stop_reason: None,
-                    usage: None,
-                },
-            },
-        }
-    }
-
     // The Agent display variant (and its embedded progress carrier) is
     // gone — Progress rows are the single lookup source, so the old
     // variant-collection and dual-source dedup tests dissolved with it.
@@ -3987,73 +3843,6 @@ mod tests {
             lookups.progress_messages_by_tool_use_id.get("toolu_agent"),
             Some(&vec![progress])
         );
-    }
-
-    /// Collapses a read, a search and a write of team memory under a fresh
-    /// auto-memory root into one group.
-    fn collapse_team_memory_ops() -> CollapsedReadSearchGroup {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-collapse-team-memory-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let root_text = root.display().to_string();
-        let _override = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", &root_text);
-        let _enabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
-        let team_file = root.join("team/MEMORY.md").display().to_string();
-        let team_search_dir = root.join("team/topics").display().to_string();
-        let input = vec![
-            tool_use_named("team-read", "toolu_team_read", "Read", &team_file),
-            tool_result(
-                "result-team-read",
-                "toolu_team_read",
-                ToolResultStatus::Success,
-            ),
-            tool_use_named_with_input(
-                "team-search",
-                "toolu_team_search",
-                "Grep",
-                Some(serde_json::json!({ "pattern": "todo", "path": team_search_dir })),
-                "pattern: \"todo\"",
-            ),
-            tool_result(
-                "result-team-search",
-                "toolu_team_search",
-                ToolResultStatus::Success,
-            ),
-            tool_use_named("team-write", "toolu_team_write", "Write", &team_file),
-            tool_result(
-                "result-team-write",
-                "toolu_team_write",
-                ToolResultStatus::Success,
-            ),
-            RenderableMessage::user("u1", "next prompt"),
-        ];
-        let collapsed = collapse_read_search_groups(input);
-        assert_eq!(collapsed.len(), 2);
-        let RenderableMessageKind::CollapsedReadSearch(group) = &collapsed[0].kind else {
-            panic!("the team memory ops collapse into one group")
-        };
-        group.clone()
-    }
-
-    fn read_then_toolsearch() -> Vec<RenderableMessage> {
-        vec![
-            tool_use_named("read-1", "toolu_read", "Read", "src/lib.rs"),
-            tool_result("result-read", "toolu_read", ToolResultStatus::Success),
-            tool_use_named(
-                "toolsearch-1",
-                "toolu_toolsearch",
-                "ToolSearch",
-                "load deferred tool schemas",
-            ),
-            RenderableMessage::user_tool_result(
-                "result-toolsearch",
-                "toolu_toolsearch",
-                "loaded",
-                false,
-            ),
-            RenderableMessage::user("u1", "next prompt"),
-        ]
     }
 
     fn thinking_row(uuid: &str, text: &str) -> RenderableMessage {

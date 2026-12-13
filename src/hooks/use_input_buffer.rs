@@ -314,15 +314,6 @@ mod tests {
     use super::*;
     use crate::utils::test_render::{KeyBatch, play_keys};
 
-    fn entry(text: &str) -> BufferEntry {
-        BufferEntry {
-            text: text.to_string(),
-            cursor_offset: text.len(),
-            pasted_contents: BTreeMap::new(),
-            timestamp: 0,
-        }
-    }
-
     fn texts(buffer: &[BufferEntry]) -> Vec<&str> {
         buffer.iter().map(|entry| entry.text.as_str()).collect()
     }

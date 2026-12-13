@@ -356,57 +356,6 @@ mod tests {
         }
     }
 
-    #[derive(Default, Props)]
-    struct SettingsCloseProbeProps {
-        default_tab: Option<SettingsTab>,
-    }
-
-    /// Settings until its `onClose` fires, then the reported result and its
-    /// display: "settings closed: <result> [system|default]".
-    #[component]
-    fn SettingsCloseProbe(
-        props: &SettingsCloseProbeProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let runtime = crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-            &mut hooks,
-            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-        );
-        let closed = hooks.use_state(|| None::<String>);
-        let default_tab = props.default_tab.unwrap_or(SettingsTab::Config);
-        element! {
-            ContextProvider(value: Context::owned(runtime)) {
-
-                ContextProvider(value: Context::owned(current_theme)) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || if let Some(closed) = closed.read().clone() {
-                        element! { Text(content: format!("settings closed: {closed}")) }.into_any()
-                    } else {
-                        element! {
-                            Settings(
-                                on_close: move |done: crate::types::command::LocalCommandUiDone| {
-                                    let mut closed = closed;
-                                    let display = match done.display {
-                                        Some(crate::types::command::CommandResultDisplay::System) => "system",
-                                        None => "default",
-                                        Some(other) => panic!("unexpected display {other:?}"),
-                                    };
-                                    closed.set(Some(format!(
-                                        "{} [{display}]",
-                                        done.result.unwrap_or_default()
-                                    )));
-                                },
-                                default_tab: Some(default_tab),
-                            )
-                        }.into_any()
-                    }),
-                )
-                }
-            }
-        }
-    }
-
     #[component]
     fn SettingsStatusHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let current_theme = *theme::current();
@@ -453,38 +402,6 @@ mod tests {
 
     fn text_events(text: &str) -> Vec<TerminalEvent> {
         text.chars().map(|ch| press(KeyCode::Char(ch))).collect()
-    }
-
-    fn render_settings_text(events: Vec<TerminalEvent>) -> String {
-        render_settings_probe_text(element!(SettingsHarness), events)
-    }
-
-    fn render_settings_close_probe_text(events: Vec<TerminalEvent>) -> String {
-        render_settings_probe_text(element!(SettingsCloseProbe), events)
-    }
-
-    fn render_settings_status_text(events: Vec<TerminalEvent>) -> String {
-        render_settings_probe_text(element!(SettingsStatusHarness), events)
-    }
-
-    /// Plays `events` one per frame, as a terminal delivers them, then exits;
-    /// the text of the last frame, which shows every key handled.
-    fn render_settings_probe_text<T>(app: Element<'static, T>, events: Vec<TerminalEvent>) -> String
-    where
-        T: Component + 'static,
-    {
-        let played = crate::utils::test_render::play_keys(
-            app.into_any(),
-            (110, 30),
-            crate::utils::test_render::KeyBatch::each(events),
-        );
-        canvas_lines(
-            played
-                .frames
-                .last()
-                .expect("mock render should produce a canvas"),
-        )
-        .join("\n")
     }
 
     #[test]

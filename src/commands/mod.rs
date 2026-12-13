@@ -1523,11 +1523,8 @@ pub fn declared_commands_for_tests() -> Vec<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
     use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK, audience_tests,
-    };
+    use crate::utils::test_env::{FeatureOverrideGuard, TEST_ENV_LOCK};
 
     #[test]
     fn description_source_annotations_match_bun_prompt_and_plugin_gates() {

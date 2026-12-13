@@ -311,10 +311,6 @@ pub fn check_context_warnings(input: &DoctorContextWarningsInput) -> ContextWarn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool::ToolPermissionContext;
-    use crate::tools::agent_tool::built_in::general_purpose_agent::general_purpose_agent;
-    use crate::tools::agent_tool::load_agents_dir::AgentDefinition;
-    use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
     use crate::utils::claudemd::{ClaudeMdKind, ClaudeMdSource};
 
     fn memory_file(path: &str, content: String) -> ClaudeMdFile {
@@ -325,16 +321,6 @@ mod tests {
             content,
             parent: None,
             is_nested: false,
-        }
-    }
-
-    fn mcp_tool(name: &str, description_len: usize) -> Tool {
-        Tool {
-            name: name.to_string(),
-            description: "x".repeat(description_len),
-            input_schema: serde_json::json!({"type": "object"}),
-            is_mcp: true,
-            ..Default::default()
         }
     }
 

@@ -738,7 +738,6 @@ pub(super) mod tests {
     use super::super::plugin_details_helpers::PluginUiTestImports;
     use super::*;
     use crate::utils::test_render::{KeyBatch, play_keys_async};
-    use futures::StreamExt;
     use serde_json::Value;
     use serde_json::json;
 

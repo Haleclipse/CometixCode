@@ -1993,29 +1993,6 @@ mod tests {
         assert_eq!(logged(&log).len(), 1);
     }
 
-    fn function_hook_config(
-        event: HookEvent,
-        timeout_ms: u64,
-        callback: crate::utils::hooks::session_hooks::FunctionHookCallback,
-    ) -> RegisteredHooks {
-        RegisteredHooks::from([(
-            event.as_str().to_string(),
-            vec![crate::schemas::hooks::RegisteredHookMatcher {
-                matcher: Some(String::new()),
-                hooks: vec![crate::schemas::hooks::RegisteredHook::Function(
-                    crate::utils::hooks::session_hooks::FunctionHook {
-                        id: Some("function-hook-test".to_string()),
-                        timeout: Some(timeout_ms),
-                        callback,
-                        error_message: "Call the tool now.".to_string(),
-                        status_message: None,
-                    },
-                )],
-                ..Default::default()
-            }],
-        )])
-    }
-
     fn user_message(text: &str) -> crate::types::message::Message {
         crate::types::message::Message::User(crate::utils::messages::create_user_message_with_meta(
             text.to_string(),

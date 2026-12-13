@@ -376,32 +376,7 @@ mod tests {
     use crate::keybindings::parser::parse_keystroke;
     use crate::keybindings::resolver::resolve_key_with_chord_state;
     use crate::keybindings::types::ChordResolveResult;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::FeatureOverrideGuard;
     use std::collections::HashSet;
-
-    fn global_actions() -> Vec<String> {
-        default_bindings()
-            .into_iter()
-            .filter(|binding| binding.context == ContextName::Global)
-            .filter_map(|binding| binding.action)
-            .collect()
-    }
-
-    /// The global binding of `chord`, if any.
-    fn global_action_for(chord: &str) -> Option<String> {
-        let contexts: HashSet<_> = [ContextName::Global].into();
-        match resolve_key_with_chord_state(
-            Some(&parse_keystroke(chord)),
-            true,
-            &contexts,
-            &default_bindings(),
-            None,
-        ) {
-            ChordResolveResult::Match { action } => Some(action),
-            _ => None,
-        }
-    }
 
     #[test]
     fn ctrl_c_resolves_app_exit_globally() {

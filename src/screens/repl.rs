@@ -4892,9 +4892,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
     if let Some(observer) = hooks.try_use_context::<tests::ReplTurnClockObserver>() {
         *observer.refs.lock().unwrap() = Some(tests::TurnClockRefs {
             loading_start_time: loading_start_time_ref,
-            total_paused_ms: total_paused_ms_ref,
-            pause_start_time: pause_start_time_ref,
-            swarm_start_time: swarm_start_time_ref,
         });
     }
     // Maps to CC `REPL.tsx:2006-2010`: the spinner overrides only compaction
@@ -10122,7 +10119,6 @@ pub fn Repl(props: &ReplProps, mut hooks: Hooks) -> impl Into<AnyElement<'static
             prompt_shell_command: active_prompt_shell_command.read().clone(),
             query_guard: Arc::clone(&query_guard),
             conversation_id: conversation_id.get(),
-            bash_tools: bash_tools.read().iter().cloned().collect(),
             initial_message_pending: app_store.get().initial_message.is_some(),
         });
     }
@@ -12054,12 +12050,11 @@ mod tests {
     use crate::types::message::UserContent;
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, CLIPBOARD_OFF_SYSTEM, EnvVarGuard, IsolatedModelOptions,
-        IsolatedProjectSettings, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir, TestEnvLock,
-        audience_tests, in_child_process,
+        AudienceOverrideGuard, EnvVarGuard, IsolatedProjectSettings, PinnedProjectDir,
+        TEST_ENV_LOCK, TempProjectDir, TestEnvLock, audience_tests, in_child_process,
     };
     use crate::utils::test_render::{SCRIPT_EXIT_KEY, ScriptExit};
-    use crate::utils::{conversation, conversation_recovery, theme};
+    use crate::utils::theme;
     use futures::{StreamExt, stream};
     use serde_json::json;
     use std::path::PathBuf;
@@ -12196,51 +12191,8 @@ mod tests {
         pub(super) query_guard: Arc<crate::utils::query_guard::QueryGuard>,
         /// CC `conversationId`: the row-key generation.
         pub(super) conversation_id: u64,
-        /// CC `bashTools`: the CLI names collected for the spinner tips.
-        pub(super) bash_tools: Vec<String>,
         /// CC `initialMessage !== null` as this render saw it.
         pub(super) initial_message_pending: bool,
-    }
-
-    fn append_resume_hook_marker_command(path: &std::path::Path, marker: &str) -> String {
-        #[cfg(windows)]
-        {
-            format!("echo {marker}>>\"{}\"", path.display())
-        }
-        #[cfg(not(windows))]
-        {
-            let path = path.display().to_string().replace('\'', "'\\''");
-            format!(
-                "printf '%s\\n' '{marker}' >> '{path}'; printf '%s' '{{\"systemMessage\":\"{marker} hook message\"}}'"
-            )
-        }
-    }
-
-    fn recording_sandbox_ask(
-        host: &str,
-        tag: &'static str,
-        events: &Arc<Mutex<Vec<String>>>,
-    ) -> LocalSandboxPermissionAsk {
-        let events = Arc::clone(events);
-        LocalSandboxPermissionAsk {
-            host_pattern: crate::utils::sandbox::sandbox_adapter::NetworkHostPattern::new(host),
-            resolve: Arc::new(move |allow| {
-                events
-                    .lock()
-                    .unwrap()
-                    .push(format!("resolve:{tag}:{allow}"));
-            }),
-        }
-    }
-
-    fn sandbox_response(
-        allow: bool,
-        persist_to_settings: bool,
-    ) -> crate::components::permissions::sandbox_permission_request::SandboxPermissionResponse {
-        crate::components::permissions::sandbox_permission_request::SandboxPermissionResponse {
-            allow,
-            persist_to_settings,
-        }
     }
 
     /// Maps to: CC replLauncher.tsx:24-26 props spread and REPL.tsx:6134-6138 manager.
@@ -13403,31 +13355,6 @@ mod tests {
                         })
                 )
         ));
-    }
-
-    fn progress_history_entry(
-        parent_tool_use_id: &str,
-        data: crate::types::message::ToolUseProgressMessage,
-    ) -> crate::types::message::ProgressMessage {
-        crate::types::message::ProgressMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            tool_use_id: parent_tool_use_id.to_string(),
-            parent_tool_use_id: parent_tool_use_id.to_string(),
-            data,
-        }
-    }
-
-    fn bash_tick(output: &str) -> crate::types::message::ToolUseProgressMessage {
-        crate::types::message::ToolUseProgressMessage::BashProgress {
-            output: output.to_string(),
-            full_output: output.to_string(),
-            elapsed_time_seconds: 1,
-            total_lines: 1,
-            total_bytes: None,
-            task_id: None,
-            timeout_ms: None,
-        }
     }
 
     fn read_state_entry(
@@ -15423,13 +15350,7 @@ mod tests {
     /// What the REPL did with a pending initial message, run to the first
     /// query it started.
     struct InitialMessageRun {
-        previous_session_id: String,
-        new_session_id: String,
-        carried_slug: String,
         queries: usize,
-        sent: Vec<(String, Option<String>)>,
-        state: Arc<crate::state::app_state_store::AppState>,
-        conversation_id: u64,
         title_requests: Vec<String>,
     }
 
@@ -15490,31 +15411,15 @@ mod tests {
                     }
                 }
             });
-        let new_session_id = crate::bootstrap::state::get_session_id();
-        let carried_slug = crate::utils::plans::get_plan_slug(None);
         let started = probe.started_queries.lock().unwrap();
         let run = InitialMessageRun {
-            previous_session_id: previous_session_id.clone(),
-            new_session_id,
-            carried_slug,
             queries: started.len(),
-            sent: query_user_messages(&started[0]),
-            state: store.get(),
-            conversation_id: probe
-                .snapshot
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .conversation_id,
             title_requests: SESSION_TITLE_REQUESTS.lock().unwrap().clone(),
         };
         crate::utils::session_storage::clear_session_metadata();
         crate::bootstrap::state::switch_session(previous_session_id, previous_project_dir);
         run
     }
-
-    const PLAN_MESSAGE_TEXT: &str = "Implement the following plan:\n\nStep one of the plan";
 
     /// CC `REPL.tsx:1565-1569`, `:3587-3591`: the session-title gate is the
     /// `sessionTitle` of the render whose `onQuery` the effect runs — the old
@@ -17193,25 +17098,6 @@ mod tests {
     }
 
     #[component]
-    fn ReplCommandKeybindingHarness() -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let mut bindings = crate::keybindings::default_bindings::default_bindings();
-        bindings.push(crate::keybindings::types::ParsedBinding {
-            chord: crate::keybindings::parser::parse_chord("ctrl+y"),
-            action: Some("command:help".to_string()),
-            context: crate::keybindings::types::ContextName::Chat,
-        });
-        // The REPL mounts its own KeybindingSetup, which loads the bindings
-        // as a `keybindings.json` would supply them.
-        crate::keybindings::load_user_bindings::set_cached_keybindings_for_testing(bindings);
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedRepl
-            }
-        }
-    }
-
-    #[component]
     fn ReplLogoHotPathHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         // Force parent-only idle updates before terminal input arrives. The
         // LogoHeader memo boundary must retain its subtree across these frames.
@@ -17248,306 +17134,6 @@ mod tests {
         element! {
             ContextProvider(value: Context::owned(current_theme)) {
                 IsolatedRepl(app_store: Some(app_store.clone()))
-            }
-        }
-    }
-
-    #[derive(Default, Props)]
-    struct ReplBriefFooterHarnessProps {
-        app_store: Option<crate::state::store::AppStore>,
-    }
-
-    /// `IsolatedRepl` over `app_store`.
-    #[component]
-    fn ReplBriefFooterHarness(
-        props: &ReplBriefFooterHarnessProps,
-    ) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let app_store = props.app_store.clone().expect("harness store");
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedRepl(app_store: Some(app_store))
-            }
-        }
-    }
-
-    /// [`ReplSpinnerOwnerHarness`]'s store, in the brief-only view or not,
-    /// then `tweak`ed.
-    fn brief_footer_store(
-        brief_only: bool,
-        tweak: impl FnOnce(&mut crate::state::app_state_store::AppState),
-    ) -> crate::state::store::AppStore {
-        let mut settings = crate::utils::settings::types::SettingsJson::default();
-        settings.spinner_verbs = Some(crate::utils::settings::types::SpinnerVerbsSettings {
-            mode: "replace".to_string(),
-            verbs: vec!["Repl-owned-spinner".to_string()],
-        });
-        settings.prefers_reduced_motion = Some(true);
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.settings = Arc::new(settings);
-        state.is_brief_only = brief_only;
-        tweak(&mut state);
-        crate::state::store::AppStore::new(state, None)
-    }
-
-    /// The idle REPL over `store`, its remote connection down: the last
-    /// frame showing the prompt's `? for shortcuts`.
-    fn disconnected_idle_frame(
-        brief_only: bool,
-        tweak: impl FnOnce(&mut crate::state::app_state_store::AppState),
-    ) -> String {
-        let store = brief_footer_store(brief_only, |state| {
-            state.remote_connection_status =
-                crate::state::app_state_store::RemoteConnectionStatus::Disconnected;
-            tweak(state);
-        });
-        script_frame_texts(&run_repl_script_to_exit(
-            element!(ReplBriefFooterHarness(app_store: Some(store))).into_any(),
-            vec![script_step(&["? for shortcuts"], Vec::new())],
-        ))
-        .into_iter()
-        .rfind(|text| text.contains("? for shortcuts"))
-        .expect("an idle frame")
-    }
-
-    /// Views a task that exists but is neither a teammate nor a local agent:
-    /// the view stays (the auto-exit only leaves a missing task or a failed
-    /// teammate, `useTeammateViewAutoExit.ts:36-58`), yet no agent task
-    /// resolves from it.
-    fn view_a_non_agent_task(state: &mut crate::state::app_state_store::AppState) {
-        let task = crate::tasks::types::TaskState::Other(crate::tasks::types::TaskStateOther {
-            id: "task-remote".to_string(),
-            task_type: "remote_agent".to_string(),
-            status: "completed".to_string(),
-            description: String::new(),
-            is_backgrounded: Some(true),
-            notified: false,
-        });
-        Arc::make_mut(&mut state.tasks).insert("task-remote".to_string(), Arc::new(task));
-        state.viewing_agent_task_id = Some("task-remote".to_string());
-    }
-
-    /// The REPL over `store`, loading a submitted prompt: the spinner's row,
-    /// the two rows under it, and the frame.
-    fn spinner_and_next_rows(
-        store: crate::state::store::AppStore,
-    ) -> (String, [String; 2], String) {
-        let frames = script_frame_texts(&run_repl_script_to_exit(
-            element!(ReplBriefFooterHarness(app_store: Some(store))).into_any(),
-            vec![
-                script_step(&[], text_input_events("hello during query")),
-                script_step(&["Repl-owned-spinner…"], Vec::new()),
-            ],
-        ));
-        let frame = frames
-            .iter()
-            .find(|text| text.contains("Repl-owned-spinner…"))
-            .expect("a loading frame")
-            .clone();
-        let lines = frame.lines().collect::<Vec<_>>();
-        let spinner = lines
-            .iter()
-            .position(|line| line.contains("Repl-owned-spinner…"))
-            .expect("the spinner row");
-        let row = |index: usize| lines.get(index).copied().unwrap_or_default().to_string();
-        (row(spinner), [row(spinner + 1), row(spinner + 2)], frame)
-    }
-
-    #[component]
-    fn ReplRunningTeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let app_store = hooks.use_const(|| {
-            let mut settings = crate::utils::settings::types::SettingsJson::default();
-            settings.prefers_reduced_motion = Some(true);
-            let mut state = crate::state::app_state_store::AppState::default();
-            state.settings = Arc::new(settings);
-            let task =
-                crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
-                    "task-reviewer",
-                    "reviewer",
-                    "team",
-                );
-            Arc::make_mut(&mut state.tasks).insert(
-                task.task_id.clone(),
-                Arc::new(crate::tasks::types::TaskState::InProcessTeammate(task)),
-            );
-            crate::state::store::AppStore::new(state, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedRepl(app_store: Some(app_store.clone()))
-            }
-        }
-    }
-
-    #[derive(Default, Props)]
-    struct ReplInitialMessagesHarnessProps {
-        initial_messages: Arc<Vec<Message>>,
-        initial_renderable_messages: Arc<Vec<RenderableMessage>>,
-    }
-
-    #[component]
-    fn ReplInitialMessagesHarness(
-        props: &ReplInitialMessagesHarnessProps,
-    ) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let runtime =
-            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
-        element! {
-            ContextProvider(value: Context::owned(runtime)) {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    IsolatedRepl(
-                        initial_messages: Some(props.initial_messages.clone()),
-                        initial_renderable_messages: Some(props.initial_renderable_messages.clone()),
-                    )
-                }
-            }
-        }
-    }
-
-    #[component]
-    fn BriefOnlyEcho(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let brief_only =
-            crate::state::app_state::use_app_state(&mut hooks, |state| state.is_brief_only);
-        element!(Text(content: format!("brief={brief_only}")))
-    }
-
-    #[derive(Default, Props)]
-    struct BriefReplHarnessProps {
-        app_store: Option<crate::state::store::AppStore>,
-        initial_messages: Arc<Vec<Message>>,
-        initial_renderable_messages: Arc<Vec<RenderableMessage>>,
-    }
-
-    /// `Repl` over `app_store` and a resumed history, with an echo of the
-    /// store's `isBriefOnly` above it so a write to it always draws a frame.
-    #[component]
-    fn BriefReplHarness(props: &BriefReplHarnessProps) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let runtime =
-            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings();
-        let app_store = props.app_store.clone().expect("harness store");
-        let initial_messages = props.initial_messages.clone();
-        let initial_renderable_messages = props.initial_renderable_messages.clone();
-        element! {
-            ContextProvider(value: Context::owned(runtime)) {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(app_store),
-                        children: crate::state::app_state::ProviderChildren::new(move || element! {
-                            View(flex_direction: FlexDirection::Column) {
-                                BriefOnlyEcho
-                                Repl(
-                                    initial_messages: Some(initial_messages.clone()),
-                                    initial_renderable_messages: Some(initial_renderable_messages.clone()),
-                                )
-                            }
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-    }
-
-    /// Mounts the REPL over a brief-only store and a history with one
-    /// SendUserMessage turn (`the answer`) and one plain turn
-    /// (`plain answer`); returns the first frame that shows the history and,
-    /// when `flip`, the frame after the store leaves the brief-only view.
-    /// The caller holds `TEST_ENV_LOCK`.
-    fn brief_repl_frames(flip: bool) -> (String, Option<String>) {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        // A brief-only session is an opted-in, entitled one: SendUserMessage
-        // is in the pool, so its result row renders.
-        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = crate::utils::test_env::UserMsgOptInGuard::set(true);
-        let entries = vec![
-            json!({"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-07-12T00:00:00.000Z",
-                "message":{"role":"user","content":"question"}}),
-            json!({"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-07-12T00:00:01.000Z",
-            "message":{"role":"assistant","content":[
-                {"type":"text","text":"working notes"},
-                {"type":"tool_use","id":"toolu_brief","name":"SendUserMessage",
-                    "input":{"message":"the answer"}}
-            ]}}),
-            json!({"type":"user","uuid":"r1","parentUuid":"a1","timestamp":"2026-07-12T00:00:02.000Z",
-                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_brief",
-                    "content":"Message delivered to user."}]},
-                "toolUseResult":{"message":"the answer"}}),
-            json!({"type":"user","uuid":"u2","parentUuid":"r1","timestamp":"2026-07-12T00:00:03.000Z",
-                "message":{"role":"user","content":"follow-up"}}),
-            json!({"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-07-12T00:00:04.000Z",
-                "message":{"role":"assistant","content":[{"type":"text","text":"plain answer"}]}}),
-        ];
-        let initial_messages = Arc::new(conversation::into_typed_messages(entries.clone()));
-        let initial_renderable_messages = Arc::new(
-            conversation_recovery::renderable_messages_from_entries(&entries),
-        );
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.is_brief_only = true;
-        let store = crate::state::store::AppStore::new(state, None);
-        futures::executor::block_on(async {
-            let mut app = element!(BriefReplHarness(
-                app_store: Some(store.clone()),
-                initial_messages: initial_messages,
-                initial_renderable_messages: initial_renderable_messages,
-            ));
-            let frames =
-                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 40));
-            futures::pin_mut!(frames);
-            let mut mounted = frames.next().await.expect("mount frame").to_string();
-            while !mounted.contains("the answer") {
-                mounted = frames
-                    .next()
-                    .await
-                    .expect("frame with the history")
-                    .to_string();
-            }
-            if !flip {
-                return (mounted, None);
-            }
-            store.replace_with(|state| state.is_brief_only = false);
-            let mut flipped = frames
-                .next()
-                .await
-                .expect("frame after the flip")
-                .to_string();
-            while !flipped.contains("brief=false") {
-                flipped = frames
-                    .next()
-                    .await
-                    .expect("frame showing the flip")
-                    .to_string();
-            }
-            (mounted, Some(flipped))
-        })
-    }
-
-    #[component]
-    fn ReplElicitationHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let elicitation_state = hooks.use_state(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.elicitation =
-                std::sync::Arc::new(crate::state::app_state_store::ElicitationState {
-                    queue: vec![
-                    crate::services::mcp::elicitation_handler::ElicitationRequestEvent::new(
-                        "docs",
-                        "request-1",
-                        crate::services::mcp::elicitation_handler::ElicitationRequestParams::Url {
-                            message: "Authorize docs".to_string(),
-                            url: "https://example.com/auth".to_string(),
-                            elicitation_id: Some("elicit-1".to_string()),
-                        },
-                        crate::tool::AbortController::default(),
-                        std::sync::Arc::new(|_| {}),
-                    ),
-                ],
-                });
-            crate::state::store::AppStore::new(initial, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedRepl(app_store: Some(elicitation_state.read().clone()))
             }
         }
     }
@@ -17812,137 +17398,6 @@ mod tests {
         );
     }
 
-    #[component]
-    fn ReplStatusNoticeHarness() -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                IsolatedRepl
-            }
-        }
-    }
-
-    #[component]
-    fn RestoredSessionLogoProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
-        let current_theme = *theme::current();
-        let (cols, rows) = hooks.use_terminal_size();
-        if cols == 100 && rows == 35 {
-            system.exit();
-        }
-        let main_screen_width = cols.max(1) as u32;
-        let messages = hooks.use_const(|| {
-            Arc::new(vec![RenderableMessage::user(
-                "restored-1",
-                "restored session row",
-            )])
-        });
-        let agent_definitions = hooks.use_const(|| Arc::new(AgentDefinitionsResult::default()));
-
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                // MessagesImpl reads AppState for the two expand flags.
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        View(flex_direction: FlexDirection::Column, width: main_screen_width) {
-                            #(memoized_messages(
-                                Arc::clone(&messages),
-                                0,
-                                false,
-                                false,
-                                false,
-                                cols,
-                                rows,
-                                ClassifierApprovalsState::default(),
-                                Arc::clone(&agent_definitions),
-                                None,
-                                Arc::new(std::collections::HashSet::new()),
-                                Arc::new(std::collections::HashSet::new()),
-                                Arc::new(Vec::new()),
-                            ))
-                            // Footer stand-in: keeps any layout bloat *between* the
-                            // transcript and the last row (like the real PromptInput),
-                            // where the inline trailing-blank-row trim cannot reach it.
-                            Text(content: "footer-probe")
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn LocalCommandUiRootProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
-        let current_theme = *theme::current();
-        let (cols, rows) = hooks.use_terminal_size();
-        if cols == 125 && rows == 41 {
-            system.exit();
-        }
-        let main_screen_width = cols.max(1) as u32;
-
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                // Settings' Status tab reads `state.settings`, strict since P7.
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        View(flex_direction: FlexDirection::Column, width: main_screen_width) {
-                            ClearScreenOnGeneration(generation: 0u64)
-                            Text(content: "transcript context stays visible".to_string())
-                            Settings(on_close: move |_| {}, default_tab: Some(SettingsTab::Status))
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn ImmediateLocalCommandUiDuringQueryProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
-        let current_theme = *theme::current();
-        let (cols, rows) = hooks.use_terminal_size();
-        if cols == 100 && rows == 30 {
-            system.exit();
-        }
-        let main_screen_width = cols.max(1) as u32;
-        let messages = Arc::new(vec![RenderableMessage::user(
-            "prompt-slow-query",
-            "slow query active smoke",
-        )]);
-
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        View(flex_direction: FlexDirection::Column, width: main_screen_width) {
-                            Messages(
-                                messages: Arc::clone(&messages),
-                                is_loading: true,
-                                verbose: false,
-                                screen: Screen::Prompt,
-                                hide_logo: false,
-                            )
-                            Settings(on_close: move |_| {}, default_tab: Some(SettingsTab::Status))
-                            PromptInput(
-                                on_submit: move |_| {},
-                                on_exit: move |_| {},
-                                is_local_command_ui_active: true,
-                                is_loading: true,
-                                permission_mode: crate::types::permissions::PermissionMode::Default,
-                                on_permission_mode_cycle: move |_| {},
-                            )
-                        }
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    fn slash_invocation(command_name: &str, args: &str) -> SlashCommandInvocation {
-        SlashCommandInvocation::new(command_name, args)
-    }
-
     fn env_lock() -> &'static TestEnvLock {
         &TEST_ENV_LOCK
     }
@@ -17970,25 +17425,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.previous_process);
         }
-    }
-
-    fn row_has_visible_cell(canvas: &Canvas, y: usize) -> bool {
-        (0..canvas.width()).any(|x| {
-            canvas
-                .cell(x, y)
-                .and_then(|cell| cell.text())
-                .is_some_and(|text| !text.trim().is_empty())
-        })
-    }
-
-    fn first_non_blank_row(canvas: &Canvas) -> Option<usize> {
-        (0..canvas.height()).find(|&y| row_has_visible_cell(canvas, y))
-    }
-
-    fn last_non_blank_row(canvas: &Canvas) -> Option<usize> {
-        (0..canvas.height())
-            .rev()
-            .find(|&y| row_has_visible_cell(canvas, y))
     }
 
     fn canvas_lines(canvas: &Canvas) -> Vec<String> {
@@ -18056,13 +17492,6 @@ mod tests {
             wait_for: wait_for.iter().map(|needle| needle.to_string()).collect(),
             same_line: false,
             send,
-        }
-    }
-
-    fn script_step_on_line(wait_for: &[&str], send: Vec<TerminalEvent>) -> ReplScriptStep {
-        ReplScriptStep {
-            same_line: true,
-            ..script_step(wait_for, send)
         }
     }
 
@@ -18435,41 +17864,6 @@ mod tests {
         crate::utils::config::clear_global_config_cache_for_testing();
         crate::keybindings::load_user_bindings::reset_keybinding_loader_for_testing();
         restore
-    }
-
-    fn write_stats_fixture(root: &std::path::Path) {
-        let project = root.join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        let now = chrono::Utc::now();
-        let later = now + chrono::Duration::minutes(5);
-        let rows = [
-            serde_json::json!({
-                "type": "user",
-                "timestamp": now.to_rfc3339(),
-                "message": { "role": "user", "content": "hello" }
-            }),
-            serde_json::json!({
-                "type": "assistant",
-                "timestamp": later.to_rfc3339(),
-                "message": {
-                    "role": "assistant",
-                    "model": "claude-sonnet-4-6",
-                    "usage": { "input_tokens": 1200, "output_tokens": 300 },
-                    "content": [{ "type": "text", "text": "hello" }]
-                }
-            }),
-        ];
-        std::fs::write(
-            project.join("stats-session.jsonl"),
-            format!(
-                "{}\n",
-                rows.iter()
-                    .map(serde_json::Value::to_string)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-        )
-        .unwrap();
     }
 
     fn write_resume_fixture(
@@ -18912,15 +18306,6 @@ mod tests {
         );
     }
 
-    fn spinner_input() -> ShowSpinnerInput {
-        ShowSpinnerInput {
-            local_command_ui_allows_spinner: true,
-            tool_use_confirm_queue_empty: true,
-            prompt_queue_empty: true,
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn processed_resume_matches_official_initial_props_and_outer_restore_stores() {
         crate::services::hooks::test_support::capture_no_settings_hooks();
@@ -19140,90 +18525,6 @@ mod tests {
                 "/{name}"
             );
         }
-    }
-
-    #[derive(Default, Props)]
-    struct LocalUiStateProbeProps {
-        slot: Option<Arc<Mutex<Option<State<Option<ActiveLocalCommandUi>>>>>>,
-    }
-
-    /// Holds a REPL-style `active_local_command_ui` state for
-    /// [`repl_set_local_ui_ignores_tools_under_a_local_command_ui_like_official`].
-    #[component]
-    fn LocalUiStateProbe(
-        props: &LocalUiStateProbeProps,
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let state = hooks.use_state(|| Option::<ActiveLocalCommandUi>::None);
-        if let Some(slot) = props.slot.as_ref() {
-            *slot.lock().unwrap() = Some(state);
-        }
-        element! { Text(content: "probe") }
-    }
-
-    /// Local command rows are `System(LocalCommand)` (CC
-    /// `createCommandInputMessage` breadcrumb + tagged stdout). The shared
-    /// history persists them; API normalization converts them to User text.
-    fn assert_local_command_rows(
-        messages: &[RenderableMessage],
-        command: &str,
-        args: &str,
-        output: &str,
-    ) {
-        assert_eq!(messages.len(), 2);
-        assert!(matches!(
-            &messages[0].kind,
-            RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. })
-                if content.contains(&format!("<command-name>/{command}</command-name>"))
-                    && content.contains(&format!("<command-args>{args}</command-args>"))
-        ));
-        assert!(matches!(
-            &messages[1].kind,
-            RenderableMessageKind::System(SystemMessage::LocalCommand { content, .. })
-                if content == &format!("<local-command-stdout>{output}</local-command-stdout>")
-        ));
-    }
-
-    /// CC `processSlashCommand.tsx:792-801` with `:668-681`: a local command
-    /// UI's default-display onDone leaves the caveat, then a user command row
-    /// and a user stdout row; none of the three is a system `local_command`.
-    fn assert_default_on_done_rows(model_messages: &[Message], command: &str, stdout: &str) {
-        let text = |message: &Message| match message {
-            Message::User(user) => match user.first_content_block() {
-                Some(UserContent::Text(text) | UserContent::MetaText(text)) => Some(text.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
-        let stdout_at = model_messages
-            .iter()
-            .position(|message| {
-                text(message).is_some_and(|text| {
-                    text.starts_with("<local-command-stdout>") && text.contains(stdout)
-                })
-            })
-            .unwrap_or_else(|| panic!("no user stdout row: {model_messages:?}"));
-        assert!(stdout_at >= 2, "{model_messages:?}");
-        assert!(
-            text(&model_messages[stdout_at - 1]).is_some_and(
-                |text| text.contains(&format!("<command-name>/{command}</command-name>"))
-            ),
-            "{model_messages:?}"
-        );
-        assert!(
-            text(&model_messages[stdout_at - 2]).is_some_and(|text| text.contains(&format!(
-                "<{}>",
-                crate::constants::xml::LOCAL_COMMAND_CAVEAT_TAG
-            ))),
-            "{model_messages:?}"
-        );
-        assert!(
-            !model_messages.iter().any(|message| matches!(
-                message,
-                Message::System(SystemMessage::LocalCommand { .. })
-            )),
-            "{model_messages:?}"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -19721,20 +19022,6 @@ mod tests {
         assert!(third.loaded_nested_memory_paths.is_empty());
     }
 
-    /// An assistant message calling Bash with `command`.
-    fn bash_tool_use_message(id: &str, command: &str) -> Message {
-        let mut raw = crate::utils::messages::create_assistant_message_value(String::new());
-        raw["message"]["content"] = json!([{
-            "type": "tool_use",
-            "id": id,
-            "name": "Bash",
-            "input": {"command": command},
-        }]);
-        crate::utils::conversation::into_typed_messages(vec![raw])
-            .pop()
-            .expect("one message")
-    }
-
     fn held_query_handle(
         id: &str,
     ) -> (
@@ -19757,9 +19044,6 @@ mod tests {
     #[derive(Clone, Copy)]
     pub(super) struct TurnClockRefs {
         pub(super) loading_start_time: iocraft::hooks::Ref<u64>,
-        pub(super) total_paused_ms: iocraft::hooks::Ref<u64>,
-        pub(super) pause_start_time: iocraft::hooks::Ref<Option<u64>>,
-        pub(super) swarm_start_time: iocraft::hooks::Ref<Option<u64>>,
     }
 
     /// Hands a test the REPL's turn clock (CC `REPL.tsx:1353-1395`), so it
@@ -19870,36 +19154,6 @@ mod tests {
         (store, keys, app, events)
     }
 
-    /// The input row: the last prompt line on screen, under the transcript.
-    fn input_row(frame: &Canvas) -> String {
-        canvas_lines(frame)
-            .into_iter()
-            .rev()
-            .find(|line| line.trim_start().starts_with(PROMPT_MODE_CHAR))
-            .unwrap_or_default()
-    }
-
-    /// Types `text` and submits it once it is in the input row, then waits
-    /// for the row to clear: whoever took the input has had it by then.
-    /// Returns the frame the row cleared in.
-    async fn type_and_submit(
-        frames: &mut std::pin::Pin<Box<impl futures::Stream<Item = Canvas>>>,
-        keys: &async_channel::Sender<TerminalEvent>,
-        text: &str,
-    ) -> Canvas {
-        for event in typed_chars(text) {
-            keys.try_send(event).unwrap();
-        }
-        while !input_row(&frames.next().await.expect("the REPL ended")).contains(text) {}
-        keys.try_send(key(KeyCode::Enter)).unwrap();
-        loop {
-            let frame = frames.next().await.expect("the REPL ended");
-            if !input_row(&frame).contains(text) {
-                return frame;
-            }
-        }
-    }
-
     /// The text of the next frame from `frames` that satisfies `accept`,
     /// within [`REPL_SCRIPT_MAX_FRAMES`]; the last frame seen is dumped
     /// otherwise.
@@ -19918,19 +19172,6 @@ mod tests {
             }
         }
         panic!("no frame matched in {REPL_SCRIPT_MAX_FRAMES} frames; last frame=\n{last}");
-    }
-
-    /// An assistant message holding one Bash `tool_use` with no result yet.
-    fn bash_tool_use(id: &str, command: &str) -> Message {
-        let mut tool_use = crate::utils::messages::create_assistant_message(String::new());
-        tool_use.content = vec![crate::types::message::AssistantContent::ToolUse(
-            crate::types::message::ToolUseBlock {
-                id: crate::types::ids::ToolUseId(id.to_string()),
-                name: "Bash".to_string(),
-                input: serde_json::json!({"command": command}),
-            },
-        )];
-        Message::Assistant(tool_use)
     }
 
     #[derive(Default, Props)]
@@ -20074,38 +19315,6 @@ mod tests {
             other => panic!("the agent task is gone: {other:?}"),
         }
         crate::bootstrap::state::switch_session(&previous_session_id, previous_project_dir);
-    }
-
-    /// A REPL with the default keybindings over `store`, and keys to drive it.
-    fn repl_with_keybindings(
-        store: &crate::state::store::AppStore,
-    ) -> (
-        AnyElement<'static>,
-        async_channel::Sender<TerminalEvent>,
-        async_channel::Receiver<TerminalEvent>,
-    ) {
-        let app = element! {
-            ContextProvider(value: Context::owned(
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings()
-            )) {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    IsolatedRepl(app_store: Some(store.clone()))
-                }
-            }
-        }
-        .into_any();
-        let (keys, events) = async_channel::unbounded();
-        (app, keys, events)
-    }
-
-    /// The text drawn inverted.
-    fn inverted_text(canvas: &Canvas) -> String {
-        (0..canvas.height())
-            .flat_map(|y| (0..canvas.width()).map(move |x| (x, y)))
-            .filter_map(|(x, y)| canvas.cell(x, y))
-            .filter(|cell| cell.text_style().is_some_and(|style| style.invert))
-            .filter_map(|cell| cell.text())
-            .collect()
     }
 
     /// CC `REPL.tsx:1362-1374` (INC-4549): the render that first sees the

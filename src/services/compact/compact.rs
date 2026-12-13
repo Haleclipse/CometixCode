@@ -1419,10 +1419,7 @@ fn finalize_compaction_result(
 mod tests {
     use super::*;
     use crate::types::message::{AssistantMessage, UserMessage};
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, IsolatedProjectSettings, TEST_ENV_LOCK,
-    };
+    use crate::utils::test_env::{EnvVarGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
 
     /// What a compaction reports through the three context callbacks CC's
     /// REPL installs (`REPL.tsx:3257`, `:3272-3295`).

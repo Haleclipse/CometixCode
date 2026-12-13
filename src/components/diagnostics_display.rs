@@ -89,27 +89,7 @@ pub fn diagnostics_display_file_heading(uri: &str, cwd: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::lsp::types::{Diagnostic, DiagnosticPosition, DiagnosticRange};
     use std::path::PathBuf;
-
-    fn diagnostic(message: &str) -> Diagnostic {
-        Diagnostic {
-            message: message.to_string(),
-            severity: "Error".to_string(),
-            range: DiagnosticRange {
-                start: DiagnosticPosition {
-                    line: 4,
-                    character: 2,
-                },
-                end: DiagnosticPosition {
-                    line: 4,
-                    character: 5,
-                },
-            },
-            source: Some("rust".to_string()),
-            code: Some("E0425".to_string()),
-        }
-    }
 
     #[test]
     fn diagnostics_display_file_heading_matches_official_uri_labels() {

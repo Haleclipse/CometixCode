@@ -272,39 +272,6 @@ impl LogoDisplayData {
             .is_some(),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn fixture() -> Self {
-        Self {
-            version: "1.2.3".to_string(),
-            cwd: "/code/claude".to_string(),
-            billing_type: "API Usage Billing".to_string(),
-            model_display_name: "Default (recommended)".to_string(),
-            agent_name: None,
-            username: None,
-            organization_name: None,
-            show_project_onboarding: false,
-            project_onboarding_steps: Vec::new(),
-            recent_activity: Vec::new(),
-            has_release_notes: false,
-            release_notes: Vec::new(),
-            show_overage_credit_upsell: false,
-            overage_credit_amount: None,
-            emergency_tip: TipOfFeed::default(),
-            last_shown_emergency_tip: None,
-            opus_1m_merge_enabled: false,
-            opus_1m_merge_seen_count: 0,
-            voice_feature_enabled: false,
-            voice_mode_enabled: false,
-            settings_voice_enabled: false,
-            voice_notice_seen_count: 0,
-            company_announcement: None,
-            show_sandbox_status: false,
-            tmux_session: None,
-            tmux_prefix: None,
-            tmux_prefix_conflicts: false,
-        }
-    }
 }
 
 #[derive(Default, Props)]
@@ -954,34 +921,6 @@ pub(crate) fn display_width(text: &str) -> usize {
 mod tests {
     use super::*;
     use crate::utils::theme;
-
-    fn render_variant(mode: LogoLayoutMode, columns: usize) -> String {
-        render_variant_with_data(mode, columns, LogoDisplayData::fixture())
-    }
-
-    fn render_variant_with_data(
-        mode: LogoLayoutMode,
-        columns: usize,
-        data: LogoDisplayData,
-    ) -> String {
-        render_variant_with_guest_passes(mode, columns, data, false)
-    }
-
-    fn render_variant_with_guest_passes(
-        mode: LogoLayoutMode,
-        columns: usize,
-        data: LogoDisplayData,
-        show_guest_passes_upsell: bool,
-    ) -> String {
-        let current_theme = *theme::current();
-        let canvas = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                #(official_logo_variant(mode, columns, data, show_guest_passes_upsell))
-            }
-        }
-        .render(Some(columns));
-        canvas.to_string()
-    }
 
     /// CC `LogoV2.tsx:132-144` with `CondensedLogo.tsx:41-48`: a sighting is
     /// counted once — by CondensedLogo in condensed mode, LogoV2 skipping it

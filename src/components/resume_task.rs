@@ -377,29 +377,6 @@ mod tests {
     use super::*;
     use crate::utils::theme;
 
-    fn session(id: &str, title: &str, updated_at: &str, repo: Option<(&str, &str)>) -> CodeSession {
-        CodeSession {
-            id: id.to_string(),
-            title: title.to_string(),
-            updated_at: updated_at.to_string(),
-            repo: repo.map(|(owner, name)| CodeSessionRepo {
-                owner_login: owner.to_string(),
-                name: name.to_string(),
-                default_branch: None,
-            }),
-        }
-    }
-
-    fn render(state: ResumeTaskState) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ResumeTask(state: state)
-            }
-        }
-        .render(Some(140))
-        .to_string()
-    }
-
     /// CC `ResumeTask.tsx:51`, `:159`, `:174`: the cancel key is the
     /// configured `confirm:no` binding.
     #[test]

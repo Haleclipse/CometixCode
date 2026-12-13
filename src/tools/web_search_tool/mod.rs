@@ -777,7 +777,6 @@ impl crate::tool::ToolCall for WebSearchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[test]
     fn web_search_tool_schema_for_server_tool_matches_official_shape() {

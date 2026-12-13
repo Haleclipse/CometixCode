@@ -1981,29 +1981,6 @@ mod tests {
     use crate::utils::test_env::{
         AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
     };
-    use std::io::Write;
-
-    fn tool(name: &str) -> Tool {
-        Tool {
-            name: name.to_string(),
-            input_schema: serde_json::json!({"type": "object"}),
-            strict: Some(true),
-            ..Default::default()
-        }
-    }
-
-    fn hook_command(command: &str) -> crate::services::hooks::HookCommand {
-        crate::services::hooks::HookCommand {
-            command: command.to_string(),
-            shell: None,
-            timeout: Some(5.0),
-            condition: None,
-            status: None,
-            once: None,
-            is_async: None,
-            async_rewake: None,
-        }
-    }
 
     #[test]
     fn agent_system_prompt_uses_cwd_override_for_worktree_env_details() {
@@ -3371,23 +3348,6 @@ mod tests {
             agent_get_app_state(parent.app_store.clone(), None, None, false, false, None);
         let read = foreground.0.as_ref().unwrap()();
         assert!(std::sync::Arc::ptr_eq(&read, &store.get()));
-    }
-
-    fn user_text(text: &str) -> Message {
-        Message::User(UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text(text.to_string().into())],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })
     }
 
     fn read_file_state_root(label: &str) -> std::path::PathBuf {

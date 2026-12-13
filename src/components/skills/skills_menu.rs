@@ -266,7 +266,6 @@ pub fn SkillsMenu<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     fn skill(
         name: &str,

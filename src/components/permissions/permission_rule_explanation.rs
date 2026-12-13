@@ -240,21 +240,8 @@ pub fn PermissionRuleExplanation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::permissions::{
-        PermissionBehavior, PermissionRule, PermissionRuleSource, PermissionRuleValue,
-    };
     use crate::utils::test_env::TEST_ENV_LOCK;
     use crate::utils::theme;
-
-    fn ask_rule(source: PermissionRuleSource, content: &str) -> PermissionDecisionReason {
-        PermissionDecisionReason::Rule {
-            rule: PermissionRule {
-                source,
-                rule_behavior: PermissionBehavior::Ask,
-                rule_value: PermissionRuleValue::new("Bash", Some(content.to_string())),
-            },
-        }
-    }
 
     /// Maps to: CC `PermissionRuleExplanation.tsx:33-42` + `:99-109` — the
     /// auto-mode classifier arm builds

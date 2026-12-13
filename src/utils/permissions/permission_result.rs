@@ -29,7 +29,6 @@ mod tests {
     use crate::types::permissions::{
         PermissionBehavior, PermissionRule, PermissionRuleSource, PermissionRuleValue,
     };
-    use indexmap::IndexMap;
 
     #[test]
     fn permission_decision_reason_serializes_official_rule_shape() {

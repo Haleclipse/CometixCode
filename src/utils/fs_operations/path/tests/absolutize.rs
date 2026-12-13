@@ -3,8 +3,6 @@ use super::test_utils::assert_eq_str;
 #[cfg(target_family = "windows")]
 use super::test_utils::pb;
 use std::path::PathBuf;
-#[cfg(any(target_family = "unix", target_family = "windows"))]
-use std::{borrow::Cow, path::Path};
 
 fn get_cwd() -> PathBuf {
     std::env::current_dir().unwrap()

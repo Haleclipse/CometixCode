@@ -5871,13 +5871,8 @@ mod tests {
         assert!(!same("file:///etc/passwd"));
     }
 
-    /// The stand-in's RFC 8414 metadata with a revocation endpoint at
-    /// `/revoke`, which answers 200, and `extra` merged in.
-    fn serve_revocation(server: &crate::utils::test_env::FakeOAuthServer, extra: Value) {
-        serve_revocation_at(server, "GET /.well-known/oauth-authorization-server", extra);
-    }
-
-    /// [`serve_revocation`] with the metadata at `route` alone.
+    /// The stand-in's RFC 8414 metadata, at `route` alone, with a revocation
+    /// endpoint at `/revoke`, which answers 200, and `extra` merged in.
     fn serve_revocation_at(
         server: &crate::utils::test_env::FakeOAuthServer,
         route: &str,
@@ -6226,10 +6221,6 @@ mod tests {
 
         fn flow(&self, options: McpOAuthFlowOptions) -> anyhow::Result<()> {
             block_on(perform_mcp_oauth_flow("docs", &self.config, options))
-        }
-
-        fn id_token_cached(&self) -> bool {
-            crate::services::mcp::xaa_idp_login::get_cached_idp_id_token(&self.issuer).is_some()
         }
     }
 

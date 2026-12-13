@@ -150,40 +150,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use crate::utils::theme;
 
-    #[derive(Default, Props)]
-    struct MaskProbeProps {
-        mask: String,
-    }
-
-    #[component]
-    fn MaskProbe(props: &MaskProbeProps, mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let value = hooks.use_state(|| "sk-ant-oat01-secret-tail42".to_string());
-        let cursor = hooks.use_state(|| 0usize);
-        element! {
-            TextInput(value: Some(value), cursor_offset: Some(cursor), focus: true,
-                show_cursor: true, columns: 60usize, mask: props.mask.clone())
-        }
-    }
-
-    #[component]
-    fn TextInputHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let value = hooks.use_state(|| String::new());
-        let cursor_offset = hooks.use_state(|| 0usize);
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                TextInput(
-                    value: value,
-                    cursor_offset: cursor_offset,
-                    focus: true,
-                    multiline: true,
-                    columns: 40usize,
-                    show_cursor: true,
-                    placeholder: Some("Ask Claude".to_string()),
-                )
-            }
-        }
-    }
-
     #[component]
     fn EscapePassthroughCtrlCProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let value = hooks.use_state(|| "nonempty".to_string());

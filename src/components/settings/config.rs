@@ -2303,24 +2303,6 @@ mod tests {
         chalk::Chalk::new().bold().apply(value)
     }
 
-    fn summary_for(
-        changes: &ConfigChanges,
-        config: &GlobalConfig,
-        initial_config: &GlobalConfig,
-    ) -> Vec<String> {
-        config_close_summary(&CloseSummaryState {
-            changes,
-            config,
-            initial_config,
-            output_style: "default",
-            initial_output_style: "default",
-            language: None,
-            initial_language: None,
-            auto_updates_channel: None,
-            initial_auto_updates_channel: None,
-        })
-    }
-
     /// CC `:231`: `{ ...prev, [key]: value }` keeps an existing key in place;
     /// `onChangeMainModelConfig` moves `model` last (`:328-331`).
     #[test]
@@ -2349,33 +2331,6 @@ mod tests {
     }
 
     #[component]
-    fn ConfigHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        use crate::components::design_system::theme_provider::{ThemeProvider, ThemeSaveHandler};
-        let keybinding_runtime =
-            crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-                &mut hooks,
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-            );
-        element! {
-            ContextProvider(value: Context::owned(keybinding_runtime)) {
-
-                // Config always renders under the root ThemeProvider, whose
-                // preview the Theme submenu drives.
-                ThemeProvider(
-                    initial_state: Some(ThemeSetting::Named(ThemeName::Dark)),
-                    on_theme_save: Some(std::sync::Arc::new(|_| {}) as ThemeSaveHandler),
-                ) {
-                    crate::state::app_state::AppStateProvider(
-                        children: crate::state::app_state::ProviderChildren::new(|| element! {
-                            Config(max_visible: Some(12u32), header_focused: false)
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-    }
-
-    #[component]
     fn ConfigRemappedAcceptHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let current_theme = *theme::current();
         let mut bindings = crate::keybindings::default_bindings::default_bindings();
@@ -2401,125 +2356,6 @@ mod tests {
                     crate::state::app_state::AppStateProvider(
                         children: crate::state::app_state::ProviderChildren::new(|| element! {
                             Config(max_visible: Some(12u32), header_focused: false)
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-    }
-
-    #[component]
-    fn ConfigRuntimeDisplayHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let keybinding_runtime =
-            crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-                &mut hooks,
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-            );
-        let test_store = hooks.use_const(|| {
-            let mut settings = SettingsJson::default();
-            settings.prefers_reduced_motion = Some(true);
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = Arc::new(settings);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(keybinding_runtime)) {
-
-                ContextProvider(value: Context::owned(current_theme)) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(test_store.clone()),
-                        children: crate::state::app_state::ProviderChildren::new(|| element! {
-                            Config(max_visible: Some(12u32), header_focused: false)
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-    }
-
-    #[component]
-    fn ConfigRuntimeDisplaySpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let keybinding_runtime =
-            crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-                &mut hooks,
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-            );
-        let test_store = hooks.use_const(|| {
-            let mut settings = SettingsJson::default();
-            settings.prefers_reduced_motion = Some(false);
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = Arc::new(settings);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(keybinding_runtime)) {
-
-                ContextProvider(value: Context::owned(current_theme)) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(test_store.clone()),
-                        children: crate::state::app_state::ProviderChildren::new(|| element! {
-                            View(flex_direction: FlexDirection::Column) {
-                                Config(max_visible: Some(4u32), header_focused: false)
-                                crate::components::spinner::SpinnerWithVerb(message: "Thinking".to_string())
-                            }
-                        }.into_any()),
-                    )
-                }
-            }
-        }
-    }
-
-    #[component]
-    fn ConfigPromptFooterHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let current_theme = *theme::current();
-        let keybinding_runtime =
-            crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-                &mut hooks,
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-            );
-        let test_store = hooks.use_const(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.verbose = false;
-            crate::state::store::AppStore::new(initial, None)
-        });
-        // CC: Notifications derives tokenUsage from its messages prop
-        // (Notifications.tsx:80-83), not from AppState.
-        let messages = hooks.use_const(|| {
-            Arc::new(vec![crate::types::message::Message::Assistant(
-                crate::types::message::AssistantMessage {
-                    uuid: uuid::Uuid::new_v4().to_string(),
-                    timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::AssistantContent::Text("hi".into())],
-                    model: Some("claude".into()),
-                    stop_reason: None,
-                    usage: Some(crate::types::message::TokenUsage {
-                        input_tokens: 40,
-                        output_tokens: 2,
-                        ..Default::default()
-                    }),
-                },
-            )])
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(keybinding_runtime)) {
-
-                ContextProvider(value: Context::owned(current_theme)) {
-                    crate::state::app_state::AppStateProvider(
-                        prebuilt_store: Some(test_store.clone()),
-                        children: crate::state::app_state::ProviderChildren::new(move || element! {
-                            View(flex_direction: FlexDirection::Column) {
-                                Config(max_visible: Some(8u32), header_focused: false)
-                                crate::components::prompt_input::notifications::Notifications(
-                                    messages: messages.clone(),
-                                    suppressed: false,
-                                    inline: true,
-                                )
-                            }
                         }.into_any()),
                     )
                 }
@@ -2615,13 +2451,6 @@ mod tests {
             .collect()
     }
 
-    fn find_text(canvas: &Canvas, needle: &str) -> Option<(usize, usize)> {
-        canvas_lines(canvas)
-            .into_iter()
-            .enumerate()
-            .find_map(|(y, line)| line.find(needle).map(|x| (x, y)))
-    }
-
     /// Plays `events` into `app` one per frame, as a terminal delivers them
     /// (keybinding actions and raw search or picker input are separate
     /// consumers, and retained state commits between keys), then exits;
@@ -2635,36 +2464,9 @@ mod tests {
         play_keys(app, size, KeyBatch::each(events)).frames
     }
 
-    fn render_with_config(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
-        play_events(element!(ConfigHarness).into_any(), size, events)
-    }
-
-    fn render_with_runtime_spinner(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
-        play_events(
-            element!(ConfigRuntimeDisplaySpinnerHarness).into_any(),
-            size,
-            events,
-        )
-    }
-
-    fn render_with_prompt_footer(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
-        play_events(element!(ConfigPromptFooterHarness).into_any(), size, events)
-    }
-
     fn render_with_settings_override(events: Vec<TerminalEvent>, size: (u16, u16)) -> Vec<Canvas> {
         play_events(
             element!(ConfigSettingsOverrideHarness).into_any(),
-            size,
-            events,
-        )
-    }
-
-    fn render_with_auto_updates_disabled_config(
-        events: Vec<TerminalEvent>,
-        size: (u16, u16),
-    ) -> Vec<Canvas> {
-        play_events(
-            element!(ConfigAutoUpdatesDisabledHarness).into_any(),
             size,
             events,
         )
@@ -2674,24 +2476,8 @@ mod tests {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
 
-    fn ctrl_char(ch: char) -> TerminalEvent {
-        let mut event = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(ch));
-        event.modifiers = KeyModifiers::CONTROL;
-        TerminalEvent::Key(event)
-    }
-
     fn text_events(text: &str) -> Vec<TerminalEvent> {
         text.chars().map(|ch| press(KeyCode::Char(ch))).collect()
-    }
-
-    fn render_text_with_events(events: Vec<TerminalEvent>) -> String {
-        let canvases = render_with_config(events, (100, 24));
-        canvas_lines(
-            canvases
-                .last()
-                .expect("mock render should produce a canvas"),
-        )
-        .join("\n")
     }
 
     fn render_remapped_accept_text(events: Vec<TerminalEvent>) -> String {
@@ -2708,44 +2494,10 @@ mod tests {
         .join("\n")
     }
 
-    fn render_auto_updates_disabled_text_with_events(events: Vec<TerminalEvent>) -> String {
-        let canvases = render_with_auto_updates_disabled_config(events, (100, 24));
-        canvas_lines(
-            canvases
-                .last()
-                .expect("mock render should produce a canvas"),
-        )
-        .join("\n")
-    }
-
     fn env_lock() -> &'static TestEnvLock {
         // Share the crate-wide env test lock: settings/items tests mutate the
         // same auto-update env variables and must serialize across modules.
         &TEST_ENV_LOCK
-    }
-
-    /// Moves the process cwd and pins `getCwd()` (the output-style picker
-    /// reads `getAllOutputStyles(getCwd())`) to the same directory.
-    struct CurrentDirGuard {
-        previous: PathBuf,
-        _project: crate::utils::test_env::PinnedProjectDir,
-    }
-
-    impl CurrentDirGuard {
-        fn set(path: &PathBuf) -> Self {
-            let previous = std::env::current_dir().unwrap();
-            std::env::set_current_dir(path).unwrap();
-            Self {
-                previous,
-                _project: crate::utils::test_env::PinnedProjectDir::at(path),
-            }
-        }
-    }
-
-    impl Drop for CurrentDirGuard {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.previous).unwrap();
-        }
     }
 
     #[derive(Debug)]
@@ -3257,21 +3009,6 @@ mod tests {
         canvas_lines(canvases.last().unwrap()).join("\n")
     }
 
-    /// Opens the Model submenu and, once the picker shows, plays `keys`, one
-    /// per frame (as `drive_output_style_submenu_text`).
-    fn drive_model_submenu_text(keys: Vec<TerminalEvent>) -> String {
-        let mut open = text_events("model");
-        open.push(press(KeyCode::Enter));
-        open.push(press(KeyCode::Char(' ')));
-        let mut batches: Vec<_> = open.into_iter().map(|event| (None, vec![event])).collect();
-        let mut keys = keys.into_iter();
-        batches.push((Some("Select model"), keys.next().into_iter().collect()));
-        batches.extend(keys.map(|event| (None, vec![event])));
-        let canvases =
-            drive_harness_waiting(element!(ConfigWithProviderEchoHarness).into_any(), batches);
-        canvas_lines(canvases.last().unwrap()).join("\n")
-    }
-
     /// The model list's second entry, which Down then Enter selects: CC
     /// `modelOptions.ts:325-341` (first-party pay-as-you-go: Sonnet 1M after
     /// the default) and `:272-288` (internal: merged Opus 1M). The row shows
@@ -3748,22 +3485,6 @@ mod tests {
             )
         }
 
-        /// The last settled canvas after `events`, for cell styles.
-        fn play_settled_canvas(&self, events: Vec<TerminalEvent>) -> Canvas {
-            play_keys(
-                element!(ConfigWriteHarness(
-                    store: Some(self.store.clone()),
-                    closes: Some(self.closes.clone()),
-                ))
-                .into_any(),
-                (140, 60),
-                KeyBatch::each(events),
-            )
-            .settled
-            .pop()
-            .expect("a settled frame")
-        }
-
         fn play_settled_mounted(
             &self,
             events: Vec<TerminalEvent>,
@@ -4001,17 +3722,6 @@ mod tests {
         assert_eq!(fixture.closes(), vec![dismissed()]);
     }
 
-    fn select_second_model() -> Vec<TerminalEvent> {
-        let mut events = text_events("model");
-        events.extend([
-            press(KeyCode::Enter),
-            press(KeyCode::Char(' ')),
-            press(KeyCode::Down),
-            press(KeyCode::Enter),
-        ]);
-        events
-    }
-
     /// CC `:1486-1521`: Escape writes the touched settings keys back from the
     /// per-source snapshots; keys the snapshots lacked are deleted.
     #[test]
@@ -4074,15 +3784,13 @@ mod tests {
 
     /// The keys that put the Thinking mode row first in the list and then
     /// press it `toggles` times; the settled frame after the `n`th toggle is
-    /// at `THINKING_KEYS_BEFORE_TOGGLE + n`.
+    /// at `"thinking".len() + 1 + n`.
     fn thinking_toggles(toggles: usize) -> Vec<TerminalEvent> {
         let mut events = text_events("thinking");
         events.push(press(KeyCode::Enter));
         events.extend(std::iter::repeat_with(|| press(KeyCode::Char(' '))).take(toggles));
         events
     }
-
-    const THINKING_KEYS_BEFORE_TOGGLE: usize = "thinking".len() + 1;
 
     fn shows_thinking_warning(frame: &str) -> bool {
         frame.contains("Changing thinking mode mid-conversation will increase latency")
@@ -4266,30 +3974,6 @@ mod tests {
         let hidden = fixture.play_settled(text_events("diff"), false);
         let last = hidden.last().unwrap();
         assert!(row_line(last, "Diff tool").is_none(), "{last}");
-    }
-
-    /// The cell where `needle` first starts on the canvas.
-    fn cell_of(canvas: &Canvas, needle: &str) -> (usize, usize) {
-        canvas_lines(canvas)
-            .iter()
-            .enumerate()
-            .find_map(|(y, line)| {
-                line.find(needle)
-                    .map(|byte| (line[..byte].chars().count(), y))
-            })
-            .unwrap_or_else(|| panic!("{needle:?} not on the canvas"))
-    }
-
-    fn cell_style(
-        canvas: &Canvas,
-        x: usize,
-        y: usize,
-        test: impl Fn(&iocraft::CanvasTextStyle) -> bool,
-    ) -> bool {
-        canvas
-            .cell(x, y)
-            .and_then(|cell| cell.text_style())
-            .is_some_and(test)
     }
 
     audience_tests!(#[test] fn config_auto_mode_opt_in_shows_the_plan_row_and_the_auto_option);

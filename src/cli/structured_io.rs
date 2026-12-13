@@ -333,22 +333,6 @@ impl SdkControlBridge {
         }
     }
 
-    /// A `can_use_tool` request for `tool_use_id` waiting on `sender`, as
-    /// [`request_sdk_tool_permission`] registers one.
-    #[cfg(test)]
-    pub(super) fn register_permission_request_for_test(
-        &self,
-        request_id: &str,
-        tool_use_id: &str,
-        sender: async_channel::Sender<ControlResponseInput>,
-    ) {
-        assert!(self.register_pending(request_id, sender));
-        self.permission_tool_use_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(request_id.to_string(), tool_use_id.to_string());
-    }
-
     /// Whether the tool use's permission request was answered or aborted
     /// (CC `resolvedToolUseIds.has`, `:388`).
     pub(super) fn is_resolved_tool_use_id(&self, tool_use_id: &str) -> bool {

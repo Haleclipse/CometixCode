@@ -664,38 +664,6 @@ fn render_system(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
-
-    fn render_prompt(text: &str, is_meta: bool) -> String {
-        let message = RenderableMessage::user_block(
-            "prompt",
-            if is_meta {
-                crate::types::message::UserContent::MetaText(text.to_string().into())
-            } else {
-                crate::types::message::UserContent::Text(text.to_string().into())
-            },
-        );
-        // A prompt row reads AppState (UserPromptMessage's brief layout).
-        let row = crate::state::app_state::test_app_state_root(move || {
-            element!(Message(message: message.clone())).into_any()
-        });
-        futures::executor::block_on(async move {
-            element! {
-                ContextProvider(
-                    value: Context::owned(*crate::utils::theme::get_theme(
-                        crate::utils::theme::ThemeName::Dark,
-                    )),
-                ) {
-                    #(Some(row))
-                }
-            }
-            .mock_terminal_render_loop(MockTerminalConfig::default())
-            .next()
-            .await
-            .expect("message frame")
-            .to_string()
-        })
-    }
 
     /// CC `Message.tsx:444-447`: a `redacted_thinking` block renders its
     /// `✻ Thinking…` placeholder only in transcript mode or verbose; on the

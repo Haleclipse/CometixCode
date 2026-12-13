@@ -94,7 +94,7 @@ impl<A: 'static> Signal<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     /// CC's `for (const listener of listeners)` over a live `Set`: `a`
     /// deletes `b` and adds `c` mid-emit, and Node and Bun both call

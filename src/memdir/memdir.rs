@@ -502,8 +502,6 @@ fn display_memory_dir(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-    use std::path::PathBuf;
 
     #[test]
     fn truncate_entrypoint_content_warns_on_byte_cap_at_line_boundary() {
@@ -516,12 +514,5 @@ mod tests {
         assert!(truncation.content.contains("index entries are too long"));
         assert!(!truncation.content.contains("keep-out"));
         assert!(truncation.content.is_char_boundary(MAX_ENTRYPOINT_BYTES));
-    }
-
-    fn temp_memory_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("cometix-memdir-{name}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 }

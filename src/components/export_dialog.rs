@@ -383,7 +383,7 @@ fn ExportDialogSelect<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{CLIPBOARD_OFF_SYSTEM, in_child_process};
+    use crate::utils::test_env::in_child_process;
     use crate::utils::test_render::{KeyBatch, play_keys};
     use std::sync::{Arc, Mutex};
 

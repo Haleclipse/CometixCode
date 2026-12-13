@@ -241,8 +241,6 @@ mod tests {
     use super::super::HookConfigEntry;
     use super::*;
     use crate::services::hooks::{HookCommand, HooksConfig, test_support::registered_config};
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::FeatureOverrideGuard;
 
     /// Test-side shim: fixtures stay in the settings-shaped `HooksConfig` (so
     /// they can be mutated field-by-field) and are folded into the

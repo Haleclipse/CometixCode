@@ -380,7 +380,6 @@ mod tests {
     use super::test_support::ExitOnceSized;
     use super::*;
     use crate::tasks::in_process_teammate_task::InProcessTeammateTaskState;
-    use crate::tasks::local_agent_task::{AgentProgress, ToolActivity};
     use futures::StreamExt;
 
     fn teammate(name: &str) -> InProcessTeammateTaskState {
@@ -389,16 +388,6 @@ mod tests {
             name,
             "team",
         )
-    }
-
-    fn activity(description: &str, is_search: bool, is_read: bool) -> ToolActivity {
-        ToolActivity {
-            tool_name: "Read".to_string(),
-            input: serde_json::Value::Null,
-            activity_description: Some(description.to_string()),
-            is_search,
-            is_read,
-        }
     }
 
     #[derive(Default)]
@@ -436,13 +425,6 @@ mod tests {
         })
     }
 
-    fn row(text: &str, prefix: &str) -> String {
-        text.lines()
-            .find(|line| line.trim_start().starts_with(prefix))
-            .map(|line| line.trim().to_string())
-            .unwrap_or_default()
-    }
-
     fn assistant(content: Vec<AssistantContent>) -> Message {
         Message::Assistant(crate::types::message::AssistantMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
@@ -460,22 +442,6 @@ mod tests {
             name: name.to_string(),
             input,
         })
-    }
-
-    fn reader() -> InProcessTeammateTaskState {
-        let mut reader = teammate("reader");
-        reader.progress = Some(AgentProgress {
-            tool_use_count: 3,
-            token_count: 12_345,
-            last_activity: Some(activity("Reviewing patch", false, false)),
-            recent_activities: vec![
-                activity("a", false, true),
-                activity("b", false, true),
-                activity("c", true, false),
-            ],
-            summary: None,
-        });
-        reader
     }
 
     /// A preview line is up to 80 columns behind an 8-column prefix: in a

@@ -1440,10 +1440,9 @@ mod tests {
         }
     }
 
-    /// What the harness drew: the end state (`settled.last()`) and the last
-    /// frame, whose answer list also shows an answer repeated on exit.
+    /// What the harness drew: the last frame, whose answer list also shows
+    /// an answer repeated on exit.
     struct Played {
-        settled: String,
         last: String,
     }
 
@@ -1461,7 +1460,6 @@ mod tests {
 
     fn played(played: crate::utils::test_render::Played) -> Played {
         Played {
-            settled: played.settled.last().expect("a frame").to_string(),
             last: played.frames.last().expect("a frame").to_string(),
         }
     }
@@ -1482,21 +1480,6 @@ mod tests {
         crate::bootstrap::state::set_needs_plan_mode_exit_attachment(false);
         crate::bootstrap::state::set_needs_auto_mode_exit_attachment(false);
         crate::utils::permissions::auto_mode_state::set_auto_mode_active(false);
-    }
-
-    /// `(hasExitedPlanMode, needsPlanModeExitAttachment)`.
-    fn exit_state() -> (bool, bool) {
-        (
-            crate::bootstrap::state::has_exited_plan_mode_in_session(),
-            crate::bootstrap::state::needs_plan_mode_exit_attachment(),
-        )
-    }
-
-    fn session_mode(mode: PermissionMode) -> PermissionUpdate {
-        PermissionUpdate::SetMode {
-            destination: PermissionUpdateDestination::Session,
-            mode,
-        }
     }
 
     /// Esc then Enter in one read on the "No" row with feedback typed: the
@@ -1602,68 +1585,6 @@ mod tests {
         }))
         .expect("the edited plan shown");
         assert!(!frame.contains("Plan body"), "frame=\n{frame}");
-    }
-
-    /// A dangerous allow rule auto mode strips (`permissionSetup.ts`
-    /// `findDangerousClassifierPermissions`).
-    fn python_rule() -> PermissionRuleValue {
-        PermissionRuleValue::new("Bash", Some("python:*".to_string()))
-    }
-
-    fn allow_rules(store: &crate::state::store::AppStore) -> Vec<PermissionRuleValue> {
-        store
-            .get()
-            .tool_permission_context
-            .always_allow_rules
-            .get(&crate::types::permissions::PermissionRuleSource::LocalSettings)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// A plan-mode store with `showClearContextOnPlanAccept` on.
-    fn clear_context_store(
-        context: impl FnOnce(&mut ToolPermissionContext),
-    ) -> crate::state::store::AppStore {
-        let store = plan_store(context);
-        store.replace_with(|state| {
-            Arc::make_mut(&mut state.settings).show_clear_context_on_plan_accept = Some(true);
-        });
-        store
-    }
-
-    /// The text of the plan message a clear-context approval left.
-    fn initial_message_text(store: &crate::state::store::AppStore) -> String {
-        let initial = store
-            .get()
-            .initial_message
-            .clone()
-            .expect("an initial message");
-        crate::utils::messages::get_content_text(&initial.message.content).unwrap()
-    }
-
-    /// CC `:510-512`.
-    const TEAM_HINT: &str = "\n\nIf this plan can be broken down into multiple independent tasks, consider using the TeamCreate tool to create a team and parallelize the work.";
-
-    /// The store of a plan entered from auto mode: auto active, the
-    /// dangerous rule stripped and kept aside.
-    fn store_after_auto_during_plan() -> crate::state::store::AppStore {
-        crate::utils::permissions::auto_mode_state::set_auto_mode_active(true);
-        plan_store(|context| {
-            context.pre_plan_mode = Some(PermissionMode::Auto);
-            context.stripped_dangerous_rules = Some(std::collections::HashMap::from([(
-                crate::types::permissions::PermissionRuleSource::LocalSettings,
-                vec![python_rule()],
-            )]));
-        })
-    }
-
-    fn assert_auto_mode_ended(store: &crate::state::store::AppStore) {
-        assert!(!crate::utils::permissions::auto_mode_state::is_auto_mode_active());
-        assert!(crate::bootstrap::state::needs_auto_mode_exit_attachment());
-        let context = store.get().tool_permission_context.clone();
-        assert_eq!(context.pre_plan_mode, None);
-        assert_eq!(context.stripped_dangerous_rules, None);
-        assert_eq!(allow_rules(store), vec![python_rule()]);
     }
 
     /// Pastes `image` into the "No" row and submits it.

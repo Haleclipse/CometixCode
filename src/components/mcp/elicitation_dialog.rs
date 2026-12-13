@@ -583,10 +583,6 @@ mod tests {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
 
-    fn form_event() -> ElicitationRequestEvent {
-        form_event_with_signal(crate::tool::AbortController::default())
-    }
-
     fn form_event_with_signal(signal: crate::tool::AbortController) -> ElicitationRequestEvent {
         ElicitationRequestEvent::new(
             "docs",
@@ -606,24 +602,6 @@ mod tests {
                         }
                     }
                 }),
-            },
-            signal,
-            Arc::new(|_| {}),
-        )
-    }
-
-    fn url_event() -> ElicitationRequestEvent {
-        url_event_with_signal(crate::tool::AbortController::default())
-    }
-
-    fn url_event_with_signal(signal: crate::tool::AbortController) -> ElicitationRequestEvent {
-        ElicitationRequestEvent::new(
-            "docs",
-            "2",
-            ElicitationRequestParams::Url {
-                message: "Authorize docs".to_string(),
-                url: "https://example.com/auth?x=1".to_string(),
-                elicitation_id: Some("elicit-1".to_string()),
             },
             signal,
             Arc::new(|_| {}),
@@ -699,37 +677,6 @@ mod tests {
             }
         });
         element!(View)
-    }
-
-    /// Plays `batches` against the dialog for `event`, an [`AbortOnKey`] on
-    /// the event's signal beside it, and returns its responses and waiting
-    /// dismissals in order.
-    fn play_with_abort_key(
-        event: ElicitationRequestEvent,
-        batches: Vec<KeyBatch>,
-    ) -> (Vec<ElicitationResult>, Vec<ElicitationWaitingDismissAction>) {
-        let responses = Arc::new(Mutex::new(Vec::<ElicitationResult>::new()));
-        let dismissals = Arc::new(Mutex::new(Vec::<ElicitationWaitingDismissAction>::new()));
-        let responses_for_handler = Arc::clone(&responses);
-        let dismissals_for_handler = Arc::clone(&dismissals);
-        let signal = event.signal.clone();
-        let app = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                View(flex_direction: FlexDirection::Column) {
-                    ElicitationDialog(
-                        event: Some(event),
-                        on_response: move |response| responses_for_handler.lock().expect("responses mutex").push(response),
-                        on_waiting_dismiss: move |action| dismissals_for_handler.lock().expect("dismissals mutex").push(action),
-                    )
-                    AbortOnKey(signal: Some(signal))
-                }
-            }
-        }
-        .into_any();
-        play_keys(app, (120, 24), batches);
-        let responses = responses.lock().expect("responses mutex").clone();
-        let dismissals = dismissals.lock().expect("dismissals mutex").clone();
-        (responses, dismissals)
     }
 
     /// The key [`AbortFromThreadAfterRender`] starts its abort on.

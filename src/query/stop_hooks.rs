@@ -780,16 +780,6 @@ mod tests {
         registered_config(&config)
     }
 
-    fn meta_text(message: &Message) -> Option<&str> {
-        match message {
-            Message::User(user) => user.content.iter().find_map(|content| match content {
-                crate::types::message::UserContent::MetaText(text) => Some(text.as_str()),
-                _ => None,
-            }),
-            _ => None,
-        }
-    }
-
     /// CC `stopHooks.ts:204-255, 297-307`: the count, the commands and the
     /// toolUseID come from the progress, the durations and output from the
     /// attachments, and the summary is `'suggestion'` with no hookLabel and no

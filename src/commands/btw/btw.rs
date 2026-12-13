@@ -440,16 +440,7 @@ pub fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{AssistantContent, AssistantMessage};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
-
-    struct CacheSafeParamsRestore(Option<CacheSafeParams>);
-
-    impl Drop for CacheSafeParamsRestore {
-        fn drop(&mut self) {
-            crate::utils::forked_agent::save_cache_safe_params(self.0.take());
-        }
-    }
 
     #[test]
     fn btw_call_carries_the_exact_current_context_snapshot() {
@@ -558,22 +549,6 @@ mod tests {
                 canvas.contains("dismissed"),
                 "{label} should dismiss /btw through its local owner: {canvas}"
             );
-        }
-    }
-
-    #[component]
-    fn ScrollHarness(_hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let response = (0..20)
-            .map(|index| format!("row-{index:02}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        element! {
-            ContextProvider(value: Context::owned(crate::utils::theme::DARK)) {
-                BtwSideQuestionView(
-                    question: "question".to_string(),
-                    response: Some(response),
-                )
-            }
         }
     }
 }

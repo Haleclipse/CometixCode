@@ -127,7 +127,6 @@ mod tests {
     use super::*;
     use crate::utils::config::GlobalConfig;
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TestEnvGuard};
-    use futures::StreamExt;
     use std::path::PathBuf;
 
     const AUTH_ENV_KEYS: &[&str] = &[
@@ -217,10 +216,6 @@ mod tests {
                 previous_flag_settings_inline,
                 root,
             }
-        }
-
-        fn replace_config(&mut self, config: GlobalConfig) {
-            let _ = crate::utils::config::replace_test_global_config(Some(config));
         }
 
         fn write_user_settings(&self, settings: serde_json::Value) {

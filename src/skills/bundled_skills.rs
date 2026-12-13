@@ -279,17 +279,12 @@ fn prepend_base_dir(mut blocks: Vec<UserContent>, base_dir: &Path) -> Vec<UserCo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::{CommandKind, CommandSource};
 
     fn echo_prompt(
         args: &str,
         _context: &crate::tool::ToolUseContext,
     ) -> anyhow::Result<Vec<UserContent>> {
         Ok(vec![UserContent::Text(format!("prompt {args}").into())])
-    }
-
-    fn always_on() -> bool {
-        true
     }
 
     /// `/name` run with `args`.

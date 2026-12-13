@@ -1087,9 +1087,7 @@ pub async fn initialize_tool_permission_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::permissions::permissions::{
-        has_in_memory_allow_rule, has_in_memory_ask_rule, has_in_memory_deny_rule,
-    };
+    use crate::utils::permissions::permissions::has_in_memory_allow_rule;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
@@ -1475,12 +1473,6 @@ mod directory_tests {
             std::fs::create_dir_all(&path).unwrap();
             path.to_string_lossy().into_owned()
         }
-
-        fn file(&self, relative: &str) -> String {
-            let path = self.root.join(relative);
-            std::fs::write(&path, "file").unwrap();
-            path.to_string_lossy().into_owned()
-        }
     }
 
     impl Drop for DirectoryFixture {
@@ -1603,9 +1595,8 @@ mod directory_tests {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
     use crate::utils::settings::{settings_cache, validation::SettingsWithErrors};
-    use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn settings(value: serde_json::Value) {
         settings_cache::set_session_settings_cache(SettingsWithErrors {

@@ -53,9 +53,7 @@ pub fn has_queued_commands() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::message_queue_manager::{
-        QueuePriority, TEST_QUEUE_LOCK, clear_command_queue, enqueue,
-    };
+    use crate::utils::message_queue_manager::{TEST_QUEUE_LOCK, clear_command_queue, enqueue};
 
     #[test]
     fn leaves_subagent_commands_for_their_consumer() {

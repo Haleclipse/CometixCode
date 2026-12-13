@@ -1201,15 +1201,6 @@ mod tests {
         );
     }
 
-    /// The write CC `AgentTool.tsx:969-978` makes for a named async agent.
-    fn register_agent_name(store: &crate::state::store::AppStore, name: &str, agent_id: &str) {
-        store.replace_with(|state| {
-            let mut next = state.agent_name_registry.as_ref().clone();
-            next.insert(name.to_string(), crate::types::ids::as_agent_id(agent_id));
-            state.agent_name_registry = std::sync::Arc::new(next);
-        });
-    }
-
     fn send_plain_text(
         to: &str,
         context: &crate::tool::ToolUseContext,

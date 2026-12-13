@@ -105,7 +105,6 @@ pub fn GuestPassesUpsell(hooks: Hooks) -> impl Into<AnyElement<'static>> {
 pub(crate) mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, IsolatedModelOptions, TEST_ENV_LOCK, TestEnvGuard};
-    use crate::utils::theme;
 
     /// A Max subscriber in an isolated config home whose global config holds
     /// a passes cache entry for the account's organization, with writes on.
@@ -177,14 +176,6 @@ pub(crate) mod tests {
             "remaining_passes": remaining_passes,
             "referrer_reward": { "currency": "USD", "amount_minor_units": 500 },
         })
-    }
-
-    pub(crate) fn shown_events() -> Vec<serde_json::Value> {
-        crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_guest_passes_upsell_shown")
-            .map(|(_, metadata)| metadata)
-            .collect()
     }
 
     /// CC `:13-26`: more passes than last seen resets the count and the

@@ -331,16 +331,6 @@ mod tests {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
 
-    fn render_dialog() -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                DesktopUpsellStartup
-            }
-        }
-        .render(Some(100))
-        .to_string()
-    }
-
     /// Writes on, in a config home of its own whose global config starts as
     /// `initial`, for the life of the guard. Fields drop in order: the
     /// isolation is undone before the lock goes.

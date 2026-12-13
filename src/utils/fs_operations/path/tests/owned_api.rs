@@ -1,19 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use super::super::{SugarPath, SugarPathBuf};
-
-fn buffer_identity(path: &PathBuf) -> (*const u8, usize) {
-    (
-        path.as_os_str().as_encoded_bytes().as_ptr(),
-        path.capacity(),
-    )
-}
-
-fn owned_path_with_capacity(path: &str) -> PathBuf {
-    let mut owned = PathBuf::with_capacity(256);
-    owned.push(path);
-    owned
-}
+use super::super::SugarPathBuf;
 
 #[cfg(target_family = "unix")]
 #[test]

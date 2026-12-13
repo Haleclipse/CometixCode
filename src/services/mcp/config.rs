@@ -1284,11 +1284,8 @@ pub fn set_mcp_server_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::config::{GlobalConfig, McpServerConfig};
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
-    };
+    use crate::utils::config::GlobalConfig;
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
 
     /// Installs `global`, with `project` as the current project's entry, as
     /// the global config `getGlobalConfig()` and `getCurrentProjectConfig()`

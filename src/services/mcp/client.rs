@@ -3966,8 +3966,6 @@ pub(crate) mod session_http_fixture {
         pub(crate) log: Arc<Mutex<Vec<String>>>,
         /// The `params` of each `tools/call` answered.
         pub(crate) tool_calls: Arc<Mutex<Vec<serde_json::Value>>>,
-        /// Ticks once each `tools/call` is recorded in `tool_calls`.
-        tool_calls_seen: tokio::sync::watch::Sender<usize>,
         /// `tools/call` results by tool name; any other tool answers
         /// `ok:<session>`.
         pub(crate) tool_results: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
@@ -3995,12 +3993,10 @@ pub(crate) mod session_http_fixture {
             let log = Arc::new(Mutex::new(Vec::new()));
             let tool_calls = Arc::new(Mutex::new(Vec::new()));
             let tool_results = Arc::new(Mutex::new(std::collections::HashMap::new()));
-            let (tool_calls_seen, _) = tokio::sync::watch::channel(0usize);
             let task = tokio::spawn({
                 let log = log.clone();
                 let tool_calls = tool_calls.clone();
                 let tool_results = tool_results.clone();
-                let tool_calls_seen = tool_calls_seen.clone();
                 async move {
                     let mut sessions = 0;
                     loop {
@@ -4096,7 +4092,6 @@ pub(crate) mod session_http_fixture {
                             ("POST", "tools/call") => {
                                 let params = message["params"].clone();
                                 tool_calls.lock().unwrap().push(params.clone());
-                                tool_calls_seen.send_modify(|seen| *seen += 1);
                                 let preset = params["name"]
                                     .as_str()
                                     .and_then(|name| tool_results.lock().unwrap().get(name).cloned());
@@ -4124,7 +4119,6 @@ pub(crate) mod session_http_fixture {
                 url,
                 log,
                 tool_calls,
-                tool_calls_seen,
                 tool_results,
                 task,
             }
@@ -4164,18 +4158,6 @@ pub(crate) mod session_http_fixture {
 
         pub(crate) fn tool_calls(&self) -> Vec<serde_json::Value> {
             self.tool_calls.lock().unwrap().clone()
-        }
-
-        /// Returns once a `tools/call` for `tool` has been received (recorded
-        /// before its answer is written), for a call made by detached work the
-        /// caller cannot await.
-        pub(crate) async fn tool_called(&self, tool: &str) {
-            let called = || self.tool_calls().iter().any(|call| call["name"] == tool);
-            let _ = self
-                .tool_calls_seen
-                .subscribe()
-                .wait_for(|_| called())
-                .await;
         }
     }
 
@@ -4281,10 +4263,9 @@ pub(crate) mod counting_fixture {
 mod tests {
     use super::*;
     use crate::utils::secure_storage::plain_text_storage::get_storage_file_name;
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use image::GenericImageView;
     use std::collections::BTreeMap;
-    use std::io::{Read as _, Write as _};
 
     /// The connection a record holds, if it is connected.
     fn connection_id(server: &McpServerConnection) -> Option<u64> {
@@ -4319,20 +4300,6 @@ mod tests {
             connected.capabilities.resources = Some(Default::default());
         }
         server
-    }
-
-    /// A connected record for `name` with no connection behind it, as the
-    /// client a fetch binds its tools to.
-    fn connected_record(
-        name: &str,
-        config: ScopedMcpServerConfig,
-    ) -> std::sync::Arc<ConnectedMcpServer> {
-        std::sync::Arc::new(
-            McpServerConnection::connected_for_test(name, config)
-                .as_connected()
-                .cloned()
-                .expect("a connected record"),
-        )
     }
 
     /// rmcp's Streamable HTTP default follows no redirect, so a server's
@@ -4645,52 +4612,6 @@ rl.on('line', line => {
         futures::executor::block_on(handler(Some(params)));
         assert!(first_selected.try_recv().is_err());
         assert_eq!(second_selected.try_recv().unwrap().line_count, 1);
-    }
-
-    fn spawn_count_tokens_server(
-        response_body: &'static str,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let worker = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut expected_length = None;
-            loop {
-                let mut chunk = [0u8; 4096];
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if expected_length.is_none() {
-                    if let Some(header_end) =
-                        request.windows(4).position(|window| window == b"\r\n\r\n")
-                    {
-                        let headers = String::from_utf8_lossy(&request[..header_end]);
-                        let content_length = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or_default();
-                        expected_length = Some(header_end + 4 + content_length);
-                    }
-                }
-                if expected_length.is_some_and(|length| request.len() >= length) {
-                    break;
-                }
-            }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
-                response_body.len()
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
-        (format!("http://{address}"), worker)
     }
 
     /// `AppState.mcp` after each update went through the connection flush.
@@ -5351,48 +5272,6 @@ rl.on('line', line => {
                 assert_eq!(elicitation_id, "elicit-1");
             }
             _ => panic!("expected URL elicitation"),
-        }
-    }
-
-    /// A connected record with no connection behind it, its config from
-    /// `plugin_source`, declaring the experimental `capabilities`.
-    fn channel_server(
-        name: &str,
-        plugin_source: Option<&str>,
-        capabilities: &[&str],
-    ) -> McpServerConnection {
-        let mut config = ScopedMcpServerConfig::stdio_for_test(name);
-        config.plugin_source = plugin_source.map(str::to_owned);
-        let mut server = McpServerConnection::connected_for_test(name, config);
-        if let McpServerConnection::Connected(connected) = &mut server {
-            connected.capabilities.experimental = Some(
-                capabilities
-                    .iter()
-                    .map(|capability| (capability.to_string(), Map::new()))
-                    .collect(),
-            );
-        }
-        server
-    }
-
-    /// The channel gate's inputs, everything open but the session's
-    /// `--channels` list, which is `channels`.
-    fn open_channel_gate(
-        channels: Vec<crate::bootstrap::state::ChannelEntry>,
-    ) -> crate::services::mcp::channel_notification::ChannelRuntimeGateContext {
-        use crate::services::mcp::channel_notification::{
-            ChannelAllowlistSource, ChannelRuntimeGateContext, EffectiveChannelAllowlist,
-        };
-        ChannelRuntimeGateContext {
-            channels_enabled: true,
-            has_claude_ai_oauth: true,
-            subscription: Some("max".to_string()),
-            policy_channels_enabled: None,
-            session_channels: channels,
-            allowlist: EffectiveChannelAllowlist {
-                entries: Vec::new(),
-                source: ChannelAllowlistSource::Ledger,
-            },
         }
     }
 

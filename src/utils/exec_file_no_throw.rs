@@ -681,7 +681,7 @@ fn captured_output(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, in_child_process};
+    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn workdir() -> std::path::PathBuf {
         let path =

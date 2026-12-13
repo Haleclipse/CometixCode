@@ -365,12 +365,7 @@ pub fn WebFetchPermissionRequest(
 mod tests {
     use super::*;
     use crate::types::permissions::{PermissionMode, PermissionRuleValue};
-    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
 
     fn web_fetch_request() -> PermissionRequestData {
         PermissionRequestData {
@@ -411,94 +406,6 @@ mod tests {
         }
         .render(Some(120))
         .to_string()
-    }
-
-    /// An answer as `<choice>`, or with explicit updates
-    /// `<choice>[<destination>:<rule content>;…]` (`[]` for CC's `onAllow(input, [])`).
-    fn describe_response(response: &PermissionPromptResponse) -> String {
-        if !response.permission_updates_explicit {
-            return format!("{:?}", response.choice);
-        }
-        let rules = response
-            .permission_updates
-            .iter()
-            .flat_map(|update| match update {
-                PermissionUpdate::AddRules {
-                    destination, rules, ..
-                } => rules
-                    .iter()
-                    .map(|rule| {
-                        format!(
-                            "{destination:?}:{}",
-                            rule.rule_content.clone().unwrap_or_default()
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                other => vec![format!("{other:?}")],
-            })
-            .collect::<Vec<_>>();
-        format!("{:?}[{}]", response.choice, rules.join(";"))
-    }
-
-    /// Shows what `on_select` received and the store's overlays, so a test
-    /// can wait for the frame that carries them.
-    #[component]
-    fn WebFetchSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            )
-        });
-        let runtime = hooks.use_const(
-            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
-        );
-        let calls = hooks.use_state(Vec::<String>::new);
-        let overlays = {
-            let mut overlays = store
-                .get()
-                .active_overlays
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            overlays.sort();
-            overlays.join(",")
-        };
-        let shown = format!("overlays=[{overlays}] calls=[{}]", calls.read().join(","));
-        element! {
-            ContextProvider(value: Context::owned(store.clone())) {
-                ContextProvider(value: Context::owned(runtime.clone())) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        View(flex_direction: FlexDirection::Column) {
-                            WebFetchPermissionRequest(
-                                request: Some(web_fetch_request()),
-                                on_select: move |response: PermissionPromptResponse| {
-                                    let mut calls = calls;
-                                    calls.write().push(describe_response(&response));
-                                },
-                            )
-                            Text(content: shown)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The harness's last frame once `batches` have been played, each key
-    /// waiting for the visible change its predecessor led to.
-    fn answer_web_fetch(batches: Vec<KeyBatch>) -> String {
-        let played = play_keys(
-            element!(WebFetchSelectHarness).into_any(),
-            (120, 30),
-            batches,
-        );
-        played.frames.last().expect("a frame").to_string()
-    }
-
-    /// The overlay is up: the dialog is ready for keys.
-    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
-        KeyBatch::after("overlays=[select]", keys)
     }
 
     #[test]

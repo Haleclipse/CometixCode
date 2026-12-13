@@ -143,12 +143,6 @@ mod tests {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
     }
 
-    #[component]
-    fn DimProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let query = hooks.use_state(|| "abc".to_string());
-        element! { HistorySearchInput(value: Some(query)) }
-    }
-
     #[test]
     fn history_search_bindings_take_escape_and_ctrl_c_ahead_of_the_input() {
         // CC `defaultBindings.ts:172-179`: in HistorySearch, Esc accepts and

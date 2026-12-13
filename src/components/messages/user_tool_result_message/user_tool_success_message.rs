@@ -250,36 +250,6 @@ pub fn UserToolSuccessMessage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::app_state_store::AppState;
-    use crate::state::store::AppStore;
-
-    fn render_with_provider(is_brief_only: bool, is_transcript_mode: bool) -> String {
-        let mut state = AppState::default();
-        state.is_brief_only = is_brief_only;
-        let store = AppStore::new(state, None);
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store),
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        UserToolSuccessMessage(
-                            tool_name: "SendUserMessage".to_string(),
-                            content: "Message delivered to user.".to_string(),
-                            // The raw `toolUseResult` drives the Brief
-                            // component (CC call() data, BriefTool.ts:193).
-                            tool_use_result: Some(serde_json::json!({
-                                "message": "Hello **there**"
-                            })),
-                            verbose: false,
-                            is_transcript_mode: is_transcript_mode,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(80))
-        .to_string()
-    }
 
     fn render_tool_row(tool_name: &str, raw: serde_json::Value, in_sub_agent: bool) -> String {
         use crate::keybindings::keybinding_context::KeybindingRuntime;

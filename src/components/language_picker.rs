@@ -115,7 +115,6 @@ pub(crate) fn LanguagePicker<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
 
     #[test]
     fn language_picker_submit_trims_and_empties_to_none_like_official() {
@@ -125,20 +124,5 @@ mod tests {
         // JS trim strips U+FEFF but keeps U+0085.
         assert_eq!(submitted_language("\u{feff}"), None);
         assert_eq!(submitted_language("\u{85}").as_deref(), Some("\u{85}"));
-    }
-
-    fn render_picker(initial_language: Option<&str>) -> String {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let current_theme = *theme::current();
-        let store = crate::state::store::AppStore::new(Default::default(), None);
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                ContextProvider(value: Context::owned(store)) {
-                    LanguagePicker(initial_language: initial_language.map(str::to_string))
-                }
-            }
-        }
-        .render(Some(100))
-        .to_string()
     }
 }

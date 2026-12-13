@@ -213,24 +213,4 @@ mod tests {
         assert_eq!(get_language_name("README"), "unknown");
         assert_eq!(get_language_name("archive.unknownext"), "unknown");
     }
-
-    fn strip_ansi_for_test(input: &str) -> String {
-        let mut out = String::new();
-        let mut chars = input.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch != '\x1b' {
-                out.push(ch);
-                continue;
-            }
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-        }
-        out
-    }
 }

@@ -411,12 +411,8 @@ pub fn build_missed_task_notification(missed: &[CronTask]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::cron_tasks::{
-        add_cron_task, get_session_cron_tasks, reset_cron_tasks_for_test,
-        set_scheduled_tasks_enabled,
-    };
+    use crate::utils::cron_tasks::{reset_cron_tasks_for_test, set_scheduled_tasks_enabled};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// A project the session starts in, under a temporary root removed on
@@ -450,12 +446,6 @@ mod tests {
                 serde_json::json!({ "tasks": tasks }).to_string(),
             )
             .unwrap();
-        }
-
-        fn tasks_on_disk(&self) -> serde_json::Value {
-            let raw =
-                std::fs::read_to_string(self.project.join(".claude/scheduled_tasks.json")).unwrap();
-            serde_json::from_str::<serde_json::Value>(&raw).unwrap()["tasks"].clone()
         }
 
         fn write_lock(&self, session_id: &str, pid: u32) {

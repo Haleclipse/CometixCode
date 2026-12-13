@@ -609,7 +609,6 @@ mod tests {
     use super::*;
     use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-    use std::sync::{Arc, Mutex};
 
     fn option(value: &str) -> SelectOptionData {
         SelectOptionData {
@@ -621,12 +620,6 @@ mod tests {
 
     fn key(code: KeyCode) -> TerminalEvent {
         TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
-
-    fn modified_key(code: KeyCode, modifiers: KeyModifiers) -> TerminalEvent {
-        let mut event = KeyEvent::new(KeyEventKind::Press, code);
-        event.modifiers = modifiers;
-        TerminalEvent::Key(event)
     }
 
     #[component]
@@ -727,13 +720,6 @@ mod tests {
                 line.trim_end().to_string()
             })
             .collect()
-    }
-
-    fn find_text_cell(canvas: &Canvas, needle: &str) -> Option<(usize, usize)> {
-        canvas_lines(canvas)
-            .iter()
-            .enumerate()
-            .find_map(|(row, line)| line.find(needle).map(|column| (column, row)))
     }
 
     fn rows_with_a_long_middle_option(width: u32, middle: SelectOptionData) -> Vec<String> {

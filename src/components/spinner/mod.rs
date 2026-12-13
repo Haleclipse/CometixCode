@@ -1452,81 +1452,12 @@ mod tests {
         canvas.to_string().trim().to_string()
     }
 
-    #[component]
-    fn ReducedMotionSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let test_store = hooks.use_const(|| {
-            let mut settings = crate::utils::settings::SettingsJson::default();
-            settings.prefers_reduced_motion = Some(true);
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = std::sync::Arc::new(settings);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(message: "Thinking".to_string())
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn ConfigSpinnerVerbHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut settings = SettingsJson::default();
-        settings.spinner_verbs = Some(crate::utils::settings::types::SpinnerVerbsSettings {
-            mode: "replace".to_string(),
-            verbs: vec!["Reviewing".to_string()],
-        });
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = std::sync::Arc::new(settings);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(reduced_motion: true)
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
     type TeammateTask = crate::tasks::in_process_teammate_task::InProcessTeammateTaskState;
 
     fn teammate(id: &str, name: &str) -> TeammateTask {
         crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
             id, name, "team",
         )
-    }
-
-    fn teammate_progress(
-        tool_use_count: usize,
-        token_count: u64,
-        activity: Option<&str>,
-    ) -> Option<crate::tasks::local_agent_task::AgentProgress> {
-        Some(crate::tasks::local_agent_task::AgentProgress {
-            tool_use_count,
-            token_count,
-            last_activity: activity.map(|description| {
-                crate::tasks::local_agent_task::ToolActivity {
-                    tool_name: "Read".to_string(),
-                    input: serde_json::Value::Null,
-                    activity_description: Some(description.to_string()),
-                    is_search: false,
-                    is_read: false,
-                }
-            }),
-            recent_activities: Vec::new(),
-            summary: None,
-        })
     }
 
     fn seed_teammate_tasks(
@@ -1542,47 +1473,6 @@ mod tests {
         }
         if show_tree {
             initial.expanded_view = crate::state::app_state_store::ExpandedView::Teammates;
-        }
-    }
-
-    #[component]
-    fn TeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut alpha = teammate("task-alpha", "alpha");
-        alpha.identity.color = Some("purple".to_string());
-        alpha.progress = teammate_progress(2, 1_200, Some("Reviewing session restore"));
-        alpha.messages = vec![crate::types::message::Message::Assistant(
-            crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::AssistantContent::Text(
-                    "Checking preview line".to_string().into(),
-                )],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            },
-        )];
-        let snapshots = vec![alpha];
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            seed_teammate_tasks(&mut initial, snapshots, true);
-            initial.show_teammate_message_preview = true;
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Thinking".to_string(),
-                            reduced_motion: true,
-                            response_length: 400usize,
-                        )
-                    }.into_any()),
-                )
-            }
         }
     }
 
@@ -1668,94 +1558,6 @@ mod tests {
         );
     }
 
-    #[component]
-    fn TeammateTokenSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut beta = teammate("task-beta", "beta");
-        beta.progress = teammate_progress(0, 1_200, None);
-        let snapshots = vec![beta];
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            seed_teammate_tasks(&mut initial, snapshots, false);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Thinking".to_string(),
-                            reduced_motion: true,
-                            response_length: 400usize,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn LeaderIdleTeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut gamma = teammate("task-gamma", "gamma");
-        gamma.progress = teammate_progress(0, 900, Some("Checking worker state"));
-        let snapshots = vec![gamma];
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            seed_teammate_tasks(&mut initial, snapshots, true);
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Thinking".to_string(),
-                            reduced_motion: true,
-                            response_length: 400usize,
-                            leader_is_idle: true,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn LeaderIdleViewingLocalAgentHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let test_store = hooks.use_const(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            seed_teammate_tasks(&mut initial, vec![teammate("task-gamma", "gamma")], false);
-            std::sync::Arc::make_mut(&mut initial.tasks).insert(
-                "agent-1".to_string(),
-                std::sync::Arc::new(crate::tasks::types::TaskState::LocalAgent(
-                    crate::tasks::local_agent_task::local_agent_task_state_for_test(
-                        "agent-1", "running",
-                    ),
-                )),
-            );
-            initial.viewing_agent_task_id = Some("agent-1".to_string());
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Thinking".to_string(),
-                            reduced_motion: true,
-                            leader_is_idle: true,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
     /// A spinner first mounted on the leader-idle early return, then switched
     /// to the verb row when the last teammate leaves. Every hook has to run on
     /// both renders: one after the return used to panic iocraft with
@@ -1802,141 +1604,6 @@ mod tests {
                 .contains("Thinking…")
             {}
         });
-    }
-
-    #[component]
-    fn ForegroundedIdleTeammateSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut delta = teammate("task-delta", "delta");
-        delta.is_idle = true;
-        // CC `Spinner.tsx:313` `Date.now() - startTime`: started 2m 5s ago.
-        delta.start_time_ms = crate::utils::task::framework::now_ms() - 125_000;
-        // Paused time is not taken off here (the tree's lines take it off).
-        delta.total_paused_ms = Some(60_000);
-        delta.progress = teammate_progress(0, 300, None);
-        let mut epsilon = teammate("task-epsilon", "epsilon");
-        epsilon.is_idle = true;
-        epsilon.progress = teammate_progress(0, 450, None);
-        let snapshots = vec![delta, epsilon];
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            seed_teammate_tasks(&mut initial, snapshots, true);
-            initial.viewing_agent_task_id = Some("task-delta".to_string());
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Thinking".to_string(),
-                            reduced_motion: true,
-                            response_length: 400usize,
-                            leader_is_idle: true,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn ForegroundedActiveTeammateSpinnerHarness(
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let mut zeta = teammate("task-zeta", "zeta");
-        zeta.progress = teammate_progress(0, 700, Some("Hidden foreground activity"));
-        zeta.spinner_verb = Some("Auditing teammate work".to_string());
-        let mut eta = teammate("task-eta", "eta");
-        eta.progress = teammate_progress(0, 450, Some("Checking parallel work"));
-        let snapshots = vec![zeta, eta];
-        let test_store = hooks.use_const(move || {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            seed_teammate_tasks(&mut initial, snapshots, true);
-            initial.viewing_agent_task_id = Some("task-zeta".to_string());
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            // Maps to CC overrideMessage / leaderVerb (tree shows
-                            // this while main spinner uses the foregrounded verb).
-                            message: "Planning".to_string(),
-                            reduced_motion: true,
-                            response_length: 400usize,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn ForegroundedActiveTeammateWithoutVerbSpinnerHarness(
-        mut hooks: Hooks,
-    ) -> impl Into<AnyElement<'static>> {
-        let mut theta = teammate("task-theta", "theta");
-        theta.progress = teammate_progress(0, 300, Some("Activity belongs in the tree"));
-        let snapshots = vec![theta];
-        let test_store = hooks.use_const(move || {
-            let mut settings = SettingsJson::default();
-            settings.spinner_verbs = Some(crate::utils::settings::types::SpinnerVerbsSettings {
-                mode: "replace".to_string(),
-                verbs: vec!["Reviewing".to_string()],
-            });
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.settings = std::sync::Arc::new(settings);
-            seed_teammate_tasks(&mut initial, snapshots, true);
-            initial.viewing_agent_task_id = Some("task-theta".to_string());
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            message: "Leader fallback".to_string(),
-                            reduced_motion: true,
-                            response_length: 400usize,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn EffortSuffixSpinnerHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let test_store = hooks.use_const(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.effort_value = Some(crate::utils::effort::EffortValue::Named(
-                "medium".to_string(),
-            ));
-            crate::state::store::AppStore::new(initial, None)
-        });
-
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(test_store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        SpinnerWithVerb(
-                            mode: SpinnerMode::Thinking,
-                            message: "Thinking".to_string(),
-                            reduced_motion: true,
-                            time_ms_override: Some(3_100u64),
-                        )
-                    }.into_any()),
-                )
-            }
-        }
     }
 
     /// CC `Spinner.tsx:150`, `:198-201`, `:415-433`: the spinner takes the
@@ -2165,32 +1832,6 @@ mod tests {
         crate::state::store::AppStore::new(state, None)
     }
 
-    /// `count` background tasks, running.
-    fn background_tasks(
-        count: usize,
-    ) -> std::sync::Arc<
-        std::collections::BTreeMap<String, std::sync::Arc<crate::tasks::types::TaskState>>,
-    > {
-        std::sync::Arc::new(
-            (0..count)
-                .map(|index| {
-                    let id = format!("t{index}");
-                    let task = crate::tasks::types::TaskState::Other(
-                        crate::tasks::types::TaskStateOther {
-                            id: id.clone(),
-                            task_type: "remote_agent".to_string(),
-                            status: "running".to_string(),
-                            description: String::new(),
-                            is_backgrounded: Some(true),
-                            notified: false,
-                        },
-                    );
-                    (id, std::sync::Arc::new(task))
-                })
-                .collect(),
-        )
-    }
-
     #[derive(Default, Props)]
     struct BriefHarnessProps {
         store: Option<crate::state::store::AppStore>,
@@ -2275,16 +1916,5 @@ mod tests {
         };
         assert!(viewing("a").contains("● Pondering…"), "{:?}", viewing("a"));
         assert_eq!(viewing(""), BRIEF_ROW);
-    }
-
-    /// The brief spinner's status row, under its blank row, for `status`.
-    fn brief_status_row(status: crate::state::app_state_store::RemoteConnectionStatus) -> String {
-        let rows = brief_rows(
-            brief_store(|state| state.remote_connection_status = status),
-            false,
-        );
-        rows.get(1)
-            .map(|row| row.trim_end().to_string())
-            .unwrap_or_default()
     }
 }

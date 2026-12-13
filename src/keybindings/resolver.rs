@@ -132,19 +132,7 @@ pub fn resolve_key_with_chord_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keybindings::parser::{parse_chord, parse_keystroke};
-
-    fn binding(chord: &str, action: Option<&str>, context: ContextName) -> ParsedBinding {
-        ParsedBinding {
-            chord: parse_chord(chord),
-            action: action.map(String::from),
-            context,
-        }
-    }
-
-    fn contexts(list: &[ContextName]) -> HashSet<ContextName> {
-        list.iter().cloned().collect()
-    }
+    use crate::keybindings::parser::parse_keystroke;
 
     #[test]
     fn alt_and_meta_collapse_but_super_stays_distinct() {

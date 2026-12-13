@@ -786,11 +786,4 @@ mod tests {
             );
         }
     }
-
-    fn prompt_suggestion_command() -> Command {
-        let mut command = crate::commands::help::command();
-        command.name = "review".into();
-        command.arg_names = vec!["file".into()];
-        command
-    }
 }

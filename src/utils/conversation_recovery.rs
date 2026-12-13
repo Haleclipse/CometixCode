@@ -608,13 +608,8 @@ fn system_level(entry: &serde_json::Value, subtype: &str) -> SystemMessageLevel 
 mod tests {
     use super::*;
     use crate::components::messages::user_tool_result_message::utils::ToolRenderOptions;
-    use crate::types::message::{
-        Attachment, RenderableMessageKind, ToolResultStatus, ToolUseStatus,
-    };
-    use crate::utils::messages::{
-        CANCEL_MESSAGE, NO_RESPONSE_REQUESTED, PLAN_REJECTION_PREFIX, REJECT_MESSAGE,
-        REJECT_MESSAGE_WITH_REASON_PREFIX,
-    };
+    use crate::types::message::{RenderableMessageKind, ToolResultStatus};
+    use crate::utils::messages::{CANCEL_MESSAGE, REJECT_MESSAGE};
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
@@ -680,13 +675,6 @@ mod tests {
             .collect()
     }
 
-    fn owned_pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
-        expected
-            .iter()
-            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
-            .collect()
-    }
-
     /// User rows carry the real `UserMessage`; read the row's tool-result
     /// block the way the renderer does (CC `Message.tsx:284` tool_result
     /// branch).
@@ -710,41 +698,6 @@ mod tests {
             },
             _ => None,
         }
-    }
-
-    /// Render-side view of a tool_result row (batch D3 item 6): the visible
-    /// text derives at render — `message.rs` resolves the tool through the
-    /// lookups (CC `UserToolResultMessage.tsx:43`) and
-    /// `render_tool_result_lines` derives the line(s) from the RAW content
-    /// plus the raw `toolUseResult`. The old parser-side content bake is gone
-    /// (CC keeps restored messages whole, conversationRecovery.ts:154), so
-    /// the assertions that used to read baked `content` read this instead.
-    fn rendered_tool_result_text(
-        messages: &[RenderableMessage],
-        result: &crate::types::message::ToolResult,
-    ) -> String {
-        let lookups = crate::components::messages_list::build_message_lookups(messages, messages);
-        let tool_use_row = lookups
-            .tool_use_by_tool_use_id
-            .get(result.tool_use_id.0.as_str());
-        let tool_name = tool_use_row
-            .and_then(|row| crate::components::message_row::assistant_tool_use_name(row))
-            .unwrap_or_default();
-        let tool_input = tool_use_row
-            .and_then(|row| crate::components::message_row::assistant_tool_use_input(row));
-        crate::components::messages::user_tool_result_message::render_tool_result_lines_for_result(
-            &tool_name,
-            result.derived_status(),
-            &result.content,
-            result.tool_use_result.as_ref(),
-            tool_input.as_ref(),
-            &[],
-            crate::components::messages::user_tool_result_message::utils::ToolRenderOptions::default(),
-        )
-        .into_iter()
-        .map(|line| line.text)
-        .collect::<Vec<_>>()
-        .join("\n")
     }
 
     #[test]

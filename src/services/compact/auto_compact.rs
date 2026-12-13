@@ -297,8 +297,7 @@ pub async fn auto_compact_if_needed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     fn clear_context_collapse_env() {
         crate::utils::process_env::remove("COMETIX_CONTEXT_COLLAPSE");

@@ -440,7 +440,7 @@ pub fn glob(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[test]
     fn extract_glob_base_directory_matches_official_matrix() {

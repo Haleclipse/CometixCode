@@ -542,7 +542,6 @@ fn bump_resumed_worktree_mtime(worktree_path: &str) {
 mod tests {
     use super::super::load_agents_dir::AgentDefinitionSource;
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
 
     fn agent_metadata(agent_type: &str) -> crate::utils::session_storage::AgentMetadata {
         crate::utils::session_storage::AgentMetadata {

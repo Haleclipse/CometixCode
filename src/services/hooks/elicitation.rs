@@ -267,7 +267,6 @@ pub async fn execute_elicitation_result_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::hooks::{HookCommand, HookConfigEntry, HooksConfig};
 
     fn hook_context() -> HookContext {
         HookContext {

@@ -982,26 +982,6 @@ mod tests {
         assert_eq!(&text[c.offset()..], "world");
     }
 
-    /// The rendered lines as CC's `render` joins them, the cursor cell shown
-    /// as `[x]` (the oracle's `invert`). All three parts are kept, as
-    /// BaseTextInput renders them, so text a line leaves outside `before`
-    /// still shows.
-    fn rendered_text(cursor: &Cursor, max_visible_lines: Option<usize>, mask: &str) -> String {
-        cursor
-            .render_lines(max_visible_lines, mask)
-            .into_iter()
-            .map(|line| {
-                let cursor = if line.cursor.is_empty() {
-                    String::new()
-                } else {
-                    format!("[{}]", line.cursor)
-                };
-                format!("{}{cursor}{}", line.before, line.after)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     #[test]
     fn grapheme_movement_keeps_emoji_family_together() {
         let text = "a👨‍👩‍👧‍👦b";

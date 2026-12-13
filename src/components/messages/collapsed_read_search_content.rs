@@ -713,8 +713,6 @@ fn relevant_memories(
 mod tests {
     use super::*;
     use crate::types::message::RenderableMessage;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
 
     fn group(
         read_count: usize,
@@ -787,21 +785,6 @@ mod tests {
             }
         }
         .render(Some(options.width.unwrap_or(200)))
-    }
-
-    fn rendered_summary(message: CollapsedReadSearchGroup) -> String {
-        render(message, Render::default()).to_string()
-    }
-
-    /// The canvas cell position of `needle` on the row holding it.
-    fn locate(canvas: &Canvas, needle: &str) -> (usize, usize) {
-        let text = canvas.to_string();
-        let (y, row) = text
-            .lines()
-            .enumerate()
-            .find(|(_, row)| row.contains(needle))
-            .unwrap_or_else(|| panic!("{needle:?} not on screen:\n{text}"));
-        (row[..row.find(needle).unwrap()].chars().count(), y)
     }
 
     fn read_use(id: &str, input: serde_json::Value) -> CollapsedReadSearchEntry {

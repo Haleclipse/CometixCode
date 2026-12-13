@@ -1055,9 +1055,7 @@ pub(crate) fn tool_name_resolves(tool_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::utils::ToolRenderBackground;
     use super::*;
-    use crate::utils::test_env::{ProcessCwd, TempProjectDir};
 
     #[test]
     fn malformed_read_success_keeps_raw_output_while_hiding_the_row() {

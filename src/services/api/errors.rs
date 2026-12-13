@@ -1344,8 +1344,7 @@ pub fn get_error_message_if_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::build_profile::BuildAudience;
-    use crate::utils::test_env::{AudienceOverrideGuard, TEST_ENV_LOCK, audience_tests};
+    use crate::utils::test_env::TEST_ENV_LOCK;
     use std::collections::HashMap;
 
     fn http(status: u16, message: &str) -> ApiErrorInfo {
@@ -1359,14 +1358,6 @@ mod tests {
 
     fn text(msg: &ApiAssistantMessage) -> &str {
         &msg.content[0].text
-    }
-
-    fn switch_cmd() -> &'static str {
-        if get_is_non_interactive_session() {
-            "--model"
-        } else {
-            "/model"
-        }
     }
 
     /// The logged-out pay-as-you-go state, established rather than inherited

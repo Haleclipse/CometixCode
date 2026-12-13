@@ -511,27 +511,6 @@ mod tests {
     use crate::types::message::{RenderableMessageKind, SystemMessage};
     use crate::utils::test_env::{IsolatedProjectSettings, TEST_ENV_LOCK};
 
-    fn queried_result() -> ProcessUserInputBaseResult {
-        ProcessUserInputBaseResult {
-            messages: vec![RenderableMessage::user("u1", "the prompt")],
-            should_query: true,
-            allowed_tools: None,
-            local_action: None,
-            query_source: QuerySource::Prompt,
-            model: None,
-            effort: None,
-            result_text: None,
-        }
-    }
-
-    fn hook(
-        build: impl FnOnce(&mut crate::services::hooks::HookResult),
-    ) -> Vec<crate::services::hooks::HookResult> {
-        let mut result = crate::services::hooks::HookResult::default();
-        build(&mut result);
-        vec![result]
-    }
-
     /// CC `processUserInput.ts:536`: only input that starts with `/` is a
     /// slash command; a leading space makes it a prompt.
     #[test]

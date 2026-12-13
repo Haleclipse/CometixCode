@@ -827,11 +827,4 @@ mod tests {
             .remove(&root.join("target-b").to_string_lossy().into_owned());
         std::fs::remove_dir_all(root).unwrap();
     }
-
-    #[component]
-    fn EmptyDirectoryInputProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let value = hooks.use_state(String::new);
-        let cursor = hooks.use_state(|| 0usize);
-        element! { DirectoryInput(value: Some(value), cursor_offset: Some(cursor)) }
-    }
 }

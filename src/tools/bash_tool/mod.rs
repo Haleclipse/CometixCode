@@ -2613,15 +2613,6 @@ mod tests {
         .expect("bash command runs")
     }
 
-    fn cwd_events() -> Vec<(String, serde_json::Value)> {
-        crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| {
-                name == "tengu_shell_set_cwd" || name == "tengu_bash_tool_reset_to_original_dir"
-            })
-            .collect()
-    }
-
     /// CC `BashTool.tsx:876-877`: `preventCwdChanges = !!agentId`, so a
     /// subagent's `cd` reaches neither the global state nor its own next
     /// command.

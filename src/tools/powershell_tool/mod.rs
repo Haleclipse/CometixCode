@@ -1149,15 +1149,6 @@ mod tests {
         powershell_output(&serde_json::json!({ "command": command }), context)
     }
 
-    fn cwd_events() -> Vec<(String, serde_json::Value)> {
-        crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| {
-                name == "tengu_shell_set_cwd" || name == "tengu_bash_tool_reset_to_original_dir"
-            })
-            .collect()
-    }
-
     /// CC `powershellProvider.ts:65` + `Shell.ts:394-411`: on the main thread
     /// (`PowerShellTool.tsx:612,624` `preventCwdChanges: !isMainThread`) the
     /// trailer's `(Get-Location).Path` becomes the global cwd state through

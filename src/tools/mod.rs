@@ -300,7 +300,7 @@ mod input_schema_parity_test;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
+    use crate::utils::test_env::TEST_ENV_LOCK;
 
     fn mcp_pool_tool(server: &str, name: &str) -> Tool {
         use crate::types::tools::McpToolInfo;

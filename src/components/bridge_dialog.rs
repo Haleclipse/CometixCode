@@ -356,22 +356,6 @@ mod tests {
         .into_any()
     }
 
-    fn last_frame(store: AppStore, qr_text: Option<String>, keys: Vec<TerminalEvent>) -> String {
-        let played = play_keys(
-            mounted(store, qr_text, Arc::new(Mutex::new(0))),
-            (160, 24),
-            KeyBatch::all_at_once(keys),
-        );
-        played.settled.last().expect("a frame").to_string()
-    }
-
-    fn repo_name() -> String {
-        crate::bootstrap::state::get_original_cwd()
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    }
-
     #[test]
     fn bridge_dialog_helpers_match_official_context_and_display_url_branches() {
         let session = Some("https://claude.ai/code/session_abc?bridge=env_123");

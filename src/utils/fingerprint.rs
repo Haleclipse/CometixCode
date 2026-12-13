@@ -82,12 +82,6 @@ pub fn compute_fingerprint_from_messages(messages: &[Message]) -> String {
 mod tests {
     use super::*;
 
-    fn user(content: Vec<UserContent>) -> Message {
-        let mut message = crate::utils::messages::create_user_message(String::new());
-        message.content = content;
-        Message::User(message)
-    }
-
     #[test]
     fn compute_fingerprint_from_messages_uses_first_user_text_and_build_version() {
         let messages = vec![Message::User(crate::utils::messages::create_user_message(

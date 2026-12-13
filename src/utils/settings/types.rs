@@ -1406,8 +1406,7 @@ pub fn settings_schema() -> &'static crate::utils::zod::Schema {
 mod zod_schema_tests {
     use super::*;
     use crate::utils::build_profile::BuildAudience;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{AudienceOverrideGuard, FeatureOverrideGuard, audience_tests};
+    use crate::utils::test_env::{AudienceOverrideGuard, audience_tests};
 
     /// CC 2.1.88's `toJSONSchema(SettingsSchema(), params)` for this build's
     /// audience, written by `jsonStringify(…, null, 2)`: the output of

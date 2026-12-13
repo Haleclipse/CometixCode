@@ -233,12 +233,7 @@ pub fn SandboxPermissionRequest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_render::{KeyBatch, play_keys};
     use crate::utils::theme;
-
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
 
     fn render_sandbox(host: &str) -> String {
         element! {
@@ -248,75 +243,6 @@ mod tests {
         }
         .render(Some(120))
         .to_string()
-    }
-
-    /// Shows what `on_user_response` received and the store's overlays, so a
-    /// test can wait for the frame that carries them.
-    #[component]
-    fn SandboxSelectHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            )
-        });
-        let runtime = hooks.use_const(
-            crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings,
-        );
-        let mut calls = hooks.use_state(Vec::<SandboxPermissionResponse>::new);
-        let overlays = {
-            let mut overlays = store
-                .get()
-                .active_overlays
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
-            overlays.sort();
-            overlays.join(",")
-        };
-        let shown = format!(
-            "overlays=[{overlays}] calls=[{}]",
-            calls
-                .read()
-                .iter()
-                .map(|response| format!(
-                    "allow:{} persist:{}",
-                    response.allow, response.persist_to_settings
-                ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        element! {
-            ContextProvider(value: Context::owned(store.clone())) {
-                ContextProvider(value: Context::owned(runtime.clone())) {
-                    ContextProvider(value: Context::owned(*theme::current())) {
-                        View(flex_direction: FlexDirection::Column) {
-                            SandboxPermissionRequest(
-                                host_pattern: Some(NetworkHostPattern::new("api.example.com")),
-                                on_user_response: move |value| calls.write().push(value),
-                            )
-                            Text(content: shown)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// The harness's last frame once `batches` have been played, each key
-    /// waiting for the visible change its predecessor led to.
-    fn answer_sandbox(batches: Vec<KeyBatch>) -> String {
-        let played = play_keys(
-            element!(SandboxSelectHarness).into_any(),
-            (120, 30),
-            batches,
-        );
-        played.frames.last().expect("a frame").to_string()
-    }
-
-    /// The overlay is up: the dialog is ready for keys.
-    fn ready(keys: Vec<TerminalEvent>) -> KeyBatch {
-        KeyBatch::after("overlays=[select]", keys)
     }
 
     /// CC `:51`, `:55-66`: with the policy's

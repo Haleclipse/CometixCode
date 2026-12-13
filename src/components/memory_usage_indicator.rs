@@ -157,20 +157,6 @@ pub fn MemoryUsageIndicator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
-
-    fn render(ant_build: bool, info: Option<MemoryUsageInfo>) -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                MemoryUsageIndicator(
-                    ant_build: Some(ant_build),
-                    memory_usage: info,
-                )
-            }
-        }
-        .render(Some(100))
-        .to_string()
-    }
 
     /// The 10s poll bumps the scoped wake only on visibility flips; a
     /// visible→visible sample change (e.g. High→Critical bytes) must not wake

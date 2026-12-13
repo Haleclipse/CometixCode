@@ -399,19 +399,6 @@ pub fn MCPAgentServerMenu<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::mcp::types::Transport;
-
-    fn auth_server() -> AgentMcpServerInfo {
-        AgentMcpServerInfo {
-            name: "docs".to_string(),
-            transport: Transport::Http,
-            url: Some("https://example.com".to_string()),
-            command: None,
-            source_agents: vec!["researcher".to_string()],
-            needs_auth: true,
-            is_authenticated: false,
-        }
-    }
 
     #[test]
     fn agent_oauth_cleanup_aborts_on_drop_like_official_unmount() {

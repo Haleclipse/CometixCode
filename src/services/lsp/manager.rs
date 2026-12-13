@@ -364,7 +364,6 @@ mod tests {
     use super::*;
     use crate::services::lsp::config::AllLspServers;
     use crate::services::lsp::server_manager::create_lsp_server_manager_with_config_loader;
-    use crate::utils::test_env::TEST_ENV_LOCK;
 
     /// Guard so a test can hold the manager singleton across `.await` points
     /// without the env lock's poison semantics leaking into other assertions.

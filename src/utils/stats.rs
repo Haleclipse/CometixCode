@@ -639,17 +639,6 @@ pub fn aggregate_claude_code_stats_for_range(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
-
-    fn write_lines(path: &Path, lines: &[Value]) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let content = lines
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        std::fs::write(path, format!("{content}\n")).unwrap();
-    }
 
     #[test]
     fn stats_jsonl_consumer_matches_official_bun_multiline_and_bom() {

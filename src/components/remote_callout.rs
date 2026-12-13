@@ -165,20 +165,6 @@ mod tests {
     use crate::utils::theme;
     use std::sync::{Arc, Mutex};
 
-    fn key(code: KeyCode) -> TerminalEvent {
-        TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, code))
-    }
-
-    fn render_callout() -> String {
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                RemoteCallout
-            }
-        }
-        .render(Some(120))
-        .to_string()
-    }
-
     /// Draws the registered overlays.
     #[component]
     fn OverlayProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {

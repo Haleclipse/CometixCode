@@ -355,20 +355,6 @@ mod tests {
         KeyEvent::new(KeyEventKind::Press, code)
     }
 
-    /// Sends one key per frame; returns the mount frame and the frame after
-    /// each key.
-    fn drive(
-        current_value: bool,
-        is_mid_conversation: bool,
-        keys_in_order: Vec<KeyEvent>,
-    ) -> Vec<String> {
-        drive_batches(
-            current_value,
-            is_mid_conversation,
-            keys_in_order.into_iter().map(|key| vec![key]).collect(),
-        )
-    }
-
     /// Sends each batch back to back, so it reaches the toggle as one input
     /// chunk; returns the mount frame and the frame after each batch.
     fn drive_batches(
@@ -406,15 +392,6 @@ mod tests {
             }
             frames
         })
-    }
-
-    fn focused_row(frame: &str) -> String {
-        frame
-            .lines()
-            .find(|line| line.contains('❯'))
-            .unwrap_or_default()
-            .trim()
-            .to_string()
     }
 
     // F12 is a key nothing binds: the frame after it shows what the key

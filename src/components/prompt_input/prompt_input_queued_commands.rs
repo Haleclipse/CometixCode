@@ -147,38 +147,6 @@ pub fn PromptInputQueuedCommands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The queue over a store whose view is `brief_only`.
-    fn render_queue(commands: Vec<QueuedCommand>, viewing_agent: bool, brief_only: bool) -> String {
-        render_queue_canvas(commands, viewing_agent, brief_only).to_string()
-    }
-
-    fn render_queue_canvas(
-        commands: Vec<QueuedCommand>,
-        viewing_agent: bool,
-        brief_only: bool,
-    ) -> Canvas {
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.is_brief_only = brief_only;
-        // PromptInput mounts the queue in a full-width column; a bare root
-        // would shrink to its content.
-        let queue = element! {
-            crate::state::app_state::AppStateProvider(
-                initial_state: Some(state),
-                children: crate::state::app_state::ProviderChildren::new(move || element! {
-                    View(flex_direction: FlexDirection::Column, width: 60u32) {
-                        PromptInputQueuedCommands(commands: Some(commands.clone()), viewing_agent: viewing_agent)
-                    }
-                }.into_any()),
-            )
-        }
-        .into_any();
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                #(Some(queue))
-            }
-        }
-        .render(Some(60))
-    }
 
     #[test]
     fn live_component_re_renders_from_queue_subscription() {

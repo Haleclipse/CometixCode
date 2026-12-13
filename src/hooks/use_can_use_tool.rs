@@ -1430,8 +1430,7 @@ mod tests {
 
     use super::*;
     use crate::types::permissions::{
-        PermissionDecisionReason, PermissionMode, PermissionRequest, PermissionRuleSource,
-        PermissionRuleValue,
+        PermissionMode, PermissionRequest, PermissionRuleSource, PermissionRuleValue,
     };
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::collections::HashMap;
@@ -1567,21 +1566,6 @@ mod tests {
             result,
             CanUseToolResult::Ask(PermissionRequest { rule, .. }) if rule.tool_name == "Bash"
         ));
-    }
-
-    /// The maximal forced allow — every field of CC's `PermissionAllowDecision`
-    /// (`types/permissions.ts:174-184`) set — used by both #185 shape tests.
-    fn maximal_forced_allow() -> PermissionDecision {
-        PermissionDecision::Allow {
-            updated_input: Some(serde_json::json!({"command": "echo rewritten"})),
-            user_modified: Some(true),
-            decision_reason: Some(PermissionDecisionReason::Other {
-                reason: "speculation_file_access".to_string(),
-            }),
-            tool_use_id: Some("toolu_forced".to_string()),
-            accept_feedback: Some("looks safe".to_string()),
-            content_blocks: vec![serde_json::json!({"type": "text", "text": "extra"})],
-        }
     }
 
     #[test]

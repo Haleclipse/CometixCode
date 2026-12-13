@@ -277,11 +277,6 @@ mod tests {
         }
     }
 
-    /// Sends one key per frame; see [`drive_batches`].
-    fn drive(keys_in_order: Vec<KeyCode>) -> (Vec<bool>, String) {
-        drive_batches(keys_in_order.into_iter().map(|code| vec![code]).collect())
-    }
-
     /// Sends each batch in one go once the previous one has a frame, then
     /// an unbound F12 so the last answer has settled; returns the answers
     /// and the mount frame. Writes stay off: the answer's save is a dry run.

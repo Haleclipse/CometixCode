@@ -4489,39 +4489,6 @@ mod tests {
         assert_eq!(history_model_message_count(&entries), model.len());
     }
 
-    fn typed_user_message_with_uuid(text: &str, uuid: &str) -> crate::types::message::Message {
-        let mut message = typed_user_message(text);
-        if let crate::types::message::Message::User(user) = &mut message {
-            user.uuid = uuid.to_string();
-        }
-        message
-    }
-
-    fn typed_user_message(text: &str) -> crate::types::message::Message {
-        crate::types::message::Message::User(crate::types::message::UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text(
-                text.to_string().into(),
-            )],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })
-    }
-
-    fn typed_compact_boundary() -> crate::types::message::Message {
-        crate::types::message::Message::System(
-            crate::types::message::SystemMessage::compact_boundary(None),
-        )
-    }
-
     /// Maps to: CC `utils/messages.ts:2245-2263`: an assistant joins only the
     /// earlier one with its `message.id`, walking back past tool results and
     /// other ids' assistants (concurrent agents interleave their rows), and
@@ -4695,49 +4662,6 @@ mod tests {
         assert!(blocks(empty.last().unwrap()).is_empty(), "{empty:#?}");
     }
 
-    fn advisor_assistant(with_result: bool) -> Vec<crate::types::message::Message> {
-        use crate::types::message::AssistantContent;
-        let mut content = vec![AssistantContent::ServerToolUse(
-            crate::types::message::ToolUseBlock {
-                id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
-                name: "advisor".to_string(),
-                input: serde_json::json!({}),
-            },
-        )];
-        if with_result {
-            content.push(AssistantContent::Advisor {
-                tool_use_id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
-                content: crate::types::message::AdvisorResult::Result {
-                    text: "advice".to_string(),
-                },
-            });
-        }
-        vec![crate::types::message::Message::Assistant(
-            crate::types::message::AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content,
-                model: None,
-                stop_reason: None,
-                usage: None,
-            },
-        )]
-    }
-
-    fn server_tool_use_survived(messages: &[crate::types::message::Message]) -> bool {
-        messages.iter().any(|message| {
-            matches!(
-                message,
-                crate::types::message::Message::Assistant(assistant)
-                    if assistant.content.iter().any(|content| matches!(
-                        content,
-                        crate::types::message::AssistantContent::ServerToolUse(block)
-                            if block.id.0 == "srvtoolu_advisor"
-                    ))
-            )
-        })
-    }
-
     fn assistant_of(
         content: Vec<crate::types::message::AssistantContent>,
     ) -> crate::types::message::Message {
@@ -4889,9 +4813,8 @@ mod tests {
 #[cfg(test)]
 mod message_merge_tests {
     use super::*;
-    use crate::types::message::{Message, ToolResult, ToolResultContentBlock as Block};
+    use crate::types::message::ToolResult;
     use crate::utils::messages::create_user_message;
-    use crate::utils::test_env::TEST_ENV_LOCK;
     use serde_json::json;
 
     fn result(content: &str) -> ToolResult {
@@ -4981,7 +4904,6 @@ mod api_normalization_tests {
     use super::*;
     use crate::types::message::{AttachmentMessage, ToolResult};
     use crate::utils::messages::{create_assistant_message, create_user_message};
-    use crate::utils::test_env::TEST_ENV_LOCK;
     use chrono::Utc;
     use serde_json::json;
 
@@ -5157,7 +5079,7 @@ mod api_normalization_tests {
 mod reminder_normalization_tests {
     use super::*;
     use crate::types::message::ToolResult;
-    use crate::utils::messages::{create_assistant_message, create_user_message};
+    use crate::utils::messages::create_user_message;
 
     fn user(content: Vec<UserContent>) -> UserMessage {
         let mut message = create_user_message("fixture".into());
@@ -5238,10 +5160,6 @@ mod reminder_normalization_tests {
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
-
-    fn normalize(value: Value) -> Vec<UserMessage> {
-        normalize_attachment_for_api(&AttachmentMessage::new(value), None)
-    }
 
     #[test]
     fn text_file_mitigation_uses_the_actual_request_model() {
@@ -5391,22 +5309,6 @@ mod attachment_completion_tests {
         user.uuid = uuid.to_string();
         user.content = content;
         Message::User(user)
-    }
-
-    fn api_error(text: &str) -> Message {
-        Message::Assistant(create_assistant_api_error_message(
-            text.to_string(),
-            None,
-            None,
-            None,
-        ))
-    }
-
-    fn pdf() -> UserContent {
-        UserContent::MetaDocument {
-            media_type: "application/pdf".to_string(),
-            data: "JVBERi0=".to_string(),
-        }
     }
 
     /// A message of blocks held whole is meta as its envelope says: hidden

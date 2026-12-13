@@ -648,13 +648,6 @@ mod tests {
         )]
     }
 
-    fn any_frame_has(played: &crate::utils::test_render::Played, text: &str) -> bool {
-        played
-            .frames
-            .iter()
-            .any(|frame| frame.to_string().contains(text))
-    }
-
     /// CC `:191-221`: the `.mcp.json` servers are asked about once the trust
     /// dialog is accepted, not before.
     #[test]

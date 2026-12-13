@@ -177,8 +177,6 @@ mod tests {
     /// settings nor its managed policy reach `call`'s checks.
     struct SettingsRoots {
         root: PathBuf,
-        config_home: PathBuf,
-        managed: PathBuf,
         _cwd: CwdGuard,
         _config: EnvVarGuard,
         _managed: EnvVarGuard,
@@ -202,8 +200,6 @@ mod tests {
             crate::utils::settings::settings_cache::reset_settings_cache();
             Self {
                 root,
-                config_home,
-                managed,
                 _cwd,
                 _config,
                 _managed,

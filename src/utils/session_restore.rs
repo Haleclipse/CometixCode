@@ -647,9 +647,7 @@ pub fn extract_todos_from_transcript(messages: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK,
-    };
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use serde_json::json;
 
     /// CC `useSwarmInitialization.ts:40-48`: the pair comes off the FIRST

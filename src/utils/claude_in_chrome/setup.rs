@@ -69,8 +69,6 @@ pub fn is_chrome_extension_installed() -> impl FnOnce() -> std::io::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bootstrap::state::{get_is_interactive, set_is_interactive};
-    use crate::utils::config::{GlobalConfig, replace_test_global_config};
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     /// CC `setup.ts:391-400`: the paths are taken when the check is called

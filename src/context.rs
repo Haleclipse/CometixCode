@@ -13,6 +13,7 @@ pub mod queued_message_context;
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, RwLock};
 
+#[cfg(not(test))]
 const MAX_STATUS_CHARS: usize = 2000;
 
 static SYSTEM_PROMPT_INJECTION: LazyLock<RwLock<Option<String>>> =
@@ -120,7 +121,7 @@ pub fn get_user_context() -> BTreeMap<String, String> {
 
 /// Cargo tests are the Rust counterpart of CC's `NODE_ENV === 'test'` path in
 /// `prependUserContext(...)`: do not read host CLAUDE.md files or perturb every
-/// query request unless a focused unit test calls [`build_user_context`] directly.
+/// query request.
 #[cfg(test)]
 pub fn get_user_context() -> BTreeMap<String, String> {
     BTreeMap::new()
@@ -153,6 +154,7 @@ pub fn get_system_context() -> BTreeMap<String, String> {
     BTreeMap::new()
 }
 
+#[cfg(not(test))]
 fn build_user_context(
     get_env: impl Fn(&str) -> Option<String>,
     build_claude_md_context: impl Fn() -> String,
@@ -183,6 +185,7 @@ fn build_user_context(
     context
 }
 
+#[cfg(not(test))]
 fn build_system_context(
     get_env: impl Fn(&str) -> Option<String>,
     include_git_instructions_setting: Option<bool>,
@@ -199,6 +202,7 @@ fn build_system_context(
     )
 }
 
+#[cfg(not(test))]
 fn build_system_context_with_cache_breaker(
     get_env: impl Fn(&str) -> Option<String>,
     include_git_instructions_setting: Option<bool>,
@@ -285,6 +289,7 @@ fn run_git<const N: usize>(args: [&str; N]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+#[cfg(not(test))]
 fn truncate_git_status(status: String) -> String {
     if status.len() <= MAX_STATUS_CHARS {
         return status;
@@ -295,6 +300,7 @@ fn truncate_git_status(status: String) -> String {
 }
 
 /// Maps to: CC `utils/gitSettings.ts` `shouldIncludeGitInstructions()`.
+#[cfg(not(test))]
 fn should_include_git_instructions(
     get_env: &impl Fn(&str) -> Option<String>,
     include_git_instructions_setting: Option<bool>,

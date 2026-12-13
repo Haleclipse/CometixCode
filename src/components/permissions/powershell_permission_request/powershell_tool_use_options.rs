@@ -230,13 +230,6 @@ mod tests {
         }
     }
 
-    fn add_directories(directories: Vec<&str>) -> PermissionUpdate {
-        PermissionUpdate::AddDirectories {
-            destination: PermissionUpdateDestination::LocalSettings,
-            directories: directories.into_iter().map(str::to_string).collect(),
-        }
-    }
-
     fn base_input() -> PowerShellToolUseOptionsInput {
         PowerShellToolUseOptionsInput {
             current_cwd: "C:/repo".to_string(),

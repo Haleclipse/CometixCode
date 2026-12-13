@@ -200,7 +200,7 @@ pub fn remove_task(task_id: &str, app_store: &AppStore) {
 mod tests {
     use super::*;
     use crate::state::app_state_store::AppState;
-    use crate::tasks::local_agent_task::{LocalAgentTaskState, local_agent_task_state_for_test};
+    use crate::tasks::local_agent_task::local_agent_task_state_for_test;
     use crate::tasks::types::TaskStateOther;
 
     fn other_task(id: &str, status: &str, notified: bool) -> TaskState {

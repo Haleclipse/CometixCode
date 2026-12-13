@@ -121,7 +121,6 @@ pub fn IdeStatusIndicator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
 
     #[test]
     fn ide_status_indicator_text_matches_selection_and_file_copy() {

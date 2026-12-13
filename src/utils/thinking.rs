@@ -210,8 +210,6 @@ pub fn production_thinking_config_from_env_and_settings(settings: &SettingsJson)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::settings::types::SettingsJson;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
     fn ultrathink_matching_uses_fresh_case_insensitive_word_boundaries() {
@@ -231,16 +229,5 @@ mod tests {
         assert!(has_ultrathink_keyword("éultrathink"));
         assert!(has_ultrathink_keyword("ultrathinké"));
         assert!(!has_ultrathink_keyword("ultrathin\u{212A}"));
-    }
-
-    fn clear_provider_and_pin_env() -> Vec<EnvVarGuard> {
-        vec![
-            EnvVarGuard::unset("CLAUDE_CODE_USE_BEDROCK"),
-            EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX"),
-            EnvVarGuard::unset("CLAUDE_CODE_USE_FOUNDRY"),
-            EnvVarGuard::unset("ANTHROPIC_DEFAULT_OPUS_MODEL"),
-            EnvVarGuard::unset("ANTHROPIC_DEFAULT_SONNET_MODEL"),
-            EnvVarGuard::unset("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-        ]
     }
 }

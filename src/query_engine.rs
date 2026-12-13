@@ -3270,18 +3270,6 @@ mod tests {
         );
     }
 
-    fn mcp_tool(server: &str, name: &str) -> crate::types::tools::Tool {
-        crate::types::tools::Tool {
-            name: format!("mcp__{server}__{name}"),
-            is_mcp: true,
-            mcp_info: Some(crate::types::tools::McpToolInfo {
-                server_name: server.to_string(),
-                tool_name: name.to_string(),
-            }),
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn stream_message_projects_identity_out_of_model_content() {
         let message = Message::Assistant(crate::types::message::AssistantMessage {

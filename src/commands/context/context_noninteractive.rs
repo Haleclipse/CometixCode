@@ -276,7 +276,6 @@ fn percentage(tokens: u64, max: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::analyze_context::{ContextCategory, ContextMemoryFileInfo};
 
     /// CC `:281-289`: a skill's source column is `getSourceDisplayName`,
     /// which has no name for a bundled or MCP skill — JS prints `undefined`.

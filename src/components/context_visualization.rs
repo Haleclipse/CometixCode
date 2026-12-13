@@ -387,9 +387,7 @@ pub fn ContextVisualization(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::analyze_context::{
-        ContextGridSquare, ContextMemoryFileInfo, ContextSkillsInfo, ContextToolInfo,
-    };
+    use crate::utils::analyze_context::ContextMemoryFileInfo;
     use crate::utils::theme;
 
     /// CC `:387-390`: a memory file path longer than the row wraps under

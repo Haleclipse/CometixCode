@@ -466,16 +466,6 @@ pub fn should_check_quota_status_with(
     !essential_traffic_only && should_process && !non_interactive && !bare
 }
 
-#[cfg(test)]
-fn quota_test_query_body(model: &str) -> serde_json::Value {
-    serde_json::json!({
-        "model": model,
-        "max_tokens": 1,
-        "messages": [{"role": "user", "content": "quota"}],
-        "metadata": crate::services::api::claude::get_api_metadata(),
-    })
-}
-
 /// Maps to CC `services/claudeAiLimits.ts:194-248` `checkQuotaStatus()`.
 ///
 /// This is startup/background I/O. It must never be called from an iocraft

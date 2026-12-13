@@ -703,41 +703,6 @@ mod tests {
     use crate::utils::config::GlobalConfig;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK, TestEnvGuard};
 
-    /// The environment `env.terminal` (`utils/env.ts`) takes `terminal`
-    /// from: `TERM` as given, `TERM_PROGRAM` set or removed, and the
-    /// variables detected ahead of them removed, so the host terminal
-    /// running the tests does not leak in. `env` takes its value once, so
-    /// this is set before anything in the test's process reads it (nextest
-    /// runs each test in a process of its own).
-    fn terminal_env(term: &'static str, program: Option<&'static str>) -> Vec<EnvVarGuard> {
-        vec![
-            EnvVarGuard::set("TERM", term),
-            match program {
-                Some(program) => EnvVarGuard::set("TERM_PROGRAM", program),
-                None => EnvVarGuard::unset("TERM_PROGRAM"),
-            },
-            EnvVarGuard::unset("CURSOR_TRACE_ID"),
-            EnvVarGuard::unset("VSCODE_GIT_ASKPASS_MAIN"),
-            EnvVarGuard::unset("__CFBundleIdentifier"),
-            EnvVarGuard::unset("VisualStudioVersion"),
-            EnvVarGuard::unset("TERMINAL_EMULATOR"),
-        ]
-    }
-
-    fn run_call() -> String {
-        futures::executor::block_on(call(crate::utils::theme::ThemeName::Dark))
-            .expect("terminal setup message")
-    }
-
-    /// CC `terminalSetup.tsx:91-103`: each editor terminal is offered setup,
-    /// and none of them is a native CSI u terminal.
-    fn assert_offered_in(program: &'static str) {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = terminal_env("xterm-256color", Some(program));
-        assert!(should_offer_terminal_setup(), "{program}");
-        assert_eq!(get_native_csiu_terminal_display_name(), None, "{program}");
-    }
-
     #[test]
     fn terminal_setup_global_config_keys_match_official_names() {
         let config: GlobalConfig = serde_json::from_str(

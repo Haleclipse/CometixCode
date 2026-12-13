@@ -671,7 +671,6 @@ mod tests {
     use crate::keybindings::keybinding_provider_setup::use_keybinding_setup;
     use crate::keybindings::parser::parse_chord;
     use crate::keybindings::types::ParsedBinding;
-    use crate::services::analytics::queued_events_for_test;
     use crate::state::app_state::{AppStateProvider, ProviderChildren};
     use crate::utils::build_profile::build_audience;
     use crate::utils::config::{
@@ -726,22 +725,6 @@ mod tests {
             EnvVarGuard::unset("VisualStudioVersion"),
             EnvVarGuard::unset("TERMINAL_EMULATOR"),
         ]
-    }
-
-    fn render_onboarding_text() -> String {
-        // Onboarding renders inside its setup dialog's AppStateProvider
-        // (interactiveHelpers.tsx:127, `interactive_helpers::SetupScreensHost`).
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                AppStateProvider(
-                    children: ProviderChildren::new(move || element! {
-                        Onboarding
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(120))
-        .to_string()
     }
 
     #[derive(Default, Props)]
@@ -839,21 +822,6 @@ mod tests {
 
     fn last_settled(played: &Played) -> String {
         played.settled.last().unwrap().to_string()
-    }
-
-    /// The `tengu_began_setup` and `tengu_onboarding_step` events logged.
-    fn onboarding_events() -> Vec<(String, serde_json::Value)> {
-        queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_began_setup" || name == "tengu_onboarding_step")
-            .collect()
-    }
-
-    fn step_event(oauth_enabled: bool, step_id: &str) -> (String, serde_json::Value) {
-        (
-            "tengu_onboarding_step".to_string(),
-            json!({ "oauthEnabled": oauth_enabled, "stepId": step_id }),
-        )
     }
 
     /// The key the api-key tests start with.

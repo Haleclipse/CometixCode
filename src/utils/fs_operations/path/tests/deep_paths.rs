@@ -4,7 +4,6 @@ use super::super::SugarPath;
 use super::test_utils::assert_eq_str;
 #[cfg(target_family = "unix")]
 use std::borrow::Cow;
-use std::path::Path;
 
 #[cfg(target_family = "unix")]
 #[test]

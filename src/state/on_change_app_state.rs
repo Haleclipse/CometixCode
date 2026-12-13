@@ -194,12 +194,6 @@ mod tests {
     use crate::utils::session_state::SessionExternalMetadata;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    fn apply(metadata: &SessionExternalMetadata) -> AppState {
-        let mut state = AppState::default();
-        external_metadata_to_app_state(metadata)(&mut state);
-        state
-    }
-
     /// Maps to: CC `:65-92` — every mode change reaches the SDK listener with
     /// the raw mode; the external metadata only when the externalized mode
     /// changes, with `is_ultraplan_mode` true on the first plan cycle and

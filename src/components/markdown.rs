@@ -1031,7 +1031,6 @@ pub fn StreamingMarkdown(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::markdown_table::wrap_table_cell;
 
     #[test]
     fn markdown_component_renders_through_ansi_boundary() {

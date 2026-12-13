@@ -27,35 +27,6 @@ fn parts(args: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Returns the official `onComplete(...)` output for the current no-client MCP
-/// state. This mirrors the visible strings from `MCPSettings`, `MCPToggle`, and
-/// `MCPReconnect` without instantiating MCP clients or touching settings.
-#[cfg(test)]
-fn local_output_for_args(args: &str) -> String {
-    let parts = parts(args);
-    match parts.as_slice() {
-        [] | ["no-redirect"] => NO_MCP_SERVERS_CONFIGURED.to_string(),
-        ["reconnect", rest @ ..] if !rest.is_empty() => {
-            format!("MCP server \"{}\" not found", rest.join(" "))
-        }
-        ["enable"] => "All MCP servers are already enabled".to_string(),
-        ["disable"] => "All MCP servers are already disabled".to_string(),
-        ["enable", rest @ ..] | ["disable", rest @ ..] if !rest.is_empty() => {
-            let target = rest.join(" ");
-            if target == "all" {
-                if parts[0] == "enable" {
-                    "All MCP servers are already enabled".to_string()
-                } else {
-                    "All MCP servers are already disabled".to_string()
-                }
-            } else {
-                format!("MCP server \"{target}\" not found")
-            }
-        }
-        _ => NO_MCP_SERVERS_CONFIGURED.to_string(),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct McpTogglePlan {
     names: Vec<String>,

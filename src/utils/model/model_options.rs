@@ -727,13 +727,6 @@ mod tests {
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK};
 
-    fn values(options: &[ModelOption]) -> Vec<Option<&str>> {
-        options
-            .iter()
-            .map(|option| option.value.as_deref())
-            .collect()
-    }
-
     /// Maps to: CC `services/api/bootstrap.ts:22-36` — the API's
     /// `{model,name,description}` is transformed to `{value,label,description}`
     /// before it is persisted, and `descriptionForModel` never comes from the

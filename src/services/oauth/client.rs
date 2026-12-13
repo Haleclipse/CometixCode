@@ -1124,19 +1124,6 @@ mod tests {
         }
     }
 
-    fn stored_tokens() -> OAuthTokens {
-        OAuthTokens {
-            access_token: "a".to_string(),
-            refresh_token: None,
-            expires_at: None,
-            scopes: Vec::new(),
-            subscription_type: Some("pro".to_string()),
-            rate_limit_tier: Some("tier".to_string()),
-            profile: None,
-            token_account: None,
-        }
-    }
-
     /// The profile's fields stored on the account (`:213-239`): each one
     /// present replaces the stored one, an absent one leaves it.
     #[test]
@@ -1445,24 +1432,6 @@ mod tests {
         let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         test(&root);
-    }
-
-    /// Stored Claude.ai OAuth tokens in the isolated home's plaintext store.
-    fn store_tokens(root: &std::path::Path, expires_at: u64, scopes: &[&str]) {
-        let file = crate::utils::secure_storage::plain_text_storage::get_storage_file_name();
-        std::fs::write(
-            root.join(file),
-            serde_json::json!({
-                "claudeAiOauth": {
-                    "accessToken": "stored-access",
-                    "refreshToken": "stored-refresh",
-                    "expiresAt": expires_at,
-                    "scopes": scopes,
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
     }
 
     fn account(uuid: &str) -> StoreOAuthAccountInfo {

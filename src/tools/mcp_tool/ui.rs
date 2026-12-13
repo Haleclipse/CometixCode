@@ -429,8 +429,6 @@ fn slack_archives_regex() -> &'static Regex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::FeatureOverrideGuard;
     use serde_json::json;
 
     fn options(verbose: bool) -> ToolRenderOptions {
@@ -439,10 +437,6 @@ mod tests {
             terminal_width: 200,
             ..ToolRenderOptions::default()
         }
-    }
-
-    fn rich_output() -> FeatureOverrideGuard {
-        FeatureOverrideGuard::set(FeatureFlag::McpRichOutput, true)
     }
 
     /// `:57-62` under the feature only: the production build shows an input

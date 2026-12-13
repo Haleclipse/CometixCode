@@ -7,8 +7,6 @@
 //! ownership while slash command parsing lives in the official pipeline seam.
 
 use super::process_user_input::process_slash_command::SlashCommandAction;
-#[cfg(test)]
-use super::process_user_input::process_slash_command::SlashCommandInvocation;
 use super::process_user_input::{
     ProcessInputMode, ProcessUserInputBaseResult, ProcessUserInputParams, process_user_input,
 };
@@ -608,55 +606,7 @@ impl HandlePromptSubmit {
 mod tests {
     use super::*;
     use crate::types::message::{RenderableMessageKind, UserContent};
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{FeatureOverrideGuard, IsolatedProjectSettings, TEST_ENV_LOCK};
-
-    #[derive(Clone, Debug)]
-    struct TestQueryDeps;
-
-    impl QueryDeps for TestQueryDeps {
-        fn call_model(
-            &self,
-            request: crate::query::deps::CallModelRequest,
-        ) -> crate::query::deps::CallModelStreamFuture {
-            let messages = request.messages;
-            Box::pin(async move {
-                let (tx, rx) = tokio::sync::mpsc::channel(1);
-                let text = messages
-                    .iter()
-                    .rev()
-                    .find_map(|message| match message {
-                        crate::types::message::Message::User(user) => {
-                            user.content.iter().find_map(|content| match content {
-                                crate::types::message::UserContent::Text(text) => {
-                                    Some(text.text.clone())
-                                }
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                tx.send(
-                    crate::services::api::claude::QueryModelStreamItem::Assistant(
-                        crate::types::message::AssistantMessage {
-                            uuid: uuid::Uuid::new_v4().to_string(),
-                            timestamp: chrono::Utc::now(),
-                            content: vec![crate::types::message::AssistantContent::Text(
-                                format!("echo: {text}").into(),
-                            )],
-                            model: None,
-                            stop_reason: Some(crate::types::message::StopReason::EndTurn),
-                            usage: None,
-                        },
-                    ),
-                )
-                .await
-                .ok();
-                Ok(rx)
-            })
-        }
-    }
+    use crate::utils::test_env::{IsolatedProjectSettings, TEST_ENV_LOCK};
 
     #[tokio::test(flavor = "current_thread")]
     async fn local_command_continuation_matches_official_hooks_and_full_context() {

@@ -314,16 +314,11 @@ pub fn PermissionRequest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::messages_list::Messages;
-    use crate::components::prompt_input::PromptInput;
-    use crate::types::message::RenderableMessage;
     use crate::types::permissions::{
         PermissionBehavior, PermissionMode, PermissionPromptChoice, PermissionRuleValue,
         PermissionUpdate, PermissionUpdateDestination,
     };
-    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use crate::utils::theme;
-    use futures::StreamExt;
     use std::sync::Mutex;
 
     /// The store a mounted request reads: the Bash request, its debug info
@@ -1131,38 +1126,6 @@ mod tests {
         }
     }
 
-    fn transcript_fixture_messages(count: usize) -> Vec<RenderableMessage> {
-        let mut messages = vec![
-            RenderableMessage::user("fixture-user", "please inspect permissions"),
-            RenderableMessage::assistant_block(
-                "fixture-assistant",
-                crate::types::message::AssistantContent::Text(
-                    "I will check this safely.".to_string().into(),
-                ),
-            ),
-            RenderableMessage::assistant_block(
-                "fixture-tool",
-                crate::types::message::AssistantContent::ToolUse(
-                    crate::types::message::ToolUseBlock {
-                        id: crate::types::ids::ToolUseId("toolu".to_string()),
-                        name: "Bash".to_string(),
-                        input: serde_json::json!({"command": "echo permission-gated"}),
-                    },
-                ),
-            ),
-        ];
-        while messages.len() < count {
-            let idx = messages.len();
-            messages.push(RenderableMessage::assistant_block(
-                format!("fixture-text-{idx}"),
-                crate::types::message::AssistantContent::Text(
-                    format!("fixture transcript row {idx}").into(),
-                ),
-            ));
-        }
-        messages
-    }
-
     #[test]
     fn permission_explainer_gate_follows_global_config_mid_session() {
         use crate::utils::config::{GlobalConfig, replace_test_global_config};
@@ -1228,37 +1191,6 @@ mod tests {
         .to_string();
 
         assert!(text.contains("@reviewer"), "canvas=\n{text}");
-    }
-
-    #[component]
-    fn PromptLayoutProbe(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let mut system = hooks.use_context_mut::<SystemContext>();
-        let current_theme = *theme::current();
-        let messages = transcript_fixture_messages(12);
-        let (cols, rows) = hooks.use_terminal_size();
-        if cols == 125 && rows == 41 {
-            system.exit();
-        }
-        let layout_width = cols.max(1) as u32;
-
-        element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new({
-                        let messages = Arc::new(messages);
-                        move || element! {
-                            View(flex_direction: FlexDirection::Column, width: layout_width) {
-                                Messages(messages: Arc::clone(&messages), is_loading: false)
-                                PromptInput(
-                                    on_submit: move |_| {},
-                                    on_exit: move |_| {},
-                                )
-                            }
-                        }.into_any()
-                    }),
-                )
-            }
-        }
     }
 
     #[test]

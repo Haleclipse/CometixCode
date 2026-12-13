@@ -133,52 +133,6 @@ pub fn PermissionRuleInput<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
-
-    #[derive(Default, Props)]
-    struct PermissionInputTestProvidersProps {
-        children: Vec<AnyElement<'static>>,
-    }
-
-    struct PermissionInputTestProviders;
-
-    impl Component for PermissionInputTestProviders {
-        type Props<'a> = PermissionInputTestProvidersProps;
-
-        fn new(_props: &Self::Props<'_>) -> Self {
-            Self
-        }
-
-        fn update(
-            &mut self,
-            props: &mut Self::Props<'_>,
-            mut hooks: Hooks,
-            updater: &mut ComponentUpdater,
-        ) {
-            let runtime = crate::keybindings::keybinding_provider_setup::use_keybinding_setup(
-                &mut hooks,
-                crate::keybindings::keybinding_context::KeybindingRuntime::with_default_bindings(),
-            );
-            // Match ContextProvider's retained move-only children: local runtime
-            // updates borrow the same subtree instead of draining its props.
-            let mut context = Context::owned(runtime);
-            updater.set_transparent_layout(true);
-            updater.update_children(props.children.iter_mut(), Some(context.borrow()));
-        }
-    }
-
-    fn input_test_providers(child: AnyElement<'static>) -> AnyElement<'static> {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                PermissionInputTestProviders {
-                    ContextProvider(value: Context::owned(crate::state::store::AppStore::new(Default::default(), None))) {
-                        FocusScope(handle_keys: false) { #(Some(child)) }
-                    }
-                }
-            }
-        }.into_any()
-    }
 
     #[test]
     fn permission_rule_input_trim_matches_official_ecmascript_boundary() {

@@ -447,13 +447,11 @@ mod tests {
     }
 
     struct Run {
-        selections: Vec<PermissionPromptSelection>,
-        cancels: usize,
         frames: Vec<String>,
     }
 
-    /// One key per frame, then an unbound F12; returns the answers and the
-    /// frame each key settled on (the last is the F12 one).
+    /// One key per frame, then an unbound F12; returns the frame each key
+    /// settled on (the last is the F12 one).
     fn drive(keys_in_order: Vec<KeyEvent>) -> Run {
         drive_groups(keys_in_order.into_iter().map(|key| vec![key]).collect())
     }
@@ -484,19 +482,11 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect();
-        Run {
-            selections: selections.lock().unwrap().clone(),
-            cancels: *cancels.lock().unwrap(),
-            frames,
-        }
+        Run { frames }
     }
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(KeyEventKind::Press, code)
-    }
-
-    fn typed(text: &str) -> Vec<KeyEvent> {
-        text.chars().map(|c| press(KeyCode::Char(c))).collect()
     }
 
     #[test]

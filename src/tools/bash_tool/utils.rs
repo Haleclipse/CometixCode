@@ -274,7 +274,6 @@ fn split_at_utf16_units(value: &str, max_units: usize) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     /// CC `BashTool/utils.ts:22-44` splits on `\n` only, so CRLF output keeps
     /// the `\r` of every kept line (a `\r`-only line is empty to `trim()`),

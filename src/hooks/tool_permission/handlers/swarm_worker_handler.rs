@@ -329,21 +329,9 @@ pub fn try_resolve_swarm_worker_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::store::AppStore;
     use crate::types::permissions::{
-        PermissionBehavior, PermissionPromptChoice, PermissionRuleValue,
-        PermissionUpdateDestination,
+        PermissionBehavior, PermissionRuleValue, PermissionUpdateDestination,
     };
-
-    fn decision() -> PromptDecision {
-        PromptDecision {
-            behavior: PermissionBehavior::Allow,
-            choice: PermissionPromptChoice::AllowOnce,
-            updates: Vec::new(),
-            transcript: "classifier".to_string(),
-            updated_input: Some(serde_json::json!({"command":"echo ok"})),
-        }
-    }
 
     fn params() -> SwarmWorkerPermissionParams {
         SwarmWorkerPermissionParams {

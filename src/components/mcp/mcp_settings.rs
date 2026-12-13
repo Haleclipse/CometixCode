@@ -500,8 +500,7 @@ pub fn MCPSettings(props: &MCPSettingsProps, mut hooks: Hooks) -> impl Into<AnyE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::mcp::types::{ConfigScope, ServerResource};
-    use futures::StreamExt;
+    use crate::services::mcp::types::ConfigScope;
 
     #[test]
     fn mcp_settings_lists_every_non_ide_client_record_sorted_by_name() {

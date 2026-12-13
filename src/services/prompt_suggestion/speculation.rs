@@ -1077,10 +1077,10 @@ pub fn prepare_messages_for_injection(messages: &[Message]) -> Vec<Message> {
 mod tests {
     use super::*;
     use crate::types::ids::ToolUseId;
-    use crate::types::message::{AssistantMessage, StopReason, ToolResult, ToolUseBlock};
+    use crate::types::message::{AssistantMessage, StopReason, ToolUseBlock};
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{
-        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, audience_tests,
+        AudienceOverrideGuard, EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK,
     };
 
     fn active_state(id: &str) -> ActiveSpeculationState {
@@ -1103,117 +1103,6 @@ mod tests {
             }),
             pipelined_suggestion: None,
         }
-    }
-
-    struct ConfigRestore;
-    impl Drop for ConfigRestore {
-        fn drop(&mut self) {
-            crate::utils::config::set_test_global_config(None);
-        }
-    }
-
-    fn assistant_text(text: &str) -> Message {
-        Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![AssistantContent::Text(text.to_string().into())],
-            model: None,
-            stop_reason: Some(StopReason::EndTurn),
-            usage: None,
-        })
-    }
-
-    fn message_text(message: &Message) -> String {
-        match message {
-            Message::User(user) => user
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    UserContent::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect(),
-            Message::Assistant(assistant) => assistant
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    AssistantContent::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect(),
-            _ => String::new(),
-        }
-    }
-
-    /// A speculation on `store` with a suggestion shown for it, and the deps
-    /// recording what `handle_speculation_accept` appends and the read-file
-    /// cache it writes; the current cache holds one entry, `current.txt`.
-    #[allow(clippy::type_complexity)]
-    fn accept_fixture(
-        boundary: Option<CompletionBoundary>,
-        messages: Vec<Message>,
-        pipelined: Option<PipelinedSuggestion>,
-    ) -> (
-        crate::state::store::AppStore,
-        ActiveSpeculationState,
-        HandleSpeculationAcceptDeps,
-        Arc<Mutex<Vec<Vec<Message>>>>,
-        Arc<Mutex<Option<crate::utils::file_state_cache::FileStateCache>>>,
-    ) {
-        let mut initial = crate::state::app_state_store::AppState::default();
-        initial.prompt_suggestion = crate::state::app_state_store::PromptSuggestionState {
-            text: Some("run the tests".to_string()),
-            prompt_id: Some("user_intent".to_string()),
-            shown_at: 1,
-            accepted_at: 2,
-            generation_request_id: None,
-        };
-        let store = crate::state::store::AppStore::new(initial, None);
-        let mut active = active_state(&uuid::Uuid::new_v4().simple().to_string());
-        active.cache_safe_params = Arc::new(CacheSafeParams {
-            system_prompt: Vec::new(),
-            user_context: Default::default(),
-            system_context: Default::default(),
-            tool_use_context: ToolUseContext::default().with_app_store(store.clone()),
-            fork_context_messages: Arc::new(Vec::new()),
-        });
-        active.messages = Arc::new(Mutex::new(messages));
-        active.boundary = boundary;
-        active.pipelined_suggestion = pipelined;
-        store.replace_with(|state| state.speculation = SpeculationState::Active(active.clone()));
-        let appended = Arc::new(Mutex::new(Vec::<Vec<Message>>::new()));
-        let written = Arc::new(Mutex::new(None));
-        let deps = HandleSpeculationAcceptDeps {
-            set_messages: Arc::new({
-                let appended = Arc::clone(&appended);
-                move |messages| appended.lock().unwrap().push(messages)
-            }),
-            read_file_state: Arc::new(|| {
-                crate::utils::file_state_cache::FileStateCache::from_entries(vec![
-                    crate::utils::query_helpers::ReadFileStateEntry {
-                        path: "/current.txt".to_string(),
-                        content: Some("current".to_string()),
-                        timestamp_ms: Some(1),
-                        offset: None,
-                        limit: None,
-                        is_partial_view: false,
-                        source: crate::utils::query_helpers::ReadFileStateSource::Read,
-                    },
-                ])
-            }),
-            set_read_file_state: Arc::new({
-                let written = Arc::clone(&written);
-                move |cache| *written.lock().unwrap() = Some(cache)
-            }),
-            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-        };
-        (store, active, deps, appended, written)
-    }
-
-    fn user_text(text: &str) -> Message {
-        Message::User(crate::utils::messages::create_user_message(
-            text.to_string(),
-        ))
     }
 
     /// Maps to: CC `speculation.ts:319-321`. `!==` is REFERENCE inequality, so
@@ -1256,44 +1145,6 @@ mod tests {
         let mut bumped = before.clone();
         bumped.tool_use_count += 1;
         assert!(speculation_has_changes(&before, &bumped));
-    }
-
-    #[derive(Clone, Debug)]
-    struct SingleToolBoundaryDeps {
-        name: &'static str,
-        input: serde_json::Value,
-    }
-
-    impl crate::query::deps::QueryDeps for SingleToolBoundaryDeps {
-        fn call_model(
-            &self,
-            _request: crate::query::deps::CallModelRequest,
-        ) -> crate::query::deps::CallModelStreamFuture {
-            let name = self.name.to_string();
-            let input = self.input.clone();
-            Box::pin(async move {
-                let (tx, rx) = tokio::sync::mpsc::channel(2);
-                tx.send(
-                    crate::services::api::claude::QueryModelStreamItem::Assistant(
-                        AssistantMessage {
-                            uuid: uuid::Uuid::new_v4().to_string(),
-                            timestamp: chrono::Utc::now(),
-                            content: vec![AssistantContent::ToolUse(ToolUseBlock {
-                                id: ToolUseId("toolu_spec_boundary".to_string()),
-                                name,
-                                input,
-                            })],
-                            model: None,
-                            stop_reason: Some(StopReason::ToolUse),
-                            usage: None,
-                        },
-                    ),
-                )
-                .await
-                .ok();
-                Ok(rx)
-            })
-        }
     }
 
     #[derive(Clone, Debug)]
@@ -1346,46 +1197,6 @@ mod tests {
                 Ok(rx)
             })
         }
-    }
-
-    async fn run_single_tool_boundary(
-        name: &'static str,
-        input: serde_json::Value,
-        mode: PermissionMode,
-    ) -> (
-        CompletionBoundary,
-        ToolUseContext,
-        crate::state::store::AppStore,
-    ) {
-        let mut state = crate::state::app_state_store::AppState::default();
-        let mut permission = (*state.tool_permission_context).clone();
-        permission.mode = mode;
-        state.tool_permission_context = Arc::new(permission.clone());
-        let store = crate::state::store::AppStore::new(state, None);
-        let context = ToolUseContext::with_permission_context(permission)
-            .with_app_store(store.clone())
-            .with_tools(crate::tools::get_all_base_tools())
-            .with_main_loop_model("claude-test");
-        let cache = CacheSafeParams {
-            system_prompt: vec!["system".to_string()],
-            user_context: Default::default(),
-            system_context: Default::default(),
-            tool_use_context: context.clone(),
-            fork_context_messages: Arc::new(Vec::new()),
-        };
-        start_speculation_with_deps(
-            "continue".to_string(),
-            cache,
-            false,
-            SingleToolBoundaryDeps { name, input },
-        )
-        .await
-        .unwrap();
-        let boundary = match &store.get().speculation {
-            SpeculationState::Active(active) => active.boundary.clone().expect("boundary"),
-            SpeculationState::Idle => panic!("speculation should remain at boundary"),
-        };
-        (boundary, context, store)
     }
 
     #[tokio::test]

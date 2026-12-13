@@ -521,29 +521,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::sync::Arc;
 
-    fn canvas_lines(canvas: &Canvas) -> Vec<String> {
-        (0..canvas.height())
-            .map(|y| {
-                let mut line = String::new();
-                for x in 0..canvas.width() {
-                    if let Some(text) = canvas.cell(x, y).and_then(|cell| cell.text()) {
-                        line.push_str(text);
-                    } else {
-                        line.push(' ');
-                    }
-                }
-                line.trim_end().to_string()
-            })
-            .collect()
-    }
-
-    fn find_text_cell(canvas: &Canvas, needle: &str) -> Option<(usize, usize)> {
-        canvas_lines(canvas)
-            .iter()
-            .enumerate()
-            .find_map(|(row, line)| line.find(needle).map(|column| (column, row)))
-    }
-
     /// Fixtures build real tool_use inputs — the grouped Agent renderer parses
     /// `param.input` through the tool's own `inputSchema`
     /// (`AgentTool/UI.tsx:848`), and a display summary is not invertible back
@@ -573,103 +550,12 @@ mod tests {
         )
     }
 
-    /// CC's `result.output` is the result row's raw `toolUseResult`
-    /// (`GroupedToolUseContent.tsx:42-46`), not the model-facing content string
-    /// — a backgrounded member is recognised by `output.status`, never by
-    /// sniffing prose.
-    fn result_row_with_output(
-        tool_use_id: &str,
-        content: &str,
-        output: serde_json::Value,
-    ) -> RenderableMessage {
-        result_row(tool_use_id, content).with_tool_use_result(Some(output))
-    }
-
-    /// CC `lookups.progressMessagesByToolUseID` — the only source
-    /// `calculateAgentStats` and `extractLastToolInfo` read.
-    fn lookups_with_progress(
-        entries: Vec<(&str, Vec<ToolUseProgressMessage>)>,
-    ) -> Arc<MessageLookups> {
-        let mut lookups = MessageLookups::default();
-        for (tool_use_id, progress) in entries {
-            lookups
-                .progress_messages_by_tool_use_id
-                .insert(tool_use_id.to_string(), progress);
-        }
-        Arc::new(lookups)
-    }
-
-    fn agent_progress(message: RenderableMessage) -> ToolUseProgressMessage {
-        ToolUseProgressMessage::AgentProgress {
-            message: Box::new(message),
-            prompt: String::new(),
-            agent_id: "agent-1".to_string(),
-        }
-    }
-
-    /// One nested Read: the assistant tool_use plus the user tool_result CC
-    /// counts (`UI.tsx:800-803`).
-    fn nested_read(tool_use_id: &str, path: &str) -> [ToolUseProgressMessage; 2] {
-        [
-            agent_progress(tool_use_row(
-                &format!("nested-{tool_use_id}"),
-                tool_use_id,
-                "Read",
-                serde_json::json!({ "file_path": path }),
-            )),
-            agent_progress(result_row(tool_use_id, "ok")),
-        ]
-    }
-
-    /// A nested assistant row carrying `usage` — the only token source
-    /// (`UI.tsx:812-818`, `findLast`).
-    fn nested_assistant_usage(uuid: &str, input_tokens: u64) -> ToolUseProgressMessage {
-        agent_progress(RenderableMessage {
-            uuid: uuid.to_string(),
-            kind: crate::types::message::RenderableMessageKind::Assistant {
-                message: crate::types::message::AssistantMessage {
-                    uuid: uuid.to_string(),
-                    timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::AssistantContent::Text(
-                        "working".to_string().into(),
-                    )],
-                    model: None,
-                    stop_reason: None,
-                    usage: Some(crate::types::message::TokenUsage {
-                        input_tokens,
-                        output_tokens: 0,
-                        cache_creation_input_tokens: 0,
-                        cache_read_input_tokens: 0,
-                        cache_deleted_input_tokens: 0,
-                    }),
-                },
-            },
-        })
-    }
-
     // `prompt` rides every fixture because it rides every real Agent
     // tool_use: CC hides the whole row when `description` or `prompt` is
     // missing (AgentTool/UI.tsx:472-483), so an input without it would test
     // the hidden-row path rather than grouping.
     fn agent_input(description: &str) -> serde_json::Value {
         serde_json::json!({ "description": description, "prompt": "do the work" })
-    }
-
-    fn typed_agent_input(agent_type: &str, description: &str) -> serde_json::Value {
-        serde_json::json!({
-            "description": description,
-            "prompt": "do the work",
-            "subagent_type": agent_type,
-        })
-    }
-
-    fn named_agent_input(name: &str, agent_type: &str, description: &str) -> serde_json::Value {
-        serde_json::json!({
-            "description": description,
-            "prompt": "do the work",
-            "subagent_type": agent_type,
-            "name": name,
-        })
     }
 
     /// CC's `tools` prop is the live main-loop pool (`REPL.tsx:1216`), and

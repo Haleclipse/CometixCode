@@ -1568,28 +1568,6 @@ pub fn DateRangeSelector(
 mod tests {
     use super::*;
 
-    fn stats_canvas(data: StatsViewData, width: usize) -> Canvas {
-        element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::get_theme(
-                crate::utils::theme::ThemeName::Dark,
-            ))) {
-                // `use_app_state` is strict since P7: a component reading it
-                // outside a provider panics instead of silently taking the
-                // default. Mount the provider like the real tree does.
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        StatsContent(data: data.clone())
-                    }.into_any()),
-                )
-            }
-        }
-        .render(Some(width))
-    }
-
-    fn render_stats(data: StatsViewData, width: usize) -> String {
-        stats_canvas(data, width).to_string()
-    }
-
     fn sample_stats() -> ClaudeCodeStats {
         let mut model_usage = BTreeMap::new();
         model_usage.insert(

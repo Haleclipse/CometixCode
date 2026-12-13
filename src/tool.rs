@@ -1466,11 +1466,6 @@ impl SharedOrderedTriggerSet {
         FileReadSourceTurn::run(|| self.with_set_in_source_turn(|set| set.contains(value)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        FileReadSourceTurn::run(|| self.with_set_in_source_turn(|set| set.len()))
-    }
-
     /// L1 live iterator step for CC `for (const path of set) ...; set.clear()`.
     pub(crate) fn next_or_clear(&self, index: usize) -> Option<String> {
         FileReadSourceTurn::run(|| {
@@ -2791,27 +2786,6 @@ impl ToolUseContext {
             context: self,
             value,
         }
-    }
-
-    /// Test support: the session's `fastMode` (`AppState.fastMode`), set in
-    /// this context's store.
-    pub(crate) fn with_fast_mode(self, fast_mode: bool) -> Self {
-        self.app_store
-            .store
-            .replace_with(|state| state.fast_mode = fast_mode);
-        self
-    }
-
-    /// Test support: the session's `effortValue` (`AppState.effortValue`), set
-    /// in this context's store.
-    pub(crate) fn with_effort_value(
-        self,
-        effort_value: Option<crate::utils::effort::EffortValue>,
-    ) -> Self {
-        self.app_store
-            .store
-            .replace_with(|state| state.effort_value = effort_value);
-        self
     }
 
     /// Test support: [`Self::mcp_state_mut`] as a builder step.

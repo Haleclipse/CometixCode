@@ -302,19 +302,6 @@ pub async fn generate_permission_explanation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{AssistantMessage, StopReason};
-    use chrono::Utc;
-
-    fn assistant(text: &str) -> Message {
-        Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            content: vec![AssistantContent::Text(text.to_string().into())],
-            model: None,
-            stop_reason: Some(StopReason::EndTurn),
-            usage: None,
-        })
-    }
 
     #[test]
     fn permission_explainer_schema_and_parse_match_official_shape() {

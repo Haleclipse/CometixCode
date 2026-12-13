@@ -133,7 +133,6 @@ pub fn SandboxConfigTab(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::theme;
 
     #[test]
     fn sandbox_config_view_data_projects_official_sections() {

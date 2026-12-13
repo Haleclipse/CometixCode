@@ -135,47 +135,6 @@ pub fn register_structured_output_enforcement(session_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ids::ToolUseId;
-    use crate::types::message::{AssistantMessage, ToolResult, ToolUseBlock, UserMessage};
-    use chrono::Utc;
-
-    fn assistant_tool_use(id: &str, name: &str) -> Message {
-        Message::Assistant(AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            content: vec![AssistantContent::ToolUse(ToolUseBlock {
-                id: ToolUseId(id.to_string()),
-                name: name.to_string(),
-                input: serde_json::json!({}),
-            })],
-            model: None,
-            stop_reason: None,
-            usage: None,
-        })
-    }
-
-    fn user_tool_result(id: &str, is_error: bool) -> Message {
-        Message::User(UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
-            content: vec![UserContent::ToolResult(ToolResult {
-                tool_use_id: ToolUseId(id.to_string()),
-                content: "ok".to_string(),
-                is_error,
-                content_blocks: Vec::new(),
-                tool_use_result: None,
-            })],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })
-    }
 
     #[test]
     fn add_arguments_to_prompt_matches_official_placeholder_forms() {

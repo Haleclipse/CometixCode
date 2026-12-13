@@ -2132,20 +2132,6 @@ mod extract_last_tool_info_tests {
         ))
     }
 
-    fn read(id: &str, path: &str) -> [Progress; 2] {
-        [
-            tool_use(id, "Read", serde_json::json!({ "file_path": path })),
-            tool_result(id, "Read"),
-        ]
-    }
-
-    fn grep(id: &str, pattern: &str) -> [Progress; 2] {
-        [
-            tool_use(id, "Grep", serde_json::json!({ "pattern": pattern })),
-            tool_result(id, "Grep"),
-        ]
-    }
-
     /// CC's `tools` is the live main-loop pool (`REPL.tsx:1216`), and
     /// `findToolByName` reads `name` / `aliases` only (`Tool.ts:348-360`), so a
     /// fixture pool needs no more than the entries the row must match.
@@ -2157,12 +2143,6 @@ mod extract_last_tool_info_tests {
                 ..Default::default()
             })
             .collect()
-    }
-
-    /// The pool every fixture below renders against unless it is testing the
-    /// membership check itself.
-    fn full_pool() -> Vec<crate::types::tools::Tool> {
-        pool(&["Read", "Grep", "Bash", "TodoWrite"])
     }
 
     /// CC's `Tool` object carries the members; this port splits them onto a
@@ -2194,7 +2174,6 @@ mod grouped_agent_stat_tests {
     use crate::types::message::{
         AssistantContent, AssistantMessage, RenderableMessage, RenderableMessageKind, TokenUsage,
     };
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     fn agent_progress(message: RenderableMessage) -> Progress {
         Progress::AgentProgress {
@@ -2202,15 +2181,6 @@ mod grouped_agent_stat_tests {
             prompt: String::new(),
             agent_id: "agent-1".to_string(),
         }
-    }
-
-    fn nested_result(tool_use_id: &str) -> Progress {
-        agent_progress(RenderableMessage::user_tool_result(
-            format!("user-{tool_use_id}"),
-            tool_use_id,
-            "ok",
-            false,
-        ))
     }
 
     fn nested_assistant(uuid: &str, usage: Option<TokenUsage>) -> Progress {
@@ -2227,16 +2197,6 @@ mod grouped_agent_stat_tests {
                 },
             },
         })
-    }
-
-    fn usage(input: u64, output: u64, cache_creation: u64, cache_read: u64) -> TokenUsage {
-        TokenUsage {
-            input_tokens: input,
-            output_tokens: output,
-            cache_creation_input_tokens: cache_creation,
-            cache_read_input_tokens: cache_read,
-            cache_deleted_input_tokens: 0,
-        }
     }
 
     /// The Rust aggregate is optional where CC's `Usage` is required; a row

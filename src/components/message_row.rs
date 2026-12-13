@@ -643,7 +643,7 @@ fn sibling_tools_resolved(tool_use_id: &str, lookups: Option<&MessageLookups>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{GroupedToolUseMessage, SystemMessageLevel};
+    use crate::types::message::SystemMessageLevel;
     use std::collections::BTreeSet;
 
     fn user_message(id: &str) -> RenderableMessage {

@@ -3060,19 +3060,6 @@ mod tests {
             .collect()
     }
 
-    /// An automatic-reconnect timer pending for `name`, as the backoff wait
-    /// leaves one (CC `reconnectTimersRef`).
-    fn arm_reconnect_timer(name: &str) {
-        let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work()
-            .expect("process runtime");
-        RECONNECT_TASKS.lock().unwrap().insert(
-            name.to_owned(),
-            ReconnectTaskEntry {
-                handle: runtime.spawn(futures::future::pending::<()>()),
-            },
-        );
-    }
-
     /// CC `:322`: `onConnectionAttempt` writes through `updateServer`, so its
     /// result lands with the queue's flush, not when it returns.
     #[tokio::test]

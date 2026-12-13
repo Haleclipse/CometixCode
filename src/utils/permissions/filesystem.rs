@@ -1726,9 +1726,7 @@ fn is_session_plan_file_for_session_with_settings(
 mod tests {
     use super::*;
     use crate::types::permissions::PermissionRuleValue;
-    use crate::utils::test_env::{
-        EnvVarGuard, FeatureOverrideGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir,
-    };
+    use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK, TempProjectDir};
 
     fn session_deny(tool: &str, pattern: &str) -> ToolPermissionContext {
         let mut context = ToolPermissionContext::default();

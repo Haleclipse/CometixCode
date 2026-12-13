@@ -310,7 +310,7 @@ fn rules_for_behavior_mut(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::permissions::{PermissionMode, PermissionUpdateDestination};
+    use crate::types::permissions::PermissionUpdateDestination;
 
     #[test]
     fn permission_update_adds_in_memory_allow_rule_without_persistence() {

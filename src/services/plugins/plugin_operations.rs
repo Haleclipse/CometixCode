@@ -752,7 +752,6 @@ async fn perform_plugin_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     #[tokio::test]
     async fn update_raw_location_type_error_matches_official_bun_stat() {
         for location in [

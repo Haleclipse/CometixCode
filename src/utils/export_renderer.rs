@@ -154,7 +154,6 @@ pub async fn render_messages_to_plain_text(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::message::{AssistantContent, AssistantMessage};
     use crate::utils::messages::create_user_message;
 
     /// CC exportRenderer.tsx:109-118, Messages.tsx:677-684,919. More than the

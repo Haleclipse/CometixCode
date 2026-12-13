@@ -609,7 +609,6 @@ pub fn BridgeStatusIndicator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::notifications::{Notification, NotificationsState};
     use crate::utils::settings::types::{SettingsJson, StatusLineSettings};
     use crate::utils::theme;
 
@@ -747,38 +746,6 @@ mod tests {
     }
 
     #[component]
-    fn FooterWithStatusLine(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let status_line_store = hooks.use_state(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.status_line_text = Some("\u{1b}[32mrepo main\u{1b}[0m".to_string());
-            // Hint suppression + padding derive from settings (CC
-            // PromptInputFooter.tsx:136 / StatusLine.tsx:391).
-            initial.settings = std::sync::Arc::new(SettingsJson {
-                status_line: Some(StatusLineSettings {
-                    kind: Some("command".to_string()),
-                    command: "printf ok".to_string(),
-                    padding: Some(1),
-                }),
-                ..Default::default()
-            });
-            crate::state::store::AppStore::new(initial, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(status_line_store.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        Footer(
-                            suppress_hint: false,
-                            permission_mode: PermissionMode::Default,
-                        )
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
     fn FooterWithMixedStatusLine(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let status_line_store = hooks.use_state(|| {
             let mut initial = crate::state::app_state_store::AppState::default();
@@ -868,69 +835,6 @@ mod tests {
         assert!(!text.contains("? for shortcuts"), "canvas=\n{text}");
     }
 
-    #[component]
-    fn FooterWithNotification(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let notifications = hooks.use_state(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.notifications = std::sync::Arc::new(NotificationsState {
-                current: Some(Notification::text(
-                    "demo",
-                    "footer notification",
-                    crate::context::notifications::NotificationPriority::Medium,
-                )),
-                queue: Vec::new(),
-            });
-            crate::state::store::AppStore::new(initial, None)
-        });
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(notifications.read().clone()),
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        Footer(suppress_hint: false)
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
-    #[component]
-    fn FooterWithStatusIndicators(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let store = hooks.use_const(|| {
-            let mut initial = crate::state::app_state_store::AppState::default();
-            initial.verbose = true;
-            // no footer_indicators bag (D9)
-            crate::state::store::AppStore::new(initial, None)
-        });
-        // CC: tokenUsage derives from the messages prop (Notifications.tsx:80-83).
-        let messages = hooks.use_const(|| {
-            std::sync::Arc::new(vec![crate::types::message::Message::Assistant(
-                crate::types::message::AssistantMessage {
-                    uuid: uuid::Uuid::new_v4().to_string(),
-                    timestamp: chrono::Utc::now(),
-                    content: vec![crate::types::message::AssistantContent::Text("hi".into())],
-                    model: Some("claude".into()),
-                    stop_reason: None,
-                    usage: Some(crate::types::message::TokenUsage {
-                        input_tokens: 70,
-                        output_tokens: 7,
-                        ..Default::default()
-                    }),
-                },
-            )])
-        });
-        element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    prebuilt_store: Some(store.clone()),
-                    children: crate::state::app_state::ProviderChildren::new(move || element! {
-                        Footer(debug: true, messages: messages.clone(), suppress_hint: false)
-                    }.into_any()),
-                )
-            }
-        }
-    }
-
     #[derive(Default, Props)]
     struct FooterWithTasksPillProps {
         raw_selection: Option<crate::state::app_state_store::FooterItem>,
@@ -1004,29 +908,5 @@ mod tests {
         // selection as props; the raw AppState value does not decide it.
         assert!(!tasks_pill_selected(Some(FooterItem::Tasks), false));
         assert!(tasks_pill_selected(None, true));
-    }
-
-    /// Flat AppState fixture for bridge visibility tests (CC AppStateStore.ts
-    /// replBridge* fields). Truthful seam: production has no producer that
-    /// sets `repl_bridge_enabled` true (CC settings-screen toggle and
-    /// useReplBridge transport are unported), so these fixture states are
-    /// test-only reachable even though the two gates are now live-computed
-    /// (BridgeMode build gate is on; the isBridgeEnabled entitlement can be
-    /// genuinely true for a claude.ai subscriber with a cached
-    /// `tengu_ccr_bridge` GrowthBook value).
-    fn bridge_fixture(
-        enabled: bool,
-        explicit: bool,
-        connected: bool,
-        session_active: bool,
-        reconnecting: bool,
-    ) -> crate::state::app_state_store::AppState {
-        let mut state = crate::state::app_state_store::AppState::default();
-        state.repl_bridge_enabled = enabled;
-        state.repl_bridge_explicit = explicit;
-        state.repl_bridge_connected = connected;
-        state.repl_bridge_session_active = session_active;
-        state.repl_bridge_reconnecting = reconnecting;
-        state
     }
 }

@@ -375,31 +375,6 @@ mod tests {
         crate::services::hooks::test_support::registered_config(&config)
     }
 
-    #[cfg(not(windows))]
-    fn denied_hook_config(command: &str) -> RegisteredHooks {
-        use crate::services::hooks::{HookCommand, HookConfigEntry};
-        let config: crate::services::hooks::HooksConfig = std::collections::HashMap::from([(
-            HookEvent::PermissionDenied.as_str().to_string(),
-            vec![HookConfigEntry {
-                matcher: Some("Read".to_string()),
-                hooks: vec![HookCommand {
-                    command: command.to_string(),
-                    shell: None,
-                    timeout: Some(5.0),
-                    condition: None,
-                    status: None,
-                    once: None,
-                    is_async: None,
-                    async_rewake: None,
-                }],
-                plugin_root: None,
-                plugin_name: None,
-                plugin_id: None,
-            }],
-        )]);
-        crate::services::hooks::test_support::registered_config(&config)
-    }
-
     /// Maps to: CC `entrypoints/sdk/coreSchemas.ts:456`
     /// (`is_interrupt: z.boolean().optional()`) and `utils/hooks.ts:3516`
     /// (`is_interrupt: isInterrupt`, written unconditionally).
