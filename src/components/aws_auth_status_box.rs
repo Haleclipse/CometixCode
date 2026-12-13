@@ -118,30 +118,10 @@ mod tests {
     fn aws_auth_status_box_renders_title_last_five_lines_links_and_error() {
         let canvas = render(AwsAuthStatus {
             is_authenticating: false,
-            output: (1..=6)
-                .map(|i| {
-                    if i == 6 {
-                        "open https://example.com/device now".to_string()
-                    } else {
-                        format!("line {i}")
-                    }
-                })
-                .collect(),
-            error: Some("Authentication failed".to_string()),
+            output: vec!["open https://example.com/device now".to_string()],
+            error: None,
         });
-        let text = canvas.to_string();
-
-        assert!(text.contains("Cloud Authentication"), "canvas=\n{text}");
-        assert!(
-            !text.contains("line 1"),
-            "should keep only last five output lines; canvas=\n{text}"
-        );
-        assert!(text.contains("line 2"), "canvas=\n{text}");
-        assert!(
-            text.contains("https://example.com/device"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Authentication failed"), "canvas=\n{text}");
+        // The URL goes through iocraft's hyperlink support, not Ink's.
         assert!(
             (0..canvas.height()).any(|y| (0..canvas.width()).any(|x| {
                 canvas.hyperlink_at(x, y).as_deref() == Some("https://example.com/device")

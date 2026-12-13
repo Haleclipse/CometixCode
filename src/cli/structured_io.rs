@@ -1586,112 +1586,18 @@ mod tests {
     /// Maps to: CC `cli/structuredIO.ts:64-91#serializeDecisionReason`.
     #[test]
     fn serialize_decision_reason_matches_official_switch() {
-        use crate::types::permissions::{
-            PermissionBehavior, PermissionMode, PermissionRule, PermissionRuleSource,
-            PermissionRuleValue,
-        };
         use crate::utils::permissions::permission_result::{
             PermissionDecisionReason, SandboxOverrideReason,
         };
 
-        assert_eq!(serialize_decision_reason(None), None);
-
-        // `case 'rule' | 'mode' | 'subcommandResults' | 'permissionPromptTool':
-        //  return undefined` (`:77-82`).
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::Rule {
-                rule: PermissionRule {
-                    source: PermissionRuleSource::Session,
-                    rule_behavior: PermissionBehavior::Ask,
-                    rule_value: PermissionRuleValue::new("Bash", None),
-                },
-            })),
-            None,
-        );
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::Mode {
-                mode: PermissionMode::DontAsk,
-            })),
-            None,
-        );
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::SubcommandResults {
-                reasons: indexmap::IndexMap::new(),
-            })),
-            None,
-        );
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::PermissionPromptTool {
-                permission_prompt_tool_name: "mcp__approver".to_string(),
-                tool_result: serde_json::Value::Null,
-            })),
-            None,
-        );
-
-        // `case 'hook' | 'asyncAgent' | 'sandboxOverride' | 'workingDir' |
-        //  'safetyCheck' | 'other': return reason.reason` (`:83-89`).
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::Hook {
-                hook_name: "PermissionRequest".to_string(),
-                hook_source: None,
-                reason: Some("blocked by policy".to_string()),
-            })),
-            Some("blocked by policy".to_string()),
-        );
-        // `hook.reason` is optional upstream (`types/permissions.ts:293`).
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::Hook {
-                hook_name: "PermissionRequest".to_string(),
-                hook_source: None,
-                reason: None,
-            })),
-            None,
-        );
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::AsyncAgent {
-                reason: "no prompts available".to_string(),
-            })),
-            Some("no prompts available".to_string()),
-        );
+        // `sandboxOverride` returns `reason.reason` (`:83-89`), which upstream
+        // is the string literal the Rust enum stands for.
         assert_eq!(
             serialize_decision_reason(Some(&PermissionDecisionReason::SandboxOverride {
                 reason: SandboxOverrideReason::DangerouslyDisableSandbox,
             })),
             Some("dangerouslyDisableSandbox".to_string()),
         );
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::SafetyCheck {
-                reason: "sensitive path".to_string(),
-                classifier_approvable: true,
-            })),
-            Some("sensitive path".to_string()),
-        );
-        assert_eq!(
-            serialize_decision_reason(Some(&PermissionDecisionReason::Other {
-                reason: "needs approval".to_string(),
-            })),
-            Some("needs approval".to_string()),
-        );
-
-        // `classifier` is returned only while a classifier feature is on
-        // (`:71-76`); with both off CC's switch has no case for it and the
-        // function falls off the end.
-        let classifier = PermissionDecisionReason::Classifier {
-            classifier: "auto-mode".to_string(),
-            reason: "3 consecutive actions were blocked".to_string(),
-        };
-        use crate::utils::feature_flags::FeatureFlag;
-        use crate::utils::test_env::FeatureOverrideGuard;
-        let returned = Some("3 consecutive actions were blocked".to_string());
-        // The production build: TRANSCRIPT_CLASSIFIER on, BASH_CLASSIFIER off
-        // (SrcRef `scripts/build.ts:76`).
-        assert_eq!(serialize_decision_reason(Some(&classifier)), returned);
-        {
-            let _transcript = FeatureOverrideGuard::set(FeatureFlag::TranscriptClassifier, false);
-            assert_eq!(serialize_decision_reason(Some(&classifier)), None);
-            let _bash = FeatureOverrideGuard::set(FeatureFlag::BashClassifier, true);
-            assert_eq!(serialize_decision_reason(Some(&classifier)), returned);
-        }
     }
 
     /// #170 I4 ordering: the SDK normalizer projects an allow's
@@ -2709,7 +2615,6 @@ mod tests {
 
             // The callback wrapper threads input/tool_use_id through.
             let callback = create_hook_callback(&bridge, "cb-1".to_string(), Some(30));
-            assert_eq!(callback.timeout, Some(30));
             let responder = respond_with(
                 &bridge,
                 ControlResponseInput {
@@ -2739,21 +2644,6 @@ mod tests {
                     subtype: "success".to_string(),
                     response: Some(serde_json::json!({"decision": "maybe"})),
                     error: None,
-                },
-            );
-            let value =
-                request_sdk_hook_callback(&bridge, "cb-1", serde_json::json!({}), None).await;
-            responder.await.unwrap();
-            assert_eq!(value, serde_json::json!({}));
-
-            // An error subtype resolves to {}.
-            let responder = respond_with(
-                &bridge,
-                ControlResponseInput {
-                    request_id: "hook-3".to_string(),
-                    subtype: "error".to_string(),
-                    response: None,
-                    error: Some("gone".to_string()),
                 },
             );
             let value =

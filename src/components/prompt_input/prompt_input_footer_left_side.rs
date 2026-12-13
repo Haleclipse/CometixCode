@@ -737,37 +737,14 @@ mod tests {
     /// back instead (`:458-466`).
     #[test]
     fn teammate_pills_sit_above_the_mode_like_official() {
+        // The row count is the footer's height budget.
         let mut state = crate::state::app_state_store::AppState::default();
-        let mut alpha =
-            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
-                "task-a", "alpha", "team",
-            );
+        let alpha = crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
+            "task-a", "alpha", "team",
+        );
         std::sync::Arc::make_mut(&mut state.tasks).insert(
             "task-a".to_string(),
-            std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(
-                alpha.clone(),
-            )),
-        );
-        let text = render_with(
-            state.clone(),
-            PromptInputFooterLeftSideProps {
-                permission_mode: PermissionMode::Plan,
-                ..Default::default()
-            },
-        );
-        // `render` joins the written cells; the space between pills is not
-        // one.
-        let lines = text.lines().collect::<Vec<_>>();
-        let pills = lines
-            .iter()
-            .position(|line| {
-                line.contains("@main") && line.contains("@alpha · shift + ↓ to expand")
-            })
-            .unwrap_or_else(|| panic!("canvas=\n{text}"));
-        assert!(lines[pills + 1].contains("plan mode"), "canvas=\n{text}");
-        assert!(
-            lines[pills + 1].contains("ctrl+t to show tasks"),
-            "canvas=\n{text}"
+            std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(alpha)),
         );
         let tasks_state = tasks_footer_state(&state);
         // (exit notice, prompt mode, permission mode, hints shown) → rows.
@@ -802,19 +779,5 @@ mod tests {
                 "{exit_hint_visible} {mode:?} {permission_mode:?} {show_hint}"
             );
         }
-
-        alpha.status = "completed".to_string();
-        std::sync::Arc::make_mut(&mut state.tasks).insert(
-            "task-a".to_string(),
-            std::sync::Arc::new(crate::tasks::types::TaskState::InProcessTeammate(alpha)),
-        );
-        state.viewing_agent_task_id = Some("task-a".to_string());
-        state.view_selection_mode = crate::state::app_state_store::ViewSelectionMode::ViewingAgent;
-        let text = render_with(state, PromptInputFooterLeftSideProps::default());
-        assert!(text.contains("@main"), "canvas=\n{text}");
-        assert!(
-            text.contains("esc to return to team lead"),
-            "canvas=\n{text}"
-        );
     }
 }

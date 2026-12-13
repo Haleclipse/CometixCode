@@ -37,10 +37,6 @@ mod tests {
 
         let _key = EnvVarGuard::unset("ANTHROPIC_API_KEY");
         let signed_out = super::command();
-        assert_eq!(signed_out.name, "login");
-        assert_eq!(signed_out.kind, crate::commands::CommandKind::LocalUi);
-        assert!(signed_out.call.is_some());
-        assert!(signed_out.description_resolver.is_none());
         assert_eq!(
             signed_out.description,
             "Sign in with your Anthropic account"

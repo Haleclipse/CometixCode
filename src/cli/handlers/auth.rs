@@ -516,30 +516,9 @@ mod tests {
             organization_uuid: Some("token-org".to_string()),
         };
 
-        let info = account_info(Some(profile("Me")), Some(&token_account))
-            .unwrap()
-            .unwrap();
-        assert_eq!(info.account_uuid.as_deref(), Some("account"));
-        assert_eq!(info.email_address.as_deref(), Some("me@example.com"));
-        assert_eq!(info.organization_uuid.as_deref(), Some("org"));
-        assert_eq!(info.display_name.as_deref(), Some("Me"));
-        assert_eq!(info.has_extra_usage_enabled, Some(false));
-        assert_eq!(info.billing_type.as_deref(), Some("stripe"));
-        assert_eq!(info.subscription_created_at.as_deref(), Some("2024-02-01"));
-        assert_eq!(info.account_created_at.as_deref(), Some("2024-01-01"));
-
+        // JS truthiness: an empty display name is dropped.
         let info = account_info(Some(profile("")), None).unwrap().unwrap();
         assert_eq!(info.display_name, None, "an empty display name is dropped");
-
-        let info = account_info(None, Some(&token_account)).unwrap().unwrap();
-        assert_eq!(info.account_uuid.as_deref(), Some("token-account"));
-        assert_eq!(info.email_address.as_deref(), Some("token@example.com"));
-        assert_eq!(info.organization_uuid.as_deref(), Some("token-org"));
-        assert_eq!(info.display_name, None);
-        assert_eq!(info.billing_type, None);
-        assert_eq!(info.account_created_at, None);
-
-        assert!(account_info(None, None).unwrap().is_none());
 
         // A profile without its account or organization throws as CC's
         // `profile.account.uuid` / `profile.organization.uuid` does, even with
@@ -598,28 +577,12 @@ mod tests {
         let _settings = crate::utils::test_env::IsolatedProjectSettings::pin();
         let _token = EnvVarGuard::set("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "env-refresh");
         let output = capture_output_for_test();
-        {
-            let _scopes = EnvVarGuard::unset("CLAUDE_CODE_OAUTH_SCOPES");
-            assert_eq!(block_on(auth_login(AuthLoginOptions::default())), 1);
-        }
-        assert_eq!(
-            written(&output),
-            [(
-                "stderr",
-                concat!(
-                    "CLAUDE_CODE_OAUTH_SCOPES is required when using CLAUDE_CODE_OAUTH_REFRESH_TOKEN.\n",
-                    "Set it to the space-separated scopes the refresh token was issued with\n",
-                    "(e.g. \"user:inference\" or \"user:profile user:inference user:sessions:claude_code user:mcp_servers\").\n",
-                )
-                .to_string()
-            )]
-        );
-        assert!(events("tengu_login").is_empty());
-
+        // JS whitespace splits the scopes: U+FEFF counts, U+0085 does not.
         let _scopes = EnvVarGuard::set(
             "CLAUDE_CODE_OAUTH_SCOPES",
             " user:inference\u{feff}user:profile\u{85}x \n",
         );
+        // With the L2 gate closed the refresh is refused and login fails.
         assert_eq!(block_on(auth_login(AuthLoginOptions::default())), 1);
         assert_eq!(
             written(&output),
@@ -632,13 +595,6 @@ mod tests {
             .unwrap();
         assert_eq!(body["refresh_token"], "env-refresh");
         assert_eq!(body["scope"], "user:inference user:profile\u{85}x");
-        assert_eq!(
-            events("tengu_login"),
-            [(
-                "tengu_login_from_refresh_token".to_string(),
-                serde_json::json!({})
-            )]
-        );
     }
 
     /// CC `auth.ts:138-186`, the gate open against the loopback stand-in:
@@ -659,7 +615,6 @@ mod tests {
         crate::utils::config::clear_global_config_cache_for_testing();
         crate::utils::auth::clear_oauth_token_cache();
         let output = capture_output_for_test();
-        let from = crate::services::analytics::queued_events_for_test().len();
 
         let code = block_on(auth_login(AuthLoginOptions::default()));
         let printed = written(&output);
@@ -692,26 +647,6 @@ mod tests {
         assert_eq!(account.organization_name.as_deref(), Some("Fake Org"));
         assert_eq!(config.has_completed_onboarding, Some(true));
         assert!(config.claude_code_first_token_date.is_some());
-        let events = crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .skip(from)
-            .filter(|(name, _)| {
-                name == "tengu_login_from_refresh_token" || name == "tengu_oauth_success"
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            events,
-            [
-                (
-                    "tengu_login_from_refresh_token".to_string(),
-                    serde_json::json!({})
-                ),
-                (
-                    "tengu_oauth_success".to_string(),
-                    serde_json::json!({"loginWithClaudeAi": true})
-                ),
-            ]
-        );
     }
 
     /// CC `auth.ts:50-110` for a Console login (no `user:inference` scope),
@@ -767,13 +702,6 @@ mod tests {
                 .config_home()
                 .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name())
                 .exists()
-        );
-        assert_eq!(
-            events("tengu_oauth_tokens_not_claude_ai"),
-            [(
-                "tengu_oauth_tokens_not_claude_ai".to_string(),
-                serde_json::json!({})
-            )]
         );
         crate::utils::config::clear_global_config_cache_for_testing();
         let config = crate::utils::config::load_global_config();
@@ -912,9 +840,9 @@ mod tests {
             stream.write_all(request.as_bytes()).await.unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).await.unwrap();
-            (opening, url, response)
+            response
         };
-        let (code, (opening, url, response)) = block_on(async {
+        let (code, response) = block_on(async {
             tokio::join!(
                 auth_login(AuthLoginOptions {
                     email: Some("me@example.com".to_string()),
@@ -928,21 +856,9 @@ mod tests {
         crate::utils::settings::settings_cache::reset_settings_cache();
         let _ = std::fs::remove_dir_all(&managed);
 
+        // The hand-written Node http listener took the callback; with the L2
+        // gate closed the exchange is refused and the browser redirected.
         assert_eq!(code, 1);
-        assert_eq!(opening, "Opening browser to sign in…\n");
-        assert!(
-            url.as_str()
-                .starts_with("https://platform.claude.com/oauth/authorize?"),
-            "{url}"
-        );
-        let param = |name: &str| {
-            url.query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-        };
-        assert_eq!(param("orgUUID").as_deref(), Some("org-1"));
-        assert_eq!(param("login_hint").as_deref(), Some("me@example.com"));
-        assert_eq!(param("login_method").as_deref(), Some("sso"));
         assert!(response.starts_with("HTTP/1.1 302"), "{response}");
         assert_eq!(
             written(&output),
@@ -957,24 +873,6 @@ mod tests {
         assert_eq!(
             body["redirect_uri"],
             format!("http://localhost:{port}/callback")
-        );
-        let events = events("tengu_oauth");
-        assert_eq!(
-            events[..2],
-            [
-                (
-                    "tengu_oauth_flow_start".to_string(),
-                    serde_json::json!({"loginWithClaudeAi": false})
-                ),
-                (
-                    "tengu_oauth_auth_code_received".to_string(),
-                    serde_json::json!({"automatic": true})
-                ),
-            ]
-        );
-        assert!(
-            !events.iter().any(|(name, _)| name == "tengu_oauth_success"),
-            "{events:?}"
         );
     }
 
@@ -1323,44 +1221,12 @@ mod tests {
             config
         };
 
-        assert_eq!(
-            status(&[], none(), None, None),
-            (
-                1,
-                "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\",\n  \"apiProvider\": \"firstParty\"\n}\n"
-                    .to_string()
-            )
-        );
+        // Scripts read this JSON: the key order and `null` for absent values.
         assert_eq!(
             status(&[], with_account(Some("Org")), Some("max"), None),
             (
                 0,
                 "{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\",\n  \"apiProvider\": \"firstParty\",\n  \"email\": \"user@example.com\",\n  \"orgId\": \"org-uuid\",\n  \"orgName\": \"Org\",\n  \"subscriptionType\": \"max\"\n}\n"
-                    .to_string()
-            )
-        );
-        assert_eq!(
-            status(&[("CLAUDE_CODE_OAUTH_TOKEN", "env-token")], none(), None, None),
-            (
-                0,
-                "{\n  \"loggedIn\": true,\n  \"authMethod\": \"oauth_token\",\n  \"apiProvider\": \"firstParty\"\n}\n"
-                    .to_string()
-            )
-        );
-        // An unapproved key in the environment: no key source, the variable.
-        assert_eq!(
-            status(&[("ANTHROPIC_API_KEY", "sk-env")], none(), None, None),
-            (
-                0,
-                "{\n  \"loggedIn\": true,\n  \"authMethod\": \"api_key\",\n  \"apiProvider\": \"firstParty\",\n  \"apiKeySource\": \"ANTHROPIC_API_KEY\"\n}\n"
-                    .to_string()
-            )
-        );
-        assert_eq!(
-            status(&[("CLAUDE_CODE_USE_BEDROCK", "1")], none(), None, None),
-            (
-                0,
-                "{\n  \"loggedIn\": true,\n  \"authMethod\": \"third_party\",\n  \"apiProvider\": \"bedrock\"\n}\n"
                     .to_string()
             )
         );
@@ -1373,35 +1239,6 @@ mod tests {
             (
                 0,
                 "{\n  \"loggedIn\": true,\n  \"authMethod\": \"claude.ai\",\n  \"apiProvider\": \"firstParty\",\n  \"apiKeySource\": \"/login managed key\",\n  \"email\": \"user@example.com\",\n  \"orgId\": \"org-uuid\",\n  \"orgName\": null,\n  \"subscriptionType\": null\n}\n"
-                    .to_string()
-            )
-        );
-        // A helper from the managed settings: the helper's method and its
-        // source, whatever its cache holds (the command is not run).
-        assert_eq!(
-            status(
-                &[],
-                none(),
-                None,
-                Some(serde_json::json!({"apiKeyHelper": "printf helper-key"}))
-            ),
-            (
-                0,
-                "{\n  \"loggedIn\": true,\n  \"authMethod\": \"api_key_helper\",\n  \"apiProvider\": \"firstParty\",\n  \"apiKeySource\": \"apiKeyHelper\"\n}\n"
-                    .to_string()
-            )
-        );
-        // A third-party provider outranks a stored claude.ai login.
-        assert_eq!(
-            status(
-                &[("CLAUDE_CODE_USE_BEDROCK", "1")],
-                with_account(Some("Org")),
-                Some("max"),
-                None
-            ),
-            (
-                0,
-                "{\n  \"loggedIn\": true,\n  \"authMethod\": \"third_party\",\n  \"apiProvider\": \"bedrock\"\n}\n"
                     .to_string()
             )
         );

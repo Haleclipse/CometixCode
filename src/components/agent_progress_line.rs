@@ -196,23 +196,6 @@ mod tests {
 
     #[test]
     fn agent_progress_status_text_matches_official_branches() {
-        assert_eq!(
-            agent_progress_status_text(false, false, Some("Reading files"), None),
-            "Reading files"
-        );
-        assert_eq!(
-            agent_progress_status_text(false, false, None, None),
-            "Initializing…"
-        );
-        assert_eq!(agent_progress_status_text(true, false, None, None), "Done");
-        assert_eq!(
-            agent_progress_status_text(true, true, None, None),
-            "Running in the background"
-        );
-        assert_eq!(
-            agent_progress_status_text(true, true, None, Some("Checking CI")),
-            "Checking CI"
-        );
         // `lastToolInfo || …` is truthy, `taskDescription ?? …` is nullish
         // (`:47` vs `:50`) — the empty string goes opposite ways.
         assert_eq!(

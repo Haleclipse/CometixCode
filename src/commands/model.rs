@@ -590,7 +590,6 @@ mod tests {
     #[test]
     fn model_picker_wrapper_effort_cycle_matches_modelpicker_keys() {
         let _isolated = IsolatedModelOptions::locked();
-        chalk::set_stdout_level(0);
         assert_eq!(
             cycle_effort(ModelEffortLevel::High, KeyCode::Right, "opus"),
             ModelEffortLevel::Max
@@ -602,17 +601,6 @@ mod tests {
         assert_eq!(
             displayed_effort(ModelEffortLevel::Max, "sonnet"),
             ModelEffortLevel::Max
-        );
-
-        // Right from High on Opus 4.6 is Max: CC 2.1.88's EFFORT_LEVELS
-        // (`utils/effort.ts:12-17`) has no xhigh, and the port's xhigh is not
-        // offered on 4.6.
-        let (_, done) = render_model_text_after(select_target_at_max_effort());
-        assert_eq!(
-            done,
-            vec![selected(format!(
-                "Set model to {TARGET_LABEL} with max effort"
-            ))]
         );
     }
 

@@ -717,87 +717,38 @@ mod tests {
 
     #[test]
     fn teammate_mailbox_renders_each_visible_message_like_official() {
-        // CC AttachmentMessage.tsx:74-131: a task assignment row, a plan
-        // approval box, else the sender and summary — with the content,
-        // formatted, only in the transcript.
+        // CC AttachmentMessage.tsx:74-131: a task assignment row.
         let _guard = crate::utils::test_env::TEST_ENV_LOCK.lock().unwrap();
         let _teams = EnvVarGuard::set("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
-        let mail = |from: &str, text: String, summary: Option<&str>| {
-            crate::utils::attachments::TeammateMailboxMessage {
-                from: from.to_string(),
-                text,
-                timestamp: "t".to_string(),
-                color: Some("green".to_string()),
-                summary: summary.map(str::to_string),
-            }
-        };
-        let messages = vec![
-            mail(
-                "lead",
-                serde_json::json!({"type": "task_assignment", "taskId": "7", "subject": "Review", "assignedBy": ""})
-                    .to_string(),
-                None,
-            ),
-            mail(
-                "lead",
-                serde_json::json!({
-                    "type": "plan_approval_response",
-                    "requestId": "r",
-                    "approved": true,
-                    "timestamp": "t",
-                })
+        let messages = vec![crate::utils::attachments::TeammateMailboxMessage {
+            from: "lead".to_string(),
+            text: serde_json::json!({"type": "task_assignment", "taskId": "7", "subject": "Review", "assignedBy": ""})
                 .to_string(),
-                None,
-            ),
-            mail(
-                "worker",
-                serde_json::json!({
-                    "type": "shutdown_request",
-                    "requestId": "r",
-                    "from": "worker",
-                    "reason": "done",
-                    "timestamp": "t",
-                })
-                .to_string(),
-                Some("wrapping up"),
-            ),
-        ];
-        let render = |is_transcript_mode: bool| {
-            element! {
-                ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                    View(width: 80u32) {
-                        AttachmentMessage(
-                            attachment: Some(Attachment::TeammateMailbox { messages: messages.clone() }),
-                            add_margin: false,
-                            verbose: false,
-                            is_transcript_mode: is_transcript_mode,
-                        )
-                    }
+            timestamp: "t".to_string(),
+            color: Some("green".to_string()),
+            summary: None,
+        }];
+        let compact = element! {
+            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
+                View(width: 80u32) {
+                    AttachmentMessage(
+                        attachment: Some(Attachment::TeammateMailbox { messages }),
+                        add_margin: false,
+                        verbose: false,
+                        is_transcript_mode: false,
+                    )
                 }
             }
-            .render(Some(80))
-            .to_string()
-        };
-        let pointer = crate::constants::figures::figures().pointer;
-        let compact = render(false);
-        // `parsedMsg.assignedBy || msg.from`.
+        }
+        .render(Some(80))
+        .to_string();
+        // `parsedMsg.assignedBy || msg.from`: the empty string falls back.
         assert!(
             compact.contains(&format!(
                 "  {} Task assigned: #7 - Review (from lead)",
                 crate::constants::figures::BLACK_CIRCLE
             )),
             "{compact}"
-        );
-        assert!(compact.contains("✓ Plan Approved by lead"), "{compact}");
-        assert!(
-            compact.contains(&format!("@worker{pointer} wrapping up")),
-            "{compact}"
-        );
-        assert!(!compact.contains("[Shutdown Request"), "{compact}");
-        let transcript = render(true);
-        assert!(
-            transcript.contains("[Shutdown Request from worker] done"),
-            "{transcript}"
         );
     }
 

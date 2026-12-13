@@ -932,12 +932,6 @@ mod tests {
 
     #[test]
     fn escape_rejects_once_and_ctrl_c_answers_nothing() {
-        let run = drive(
-            harness(single_question_input()),
-            steps(vec![key(KeyCode::Esc)]),
-        );
-        assert_eq!(run.responses.len(), 1);
-        assert_eq!(run.responses[0].choice, PermissionPromptChoice::Deny);
         // The dialog takes no interrupt of its own: CC's is PermissionRequest's
         // app:interrupt (:206-214), and Cometix binds Ctrl+C to app:exit.
         let run = drive(

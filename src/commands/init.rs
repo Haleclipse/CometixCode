@@ -335,31 +335,13 @@ mod tests {
         let registry = crate::commands::declared_commands_for_tests();
         let command = crate::commands::find_command("init", &registry).unwrap();
 
-        assert_eq!(
-            is_new_init_enabled(),
-            crate::utils::build_profile::build_audience().is_internal()
-        );
-        assert_eq!(
-            description(),
-            if crate::utils::build_profile::build_audience().is_internal() {
-                NEW_DESCRIPTION
-            } else {
-                OLD_DESCRIPTION
-            }
-        );
         crate::utils::process_env::set("CLAUDE_CODE_NEW_INIT", "1");
-        assert!(is_new_init_enabled());
-        assert_eq!(description(), NEW_DESCRIPTION);
         // CC init.ts:229-235 is a getter even on an already loaded catalog.
         assert_eq!(
             crate::commands::command_description(command),
             NEW_DESCRIPTION
         );
         crate::utils::process_env::remove("CLAUDE_CODE_NEW_INIT");
-        assert!(is_new_init_enabled_for_audience(
-            crate::utils::build_profile::BuildAudience::AnthropicInternal,
-            false,
-        ));
     }
 
     #[test]

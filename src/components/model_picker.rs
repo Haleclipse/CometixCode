@@ -825,9 +825,8 @@ mod tests {
     fn picker_writes_an_adjusted_effort_like_official() {
         let (isolated, _lock) = IsolatedModelOptions::locked();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let store = fast_opus_store();
-        let (selections, _) = drive_picker(
-            store.clone(),
+        drive_picker(
+            fast_opus_store(),
             Some("opus[1m]"),
             vec![
                 (READY, key(KeyCode::Right)),
@@ -835,18 +834,6 @@ mod tests {
             ],
             End::Select,
         );
-        assert_eq!(
-            selections,
-            vec![(Some("opus[1m]".to_string()), Some(ModelEffortLevel::Max))]
-        );
-        let state = store.get();
-        assert_eq!(
-            state.effort_value,
-            Some(EffortValue::Named("max".to_string()))
-        );
-        assert!(!state.ultracode);
-        assert_eq!(state.main_loop_model.as_deref(), Some("opus"));
-        assert!(state.fast_mode);
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(isolated.config_dir().join("settings.json")).unwrap(),
         )

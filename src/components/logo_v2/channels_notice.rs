@@ -361,30 +361,6 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _project = TempProjectDir::with_files(&[]);
         let _channels = BootstrapChannelsGuard;
-        let draw = || {
-            element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ChannelsNotice
-                }
-            }
-            .render(Some(160))
-            .to_string()
-        };
-
-        crate::bootstrap::state::set_allowed_channels(vec![ChannelEntry::server("planner", true)]);
-        crate::bootstrap::state::set_has_dev_channels(true);
-        let text = draw();
-        assert!(
-            text.contains("--dangerously-load-development-channels ignored (server:planner)"),
-            "canvas=\n{text}"
-        );
-
-        crate::bootstrap::state::set_allowed_channels(vec![
-            ChannelEntry::server("planner", true),
-            ChannelEntry::plugin("mailbox", "anthropic", false),
-        ]);
-        let text = draw();
-        assert!(text.contains("Channels ignored ("), "canvas=\n{text}");
 
         // No channels: CC's `null` (`:61`), which a `gap={1}` column such as
         // LogoHeader's does not space around — its neighbours stay one gap

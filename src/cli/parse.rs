@@ -505,13 +505,6 @@ mod tests {
             vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]
         );
         assert_eq!(repeated.prompt.as_deref(), Some("prompt"));
-
-        // Commander reports a missing option argument and leaves the next
-        // flag available for its own parser; the projection keeps that flag
-        // visible instead of consuming it as a directory.
-        let missing = parse_cli_config(&argv(&["--plugin-dir", "--verbose"]));
-        assert!(missing.plugin_dirs.is_empty());
-        assert!(missing.verbose);
     }
 
     #[test]

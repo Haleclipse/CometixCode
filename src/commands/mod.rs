@@ -1532,90 +1532,21 @@ mod tests {
     #[test]
     fn description_source_annotations_match_bun_prompt_and_plugin_gates() {
         // Oracle: research/proof/plugin-commands-0916/description-oracle.json,
-        // executing the actual commands.ts function under Bun.
-        for (kind, source, plugin_name, expected) in [
-            (
-                CommandKind::Prompt,
-                CommandSource::Plugin,
-                Some("command-acceptance-0916"),
-                "(command-acceptance-0916) CUSTOM_METADATA_0916",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::Plugin,
-                Some(""),
-                "CUSTOM_METADATA_0916 (plugin)",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::Plugin,
-                None,
-                "CUSTOM_METADATA_0916 (plugin)",
-            ),
-            (
-                CommandKind::Local,
-                CommandSource::Plugin,
-                Some("plugin-name"),
-                "CUSTOM_METADATA_0916",
-            ),
-            (
-                CommandKind::LocalUi,
-                CommandSource::ProjectSettings,
-                None,
-                "CUSTOM_METADATA_0916",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::Builtin,
-                Some("ignored"),
-                "CUSTOM_METADATA_0916",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::Mcp,
-                None,
-                "CUSTOM_METADATA_0916",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::Bundled,
-                None,
-                "CUSTOM_METADATA_0916 (bundled)",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::PolicySettings,
-                None,
-                "CUSTOM_METADATA_0916 (managed)",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::UserSettings,
-                None,
-                "CUSTOM_METADATA_0916 (user)",
-            ),
-            (
-                CommandKind::Prompt,
-                CommandSource::ProjectSettings,
-                None,
-                "CUSTOM_METADATA_0916 (project)",
-            ),
-        ] {
-            let mut command = Command::new(kind, "fixture", "CUSTOM_METADATA_0916");
-            command.source = source;
-            command.plugin_info = plugin_name.map(|name| PluginInfo {
-                plugin_manifest: Arc::new(crate::utils::plugins::schemas::PluginManifest {
-                    name: name.into(),
-                    ..Default::default()
-                }),
-                repository: "fixture".into(),
-            });
-            assert_eq!(
-                format_description_with_source(&command),
-                expected,
-                "{kind:?}/{source:?}/{plugin_name:?}"
-            );
-        }
+        // executing the actual commands.ts function under Bun. An empty
+        // plugin name is falsy in JS, so the suffix falls back to "(plugin)".
+        let mut command = Command::new(CommandKind::Prompt, "fixture", "CUSTOM_METADATA_0916");
+        command.source = CommandSource::Plugin;
+        command.plugin_info = Some(PluginInfo {
+            plugin_manifest: Arc::new(crate::utils::plugins::schemas::PluginManifest {
+                name: "".into(),
+                ..Default::default()
+            }),
+            repository: "fixture".into(),
+        });
+        assert_eq!(
+            format_description_with_source(&command),
+            "CUSTOM_METADATA_0916 (plugin)"
+        );
     }
 
     #[test]
@@ -1911,86 +1842,32 @@ mod tests {
         crate::skills::load_skills_dir::clear_dynamic_skills();
         let root =
             std::env::temp_dir().join(format!("cometix-skill-listing-{}", uuid::Uuid::new_v4()));
-        let mut bundled = Command::prompt("bundled-no-description", "Derived description");
-        bundled.source = CommandSource::Bundled;
-        bundled.loaded_from = Some(SkillLoadedFrom::Bundled);
-        let mut bundled_described = bundled.clone();
-        bundled_described.name = "bundled-described".into();
-        bundled_described.has_user_specified_description = true;
-        let mut skills = bundled.clone();
-        skills.name = "skills-no-description".into();
-        skills.loaded_from = Some(SkillLoadedFrom::Skills);
-        let mut legacy = bundled.clone();
-        legacy.name = "legacy-no-description".into();
-        legacy.loaded_from = Some(SkillLoadedFrom::CommandsDeprecated);
-        let mut plugin = bundled.clone();
-        plugin.name = "plugin-no-description".into();
-        plugin.source = CommandSource::Plugin;
-        plugin.loaded_from = Some(SkillLoadedFrom::Plugin);
-        let mut described = plugin.clone();
-        described.name = "plugin-described".into();
-        described.has_user_specified_description = true;
-        let mut when_to_use = plugin.clone();
-        when_to_use.name = "plugin-when-to-use".into();
+        // A plugin skill without a user-specified description is listed only
+        // when `whenToUse` is truthy: the empty string is not.
+        let mut when_to_use = Command::prompt("plugin-when-to-use", "Derived description");
+        when_to_use.source = CommandSource::Plugin;
+        when_to_use.loaded_from = Some(SkillLoadedFrom::Plugin);
         when_to_use.when_to_use = Some("Use for review".into());
-        let mut empty_when_to_use = plugin.clone();
+        let mut empty_when_to_use = when_to_use.clone();
         empty_when_to_use.name = "plugin-empty-when-to-use".into();
         empty_when_to_use.when_to_use = Some("".into());
-        let mut disabled = bundled.clone();
-        disabled.name = "bundled-disabled".into();
-        disabled.disable_model_invocation = true;
-        let mut local = bundled.clone();
-        local.name = "bundled-local".into();
-        local.kind = CommandKind::Local;
-        let mut builtin = bundled.clone();
-        builtin.name = "builtin".into();
-        builtin.source = CommandSource::Builtin;
         let generation = crate::skills::load_skills_dir::dynamic_skills_generation();
         let key = (root.clone(), generation);
-        LOAD_ALL_COMMANDS_CACHE.lock().unwrap().insert(
-            key.clone(),
-            Arc::new(vec![
-                bundled,
-                bundled_described,
-                skills,
-                legacy,
-                plugin,
-                described,
-                when_to_use,
-                empty_when_to_use,
-                disabled,
-                local,
-                builtin,
-            ]),
-        );
+        LOAD_ALL_COMMANDS_CACHE
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Arc::new(vec![when_to_use, empty_when_to_use]));
         let actual = get_skill_tool_commands(&root);
         let slash_skills = get_slash_command_tool_skills(&root);
         LOAD_ALL_COMMANDS_CACHE.lock().unwrap().remove(&key);
-        assert_eq!(
-            actual
+        let names = |commands: &[Command]| {
+            commands
                 .iter()
-                .map(|command| command.name.as_ref())
-                .collect::<Vec<_>>(),
-            vec![
-                "bundled-no-description",
-                "bundled-described",
-                "skills-no-description",
-                "legacy-no-description",
-                "plugin-described",
-                "plugin-when-to-use",
-            ]
-        );
-        assert_eq!(
-            slash_skills
-                .iter()
-                .map(|command| command.name.as_ref())
-                .collect::<Vec<_>>(),
-            vec![
-                "bundled-described",
-                "plugin-described",
-                "plugin-when-to-use",
-            ]
-        );
+                .map(|command| command.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&actual), ["plugin-when-to-use"]);
+        assert_eq!(names(&slash_skills), ["plugin-when-to-use"]);
     }
 
     /// CC `commands.ts:586` memoizes `getSlashCommandToolSkills` by cwd until

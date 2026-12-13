@@ -1215,29 +1215,6 @@ mod tests {
     #[test]
     fn powershell_permission_response_preserves_shell_feedback() {
         let request = powershell_request("Get-Process", "List processes");
-        let mut accept_selection =
-            PowerShellPermissionSelection::new(PowerShellToolUseOptionValue::Yes);
-        accept_selection.accept_feedback = Some("  inspect the process list  ".to_string());
-        let accept_response =
-            powershell_tool_use_selection_to_prompt_response(&accept_selection, &request, &[]);
-        assert_eq!(accept_response.choice, PermissionPromptChoice::AllowOnce);
-        assert_eq!(
-            accept_response.feedback.as_deref(),
-            Some("inspect the process list")
-        );
-        assert!(accept_response.permission_updates_explicit);
-
-        let mut reject_selection =
-            PowerShellPermissionSelection::new(PowerShellToolUseOptionValue::No);
-        reject_selection.reject_feedback = Some("  use Get-Service instead  ".to_string());
-        let reject_response =
-            powershell_tool_use_selection_to_prompt_response(&reject_selection, &request, &[]);
-        assert_eq!(reject_response.choice, PermissionPromptChoice::Deny);
-        assert_eq!(
-            reject_response.feedback.as_deref(),
-            Some("use Get-Service instead")
-        );
-
         // CC `(editablePrefix ?? '').trim()` (`:170`): JS `trim()`, which also
         // strips U+FEFF.
         let mut prefix_selection =

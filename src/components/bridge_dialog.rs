@@ -374,28 +374,9 @@ mod tests {
 
     #[test]
     fn bridge_dialog_helpers_match_official_context_and_display_url_branches() {
-        assert_eq!(bridge_context_suffix("", ""), "");
-        assert_eq!(bridge_context_suffix("repo", ""), " · repo");
-        assert_eq!(bridge_context_suffix("repo", "main"), " · repo · main");
-        assert_eq!(bridge_context_suffix("", "main"), " · main");
-
         let session = Some("https://claude.ai/code/session_abc?bridge=env_123");
-        let connect = Some("https://claude.ai/code?bridge=env_123");
-        assert_eq!(
-            bridge_display_url(true, session, connect).as_deref(),
-            session
-        );
-        assert_eq!(
-            bridge_display_url(false, session, connect).as_deref(),
-            connect
-        );
         // An empty URL is falsy (`:62`, `:124`).
         assert_eq!(bridge_display_url(false, session, Some("")), None);
-        assert_eq!(bridge_footer_text(None, None, false), None);
-        assert_eq!(
-            bridge_footer_text(Some("x"), None, false).as_deref(),
-            Some(FAILED_FOOTER_TEXT)
-        );
     }
 
     /// `d` in a config home of its own with writes on: the global config

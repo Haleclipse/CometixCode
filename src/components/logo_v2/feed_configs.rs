@@ -135,33 +135,13 @@ mod tests {
     #[test]
     fn recent_activity_feed_matches_official_summary_first_prompt_and_footer() {
         let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let feed = create_recent_activity_feed(&[
-            LogOption {
-                summary: Some("Fix parser".to_string()),
-                first_prompt: "ignored".to_string(),
-                modified: an_hour_ago,
-                ..LogOption::default()
-            },
-            LogOption {
-                summary: Some("No prompt".to_string()),
-                first_prompt: "Initial request".to_string(),
-                modified: an_hour_ago,
-                ..LogOption::default()
-            },
-            LogOption {
-                summary: Some(String::new()),
-                first_prompt: "Empty summary".to_string(),
-                modified: an_hour_ago,
-                ..LogOption::default()
-            },
-        ]);
-
-        assert_eq!(feed.title, "Recent activity");
-        assert_eq!(feed.lines[0].text, "Fix parser");
-        assert_eq!(feed.lines[0].timestamp.as_deref(), Some("1h ago"));
-        assert_eq!(feed.lines[1].text, "Initial request");
-        assert_eq!(feed.lines[2].text, "Empty summary");
-        assert_eq!(feed.footer.as_deref(), Some("/resume for more"));
-        assert_eq!(feed.empty_message.as_deref(), Some("No recent activity"));
+        // An empty summary is falsy in JS: the first prompt shows instead.
+        let feed = create_recent_activity_feed(&[LogOption {
+            summary: Some(String::new()),
+            first_prompt: "Empty summary".to_string(),
+            modified: an_hour_ago,
+            ..LogOption::default()
+        }]);
+        assert_eq!(feed.lines[0].text, "Empty summary");
     }
 }

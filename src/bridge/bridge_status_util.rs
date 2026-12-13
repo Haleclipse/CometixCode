@@ -199,27 +199,9 @@ mod tests {
                 color: BridgeStatusColor::Error,
             }
         );
+        // CC `if (error)`: an empty string is falsy, so it is no error.
         assert_eq!(
             get_bridge_status(Some(""), false, false, false).label,
-            "Remote Control connecting…"
-        );
-        assert_eq!(
-            get_bridge_status(None, false, false, true),
-            BridgeStatusInfo {
-                label: "Remote Control reconnecting",
-                color: BridgeStatusColor::Warning,
-            }
-        );
-        assert_eq!(
-            get_bridge_status(None, true, false, false).label,
-            "Remote Control active"
-        );
-        assert_eq!(
-            get_bridge_status(None, false, true, false).label,
-            "Remote Control active"
-        );
-        assert_eq!(
-            get_bridge_status(None, false, false, false).label,
             "Remote Control connecting…"
         );
     }

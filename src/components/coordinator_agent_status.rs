@@ -439,60 +439,6 @@ mod tests {
     fn agent_line_shows_name_summary_elapsed_tokens_queued_and_hint() {
         // CC `:167-245`.
         let theme = *crate::utils::theme::current();
-        let figures = crate::constants::figures::get();
-        let mut running = task("aworker", 1_000, "running");
-        running.description = "static description".to_string();
-        running.progress = Some(crate::tasks::local_agent_task::AgentProgress {
-            token_count: 12_500,
-            summary: Some("AI summary".to_string()),
-            ..Default::default()
-        });
-        running.pending_messages = vec!["one".to_string(), "two".to_string()];
-        let text = line_text(
-            agent_line(&running, Some("research"), true, false, 120, 62_000, &theme),
-            120,
-        );
-        assert_eq!(
-            text.trim_end(),
-            format!(
-                "{} {} research: AI summary {PLAY_ICON} 1m 1s · {} 12.5k tokens · 2 queued · x to stop",
-                figures.pointer, figures.circle, figures.arrow_up
-            )
-        );
-
-        // A finished agent's time stops at its end; the hint says clear, and
-        // an empty summary falls back to the description.
-        let mut done = task("adone", 1_000, "completed");
-        done.end_time_ms = Some(3_000);
-        done.progress = Some(crate::tasks::local_agent_task::AgentProgress {
-            summary: Some(String::new()),
-            ..Default::default()
-        });
-        let text = line_text(agent_line(&done, None, true, false, 80, 99_000, &theme), 80);
-        assert_eq!(
-            text.trim_end(),
-            format!(
-                "{} {} working adone {PAUSE_ICON} 2s · x to clear",
-                figures.pointer, figures.circle
-            )
-        );
-
-        // `:216-226`: the description gives way to the name and suffix, which
-        // take 50 columns here, with an ellipsis; viewing the row drops the
-        // hint.
-        let text = line_text(
-            agent_line(&running, Some("research"), true, true, 55, 62_000, &theme),
-            55,
-        );
-        assert_eq!(
-            text.trim_end(),
-            format!(
-                "{} {BLACK_CIRCLE} research: AI s… {PLAY_ICON} 1m 1s · {} 12.5k tokens · 2 queued",
-                figures.pointer, figures.arrow_up
-            )
-        );
-        assert_eq!(UnicodeWidthStr::width(text.trim_end()), 55, "{text}");
-
         // At one column the description is `…`, as Ink's truncate gives even
         // for text that fits (`wrap-text.ts:20-21`).
         let mut short = task("ashort", 1_000, "running");

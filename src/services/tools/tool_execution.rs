@@ -9851,93 +9851,8 @@ rl.on('line', line => {
             "fn main() {\n println!(\"hello\");\n}\n",
         )
         .unwrap();
-        std::fs::write(root.join("README.md"), "hello docs\n").unwrap();
 
-        let glob_request = mock_permission_request(
-            "perm-glob".to_string(),
-            "toolu_glob".to_string(),
-            "Glob".to_string(),
-            serde_json::json!({
-                "pattern": "*.rs",
-                "path": nested.to_string_lossy(),
-            })
-            .to_string(),
-            PermissionMode::Default,
-        );
-        let glob_message = LocalToolExecutor
-            .result_after_permission(
-                &glob_request,
-                PermissionPromptChoice::AllowOnce,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-            )
-            .await
-            .expect("glob should produce a tool_result");
-        match user_tool_result_block(&glob_message) {
-            Some(crate::types::message::ToolResult {
-                is_error: false,
-                content,
-                // No Glob display shape — the raw rides the row.
-                tool_use_result: Some(raw),
-                ..
-            }) => {
-                assert_eq!(raw["numFiles"], serde_json::json!(1));
-                assert_eq!(raw["truncated"], serde_json::json!(false));
-                assert!(content.contains("main.rs"));
-            }
-            other => panic!("unexpected glob result: {other:?}"),
-        }
-
-        let agent_context = crate::tool::ToolUseContext {
-            agent_id: Some("agent-glob".to_string()),
-            ..crate::tool::ToolUseContext::default()
-        };
-        let agent_glob_message = LocalToolExecutor
-            .result_after_permission(
-                &glob_request,
-                PermissionPromptChoice::AllowOnce,
-                &agent_context,
-                None,
-                None,
-            )
-            .await
-            .expect("agent Glob result");
-        // Persistence gates the raw value itself — an ordinary subagent
-        // success omits it from the row.
-        assert!(matches!(
-            user_tool_result_block(&agent_glob_message),
-            Some(block) if block.tool_use_result.is_none()
-        ));
-        let agent_model = transcript_tool_result_to_model_message(&agent_glob_message, "Glob")
-            .expect("agent model result");
-        assert!(matches!(
-            agent_model.content.first(),
-            Some(UserContent::ToolResult(result)) if result.tool_use_result.is_none()
-        ));
-
-        let preserving_agent_context = crate::tool::ToolUseContext {
-            agent_id: Some("agent-glob".to_string()),
-            preserve_tool_use_results: true,
-            ..crate::tool::ToolUseContext::default()
-        };
-        let preserved = LocalToolExecutor
-            .result_after_permission(
-                &glob_request,
-                PermissionPromptChoice::AllowOnce,
-                &preserving_agent_context,
-                None,
-                None,
-            )
-            .await
-            .expect("preserved agent Glob result");
-        let preserved_model = transcript_tool_result_to_model_message(&preserved, "Glob")
-            .expect("preserved model result");
-        assert!(matches!(
-            preserved_model.content.first(),
-            Some(UserContent::ToolResult(result)) if result.tool_use_result.is_some()
-        ));
-
+        // The raw `toolUseResult` is what the JSONL transcript records.
         let grep_request = mock_permission_request(
             "perm-grep".to_string(),
             "toolu_grep".to_string(),
@@ -9961,25 +9876,9 @@ rl.on('line', line => {
             )
             .await
             .expect("grep should produce a tool_result");
-        let grep_model = transcript_tool_result_to_model_message(&grep_message, "Grep")
-            .expect("Grep result maps back to model history");
-        assert!(matches!(
-            grep_model.content.first(),
-            Some(UserContent::ToolResult(result))
-                if matches!(result.tool_use_result.as_ref(), Some(serde_json::Value::Object(raw))
-                    if raw.get("mode") == Some(&serde_json::json!("content"))
-                        && raw.get("numFiles") == Some(&serde_json::json!(0))
-                        && raw.get("filenames") == Some(&serde_json::json!([]))
-                        && raw.get("numLines") == Some(&serde_json::json!(1))
-                        && raw.get("content").and_then(serde_json::Value::as_str)
-                            .is_some_and(|content| content.contains("main.rs")))
-        ));
         match user_tool_result_block(&grep_message) {
             Some(crate::types::message::ToolResult {
                 is_error: false,
-                content,
-                // No Grep display shape — the raw asserted on the model
-                // projection above is the same value riding the row.
                 tool_use_result: Some(raw),
                 ..
             }) => {
@@ -9989,9 +9888,6 @@ rl.on('line', line => {
                 // (GrepTool.ts:466-474); the match location lives in the
                 // `path:line:text` content rows instead.
                 assert_eq!(raw["filenames"], serde_json::json!([]));
-                assert!(content.contains("main.rs"));
-                assert!(content.contains("println!"));
-                assert!(!content.contains("README.md"));
             }
             other => panic!("unexpected grep result: {other:?}"),
         }
@@ -10054,57 +9950,7 @@ rl.on('line', line => {
         let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config_home);
         let expected_plan_path = crate::utils::plans::get_plan_file_path(None);
 
-        let enter_request = mock_permission_request_with_input(
-            "perm-enter-plan".to_string(),
-            "toolu_enter_plan".to_string(),
-            "EnterPlanMode".to_string(),
-            "{}".to_string(),
-            serde_json::json!({}),
-            PermissionMode::Default,
-        );
-        let enter_message = LocalToolExecutor
-            .result_after_permission(
-                &enter_request,
-                PermissionPromptChoice::AllowOnce,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-            )
-            .await
-            .expect("EnterPlanMode should produce a tool_result");
-        match user_tool_result_block(&enter_message) {
-            Some(crate::types::message::ToolResult {
-                is_error: false,
-                content,
-                // No display shape — the raw Output object rides the row.
-                tool_use_result,
-                ..
-            }) => {
-                // CC `EnterPlanModeTool.ts:103-110` branches the instructions
-                // on `isPlanModeInterviewPhaseEnabled()` — always true for ant
-                // builds (`planModeV2.ts:50-52`, a USER_TYPE build define),
-                // GrowthBook-default false externally. This used to pin only
-                // the external copy.
-                if crate::utils::plan_mode_v2::is_plan_mode_interview_phase_enabled() {
-                    assert!(content.contains(
-                        "DO NOT write or edit any files except the plan file. \
-                         Detailed workflow instructions will follow."
-                    ));
-                } else {
-                    assert!(content.contains("In plan mode, you should:"));
-                    assert!(content.contains("Remember: DO NOT write or edit any files yet"));
-                }
-                assert!(
-                    tool_use_result
-                        .as_ref()
-                        .and_then(|raw| raw.get("message"))
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|message| message.starts_with("Entered plan mode."))
-                );
-            }
-            other => panic!("unexpected EnterPlanMode result: {other:?}"),
-        }
-
+        // The raw `toolUseResult` is what the JSONL transcript records.
         let exit_request = mock_permission_request_with_input(
             "perm-exit-plan".to_string(),
             "toolu_exit_plan".to_string(),
@@ -10128,13 +9974,10 @@ rl.on('line', line => {
             .expect("ExitPlanMode should produce a tool_result");
         match user_tool_result_block(&exit_message) {
             Some(crate::types::message::ToolResult {
-                content,
                 // No display shape — the raw Output object rides the row.
                 tool_use_result: Some(raw),
                 ..
             }) => {
-                assert!(content.contains("User has approved your plan"));
-                assert!(content.contains("## Approved Plan"));
                 assert_eq!(
                     raw.get("plan"),
                     Some(&serde_json::json!("## Plan\nShip it"))

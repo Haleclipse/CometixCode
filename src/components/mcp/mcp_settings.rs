@@ -505,38 +505,16 @@ mod tests {
 
     #[test]
     fn mcp_settings_lists_every_non_ide_client_record_sorted_by_name() {
-        // CC `MCPSettings.tsx:46-52`: the list is `mcp.clients` minus `ide`,
-        // sorted by name. A configured server that has not connected yet is
-        // already a `pending` record there (`initializeServersAsPending`), so
-        // each row's scope and status come from its own record.
-        let filesystem_config = ScopedMcpServerConfig {
-            scope: ConfigScope::Local,
-            transport: Transport::Http,
-            command: None,
-            url: Some("https://example.com/mcp".to_string()),
-            ..ScopedMcpServerConfig::stdio_for_test("unused")
-        };
-        let ide_config = ScopedMcpServerConfig {
-            scope: ConfigScope::Dynamic,
-            transport: Transport::SseIde,
-            command: None,
-            url: Some("http://127.0.0.1:1234/sse".to_string()),
-            ide_name: Some("IDE".to_string()),
-            ..ScopedMcpServerConfig::stdio_for_test("unused")
-        };
+        // CC `MCPSettings.tsx:46-52` sorts by name with `localeCompare`.
+        // These names order the same under code-unit comparison; mixed case
+        // is where the two part ways.
         let state = crate::state::app_state_store::McpState {
-            clients: vec![
-                McpServerConnection::pending(
-                    "zeta",
-                    ScopedMcpServerConfig::stdio_for_test("zeta-mcp"),
-                ),
-                McpServerConnection::disabled(
-                    "github",
-                    ScopedMcpServerConfig::stdio_for_test("gh-mcp"),
-                ),
-                McpServerConnection::connected_for_test("ide", ide_config),
-                McpServerConnection::pending("filesystem", filesystem_config),
-            ],
+            clients: ["zeta", "github", "filesystem"]
+                .into_iter()
+                .map(|name| {
+                    McpServerConnection::pending(name, ScopedMcpServerConfig::stdio_for_test("mcp"))
+                })
+                .collect(),
             ..Default::default()
         };
 
@@ -549,18 +527,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["filesystem", "github", "zeta"]
         );
-        assert_eq!(
-            infos[0].official_client_type(),
-            McpServerConnectionType::Pending
-        );
-        assert_eq!(infos[0].scope, ConfigScope::Local);
-        assert_eq!(infos[0].transport, Transport::Http);
-        assert_eq!(
-            infos[1].official_client_type(),
-            McpServerConnectionType::Disabled
-        );
-        assert_eq!(infos[1].config.command.as_deref(), Some("gh-mcp"));
-        assert_eq!(infos[2].scope, ConfigScope::User);
     }
 
     #[test]

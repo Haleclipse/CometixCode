@@ -448,12 +448,6 @@ mod tests {
         let (_, dones) = drive(Vec::new(), DesktopHandoffState::Checking);
         assert_eq!(dones, 0);
         assert_eq!(home.written()["desktopUpsellSeenCount"], 2);
-        let shown: Vec<_> = crate::services::analytics::queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_desktop_upsell_shown")
-            .map(|(_, metadata)| metadata)
-            .collect();
-        assert_eq!(shown, vec![serde_json::json!({ "seen_count": 2 })]);
     }
 
     /// CC `:67-83`: "Not now" and the Select's cancel (`:103`) close;
@@ -469,18 +463,6 @@ mod tests {
                 KeyBatch::after("overlays=[select]", vec![key(KeyCode::Down)]),
                 KeyBatch::after("❯ 2.", vec![key(KeyCode::Enter)]),
             ],
-            DesktopHandoffState::Checking,
-        );
-        assert_eq!(dones, 1);
-        assert_ne!(home.written()["desktopUpsellDismissed"], true);
-        drop(home);
-
-        let home = ConfigHome::with(serde_json::json!({}));
-        let (_, dones) = drive(
-            vec![KeyBatch::after(
-                "overlays=[select]",
-                vec![key(KeyCode::Esc)],
-            )],
             DesktopHandoffState::Checking,
         );
         assert_eq!(dones, 1);

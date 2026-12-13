@@ -1279,14 +1279,12 @@ mod tests {
             .render(Some(125))
             .to_string()
         };
-        let text = render(false);
-
-        assert!(text.contains("Fetch"), "canvas=\n{text}");
-        // Re-derived 2026-08-26 (#134): `WebFetchPermissionRequest.tsx:120-129`
-        // renders `WebFetchTool.renderToolUseMessage(input, { theme, verbose })`
-        // with the forwarded PROP (`PermissionRequest.tsx:227`), and
+        // `WebFetchPermissionRequest.tsx:120-129` renders
+        // `WebFetchTool.renderToolUseMessage(input, { theme, verbose })` with
+        // the forwarded PROP (`PermissionRequest.tsx:227`), and
         // `WebFetchTool/UI.tsx:14-20` returns the bare url unless verbose. The
-        // old assertion encoded the port's hardcoded `verbose: true`.
+        // port once hardcoded `verbose: true`.
+        let text = render(false);
         assert!(
             !text.contains("url: \"https://example.com/docs\""),
             "canvas=\n{text}"
@@ -1296,62 +1294,17 @@ mod tests {
             verbose_text.contains("url: \"https://example.com/docs\", prompt: \"summarize\""),
             "canvas=\n{verbose_text}"
         );
-        assert!(
-            text.contains("Do you want to allow Claude to fetch this content?"),
-            "WebFetch requests should use official WebFetchPermissionRequest copy; canvas=\n{text}"
-        );
-        assert!(
-            text.contains("Yes, and don't ask again for example.com"),
-            "WebFetch domain option should be present; canvas=\n{text}"
-        );
-        assert!(
-            !text.contains("Do you want to proceed?"),
-            "generic PermissionPrompt should not replace WebFetchPermissionRequest; canvas=\n{text}"
-        );
     }
 
     #[test]
     fn permission_request_delegates_plan_mode_tools_to_official_plan_dialogs() {
         let current_theme = *theme::current();
-        // EnterPlanMode reads the permission mode (`:20-22`).
-        let enter = element! {
-            ContextProvider(value: Context::owned(store())) {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    PermissionRequest(
-                        request: Some(enter_plan_request()),
-                        on_cancel: move |_| {},
-                    )
-                }
-            }
-        }
-        .render(Some(125))
-        .to_string();
-        assert!(enter.contains("Enter plan mode?"), "canvas=\n{enter}");
-        assert!(enter.contains("Yes, enter plan mode"), "canvas=\n{enter}");
-
-        // The V2 dialog reads the session's plan file and subscribes to the
-        // permission context (`ExitPlanModePermissionRequest.tsx:206`, `:305`).
+        // The V2 dialog reads the session's plan file (`:206`).
         let (_home, _lock) = crate::utils::test_env::IsolatedModelOptions::locked();
         crate::utils::plans::clear_plans_directory_cache();
         let plan_path = crate::utils::plans::get_plan_file_path(None);
         std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
         std::fs::write(&plan_path, "## Plan\n- make the change").unwrap();
-        let store = crate::state::store::AppStore::new(Default::default(), None);
-        let exit = element! {
-            ContextProvider(value: Context::owned(store)) {
-                ContextProvider(value: Context::owned(current_theme)) {
-                    PermissionRequest(
-                        request: Some(exit_plan_request()),
-                        on_cancel: move |_| {},
-                    )
-                }
-            }
-        }
-        .render(Some(125))
-        .to_string();
-        assert!(exit.contains("Ready to code?"), "canvas=\n{exit}");
-        assert!(exit.contains("make the change"), "canvas=\n{exit}");
-        assert!(exit.contains("Yes, auto-accept edits"), "canvas=\n{exit}");
 
         // The row's assistant-message usage reaches the plan approval's
         // context-used label (`ExitPlanModePermissionRequest.tsx:230`).

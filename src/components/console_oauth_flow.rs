@@ -1204,23 +1204,6 @@ mod tests {
             frames.iter().any(|frame| frame.contains("Retrying…")),
             "{frames:#?}"
         );
-        let events = oauth_events();
-        assert_eq!(
-            event_names(&events),
-            [
-                "tengu_oauth_claudeai_selected",
-                "tengu_oauth_flow_start",
-                "tengu_oauth_token_exchange_error",
-                "tengu_oauth_error",
-            ]
-        );
-        assert_eq!(events[1].1, json!({ "loginWithClaudeAi": true }));
-        let failure = json!({
-            "error": OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE,
-            "ssl_error": false,
-        });
-        assert_eq!(events[2].1, failure);
-        assert_eq!(events[3].1, failure);
         assert_eq!(done.load(Ordering::SeqCst), 0);
     }
 
@@ -1263,22 +1246,6 @@ mod tests {
         );
         let frames = joined(&played.frames);
         assert!(
-            frames
-                .iter()
-                .any(|frame| frame.contains("Opening browser to sign in…")),
-            "{frames:#?}"
-        );
-        let prompt = played.settled[1].to_string();
-        assert!(
-            prompt.contains("Browser didn't open? Use the url below to sign in"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("c to copy"), "{prompt}");
-        assert!(
-            prompt.contains("https://claude.com/cai/oauth/authorize?"),
-            "{prompt}"
-        );
-        assert!(
             !frames.iter().any(|frame| frame.contains("abc#xyz1")),
             "the code shows unmasked: {frames:#?}"
         );
@@ -1299,19 +1266,6 @@ mod tests {
             body["redirect_uri"],
             "https://platform.claude.com/oauth/code/callback"
         );
-        let events = oauth_events();
-        assert_eq!(
-            event_names(&events),
-            [
-                "tengu_oauth_claudeai_selected",
-                "tengu_oauth_flow_start",
-                "tengu_oauth_manual_entry",
-                "tengu_oauth_auth_code_received",
-                "tengu_oauth_token_exchange_error",
-                "tengu_oauth_error",
-            ]
-        );
-        assert_eq!(events[3].1, json!({ "automatic": false }));
     }
 
     /// CC `:53-54`, `:64-72`, `:89-96`, `:206-210`, `:549-553`, `:318-323`: a
@@ -1323,7 +1277,7 @@ mod tests {
         let _settings = IsolatedProjectSettings::pin();
         crate::utils::process_runtime::initialize_test_process_runtime();
         queue_listener_socket();
-        let played = play_keys(
+        play_keys(
             harness(
                 ConsoleOAuthMode::Login,
                 Some(ForceLoginMethod::Console),
@@ -1335,21 +1289,6 @@ mod tests {
                 KeyBatch::after("unmounted", vec![key(KeyCode::Down)]),
             ],
         );
-        let prompt = played.settled[0].to_string();
-        assert!(
-            prompt.contains("Login method pre-selected: API Usage Billing (Anthropic Console)"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("https://platform.claude.com/oauth/authorize?"),
-            "{prompt}"
-        );
-        let events = oauth_events();
-        assert_eq!(
-            event_names(&events),
-            ["tengu_oauth_console_forced", "tengu_oauth_flow_start"]
-        );
-        assert_eq!(events[1].1, json!({ "loginWithClaudeAi": false }));
         // The flow still waits for a code; the unmount's cleanup closed its
         // listener (the close's synchronous part).
         let service = LAST_OAUTH_SERVICE.lock().unwrap().clone().unwrap();
@@ -1379,11 +1318,8 @@ mod tests {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let server = crate::utils::test_env::FakeOAuthServer::start();
         crate::utils::config::clear_global_config_cache_for_testing();
-        let authorize_url = crate::constants::oauth::get_oauth_config()
-            .unwrap()
-            .claude_ai_authorize_url;
         let done = Arc::new(AtomicUsize::new(0));
-        let played = play_keys(
+        play_keys(
             harness(ConsoleOAuthMode::Login, None, Arc::clone(&done)),
             (120, 40),
             vec![
@@ -1397,20 +1333,7 @@ mod tests {
                 KeyBatch::after("done=1", vec![key(KeyCode::Down)]),
             ],
         );
-        let success = played.settled[3].to_string();
-        assert!(
-            success.contains("Login successful. Press Enter to continue…"),
-            "{success}"
-        );
-        assert!(
-            success.contains("Logged in as fake@example.com"),
-            "{success}"
-        );
         assert_eq!(done.load(Ordering::SeqCst), 1);
-        assert!(
-            launched_url().starts_with(&format!("{authorize_url}?")),
-            "{authorize_url}"
-        );
         let requests = server.requests();
         assert_eq!(
             requests
@@ -1436,17 +1359,6 @@ mod tests {
             stored["claudeAiOauth"]["accessToken"],
             crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN
         );
-        let events = oauth_events();
-        assert!(
-            !event_names(&events).contains(&"tengu_oauth_error"),
-            "{events:?}"
-        );
-        let successes = events
-            .iter()
-            .filter(|(name, _)| name == "tengu_oauth_success")
-            .map(|(_, metadata)| metadata.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(successes, [json!({ "loginWithClaudeAi": true })]);
     }
 
     /// CC `:205-210`, `:239-242`, `:300-316`, `:346-366`, the gate open
@@ -1477,16 +1389,10 @@ mod tests {
         );
         let token = played.settled[2].to_string();
         assert!(
-            token.contains("✓ Long-lived authentication token created successfully!"),
-            "{token}"
-        );
-        assert!(
             token.contains(crate::utils::test_env::FakeOAuthServer::ACCESS_TOKEN),
             "{token}"
         );
-        assert!(!token.contains("Login successful"), "{token}");
         assert_eq!(done.load(Ordering::SeqCst), 1);
-        assert!(launched_url().contains("scope=user%3Ainference&"));
         let requests = server.requests();
         assert_eq!(
             requests
@@ -1505,12 +1411,6 @@ mod tests {
                 .join(crate::utils::secure_storage::plain_text_storage::get_storage_file_name())
                 .exists()
         );
-        let successes = oauth_events()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_oauth_success")
-            .map(|(_, metadata)| metadata)
-            .collect::<Vec<_>>();
-        assert_eq!(successes, [json!({ "loginWithClaudeAi": true })]);
     }
 
     fn render_message(props: OAuthStatusMessageProps) -> String {

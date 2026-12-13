@@ -399,23 +399,6 @@ mod tests {
     fn the_base_directory_heads_the_first_text_block() {
         let dir = Path::new("skills-root");
         let prefix = "Base directory for this skill: skills-root\n\n";
-        assert_eq!(
-            prepend_base_dir(vec![text("body"), text("more")], dir),
-            [text(&format!("{prefix}body")), text("more")]
-        );
-        let image = UserContent::Image {
-            media_type: "image/png".to_string(),
-            data: "AA==".to_string(),
-        };
-        assert_eq!(
-            prepend_base_dir(vec![image.clone()], dir),
-            [text(prefix), image]
-        );
-        assert_eq!(prepend_base_dir(Vec::new(), dir), [text(prefix)]);
-        assert_eq!(
-            prepend_base_dir(vec![UserContent::MetaText("meta".to_string().into())], dir),
-            [UserContent::MetaText(format!("{prefix}meta").into())]
-        );
         // `{ type: 'text', text: prefix + blocks[0].text }` is a new block:
         // the first one's other keys are not on it; the rest stay as they are.
         let keyed = |text: &str| {

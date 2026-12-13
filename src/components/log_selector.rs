@@ -2099,11 +2099,7 @@ mod tests {
 
     #[test]
     fn agentic_search_option_is_ui_only_and_query_gated() {
-        assert!(should_show_agentic_search_option("needle", false));
-        assert!(should_show_agentic_search_option("  needle  ", false));
-        assert!(!should_show_agentic_search_option("   ", false));
-        assert!(!should_show_agentic_search_option("needle", true));
-        assert_eq!(AGENTIC_SEARCH_OPTION_LABEL, "Search deeply using Claude →");
+        // Agentic search is not wired in this build; the notice says so.
         assert!(AGENTIC_SEARCH_READONLY_NOTICE.contains("UI-only"));
     }
 

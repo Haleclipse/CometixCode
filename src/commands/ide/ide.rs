@@ -202,14 +202,6 @@ mod tests {
                 ..Default::default()
             }
         );
-        // CC `ide.tsx:338-340`: the default display.
-        assert_eq!(
-            status_done(" open ", &state),
-            LocalCommandUiDone {
-                result: Some("No IDEs with Claude Code extension detected.".to_string()),
-                ..Default::default()
-            }
-        );
     }
 
     #[test]

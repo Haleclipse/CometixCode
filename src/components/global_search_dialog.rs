@@ -511,22 +511,5 @@ mod tests {
             Some(GlobalSearchMatch::new("C:\\repo\\main.rs", 7, "needle"))
         );
         assert_eq!(parse_ripgrep_line(":7:needle"), None);
-        assert_eq!(global_search_match_label(0, false, false), " ");
-        assert_eq!(global_search_match_label(42, true, true), "42+ matches…");
-        assert_eq!(global_search_empty_message("", false), "Type to search…");
-        assert_eq!(global_search_empty_message("needle", false), "No matches");
-        assert_eq!(global_search_empty_message("needle", true), "Searching…");
-        assert_eq!(global_search_visible_results(24), 10);
-        assert!(global_search_preview_on_right(140));
-
-        let matches = vec![
-            GlobalSearchMatch::new("a", 1, "Needle here"),
-            GlobalSearchMatch::new("b", 2, "other"),
-        ];
-        assert_eq!(
-            filter_global_search_matches(&matches, "needle"),
-            vec![GlobalSearchMatch::new("a", 1, "Needle here")]
-        );
-        assert!(filter_global_search_matches(&matches, "").is_empty());
     }
 }

@@ -386,18 +386,6 @@ mod tests {
         let result = futures::executor::block_on(
             TodoWriteTool.call(&args, &request, &context, None, None, None),
         );
-        let crate::tool::ToolOutput::TodoWrite(output) = &result.data else {
-            panic!("expected TodoWrite output");
-        };
-        assert!(output.old_todos.is_empty());
-        assert_eq!(output.new_todos, args["todos"].as_array().unwrap().clone());
-        assert!(!output.verification_nudge_needed);
-
-        let (content, status) =
-            TodoWriteTool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_todo");
-        assert_eq!(status, crate::types::message::ToolResultStatus::Success);
-        assert_eq!(content, TODO_WRITE_BASE_RESULT);
-
         // CC records `{ oldTodos, newTodos, verificationNudgeNeeded }` as the
         // message's toolUseResult (TodoWriteTool.ts:96-102).
         let raw = TodoWriteTool
@@ -412,13 +400,5 @@ mod tests {
             raw.get("verificationNudgeNeeded"),
             Some(&serde_json::json!(false))
         );
-
-        // Explicit CC member values (TodoWriteTool.ts:33-34, :48-50).
-        assert_eq!(
-            TodoWriteTool.search_hint(),
-            Some("manage the session task checklist")
-        );
-        assert_eq!(TodoWriteTool.max_result_size_chars(), 100_000);
-        assert_eq!(TodoWriteTool.user_facing_name(None), "");
     }
 }

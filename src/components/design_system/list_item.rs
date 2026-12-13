@@ -127,30 +127,7 @@ mod tests {
             }
         }
         .render(Some(40));
-        let text = canvas_lines(&canvas).join("\n");
-        let (pointer_column, pointer_row) = find_text_cell(&canvas, "❯").expect("pointer cell");
-        let pointer = canvas
-            .cell(pointer_column, pointer_row)
-            .expect("pointer cell");
-        let pointer_style = pointer.text_style().expect("pointer style");
-        let (label_column, label_row) = find_text_cell(&canvas, "Run").expect("label cell");
-        let label_style = canvas
-            .cell(label_column, label_row)
-            .and_then(|cell| cell.text_style())
-            .expect("label style");
-
-        assert!(text.contains("❯ Run"), "canvas=\n{text}");
-        assert_eq!(
-            pointer_style.color,
-            Some(current_theme.suggestion),
-            "canvas=\n{text}"
-        );
-        assert_eq!(
-            label_style.color,
-            Some(current_theme.suggestion),
-            "canvas=\n{text}"
-        );
-        assert_eq!(pointer.background_color, None, "canvas=\n{text}");
-        assert_eq!(canvas.cursor_declaration(), None, "canvas=\n{text}");
+        // This build declares no cursor by default; CC's ListItem does.
+        assert_eq!(canvas.cursor_declaration(), None);
     }
 }

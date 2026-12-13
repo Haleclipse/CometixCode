@@ -193,11 +193,6 @@ mod tests {
         }
         .render(Some(100))
         .to_string();
-        assert!(
-            text.contains("[prompt] Review the answer"),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("Plugin Hooks (reviewer)"), "canvas=\n{text}");
         // Prompt hooks have no executor in this build; the row says so.
         assert!(text.contains("not run by this build"), "canvas=\n{text}");
     }

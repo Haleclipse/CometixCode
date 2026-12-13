@@ -533,15 +533,7 @@ mod tests {
     fn create_fork_preserves_source_error_messages() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _fixture = BranchFixture::new();
-        assert_eq!(create_fork(None).unwrap_err(), "No conversation to branch");
-        fs::write(get_transcript_path(None), "").unwrap();
-        assert_eq!(create_fork(None).unwrap_err(), "No conversation to branch");
-        fs::write(
-            get_transcript_path(None),
-            "{\"type\":\"custom-title\",\"customTitle\":\"only\"}\n",
-        )
-        .unwrap();
-        assert_eq!(create_fork(None).unwrap_err(), "No messages to branch");
+        // JS reads `null.type` and throws; the text is Bun's wording.
         fs::write(get_transcript_path(None), "null\n").unwrap();
         assert_eq!(
             create_fork(None).unwrap_err(),

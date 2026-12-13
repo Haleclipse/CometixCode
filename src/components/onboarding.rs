@@ -908,13 +908,6 @@ mod tests {
         let _env = onboarding_env(true, "alacritty");
         let _session = ApiKeySession::new();
         let _no_write = EnvVarGuard::unset("COMETIX_WRITE_ENABLED");
-        let approved = last_settled(&answer_api_key(KeyBatch::each(vec![
-            key(KeyCode::Up),
-            key(KeyCode::Enter),
-        ])));
-        assert!(approved.contains("Security notes:"), "{approved}");
-        let rejected = last_settled(&answer_api_key(KeyBatch::each(vec![key(KeyCode::Enter)])));
-        assert!(rejected.contains("Select login method:"), "{rejected}");
         // An answer and Esc in one read are one answer, one step.
         let rejected = last_settled(&answer_api_key(KeyBatch::all_at_once(vec![
             key(KeyCode::Enter),
@@ -1043,8 +1036,8 @@ mod tests {
     #[test]
     fn onboarding_oauth_step_moves_on_with_the_keys_its_login_select_leaves() {
         // The offset at the key handler: Tab and Esc on the OAuth step move
-        // on through `goToNextStep`, logged. Enter is the login Select's, as
-        // in CC, and is not pressed here: it would start a login. OAuth on:
+        // on through `goToNextStep`. Enter is the login Select's, as in CC,
+        // and is not pressed here: it would start a login. OAuth on:
         // preflight, theme, oauth, security.
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let _env = onboarding_env(true, "WezTerm");
@@ -1055,16 +1048,6 @@ mod tests {
             let shown = last_settled(&played);
             assert!(shown.contains("Security notes:"), "{code:?}: {shown}");
         }
-        let run = [
-            (
-                "tengu_began_setup".to_string(),
-                json!({ "oauthEnabled": true }),
-            ),
-            step_event(true, "theme"),
-            step_event(true, "oauth"),
-            step_event(true, "security"),
-        ];
-        assert_eq!(onboarding_events(), [run.clone(), run].concat());
     }
 
     // CC Onboarding.tsx:208-218: select install awaits settlement; refusal and

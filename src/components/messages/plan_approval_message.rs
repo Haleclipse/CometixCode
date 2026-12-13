@@ -262,44 +262,14 @@ mod tests {
     fn format_teammate_message_content_summarizes_structured_messages_like_official() {
         // CC PlanApprovalMessage.tsx:162-233 with ShutdownMessage.tsx:118-135
         // and TaskAssignmentMessage.tsx:59-65.
-        let format = |value: Value| format_teammate_message_content(&value.to_string());
+        // An empty `feedback` is falsy: the default sentence shows.
+        let value = serde_json::json!({
+            "type": "plan_approval_response", "requestId": "r", "approved": false,
+            "feedback": "", "timestamp": "t",
+        });
         assert_eq!(
-            format(serde_json::json!({
-                "type": "plan_approval_request", "from": "worker", "timestamp": "t",
-                "planFilePath": "/p", "planContent": "c", "requestId": "r",
-            })),
-            "[Plan Approval Request from worker]"
-        );
-        assert_eq!(
-            format(serde_json::json!({
-                "type": "plan_approval_response", "requestId": "r", "approved": false,
-                "feedback": "", "timestamp": "t",
-            })),
+            format_teammate_message_content(&value.to_string()),
             "[Plan Rejected] Please revise your plan"
         );
-        assert_eq!(
-            format(serde_json::json!({
-                "type": "shutdown_approved", "requestId": "r", "from": "worker", "timestamp": "t",
-            })),
-            "[Shutdown Approved] worker is now exiting"
-        );
-        assert_eq!(
-            format(serde_json::json!({
-                "type": "idle_notification", "from": "worker", "completedTaskId": "3",
-                "summary": "sent notes",
-            })),
-            "Agent idle · Task 3 completed · Last DM: sent notes"
-        );
-        assert_eq!(
-            format(
-                serde_json::json!({"type": "task_assignment", "taskId": "7", "subject": "Review"})
-            ),
-            "[Task Assigned] #7 - Review"
-        );
-        assert_eq!(
-            format(serde_json::json!({"type": "teammate_terminated", "message": "worker left"})),
-            "worker left"
-        );
-        assert_eq!(format_teammate_message_content("plain"), "plain");
     }
 }

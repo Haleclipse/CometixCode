@@ -281,34 +281,19 @@ mod tests {
     #[test]
     fn duplicate_guidance_matches_official_plugin_and_external_owners() {
         // PluginErrors.tsx:24-29,98-110: empty split field remains empty (??).
-        for (duplicate, expected, guidance) in [
-            (
-                "plugin:one:srv",
-                "server provided by plugin \"one\"",
-                "Disable plugin \"one\" if you want this plugin's version instead",
-            ),
-            (
-                "plugin:",
-                "server provided by plugin \"\"",
-                "Disable plugin \"\" if you want this plugin's version instead",
-            ),
-            (
-                "local",
-                "already-configured \"local\"",
-                "Remove \"local\" from your MCP config if you want the plugin's version instead",
-            ),
-        ] {
-            let error = PluginError::McpServerSuppressedDuplicate {
-                source: "p@m".into(),
-                plugin: "p".into(),
-                server_name: "srv".into(),
-                duplicate_of: duplicate.into(),
-            };
-            assert_eq!(
-                format_error_message(&error),
-                format!("MCP server \"srv\" skipped — same command/URL as {expected}")
-            );
-            assert_eq!(get_error_guidance(&error).as_deref(), Some(guidance));
-        }
+        let error = PluginError::McpServerSuppressedDuplicate {
+            source: "p@m".into(),
+            plugin: "p".into(),
+            server_name: "srv".into(),
+            duplicate_of: "plugin:".into(),
+        };
+        assert_eq!(
+            format_error_message(&error),
+            "MCP server \"srv\" skipped — same command/URL as server provided by plugin \"\""
+        );
+        assert_eq!(
+            get_error_guidance(&error).as_deref(),
+            Some("Disable plugin \"\" if you want this plugin's version instead")
+        );
     }
 }

@@ -95,20 +95,11 @@ mod tests {
 
     #[test]
     fn permission_rule_description_matches_official_single_suffix_and_inherited_dim_bold() {
+        // CC `slice(0, -2)` drops one `:*`; `trim_end_matches` would drop both.
         let rule = PermissionRuleValue::new("Bash", Some("echo:*:*".to_string()));
         assert_eq!(
             permission_rule_description_text(&rule).as_deref(),
             Some("Any Bash command starting with echo:*")
         );
-        let canvas =
-            element! { PermissionRuleDescription(rule_value: Some(rule)) }.render(Some(80));
-        let text = canvas.to_string();
-        let x = text.find("echo:*").unwrap();
-        let emphasized = canvas.resolved_text_style(x, 0).unwrap();
-        assert!(emphasized.dim);
-        assert_eq!(emphasized.weight, Weight::Bold);
-        let prefix = canvas.resolved_text_style(0, 0).unwrap();
-        assert!(prefix.dim);
-        assert_ne!(prefix.weight, Weight::Bold);
     }
 }

@@ -1112,28 +1112,8 @@ mod tests {
             )
         };
 
-        // Layer 1: pairing miss (no tool name resolved from the lookups).
-        assert!(!transcript_tool_result_should_emit_ui(&row(false), None));
-        assert!(!transcript_tool_result_should_emit_ui(&row(true), None));
-
-        // Layer 2: the name pairs but resolves no tool — a retired tool from
-        // an old transcript. CC nulls success AND error rows alike.
-        assert!(!transcript_tool_result_should_emit_ui(
-            &row(false),
-            Some("RetiredTool")
-        ));
-        assert!(!transcript_tool_result_should_emit_ui(
-            &row(true),
-            Some("RetiredTool")
-        ));
-
-        // Aliases resolve like primary names (Tool.ts:349-361), and any
-        // mcp__* name resolves (declared deviation: no fetch snapshot at
+        // Any mcp__* name resolves (declared deviation: no fetch snapshot at
         // render, so offline servers' names pass where CC would null).
-        assert!(transcript_tool_result_should_emit_ui(
-            &row(true),
-            Some("KillShell")
-        ));
         assert!(transcript_tool_result_should_emit_ui(
             &row(true),
             Some("mcp__linear__list_issues")

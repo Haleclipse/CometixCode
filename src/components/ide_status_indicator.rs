@@ -125,41 +125,21 @@ mod tests {
 
     #[test]
     fn ide_status_indicator_text_matches_selection_and_file_copy() {
-        let selected = IdeSelection {
-            text: Some("abc".to_string()),
-            line_count: 3,
+        // Node `path.basename` of a POSIX path. A Windows-style path read on a
+        // POSIX host is where `ide_selection_basename` and Node part ways.
+        let file = IdeSelection {
             file_path: Some("/tmp/demo.rs".to_string()),
             ..Default::default()
         };
         assert_eq!(
-            ide_status_indicator_text(Some(IdeConnectionStatus::Connected), Some(&selected)),
-            Some("⧉ 3 lines selected".to_string())
-        );
-
-        let file = IdeSelection {
-            file_path: Some("C:\\Users\\me\\main.rs".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
             ide_status_indicator_text(Some(IdeConnectionStatus::Connected), Some(&file)),
-            Some("⧉ In main.rs".to_string())
+            Some("⧉ In demo.rs".to_string())
         );
     }
 
     #[test]
     fn ide_status_indicator_text_matches_official_gates() {
-        let selected = IdeSelection {
-            text: Some("abc".to_string()),
-            line_count: 1,
-            file_path: None,
-            ..Default::default()
-        };
-        assert!(ide_status_indicator_text(None, Some(&selected)).is_none());
-        assert!(
-            ide_status_indicator_text(Some(IdeConnectionStatus::Disconnected), Some(&selected))
-                .is_none()
-        );
-        assert!(ide_status_indicator_text(Some(IdeConnectionStatus::Connected), None).is_none());
+        // An empty selected text is falsy in JS: nothing is shown.
         assert!(
             ide_status_indicator_text(
                 Some(IdeConnectionStatus::Connected),

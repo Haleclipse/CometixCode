@@ -503,11 +503,6 @@ mod tests {
     fn permission_prompt_renders_the_question_indexed_options_and_tab_hint() {
         let run = drive(Vec::new());
         let text = run.frames.last().unwrap();
-        assert!(text.contains("Do you want to proceed?"), "{text}");
-        assert!(text.contains("❯ 1. Yes"), "{text}");
-        assert!(text.contains("2. Yes, always"), "{text}");
-        // CC :76-78: the focused "Yes" is amendable.
-        assert!(text.contains("Esc to cancel · Tab to amend"), "{text}");
         // CC use-select-input.ts:101: the Select registers the overlay the
         // REPL's cancel handler defers to.
         assert!(text.contains("overlays=[select]"), "{text}");

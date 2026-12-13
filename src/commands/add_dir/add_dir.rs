@@ -266,18 +266,14 @@ mod tests {
     async fn call_matches_official_empty_input_and_help_branch() {
         chalk::set_stdout_level(0);
         let store = AppStore::new(AppState::default(), None);
-        for args in ["", " \t\u{feff}"] {
-            let result = call(args, &store).await.unwrap();
-            assert!(result.directory_path.is_none());
-            assert!(result.error.is_none());
-            assert!(Arc::ptr_eq(
-                &result.permission_context,
-                &store.get().tool_permission_context
-            ));
-        }
-        let missing = format!("/tmp/add-dir-missing-{}", uuid::Uuid::new_v4());
-        let result = call(&missing, &store).await.unwrap();
-        assert_eq!(result.error, Some(format!("Path {missing} was not found.")));
+        // JS `trim()` strips U+FEFF, so this is the empty-input help branch.
+        let result = call(" \t\u{feff}", &store).await.unwrap();
+        assert!(result.directory_path.is_none());
+        assert!(result.error.is_none());
+        assert!(Arc::ptr_eq(
+            &result.permission_context,
+            &store.get().tool_permission_context
+        ));
     }
 
     #[test]

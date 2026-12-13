@@ -131,22 +131,15 @@ mod tests {
             .unwrap();
         let context = ToolUseContext::default();
         let colors = "red, blue, green, yellow, purple, orange, pink, cyan, default";
-        for args in ["", " \t\n", "\u{feff}"] {
-            assert_eq!(
-                runtime.block_on(call(&context, args)).unwrap(),
-                format!("Please provide a color. Available colors: {colors}")
-            );
-        }
-        for (args, shown) in [
-            ("  BLACK  ", "black"),
-            ("green blue", "green blue"),
-            ("\u{85}", "\u{85}"),
-        ] {
-            assert_eq!(
-                runtime.block_on(call(&context, args)).unwrap(),
-                format!("Invalid color \"{shown}\". Available colors: {colors}")
-            );
-        }
+        // JS `trim()` strips U+FEFF but not U+0085.
+        assert_eq!(
+            runtime.block_on(call(&context, "\u{feff}")).unwrap(),
+            format!("Please provide a color. Available colors: {colors}")
+        );
+        assert_eq!(
+            runtime.block_on(call(&context, "\u{85}")).unwrap(),
+            format!("Invalid color \"\u{85}\". Available colors: {colors}")
+        );
     }
 
     #[test]

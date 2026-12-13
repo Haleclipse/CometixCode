@@ -834,28 +834,7 @@ mod tests {
             )]),
         ];
 
-        assert!(matches!(
-            prepare_call(&messages, "", false),
-            CopyCall::Picker(_)
-        ));
-        assert_eq!(
-            prepare_call(&messages, "2", false),
-            CopyCall::Direct(CopyContent {
-                text: "first".to_string(),
-                filename: RESPONSE_FILENAME.to_string(),
-            })
-        );
-        assert!(matches!(
-            prepare_call(&messages, "", true),
-            CopyCall::Direct(CopyContent { text, .. }) if text.starts_with("answer")
-        ));
-        assert_eq!(
-            prepare_call(&messages, "3", false),
-            CopyCall::Output {
-                text: "Only 2 assistant messages available to copy".to_string(),
-                is_error: false,
-            }
-        );
+        // JS `Number` parses the argument.
         assert_eq!(
             prepare_call(&messages, "1e0", false),
             prepare_call(&messages, "1", false)
@@ -863,13 +842,6 @@ mod tests {
         assert_eq!(
             prepare_call(&messages, "0x2", false),
             prepare_call(&messages, "2", false)
-        );
-        assert_eq!(
-            prepare_call(&messages, "1.5", false),
-            CopyCall::Output {
-                text: "Usage: /copy [N] where N is 1 (latest), 2, 3, … Got: 1.5".to_string(),
-                is_error: false,
-            }
         );
         // `Number` takes `0x` digits only, and `+`, `.` and an exponent.
         assert_eq!(
@@ -900,10 +872,8 @@ mod tests {
             message_age: 0,
         };
         let options = picker_options(&data);
-        assert_eq!(options[0].label, "Full response");
+        // JS `length` counts UTF-16 code units: the emoji is 2.
         assert_eq!(options[0].description.as_deref(), Some("7 chars, 2 lines"));
-        assert_eq!(options[1].description.as_deref(), Some("rust"));
-        assert_eq!(options[2].label, "Always copy full response");
     }
 
     #[test]

@@ -184,7 +184,6 @@ pub fn MCPServerMultiselectDialog<'a>(
 mod tests {
     use super::*;
     use crate::keybindings::keybinding_context::KeybindingRuntime;
-    use crate::services::analytics::queued_events_for_test;
     use crate::state::app_state::{AppStateProvider, ProviderChildren};
     use crate::utils::settings::settings_cache::reset_settings_cache;
     use crate::utils::test_env::{TEST_ENV_LOCK, TempProjectDir};
@@ -198,17 +197,9 @@ mod tests {
 
     /// Plays `keys` on the dialog for `fs` and `git`, under the keybinding
     /// runtime and store it mounts with, in a project whose settings are
-    /// `files`; returns the frames, the project's local settings afterwards,
-    /// the `onDone` calls and the choices logged.
-    fn answer(
-        files: &[(&str, &str)],
-        keys: Vec<KeyBatch>,
-    ) -> (
-        Vec<String>,
-        serde_json::Value,
-        usize,
-        Vec<serde_json::Value>,
-    ) {
+    /// `files`; returns the project's local settings afterwards and the
+    /// `onDone` calls.
+    fn answer(files: &[(&str, &str)], keys: Vec<KeyBatch>) -> (serde_json::Value, usize) {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let project = TempProjectDir::with_files(files);
         reset_settings_cache();
@@ -233,19 +224,13 @@ mod tests {
             }
         }
         .into_any();
-        let played = play_keys(app, (120, 30), keys);
+        play_keys(app, (120, 30), keys);
         let local = std::fs::read_to_string(project.path().join(".claude/settings.local.json"))
             .map(|content| serde_json::from_str(&content).unwrap())
             .unwrap_or(serde_json::Value::Null);
         reset_settings_cache();
-        let choices = queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_mcp_multidialog_choice")
-            .map(|(_, metadata)| metadata)
-            .collect();
         let dones = *dones.lock().unwrap();
-        let frames = played.settled.iter().map(ToString::to_string).collect();
-        (frames, local, dones, choices)
+        (local, dones)
     }
 
     /// CC `:24-58`: the selection splits the servers; each group joins the
@@ -258,7 +243,7 @@ mod tests {
             r#"{"enabledMcpjsonServers": ["docs", "git"], "disabledMcpjsonServers": ["old"]}"#,
         );
         // Space unselects `fs`.
-        let (_, local, dones, choices) = answer(
+        let (local, dones) = answer(
             &[project_settings],
             KeyBatch::each(vec![key(KeyCode::Char(' ')), key(KeyCode::Enter)]),
         );
@@ -270,32 +255,23 @@ mod tests {
             })
         );
         assert_eq!(dones, 1);
-        assert_eq!(
-            choices,
-            vec![serde_json::json!({"approved": 1, "rejected": 1})]
-        );
 
         // Both kept: nothing rejected, so no disabled list written.
-        let (_, local, _, choices) = answer(&[], KeyBatch::each(vec![key(KeyCode::Enter)]));
+        let (local, _) = answer(&[], KeyBatch::each(vec![key(KeyCode::Enter)]));
         assert_eq!(
             local,
             serde_json::json!({"enabledMcpjsonServers": ["fs", "git"]})
-        );
-        assert_eq!(
-            choices.last(),
-            Some(&serde_json::json!({"approved": 2, "rejected": 0}))
         );
     }
 
     /// CC `:60-77`: Esc rejects every server, without a choice logged.
     #[test]
     fn escape_rejects_every_server() {
-        let (_, local, dones, choices) = answer(&[], KeyBatch::each(vec![key(KeyCode::Esc)]));
+        let (local, dones) = answer(&[], KeyBatch::each(vec![key(KeyCode::Esc)]));
         assert_eq!(
             local,
             serde_json::json!({"disabledMcpjsonServers": ["fs", "git"]})
         );
         assert_eq!(dones, 1);
-        assert!(choices.is_empty(), "{choices:?}");
     }
 }

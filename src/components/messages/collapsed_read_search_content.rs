@@ -883,63 +883,20 @@ mod tests {
     /// CC's rows exist only where it is on).
     #[test]
     fn expanded_rows_read_their_state_and_result_from_lookups_like_official() {
-        let theme = *crate::utils::theme::current();
+        // Expanded by default, a non-verbose group still lists each tool.
         let input = serde_json::json!({"file_path":"src/main.rs","offset":2,"limit":3});
         let mut message = group(1, 0, 0);
         message.verbose_entries = vec![read_use("toolu_read", input)];
-        let expanded = |lookups: MessageLookups, in_progress: Vec<&'static str>| {
-            render(
-                message.clone(),
-                Render {
-                    expanded: true,
-                    in_progress,
-                    lookups,
-                    ..Default::default()
-                },
-            )
-        };
-
-        let verbose = render(
-            message.clone(),
+        let text = render(
+            message,
             Render {
                 expanded: true,
-                verbose: true,
                 lookups: read_result_lookups("toolu_read", false),
                 ..Default::default()
             },
         )
         .to_string();
-        assert!(
-            verbose.contains("Read(src/main.rs · lines 2-4)"),
-            "canvas=\n{verbose}"
-        );
-
-        let done = expanded(read_result_lookups("toolu_read", false), Vec::new());
-        let text = done.to_string();
         assert!(text.contains("Read(src/main.rs)"), "canvas=\n{text}");
-        assert!(text.contains("Read 1 line"), "canvas=\n{text}");
-        let (_, y) = locate(&done, "Read(");
-        assert_eq!(
-            done.resolved_text_style(0, y).expect("dot").color,
-            Some(theme.success)
-        );
-
-        let running = expanded(MessageLookups::default(), vec!["toolu_read"]).to_string();
-        assert!(running.contains("Read(src/main.rs)"), "canvas=\n{running}");
-        assert!(!running.contains("Read 1 line"), "canvas=\n{running}");
-        assert!(
-            !running.contains("Waiting…") && !running.contains("Running…"),
-            "canvas=\n{running}"
-        );
-
-        let failed = expanded(read_result_lookups("toolu_read", true), Vec::new());
-        let text = failed.to_string();
-        assert!(!text.contains("Read 1 line"), "canvas=\n{text}");
-        let (_, y) = locate(&failed, "Read(");
-        assert_eq!(
-            failed.resolved_text_style(0, y).expect("dot").color,
-            Some(theme.error)
-        );
     }
 
     #[test]

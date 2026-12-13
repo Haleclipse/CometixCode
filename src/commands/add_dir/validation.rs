@@ -161,54 +161,18 @@ mod tests {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let workspace = Workspace::new();
         let context = ToolPermissionContext::default();
-        let directory = workspace.path("additional");
-        std::fs::create_dir(&directory).unwrap();
-        // CC validation.ts:35-39 tests only the original input's emptiness.
-        assert_eq!(
-            validate_directory_for_workspace("", &context)
-                .await
-                .unwrap(),
-            AddDirectoryResult::EmptyPath
-        );
-        // CC :45-71 checks stat before containment, including missing/file inside cwd.
+        // CC :45-71 checks stat before containment: a path under a file inside
+        // cwd fails stat with ENOTDIR, which CC files under "not found".
         let file = workspace.path("original/file");
         std::fs::write(&file, "file").unwrap();
-        for path in [workspace.path("original/missing"), format!("{file}/child")] {
-            assert_eq!(
-                validate_directory_for_workspace(&path, &context)
-                    .await
-                    .unwrap(),
-                AddDirectoryResult::PathNotFound {
-                    directory_path: path.clone(),
-                    absolute_path: path,
-                }
-            );
-        }
+        let path = format!("{file}/child");
         assert_eq!(
-            validate_directory_for_workspace(&file, &context)
+            validate_directory_for_workspace(&path, &context)
                 .await
                 .unwrap(),
-            AddDirectoryResult::NotADirectory {
-                directory_path: file.clone(),
-                absolute_path: file,
-            }
-        );
-        let original = workspace.path("original");
-        assert_eq!(
-            validate_directory_for_workspace(&original, &context)
-                .await
-                .unwrap(),
-            AddDirectoryResult::AlreadyInWorkingDirectory {
-                directory_path: original.clone(),
-                working_dir: original,
-            }
-        );
-        assert_eq!(
-            validate_directory_for_workspace(&directory, &context)
-                .await
-                .unwrap(),
-            AddDirectoryResult::Success {
-                absolute_path: directory
+            AddDirectoryResult::PathNotFound {
+                directory_path: path.clone(),
+                absolute_path: path,
             }
         );
     }

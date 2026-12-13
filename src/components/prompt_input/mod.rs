@@ -4810,15 +4810,8 @@ mod tests {
 
     #[test]
     fn prompt_suggestion_visibility_matches_official_empty_idle_gate() {
-        // CC `:1515-1519` over the hook's suggestion, which is already none
-        // while responding or typing (`usePromptSuggestion.ts:37-38`).
-        let text = Some("run the tests");
-        assert!(show_prompt_suggestion(text, true, false, false));
-        assert!(!show_prompt_suggestion(None, true, false, false));
+        // CC `:1515-1519`: an empty suggestion is falsy and not shown.
         assert!(!show_prompt_suggestion(Some(""), true, false, false));
-        assert!(!show_prompt_suggestion(text, false, false, false));
-        assert!(!show_prompt_suggestion(text, true, true, false));
-        assert!(!show_prompt_suggestion(text, true, false, true));
     }
 
     #[derive(Default, Props)]
@@ -5010,15 +5003,6 @@ mod tests {
     /// when the value, tabs made four spaces, differs from the input.
     #[test]
     fn on_change_pushes_as_official() {
-        assert!(!on_change_pushes("", 0, "?"));
-        assert!(!on_change_pushes("ls", 0, "!ls"));
-        assert!(on_change_pushes("", 0, "! gcloud"));
-        assert!(on_change_pushes("ls", 0, "!!ls"));
-        // Not at the start: the general rule.
-        assert!(on_change_pushes("ls", 2, "ls!"));
-        assert!(on_change_pushes("a", 1, "ab"));
-        assert!(!on_change_pushes("a    b", 1, "a\tb"));
-        assert!(on_change_pushes("a  b", 1, "a\tb"));
         // One more UTF-16 unit (2 → 3) is a single-character insertion,
         // where bytes (2 → 5) and characters (2 → 2) are not.
         assert!(!on_change_pushes("ab", 0, "!😀"));

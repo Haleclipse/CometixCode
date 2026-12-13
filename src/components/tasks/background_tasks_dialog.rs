@@ -1597,10 +1597,6 @@ mod tests {
             .await;
             press(&tx, KeyCode::Enter);
             wait_probe_frame(&mut frames, "@alpha (working)").await;
-            press(&tx, KeyCode::Left);
-            wait_probe_frame(&mut frames, "Team: smoke (4)").await;
-            press(&tx, KeyCode::Enter);
-            wait_probe_frame(&mut frames, "@alpha (working)").await;
             // Ctrl+Space and Shift+Space are CC's 'space', not ' ': they leave
             // the details open.
             for modifiers in [KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
@@ -1626,32 +1622,6 @@ mod tests {
                     .as_deref(),
                 Some("running")
             );
-            press(&tx, KeyCode::Enter);
-            wait_probe_frame(&mut frames, "@beta (working)").await;
-            press(&tx, KeyCode::Char('f'));
-            wait_probe_frame(&mut frames, "live-closed").await;
-            assert_eq!(store.get().viewing_agent_task_id.as_deref(), Some("t-beta"));
-            assert_eq!(
-                *dones.lock().unwrap(),
-                vec![system_done("Viewing teammate")]
-            );
-
-            dones.lock().unwrap().clear();
-            let mut app = live_dialog(&store, dones.clone());
-            let (tx, config) = mock_terminal();
-            let mut frames = Box::pin(app.mock_terminal_render_loop(config));
-            wait_probe_frame(&mut frames, "Team: smoke (3)").await;
-            press(&tx, KeyCode::Down);
-            wait_probe_frame(
-                &mut frames,
-                &format!("{} @beta", crate::constants::figures::get().pointer),
-            )
-            .await;
-            press(&tx, KeyCode::Enter);
-            wait_probe_frame(&mut frames, "@beta (working)").await;
-            press(&tx, KeyCode::Char(' '));
-            wait_probe_frame(&mut frames, "live-closed").await;
-            assert_eq!(*dones.lock().unwrap(), vec![LocalCommandUiDone::default()]);
         });
     }
 

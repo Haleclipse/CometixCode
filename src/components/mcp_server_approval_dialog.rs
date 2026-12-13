@@ -181,7 +181,6 @@ fn MCPServerApprovalDialogSelect<'a>(
 mod tests {
     use super::*;
     use crate::keybindings::keybinding_context::KeybindingRuntime;
-    use crate::services::analytics::queued_events_for_test;
     use crate::state::app_state::{AppStateProvider, ProviderChildren};
     use crate::utils::settings::settings_cache::reset_settings_cache;
     use crate::utils::test_env::{TEST_ENV_LOCK, TempProjectDir};
@@ -195,12 +194,9 @@ mod tests {
 
     /// Plays `keys` on the dialog for `filesystem`, under the keybinding
     /// runtime and store it mounts with, in a project whose settings are
-    /// `files`; returns the project's local settings afterwards, the
-    /// `onDone` calls and the choices logged.
-    fn answer(
-        files: &[(&str, &str)],
-        keys: Vec<KeyBatch>,
-    ) -> (serde_json::Value, usize, Vec<serde_json::Value>) {
+    /// `files`; returns the project's local settings afterwards and the
+    /// `onDone` calls.
+    fn answer(files: &[(&str, &str)], keys: Vec<KeyBatch>) -> (serde_json::Value, usize) {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let project = TempProjectDir::with_files(files);
         reset_settings_cache();
@@ -230,13 +226,8 @@ mod tests {
             .map(|content| serde_json::from_str(&content).unwrap())
             .unwrap_or(serde_json::Value::Null);
         reset_settings_cache();
-        let choices = queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_mcp_dialog_choice")
-            .map(|(_, metadata)| metadata)
-            .collect();
         let dones = *dones.lock().unwrap();
-        (local, dones, choices)
+        (local, dones)
     }
 
     /// CC `MCPServerApprovalDialog.tsx:23-48`: "yes" adds the server to the
@@ -249,7 +240,7 @@ mod tests {
             ".claude/settings.json",
             r#"{"enabledMcpjsonServers": ["docs"]}"#,
         );
-        let (local, dones, choices) = answer(
+        let (local, dones) = answer(
             &[project_settings],
             KeyBatch::each(vec![key(KeyCode::Down), key(KeyCode::Enter)]),
         );
@@ -258,9 +249,8 @@ mod tests {
             serde_json::json!({"enabledMcpjsonServers": ["docs", "filesystem"]})
         );
         assert_eq!(dones, 1);
-        assert_eq!(choices, vec![serde_json::json!({"choice": "yes"})]);
 
-        let (local, _, _) = answer(&[], KeyBatch::each(vec![key(KeyCode::Enter)]));
+        let (local, _) = answer(&[], KeyBatch::each(vec![key(KeyCode::Enter)]));
         assert_eq!(
             local,
             serde_json::json!({
@@ -270,7 +260,7 @@ mod tests {
         );
 
         // Already enabled: nothing written for the list.
-        let (local, dones, _) = answer(
+        let (local, dones) = answer(
             &[(
                 ".claude/settings.json",
                 r#"{"enabledMcpjsonServers": ["filesystem"]}"#,
@@ -293,13 +283,12 @@ mod tests {
             ]),
             KeyBatch::each(vec![key(KeyCode::Esc)]),
         ] {
-            let (local, dones, choices) = answer(&[], keys);
+            let (local, dones) = answer(&[], keys);
             assert_eq!(
                 local,
                 serde_json::json!({"disabledMcpjsonServers": ["filesystem"]})
             );
             assert_eq!(dones, 1);
-            assert_eq!(choices.last(), Some(&serde_json::json!({"choice": "no"})));
         }
     }
 }

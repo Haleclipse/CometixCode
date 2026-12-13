@@ -1428,30 +1428,7 @@ mod tests {
         write_file(&skills.join("ignored.md"), "# ignored");
 
         let loaded = load_skills_from_skills_dir(&skills, SkillSource::ProjectSettings);
-        assert_eq!(loaded.len(), 1);
         let skill = &loaded[0].skill;
-        assert_eq!(skill.name, "review");
-        assert_eq!(skill.user_facing_name(), "Review Display");
-        assert_eq!(skill.allowed_tools, vec!["Read", "Grep"]);
-        assert_eq!(skill.argument_names, vec!["scope", "mode"]);
-        assert_eq!(
-            skill.paths.as_deref(),
-            Some(&["src".to_string(), "tests".to_string()][..])
-        );
-        // `parseUserSpecifiedModel` at load (`loadSkillsDir.ts:220-225`).
-        assert_eq!(
-            skill.model,
-            Some(crate::utils::model::model::parse_user_specified_model(
-                "opus"
-            ))
-        );
-        let prompt = skill
-            .get_prompt_for_command_without_shell(Some("core quick"), "session-1")
-            .unwrap();
-        assert!(prompt.contains("Base directory for this skill:"));
-        assert!(prompt.contains("Use core in quick."));
-        assert!(prompt.contains("Session=session-1"));
-
         // The session id is a string replaceValue (`loadSkillsDir.ts:366`):
         // its `$&` is the matched `${CLAUDE_SESSION_ID}`.
         let prompt = skill

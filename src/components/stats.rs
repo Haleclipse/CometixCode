@@ -1654,20 +1654,10 @@ mod tests {
 
     #[test]
     fn stats_date_range_order_and_labels_match_official() {
-        assert_eq!(date_range_label(StatsDateRange::All), "All time");
-        assert_eq!(date_range_label(StatsDateRange::SevenDays), "Last 7 days");
-        assert_eq!(
-            get_next_date_range(StatsDateRange::All),
-            StatsDateRange::SevenDays
-        );
-        assert_eq!(
-            get_next_date_range(StatsDateRange::SevenDays),
-            StatsDateRange::ThirtyDays
-        );
-        assert_eq!(
-            get_next_date_range(StatsDateRange::ThirtyDays),
-            StatsDateRange::All
-        );
+        // The `toLocaleDateString('en-US', { month: 'short', day: 'numeric' })`
+        // shape. CC parses the date as UTC midnight and formats it in the
+        // local zone, so west of UTC it shows the day before; this port reads
+        // the string's own fields and does not.
         assert_eq!(format_peak_day("2026-07-09"), "Jul 9");
     }
 

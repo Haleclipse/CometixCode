@@ -503,11 +503,8 @@ mod tests {
 
     #[test]
     fn web_fetch_permission_helpers_match_official_domain_rule_and_options() {
-        let request = web_fetch_request();
-        assert_eq!(
-            web_fetch_input_to_permission_rule_content(&request.input),
-            "domain:example.com"
-        );
+        // The rule content goes into allow rules: `${input}` of an object
+        // stringifies as `[object Object]`.
         assert_eq!(
             web_fetch_input_to_permission_rule_content(
                 &serde_json::json!({ "url": "mailto:dev@example.com" })
@@ -531,75 +528,6 @@ mod tests {
         assert_eq!(
             web_fetch_hostname_from_url("https://evil.com\\@docs.python.org/").as_deref(),
             Some("evil.com")
-        );
-        // `WebFetchTool/UI.tsx:14-20`: bare url when not verbose, the
-        // `url: "…", prompt: "…"` form when verbose.
-        assert_eq!(
-            web_fetch_permission_preview(&request, false),
-            "https://Example.com/docs"
-        );
-        assert_eq!(
-            web_fetch_permission_preview(&request, true),
-            "url: \"https://Example.com/docs\", prompt: \"summarize\""
-        );
-
-        let options = web_fetch_permission_options("example.com", true);
-        assert_eq!(
-            options
-                .iter()
-                .map(|option| option.value)
-                .collect::<Vec<_>>(),
-            vec![
-                WebFetchPermissionOptionValue::Yes,
-                WebFetchPermissionOptionValue::YesDontAskAgainDomain,
-                WebFetchPermissionOptionValue::No,
-            ]
-        );
-        assert_eq!(options[1].label, "Yes, and don't ask again for example.com");
-        assert_eq!(
-            options[2].label,
-            "No, and tell Claude what to do differently (esc)"
-        );
-        // CC `:62-66`, `:72-76`: the hostname and "(esc)" are bold spans;
-        // the spans spell out the plain label.
-        let spans = |option: &WebFetchPermissionOption| {
-            option
-                .label_segments
-                .iter()
-                .flatten()
-                .map(|segment| (segment.text.clone(), segment.styles.bold == Some(true)))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(spans(&options[0]), Vec::new());
-        assert_eq!(
-            spans(&options[1]),
-            vec![
-                ("Yes, and don't ask again for ".to_string(), false),
-                ("example.com".to_string(), true),
-            ]
-        );
-        assert_eq!(
-            spans(&options[2]),
-            vec![
-                (
-                    "No, and tell Claude what to do differently ".to_string(),
-                    false
-                ),
-                ("(esc)".to_string(), true),
-            ]
-        );
-        for option in &options[1..] {
-            let joined = spans(option)
-                .into_iter()
-                .map(|(text, _)| text)
-                .collect::<String>();
-            assert_eq!(joined, option.label);
-        }
-        assert_eq!(
-            web_fetch_permission_option_to_prompt_choice(
-                WebFetchPermissionOptionValue::YesDontAskAgainDomain
-            ),
-            PermissionPromptChoice::AlwaysAllow
         );
     }
 

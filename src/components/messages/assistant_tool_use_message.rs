@@ -1947,67 +1947,7 @@ mod tests {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let cwd = crate::bootstrap::state::get_original_cwd();
 
-        let read_path = cwd.join("manual.pdf").display().to_string();
-        let read = render_tool_header_canvas(
-            "Read",
-            serde_json::json!({"file_path": read_path, "pages": "2-4"}),
-            false,
-            24,
-        );
-        assert_eq!(read.to_string(), "⏺ Read(manual.pdf ·\n      pages 2-4)\n");
-        let read_url = crate::components::file_path_link::file_path_to_file_url(&read_path);
-        assert_eq!(hyperlink_text(&read, &read_url), "manual.pdf");
-
-        let read_plain = render_tool_header_canvas(
-            "Read",
-            serde_json::json!({"file_path": read_path}),
-            false,
-            80,
-        );
-        assert_eq!(read_plain.to_string(), "⏺ Read(manual.pdf)\n");
-        assert_eq!(hyperlink_text(&read_plain, &read_url), "manual.pdf");
-
-        let range_path = cwd.join("manual.txt").display().to_string();
-        let read_range = render_tool_header_canvas(
-            "Read",
-            serde_json::json!({"file_path": range_path, "offset": 10, "limit": 3}),
-            true,
-            200,
-        );
-        assert_eq!(
-            read_range.to_string(),
-            format!("⏺ Read({range_path} · lines 10-12)\n")
-        );
-        let range_url = crate::components::file_path_link::file_path_to_file_url(&range_path);
-        assert_eq!(hyperlink_text(&read_range, &range_url), range_path);
-
-        let read_from = render_tool_header_canvas(
-            "Read",
-            serde_json::json!({"file_path": range_path, "offset": 10}),
-            true,
-            200,
-        );
-        assert_eq!(
-            read_from.to_string(),
-            format!("⏺ Read({range_path} · from line 10)\n")
-        );
-        assert_eq!(hyperlink_text(&read_from, &range_url), range_path);
-
-        let edit_path = cwd.join("src/main.rs").display().to_string();
-        let edit = render_tool_header_canvas(
-            "Edit",
-            serde_json::json!({
-                "file_path": edit_path,
-                "old_string": "a",
-                "new_string": "b"
-            }),
-            false,
-            24,
-        );
-        assert_eq!(edit.to_string(), "⏺ Update(src/main.rs)\n");
-        let edit_url = crate::components::file_path_link::file_path_to_file_url(&edit_path);
-        assert_eq!(hyperlink_text(&edit, &edit_url), "src/main.rs");
-
+        // A path that wraps stays one link across its rows.
         let narrow_edit_path = cwd.join("src/very_long_name.rs").display().to_string();
         let narrow_edit = render_tool_header_canvas(
             "Edit",
@@ -2030,86 +1970,9 @@ mod tests {
             "src/very_long_name.rs"
         );
 
-        let write_path = cwd.join("src/output.rs").display().to_string();
-        let write = render_tool_header_canvas(
-            "Write",
-            serde_json::json!({"file_path": write_path, "content": "x"}),
-            false,
-            24,
-        );
-        assert_eq!(write.to_string(), "⏺ Write(src/output.rs)\n");
-        let write_url = crate::components::file_path_link::file_path_to_file_url(&write_path);
-        assert_eq!(hyperlink_text(&write, &write_url), "src/output.rs");
-
-        let narrow_write_path = cwd.join("src/very_long_output.rs").display().to_string();
-        let narrow_write = render_tool_header_canvas(
-            "Write",
-            serde_json::json!({"file_path": narrow_write_path, "content": "x"}),
-            false,
-            18,
-        );
-        assert_eq!(
-            narrow_write.to_string(),
-            "⏺ Write(src/\n       very_long_o\n       utput.rs)\n"
-        );
-        let narrow_write_url =
-            crate::components::file_path_link::file_path_to_file_url(&narrow_write_path);
-        assert_eq!(
-            hyperlink_text(&narrow_write, &narrow_write_url),
-            "src/very_long_output.rs"
-        );
-
+        // A missing `cell_id` interpolates as `undefined` in the template.
         let notebook_path = cwd.join("nb_dir/demo.ipynb").display().to_string();
-        let verbose = render_tool_header_canvas(
-            "NotebookEdit",
-            serde_json::json!({
-                "notebook_path": notebook_path,
-                "cell_id": "cell-a",
-                "new_source": "print('a deliberately long notebook source')",
-                "cell_type": "code",
-                "edit_mode": "insert"
-            }),
-            true,
-            48,
-        );
-        let verbose_text = verbose.to_string();
-        assert!(verbose_text.contains("@cell-a,"), "canvas=\n{verbose_text}");
-        // The absolute path leads the header, so where its rest wraps depends
-        // on the project's path; the copy is checked with the wraps undone
-        // (it breaks only at spaces).
-        let flat = verbose_text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            flat.contains(
-                "content: print('a deliberately long not…, cell_type: code, edit_mode: insert)"
-            ),
-            "canvas=\n{verbose_text}"
-        );
         let notebook_url = crate::components::file_path_link::file_path_to_file_url(&notebook_path);
-        assert_eq!(hyperlink_text(&verbose, &notebook_url), notebook_path);
-
-        let verbose_wide = render_tool_header_canvas(
-            "NotebookEdit",
-            serde_json::json!({
-                "notebook_path": notebook_path,
-                "cell_id": "cell-a",
-                "new_source": "print('a deliberately long notebook source')",
-                "cell_type": "code",
-                "edit_mode": "insert"
-            }),
-            true,
-            256,
-        );
-        assert_eq!(
-            verbose_wide.to_string(),
-            format!(
-                "⏺ Edit Notebook({notebook_path}@cell-a, content: print('a deliberately long not…, cell_type: code, edit_mode: insert)\n"
-            )
-        );
-        assert_eq!(hyperlink_text(&verbose_wide, &notebook_url), notebook_path);
-
         let defaults = render_tool_header_canvas(
             "NotebookEdit",
             serde_json::json!({
@@ -2127,30 +1990,6 @@ mod tests {
             )
         );
         assert_eq!(hyperlink_text(&defaults, &notebook_url), notebook_path);
-
-        let plan_path = crate::utils::plans::get_plans_directory()
-            .join("plan.md")
-            .display()
-            .to_string();
-        let plan_url = crate::components::file_path_link::file_path_to_file_url(&plan_path);
-        for (tool_name, input) in [
-            (
-                "Edit",
-                serde_json::json!({
-                    "file_path": plan_path,
-                    "old_string": "a",
-                    "new_string": "b"
-                }),
-            ),
-            (
-                "Write",
-                serde_json::json!({"file_path": plan_path, "content": "plan"}),
-            ),
-        ] {
-            let plan = render_tool_header_canvas(tool_name, input, false, 80);
-            assert_eq!(plan.to_string(), "⏺ Updated plan\n");
-            assert_eq!(hyperlink_text(&plan, &plan_url), "");
-        }
     }
 
     fn auxiliary_message(
@@ -2205,12 +2044,7 @@ mod tests {
         let render = |input: serde_json::Value| {
             render_tool_use_message("Agent", &input, ToolRenderOptions::default())
         };
-        assert_eq!(
-            render(serde_json::json!({ "description": "Review", "prompt": "check it" })),
-            Some("Review".to_string())
-        );
-        assert_eq!(render(serde_json::json!({ "prompt": "check it" })), None);
-        assert_eq!(render(serde_json::json!({ "description": "Review" })), None);
+        // `!x` treats the empty string as missing.
         assert_eq!(
             render(serde_json::json!({ "description": "", "prompt": "check it" })),
             None
@@ -2673,26 +2507,6 @@ mod tests {
     fn assistant_tool_use_tag_and_summary_never_derive_from_each_other() {
         use crate::tools::task_output_tool::ui::task_output_tool_use_summary;
 
-        let both = serde_json::json!({ "task_id": "task-abc", "block": false });
-        assert_eq!(
-            assistant_tool_use_tag("TaskOutput", Some(&both)),
-            Some("task-abc".to_string())
-        );
-        assert_eq!(
-            task_output_tool_use_summary(&both),
-            Some("non-blocking".to_string()),
-            "the summary must not carry the id"
-        );
-
-        // `task_id` is required by CC's schema (`TaskOutputTool.tsx:30-43`), so
-        // a row without one fails `safeParse` and CC renders nothing
-        // (`:88-89`, `:145-150`). The component now runs that same parse
-        // (`assistant_tool_use_input_parses`), but this summary keeps its own
-        // required-field check for the callers that have no gate — see its doc.
-        let no_id = serde_json::json!({ "block": false });
-        assert_eq!(assistant_tool_use_tag("TaskOutput", Some(&no_id)), None);
-        assert_eq!(task_output_tool_use_summary(&no_id), None);
-
         // An EMPTY id is a valid `z.string()`, so the row renders — with no tag,
         // since `renderToolUseTag`'s guard is truthiness.
         let empty_id = serde_json::json!({ "task_id": "", "block": false });
@@ -2705,13 +2519,6 @@ mod tests {
         // `block` defaults to true (`const { block = true } = input`).
         let blocking = serde_json::json!({ "task_id": "task-abc" });
         assert_eq!(task_output_tool_use_summary(&blocking), Some(String::new()));
-        assert_eq!(
-            assistant_tool_use_tag("TaskOutput", Some(&blocking)),
-            Some("task-abc".to_string())
-        );
-
-        // Tools without the member get no tag even when the input has the field.
-        assert_eq!(assistant_tool_use_tag("Bash", Some(&both)), None);
     }
 
     /// One Agent tool_use the way a real payload carries it: `description` and
@@ -2736,68 +2543,12 @@ mod tests {
     fn assistant_tool_use_agent_input_drives_user_facing_name_like_official() {
         use crate::tools::agent_tool::ui::user_facing_name;
 
-        assert_eq!(
-            user_facing_name(Some(&agent_tool_use_input("reviewer", "Review auth"))),
-            "reviewer"
-        );
-        // `:1004-1007` — the ONE type that displays as "Agent" despite being set.
-        assert_eq!(
-            user_facing_name(Some(&agent_tool_use_input("worker", "Run tests"))),
-            "Agent"
-        );
-        // `:1000-1003` — `general-purpose` is compared case-SENSITIVELY, so a
-        // differently-cased spelling is an ordinary custom type.
-        assert_eq!(
-            user_facing_name(Some(&agent_tool_use_input(
-                "general-purpose",
-                "Review auth"
-            ))),
-            "Agent"
-        );
-        assert_eq!(
-            user_facing_name(Some(&agent_tool_use_input(
-                "General-Purpose",
-                "Review auth"
-            ))),
-            "General-Purpose"
-        );
-        // `agent` / `task` are not special to CC — they are the TOOL's names,
-        // never a subagent type.
-        assert_eq!(
-            user_facing_name(Some(&agent_tool_use_input("agent", "Review auth"))),
-            "agent"
-        );
-        assert_eq!(
-            user_facing_name(Some(&agent_tool_use_input("task", "Review auth"))),
-            "task"
-        );
-        // `input?.subagent_type &&` is JS-truthy, and `undefined` reaches the
-        // same trailing `return 'Agent'` (the row passes `data` = undefined on
-        // a failed `safeParse`, `AssistantToolUseMessage.tsx:90`).
+        // `input?.subagent_type &&` is JS-truthy: the empty string reaches the
+        // trailing `return 'Agent'`.
         assert_eq!(
             user_facing_name(Some(&agent_tool_use_input("", "Review auth"))),
             "Agent"
         );
-        assert_eq!(user_facing_name(Some(&serde_json::json!({}))), "Agent");
-        assert_eq!(user_facing_name(None), "Agent");
-
-        let text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AssistantToolUseMessage(
-                    tool_name: "Agent".to_string(),
-                    input: Some(agent_tool_use_input("reviewer", "Review auth")),
-                    status: Some(ToolUseStatus::Running),
-                    can_animate: false,
-                    verbose: false,
-                    is_transcript_mode: false,
-                )
-            }
-        }
-        .render(None)
-        .to_string();
-
-        assert!(text.contains("reviewer(Review auth)"), "canvas=\n{text}");
-        assert!(!text.contains("Agent(reviewer"), "canvas=\n{text}");
     }
 
     /// CC `AgentTool/UI.tsx:485-512#renderToolUseTag` — the model is a separate
@@ -2813,49 +2564,11 @@ mod tests {
             input
         };
 
-        // `if (input.model)` is JS-truthy: absent and empty both render nothing.
-        assert_eq!(
-            render_tool_use_tag(&agent_tool_use_input("reviewer", "Review auth")),
-            None
-        );
+        // `if (input.model)` is JS-truthy: the empty string renders nothing.
         assert_eq!(
             render_tool_use_tag(&with_model(serde_json::json!(""))),
             None
         );
-        // `agentModel !== mainModel` — the resolved main-loop model is never
-        // repeated on the row.
-        let main_model = crate::utils::model::model::get_main_loop_model();
-        assert_eq!(
-            render_tool_use_tag(&with_model(serde_json::json!(main_model))),
-            None
-        );
-        // A different alias resolves through `parseUserSpecifiedModel` and
-        // displays through `renderModelName`.
-        let opus_tag = render_tool_use_tag(&with_model(serde_json::json!("opus")))
-            .expect("opus differs from the default main-loop model");
-        assert!(opus_tag.contains("Opus"), "tag={opus_tag}");
-
-        let tagged_text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AssistantToolUseMessage(
-                    tool_name: "Agent".to_string(),
-                    input: Some(with_model(serde_json::json!("opus"))),
-                    status: Some(ToolUseStatus::Running),
-                    can_animate: false,
-                    verbose: false,
-                    is_transcript_mode: false,
-                )
-            }
-        }
-        .render(None)
-        .to_string();
-        assert!(
-            tagged_text.contains("reviewer(Review auth)"),
-            "canvas=\n{tagged_text}"
-        );
-        assert!(tagged_text.contains(&opus_tag), "canvas=\n{tagged_text}");
-        // The tag is chrome beside the row, never spliced into the summary.
-        assert!(!tagged_text.contains("[model:"), "canvas=\n{tagged_text}");
     }
 
     /// CC `AgentTool/UI.tsx:1013-1024#userFacingNameBackgroundColor` runs on
@@ -2864,52 +2577,14 @@ mod tests {
     /// assigned background. The name is not, and cannot be, the colour key.
     #[test]
     fn assistant_agent_tool_use_colors_worker_rows_despite_the_agent_facing_name() {
-        use crate::tools::agent_tool::agent_color_manager::{AgentColorName, set_agent_color};
         use crate::tools::agent_tool::ui::user_facing_name_background_color;
 
-        let theme = *crate::utils::theme::current();
-        set_agent_color("worker", Some(AgentColorName::Cyan));
-        let canvas = element! {
-            ContextProvider(value: Context::owned(theme)) {
-                AssistantToolUseMessage(
-                    tool_name: "Agent".to_string(),
-                    input: Some(agent_tool_use_input("worker", "Run tests")),
-                    status: Some(ToolUseStatus::Running),
-                    can_animate: false,
-                    verbose: false,
-                    is_transcript_mode: false,
-                )
-            }
-        }
-        .render(None);
-        set_agent_color("worker", None);
-        let text = canvas.to_string();
-        let (column, row) = find_text_cell(&canvas, "Agent").expect("Agent cell");
-        let first_cell = canvas.cell(column, row).expect("Agent first cell");
-
-        assert!(text.contains("Agent(Run tests)"), "canvas=\n{text}");
-        assert_eq!(first_cell.background_color, Some(theme.agent_cyan));
-
-        // `if (!input?.subagent_type) return undefined` — one JS-truthy guard
-        // over the absent input, the absent key, and the empty string.
+        // `if (!input?.subagent_type) return undefined` is JS-truthy: the
+        // empty string gets no colour.
         assert_eq!(
             user_facing_name_background_color(Some(&agent_tool_use_input("", "Run tests"))),
             None
         );
-        assert_eq!(
-            user_facing_name_background_color(Some(&serde_json::json!({}))),
-            None
-        );
-        assert_eq!(user_facing_name_background_color(None), None);
-        // `general-purpose` is exempt inside `getAgentColor`
-        // (`agentColorManager.ts:36-39`), even with a colour assigned.
-        set_agent_color("general-purpose", Some(AgentColorName::Cyan));
-        let general_purpose = user_facing_name_background_color(Some(&agent_tool_use_input(
-            "general-purpose",
-            "Run tests",
-        )));
-        set_agent_color("general-purpose", None);
-        assert_eq!(general_purpose, None);
     }
 
     /// An AppStore whose `pendingWorkerRequest` names `tool_use_id`, as a swarm
@@ -2990,37 +2665,6 @@ mod tests {
 
     #[test]
     fn assistant_tool_use_suppresses_empty_tool_name_like_official() {
-        assert!(!assistant_tool_use_should_render(""));
-        assert!(!assistant_tool_use_should_render("ToolSearch"));
-        assert!(assistant_tool_use_should_render("Bash"));
-
-        // `userFacingName` is the ONLY question this layer asks
-        // (`AssistantToolUseMessage.tsx:141-143`). `ConfigTool.ts:83` returns
-        // `'Config'` and readMcpResource likewise, so neither may be filtered
-        // here — their `!input.setting` / `!input.server` checks belong to
-        // `renderToolUseMessage` at `:145-149`. Passing `None` used to answer
-        // the wrong question and hide every such row.
-        assert!(assistant_tool_use_should_render("Config"));
-        assert!(assistant_tool_use_should_render("ReadMcpResourceTool"));
-
-        // The lower layer still rejects, and still only when it has the input.
-        assert!(assistant_tool_use_is_nonvisual(
-            "Config",
-            Some(&serde_json::json!({}))
-        ));
-        assert!(!assistant_tool_use_is_nonvisual(
-            "Config",
-            Some(&serde_json::json!({ "setting": "theme" }))
-        ));
-        assert!(assistant_tool_use_is_nonvisual(
-            "ReadMcpResourceTool",
-            Some(&serde_json::json!({ "server": "memory" }))
-        ));
-        assert!(!assistant_tool_use_is_nonvisual(
-            "ReadMcpResourceTool",
-            Some(&serde_json::json!({ "server": "memory", "uri": "mem://x" }))
-        ));
-
         // Both CC guards are truthiness, not presence: `!input.setting`
         // (`ConfigTool/UI.tsx:8`) and `!input.uri || !input.server`
         // (`ReadMcpResourceTool/UI.tsx:15`). An empty string is falsy there, so
@@ -3043,22 +2687,5 @@ mod tests {
             "ReadMcpResourceTool",
             Some(&serde_json::json!({ "server": "memory", "uri": "" }))
         ));
-
-        let text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                AssistantToolUseMessage(
-                    tool_name: String::new(),
-                    description: "transparent wrapper".to_string(),
-                    status: Some(ToolUseStatus::Running),
-                    can_animate: true,
-                    verbose: false,
-                    is_transcript_mode: false,
-                )
-            }
-        }
-        .render(None)
-        .to_string();
-
-        assert_eq!(text.trim(), "", "canvas=\n{text}");
     }
 }

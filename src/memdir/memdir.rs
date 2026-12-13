@@ -507,6 +507,8 @@ mod tests {
 
     #[test]
     fn truncate_entrypoint_content_warns_on_byte_cap_at_line_boundary() {
+        // ASCII only: bytes and UTF-16 units agree here. CC measures with
+        // `.length` (UTF-16 units), which non-ASCII content would tell apart.
         let raw = format!("{}\nkeep-out", "x".repeat(MAX_ENTRYPOINT_BYTES + 32));
         let truncation = truncate_entrypoint_content(&raw);
 

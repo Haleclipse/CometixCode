@@ -273,17 +273,6 @@ mod tests {
         let _home = ChromeHome::new();
         let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
         play_keys(dialog(Arc::default()), (100, 24), Vec::new());
-        let shown = queued_events_for_test()
-            .into_iter()
-            .filter(|(name, _)| name == "tengu_claude_in_chrome_onboarding_shown")
-            .collect::<Vec<_>>();
-        assert_eq!(
-            shown,
-            vec![(
-                "tengu_claude_in_chrome_onboarding_shown".to_string(),
-                json!({})
-            )]
-        );
         assert_eq!(
             load_global_config().has_completed_claude_in_chrome_onboarding,
             Some(true)

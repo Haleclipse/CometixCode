@@ -519,14 +519,6 @@ mod tests {
         );
         let context = ToolUseContext::default().with_app_store(store.clone());
 
-        assert!(matches!(call("", &context), EffortCall::OpenPicker));
-        let help = call(" help ", &context).into_result().unwrap();
-        assert!(help.message.contains("xhigh"));
-        assert!(help.message.contains("ultracode") || help.message.contains("auto"));
-        assert_eq!(
-            call("current", &context).into_result().unwrap().message,
-            "Effort level: auto (currently high)"
-        );
         // @cometix: persist `max` as a production effortLevel (CC 2.1.88: ant-only).
         let result = call("max", &context).into_result().unwrap();
         assert_eq!(

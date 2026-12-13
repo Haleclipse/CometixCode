@@ -5453,7 +5453,10 @@ mod tests {
             name: "Read".to_string(),
             input: serde_json::json!({ "file_path": "Cargo.toml" }),
         };
-        let user = crate::types::message::UserMessage {
+        // A tool that returned blocks: `resultContent.content` is that array
+        // (`query.ts:1452-1463`), not its flattened text. Rust carries the
+        // `string | blocks` union as two fields.
+        let blocks = crate::types::message::UserMessage {
             uuid: uuid::Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now(),
             content: vec![crate::types::message::UserContent::ToolResult(
@@ -5461,7 +5464,9 @@ mod tests {
                     tool_use_id: block.id.clone(),
                     content: "manifest".to_string(),
                     is_error: false,
-                    content_blocks: Vec::new(),
+                    content_blocks: vec![crate::types::message::ToolResultContentBlock::Text {
+                        text: "Sub done.".to_string(),
+                    }],
                     tool_use_result: None,
                 },
             )],
@@ -5475,35 +5480,6 @@ mod tests {
             origin: None,
             summarize_metadata: None,
         };
-        let assistant = crate::types::message::AssistantMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![
-                crate::types::message::AssistantContent::Text("first".to_string().into()),
-                crate::types::message::AssistantContent::Text("last".to_string().into()),
-            ],
-            model: None,
-            stop_reason: Some(crate::types::message::StopReason::ToolUse),
-            usage: None,
-        };
-
-        let info = tool_info_for_summary(std::slice::from_ref(&block), std::slice::from_ref(&user));
-        assert_eq!(info.len(), 1);
-        assert_eq!(info[0].name, "Read");
-        assert_eq!(info[0].output, Some(serde_json::json!("manifest")));
-        assert_eq!(
-            last_assistant_text_for_tool_summary(&[assistant]),
-            Some("last".to_string())
-        );
-
-        // A tool that returned blocks: `resultContent.content` is that array
-        // (`query.ts:1452-1463`), not its flattened text.
-        let mut blocks = user;
-        if let crate::types::message::UserContent::ToolResult(result) = &mut blocks.content[0] {
-            result.content_blocks = vec![crate::types::message::ToolResultContentBlock::Text {
-                text: "Sub done.".to_string(),
-            }];
-        }
         let info = tool_info_for_summary(&[block], &[blocks]);
         assert_eq!(
             info[0].output,
@@ -8782,80 +8758,74 @@ mod tests {
             "cometix-denial-record-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        for streaming in [false, true] {
-            for choice in [
-                PermissionPromptChoice::Deny,
-                PermissionPromptChoice::AllowOnce,
-            ] {
-                // A fresh file each time: an allowed Write may land, and a
-                // Write over an existing unread file fails validation before
-                // it asks.
-                let target = root.join(format!("{streaming}-{choice:?}.txt"));
-                let input = serde_json::json!({
-                    "file_path": target.display().to_string(),
-                    "content": "x"
-                });
-                let _streaming_gate =
-                    crate::query::config::set_streaming_tool_execution_for_test(streaming);
-                let mut tool_use_context = crate::tool::ToolUseContext::default();
-                let denials = crate::query_engine::PermissionDenials::default();
-                let (sink, asks) = answering_can_use_tool(move |_| {
-                    PermissionPromptResponse::new(choice).with_decision_message("answered")
-                });
-                tool_use_context.can_use_tool =
-                    crate::query_engine::wrapped_can_use_tool(sink, denials.clone());
-                let params = QueryParams {
-                    turn_id: "turn-denial-record".to_string(),
-                    input: "write it".to_string(),
-                    messages: vec![RenderableMessage::user("u1", "write it")],
-                    model_messages: Vec::new(),
-                    system_prompt: Vec::new(),
-                    user_context: std::collections::BTreeMap::new(),
-                    system_context: std::collections::BTreeMap::new(),
-                    query_source: QuerySource::Prompt,
-                    token_budget: None,
-                    task_budget: None,
-                    max_turns: None,
-                    fallback_model: None,
-                    max_output_tokens_override: None,
-                    skip_cache_write: false,
-                    tool_use_context,
-                };
-                let deps = AskingWriteDeps {
-                    calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                    tool_use: crate::types::message::ToolUseBlock {
-                        id: crate::types::ids::ToolUseId("toolu_denial_write".to_string()),
-                        name: "Write".to_string(),
-                        input: input.clone(),
-                    },
-                };
-                let (event_tx, _event_rx) = async_channel::unbounded();
-                let (_command_tx, command_rx) = async_channel::unbounded();
+        // The serial tool path only: production does not run the streaming
+        // executor.
+        let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(false);
+        for choice in [
+            PermissionPromptChoice::Deny,
+            PermissionPromptChoice::AllowOnce,
+        ] {
+            // A fresh file each time: an allowed Write may land, and a Write
+            // over an existing unread file fails validation before it asks.
+            let target = root.join(format!("{choice:?}.txt"));
+            let input = serde_json::json!({
+                "file_path": target.display().to_string(),
+                "content": "x"
+            });
+            let mut tool_use_context = crate::tool::ToolUseContext::default();
+            let denials = crate::query_engine::PermissionDenials::default();
+            let (sink, asks) = answering_can_use_tool(move |_| {
+                PermissionPromptResponse::new(choice).with_decision_message("answered")
+            });
+            tool_use_context.can_use_tool =
+                crate::query_engine::wrapped_can_use_tool(sink, denials.clone());
+            let params = QueryParams {
+                turn_id: "turn-denial-record".to_string(),
+                input: "write it".to_string(),
+                messages: vec![RenderableMessage::user("u1", "write it")],
+                model_messages: Vec::new(),
+                system_prompt: Vec::new(),
+                user_context: std::collections::BTreeMap::new(),
+                system_context: std::collections::BTreeMap::new(),
+                query_source: QuerySource::Prompt,
+                token_budget: None,
+                task_budget: None,
+                max_turns: None,
+                fallback_model: None,
+                max_output_tokens_override: None,
+                skip_cache_write: false,
+                tool_use_context,
+            };
+            let deps = AskingWriteDeps {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                tool_use: crate::types::message::ToolUseBlock {
+                    id: crate::types::ids::ToolUseId("toolu_denial_write".to_string()),
+                    name: "Write".to_string(),
+                    input: input.clone(),
+                },
+            };
+            let (event_tx, _event_rx) = async_channel::unbounded();
+            let (_command_tx, command_rx) = async_channel::unbounded();
 
-                let terminal = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(run_query_actor(params, deps, event_tx, command_rx));
-                let asked = asks.load(std::sync::atomic::Ordering::SeqCst);
+            let terminal = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_query_actor(params, deps, event_tx, command_rx));
+            let asked = asks.load(std::sync::atomic::Ordering::SeqCst);
 
-                assert_eq!(terminal.reason, "completed", "streaming {streaming}");
-                assert_eq!(asked, 1, "streaming {streaming}");
-                let expected = if choice == PermissionPromptChoice::Deny {
-                    vec![serde_json::json!({
-                        "tool_name": "Write",
-                        "tool_use_id": "toolu_denial_write",
-                        "tool_input": input,
-                    })]
-                } else {
-                    Vec::new()
-                };
-                assert_eq!(
-                    denials.snapshot(),
-                    expected,
-                    "streaming {streaming}, {choice:?}"
-                );
-            }
+            assert_eq!(terminal.reason, "completed");
+            assert_eq!(asked, 1);
+            let expected = if choice == PermissionPromptChoice::Deny {
+                vec![serde_json::json!({
+                    "tool_name": "Write",
+                    "tool_use_id": "toolu_denial_write",
+                    "tool_input": input,
+                })]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(denials.snapshot(), expected, "{choice:?}");
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -9785,7 +9755,9 @@ mod tests {
             }
         }
 
-        let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(true);
+        // The serial tool path: production does not run the streaming
+        // executor.
+        let _streaming_gate = crate::query::config::set_streaming_tool_execution_for_test(false);
         // The edit is an agent's, registered with its override `root` as its
         // run would be, so every step of the tool use checks the task-local
         // it runs under against that. Its raw `toolUseResult`, which this
@@ -9809,8 +9781,7 @@ mod tests {
             });
         let path = file.display().to_string();
         let answer_path = path.clone();
-        // The ask runs in a task of its own on the streaming path, where a
-        // panic would be swallowed; what it saw is checked afterwards.
+        // What the ask saw is checked afterwards, outside the tool's task.
         let asked_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let asked_ids_for_answer = asked_ids.clone();
         let (prompt_sink, prompts) = answering_can_use_tool(move |request| {
