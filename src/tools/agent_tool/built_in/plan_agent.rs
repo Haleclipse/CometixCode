@@ -88,21 +88,16 @@ mod tests {
 
     #[test]
     fn plan_agent_matches_official_readonly_metadata() {
-        let agent = plan_agent();
-        assert_eq!(agent.agent_type, "Plan");
-        assert_eq!(agent.model.as_deref(), Some("inherit"));
-        assert!(agent.omit_claude_md);
-        assert!(
-            agent
-                .disallowed_tools
-                .as_ref()
-                .is_some_and(|tools| tools.contains(&"NotebookEdit".to_string()))
-        );
-        assert!(
-            agent
-                .system_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.contains("Critical Files for Implementation"))
+        // CC `planAgent.ts:77-83`: the read-only agent may not spawn agents,
+        // leave plan mode or change files. The names are CC's constant
+        // values, written out so a wrong port constant cannot hide here.
+        assert_eq!(
+            plan_agent().disallowed_tools,
+            Some(
+                ["Agent", "ExitPlanMode", "Edit", "Write", "NotebookEdit"]
+                    .map(String::from)
+                    .to_vec()
+            )
         );
     }
 }

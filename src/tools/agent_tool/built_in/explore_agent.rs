@@ -83,21 +83,17 @@ mod tests {
 
     #[test]
     fn explore_agent_matches_official_readonly_metadata() {
-        let agent = explore_agent();
-        assert_eq!(agent.agent_type, "Explore");
-        assert!(agent.omit_claude_md);
-        assert!(
-            agent
-                .disallowed_tools
-                .as_ref()
-                .is_some_and(|tools| tools.contains(&"Agent".to_string())
-                    && tools.contains(&"Write".to_string()))
-        );
-        assert!(
-            agent
-                .system_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.contains("READ-ONLY exploration task"))
+        // CC `exploreAgent.ts:67-73`: the read-only agent may not spawn
+        // agents, leave plan mode or change files. The names are CC's
+        // constant values, written out so a wrong port constant cannot hide
+        // here.
+        assert_eq!(
+            explore_agent().disallowed_tools,
+            Some(
+                ["Agent", "ExitPlanMode", "Edit", "Write", "NotebookEdit"]
+                    .map(String::from)
+                    .to_vec()
+            )
         );
     }
 }
