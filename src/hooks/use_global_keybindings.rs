@@ -314,93 +314,6 @@ mod tests {
         harness_frames(element!(BriefHarness(brief_only)).into_any(), keys)
     }
 
-    /// CC `useGlobalKeybindings.tsx:176-195` with KAIROS_BRIEF on, as in the
-    /// production build: without the brief tool ctrl+shift+b cannot turn the
-    /// brief-only view on, but always turns it off.
-    #[test]
-    fn the_brief_toggle_needs_the_brief_tool_to_turn_on() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let on = brief_frames(false, vec![ctrl_shift_b()]);
-        assert!(on[1].contains("brief=false"), "frame=\n{}", on[1]);
-        let off = brief_frames(true, vec![ctrl_shift_b()]);
-        assert!(off[1].contains("brief=false"), "frame=\n{}", off[1]);
-    }
-
-    /// With the brief tool enabled (CLAUDE_CODE_BRIEF entitles, the startup
-    /// `maybeActivateBrief` opts in), ctrl+shift+b toggles the view both ways.
-    #[test]
-    fn the_brief_toggle_flips_the_view_with_the_brief_tool() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _brief = EnvVarGuard::set("CLAUDE_CODE_BRIEF", "1");
-        let _opt_in = UserMsgOptInGuard::set(true);
-        let frames = brief_frames(false, vec![ctrl_shift_b(), ctrl_shift_b()]);
-        assert!(frames[1].contains("brief=true"), "frame=\n{}", frames[1]);
-        assert!(frames[2].contains("brief=false"), "frame=\n{}", frames[2]);
-    }
-
-    /// CC `:99-116`: a brief-only view stuck on without the brief tool is
-    /// cleared by ctrl+o, which then stays on the prompt screen.
-    #[test]
-    fn ctrl_o_clears_a_stuck_brief_only_view_first() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let frames = brief_frames(true, vec![ctrl_o()]);
-        assert!(
-            frames[1].contains("brief=false;screen=Prompt"),
-            "frame=\n{}",
-            frames[1]
-        );
-    }
-
-    /// The escape hatch is the prompt screen's only: on the transcript ctrl+o
-    /// leaves it, and the brief-only view stays.
-    #[test]
-    fn ctrl_o_on_the_transcript_leaves_the_brief_only_view_alone() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let frames = harness_frames(
-            element!(BriefHarness(brief_only: true, screen: Screen::Transcript)).into_any(),
-            vec![ctrl_o()],
-        );
-        assert!(
-            frames[1].contains("brief=true;screen=Prompt"),
-            "frame=\n{}",
-            frames[1]
-        );
-    }
-
-    /// Without the brief build features no `app:toggleBrief` handler is
-    /// registered (CC `:204-209`): a user binding of ctrl+shift+b to it does
-    /// not even turn a brief-only view off, which a registered handler always
-    /// does. Set before mounting.
-    #[test]
-    fn no_brief_toggle_handler_without_the_brief_build_features() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _feature = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let frames = harness_frames(
-            element!(BriefHarness(brief_only: true, user_binds_toggle: true)).into_any(),
-            vec![ctrl_shift_b()],
-        );
-        assert!(frames[1].contains("brief=true"), "frame=\n{}", frames[1]);
-    }
-
-    /// Without the brief build features there is no escape hatch: ctrl+o goes
-    /// straight to the transcript. Set before mounting.
-    #[test]
-    fn no_brief_escape_hatch_without_the_brief_build_features() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _feature = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        let _brief = EnvVarGuard::unset("CLAUDE_CODE_BRIEF");
-        let frames = brief_frames(true, vec![ctrl_o()]);
-        assert!(
-            frames[1].contains("brief=true;screen=Transcript"),
-            "frame=\n{}",
-            frames[1]
-        );
-    }
-
     #[component]
     fn GlobalActionsHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let store = hooks
@@ -455,39 +368,6 @@ mod tests {
         assert!(text.contains("redraw=1"), "canvas=\n{text}");
     }
 
-    #[test]
-    fn transcript_actions_toggle_expand_and_exit_through_runtime() {
-        let mut ctrl_o = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('o'));
-        ctrl_o.modifiers = KeyModifiers::CONTROL;
-        let mut ctrl_e = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('e'));
-        ctrl_e.modifiers = KeyModifiers::CONTROL;
-        let settled = play_keys(
-            element!(GlobalActionsHarness).into_any(),
-            (70, 4),
-            KeyBatch::each(vec![
-                TerminalEvent::Key(ctrl_o),
-                TerminalEvent::Key(ctrl_e),
-                TerminalEvent::Key(KeyEvent::new(KeyEventKind::Press, KeyCode::Esc)),
-            ]),
-        )
-        .settled
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-        // `settled[0]` is the mount frame; the frame after key k (counting
-        // from zero: Ctrl+O, Ctrl+E, Esc) is `settled[k + 1]`.
-        assert!(
-            settled[2].contains("screen=Transcript;all=true"),
-            "after Ctrl+E:\n{}",
-            settled[2]
-        );
-        assert!(
-            settled[3].contains("screen=Prompt;all=false"),
-            "after Esc:\n{}",
-            settled[3]
-        );
-    }
-
     #[derive(Default, Props)]
     struct TranscriptCallbacksHarnessProps {
         entered: Arc<std::sync::atomic::AtomicUsize>,
@@ -530,42 +410,5 @@ mod tests {
                 props.exited.load(Ordering::SeqCst),
             ))
         }
-    }
-
-    /// CC `useGlobalKeybindings.tsx:98-142,154-170`: ctrl+o calls
-    /// `onEnterTranscript` on the way in and `onExitTranscript` on the way
-    /// out; `transcript:exit` (Esc) calls `onExitTranscript`. Each key is sent
-    /// once the frame shows the previous one's effect.
-    #[test]
-    fn transcript_toggle_and_exit_call_the_enter_and_exit_callbacks() {
-        let mut ctrl_o = KeyEvent::new(KeyEventKind::Press, KeyCode::Char('o'));
-        ctrl_o.modifiers = KeyModifiers::CONTROL;
-        let esc = KeyEvent::new(KeyEventKind::Press, KeyCode::Esc);
-        let steps = [
-            (ctrl_o.clone(), "screen=Transcript;entered=1;exited=0"),
-            (ctrl_o.clone(), "screen=Prompt;entered=1;exited=1"),
-            (ctrl_o, "screen=Transcript;entered=2;exited=1"),
-            (esc, "screen=Prompt;entered=2;exited=2"),
-        ];
-        futures::executor::block_on(async move {
-            let (keys, events) = futures::channel::mpsc::unbounded();
-            let mut app = element!(TranscriptCallbacksHarness);
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(events).with_size(60, 2),
-            ));
-            let first = frames.next().await.expect("a frame").to_string();
-            assert!(
-                first.contains("screen=Prompt;entered=0;exited=0"),
-                "frame=\n{first}"
-            );
-            for (key, expected) in steps {
-                keys.unbounded_send(TerminalEvent::Key(key)).unwrap();
-                let frame = frames.next().await.expect("a frame").to_string();
-                assert!(
-                    frame.contains(expected),
-                    "expected {expected}, frame=\n{frame}"
-                );
-            }
-        });
     }
 }

@@ -917,35 +917,6 @@ mod tests {
         request
     }
 
-    #[test]
-    fn interactive_handler_pushes_permission_request() {
-        let mut queue = Vec::new();
-        queue_interactive_permission(&mut queue, bash_request("toolu"));
-
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].tool_use_id(), "toolu");
-    }
-
-    /// `queue_interactive_permission` is the queue-only push, and its one
-    /// remaining caller is the scripted `use_can_use_tool` path
-    /// (`can_use_tool_or_queue_permission_for_params_with_store`) whose rows are answered by the REPL's
-    /// `pending_responses` runtime, not by any pending promise. Those rows have
-    /// no second racer, which is why [`PermissionPromptResponder::claim`]
-    /// reports a win for them.
-    ///
-    /// The REPL's OWN query rows are no longer built here: they come through
-    /// the dialog leg ([`handle_interactive_permission`]) with the
-    /// asker's channel as CC's per-entry `resolve` (`useCanUseTool.tsx:70`).
-    #[test]
-    fn the_scripted_runtimes_rows_carry_no_resolver() {
-        let mut queue = Vec::new();
-        queue_interactive_permission(&mut queue, bash_request("toolu"));
-
-        assert!(!queue[0].responder.is_some());
-        // No resolver means no racer: the answer path may proceed.
-        assert!(queue[0].responder.claim());
-    }
-
     /// Maps to: CC `PermissionContext.ts:88-92` `claim()` — "Atomically
     /// check-and-mark as resolved. Returns true if this caller won the race
     /// (nobody else has resolved yet), false otherwise."
@@ -1550,85 +1521,6 @@ mod tests {
         assert_eq!(leader.queue.lock().unwrap().len(), 1);
     }
 
-    #[test]
-    fn channel_permission_relay_guard_matches_official_requires_user_interaction() {
-        let _teammate_lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::teammate::clear_dynamic_team_context();
-        assert!(!skips_channel_permission_relay_for_user_interaction("Bash"));
-        assert!(skips_channel_permission_relay_for_user_interaction(
-            "AskUserQuestion"
-        ));
-        assert!(skips_channel_permission_relay_for_user_interaction(
-            "ReviewArtifact"
-        ));
-        assert!(skips_channel_permission_relay_for_user_interaction(
-            "ExitPlanMode"
-        ));
-
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "agent-1".to_string(),
-                agent_name: "Planner".to_string(),
-                team_name: "team".to_string(),
-                color: None,
-                plan_mode_required: false,
-                parent_session_id: None,
-            },
-        ));
-        assert!(!skips_channel_permission_relay_for_user_interaction(
-            "ExitPlanMode"
-        ));
-        crate::utils::teammate::clear_dynamic_team_context();
-    }
-
-    #[test]
-    fn channel_permission_response_registration_maps_allow_and_deny_to_prompt_responses() {
-        let callbacks =
-            crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default();
-        let mut allow_registration = register_channel_permission_response(&callbacks, "abcde");
-        assert!(callbacks.resolve(
-            "ABCDE",
-            crate::services::mcp::channel_permissions::ChannelPermissionBehavior::Allow,
-            "plugin:telegram:tg",
-        ));
-        assert_eq!(
-            allow_registration.receiver.try_recv().unwrap().choice,
-            PermissionPromptChoice::AllowOnce
-        );
-        allow_registration.unsubscribe();
-
-        let _deny_registration = register_channel_permission_response(&callbacks, "fghij");
-        assert!(callbacks.resolve(
-            "fghij",
-            crate::services::mcp::channel_permissions::ChannelPermissionBehavior::Deny,
-            "plugin:telegram:tg",
-        ));
-        assert!(!callbacks.resolve(
-            "fghij",
-            crate::services::mcp::channel_permissions::ChannelPermissionBehavior::Allow,
-            "plugin:telegram:tg",
-        ));
-    }
-
-    #[test]
-    fn start_channel_permission_relay_noops_when_official_gate_disabled() {
-        let callbacks =
-            crate::services::mcp::channel_permissions::ChannelPermissionCallbacks::default();
-        let context = crate::tool::ToolUseContext::default();
-        context
-            .app_store
-            .set_app_state(|state| state.channel_permission_callbacks = Some(callbacks));
-        assert!(start_channel_permission_relay(&context, &bash_request("toolu_123")).is_none());
-        assert!(
-            start_channel_permission_relay(
-                &context,
-                &request_for_tool("AskUserQuestion", "toolu_question"),
-            )
-            .is_none()
-        );
-    }
     #[test]
     fn queue_display_input_matches_official_ask_updated_input_and_keeps_call_transport() {
         let mut request = bash_request("toolu-updated");

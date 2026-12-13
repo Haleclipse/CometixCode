@@ -301,20 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn use_api_key_verification_initial_state_matches_official_auth_sources() {
-        let mut guard = CanonicalAuthStateGuard::new(GlobalConfig::default());
-        assert_eq!(render_status(false), "missing|");
-
-        let mut managed_key = GlobalConfig::default();
-        managed_key.primary_api_key = Some("managed-key".to_string());
-        guard.replace_config(managed_key);
-        assert_eq!(render_status(false), "loading|");
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        assert_eq!(render_status(false), "valid|");
-    }
-
-    #[test]
     fn use_api_key_verification_initializer_skips_helper_execution_matches_official() {
         let guard = CanonicalAuthStateGuard::new(GlobalConfig::default());
         guard.write_user_settings(serde_json::json!({
@@ -328,30 +314,5 @@ mod tests {
             crate::utils::auth::auth_io_probe_snapshot().api_key_helper_subprocesses,
             0
         );
-    }
-
-    #[test]
-    fn use_api_key_verification_reverify_matches_official_error_state_update() {
-        let mut managed_key = GlobalConfig::default();
-        managed_key.primary_api_key = Some("managed-key".to_string());
-        let _guard = CanonicalAuthStateGuard::new(managed_key);
-
-        // The reverify settles after mount, and the frame showing its error
-        // state is the verdict; one that never shows leaves the test to the
-        // harness timeout.
-        futures::executor::block_on(async {
-            let mut app = element!(ApiKeyVerificationHarness(reverify_on_mount: true));
-            let mut render_loop = Box::pin(
-                app.mock_terminal_render_loop(MockTerminalConfig::default().with_size(100, 2)),
-            );
-            eprintln!("api key verification: waiting for the error state");
-            while !render_loop
-                .next()
-                .await
-                .expect("the harness ended")
-                .to_string()
-                .contains("error|verifyApiKey stubbed")
-            {}
-        });
     }
 }

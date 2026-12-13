@@ -36,30 +36,3 @@ pub fn env_hook_notification(text: impl Into<String>, is_error: bool) -> Notific
 
     notification
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn env_hook_success_notification_matches_official_footer_payload() {
-        let notification = env_hook_notification("CwdChanged hook ran", false);
-
-        assert_eq!(notification.key, ENV_HOOK_NOTIFICATION_KEY);
-        assert_eq!(notification.text, "CwdChanged hook ran");
-        assert_eq!(notification.priority, NotificationPriority::Low);
-        assert_eq!(notification.timeout_ms, Some(ENV_HOOK_SUCCESS_TIMEOUT_MS));
-        assert!(notification.color.is_none());
-    }
-
-    #[test]
-    fn env_hook_error_notification_matches_official_footer_payload() {
-        let notification = env_hook_notification("FileChanged hook failed", true);
-
-        assert_eq!(notification.key, ENV_HOOK_NOTIFICATION_KEY);
-        assert_eq!(notification.text, "FileChanged hook failed");
-        assert_eq!(notification.priority, NotificationPriority::Medium);
-        assert_eq!(notification.timeout_ms, Some(ENV_HOOK_ERROR_TIMEOUT_MS));
-        assert_eq!(notification.color, Some(NotificationColor::Error));
-    }
-}

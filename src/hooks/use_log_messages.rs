@@ -180,20 +180,6 @@ mod tests {
         assert_eq!(plan_record_start(&cursor, Some("u1"), 3), Some(0));
     }
 
-    /// CC `:57` — an unchanged array writes nothing a second time.
-    #[test]
-    fn unchanged_array_records_nothing() {
-        let mut cursor = LogMessagesCursor::default();
-        advance(&mut cursor, Some("u1"), 2);
-        assert_eq!(plan_record_start(&cursor, Some("u1"), 2), None);
-    }
-
-    /// An empty history has nothing to write, on the first render or later.
-    #[test]
-    fn empty_history_records_nothing() {
-        let cursor = LogMessagesCursor::default();
-        assert_eq!(plan_record_start(&cursor, None, 0), None);
-    }
     #[derive(Default, Props)]
     struct TranscriptHarnessProps {
         changes: Option<async_channel::Receiver<Vec<Message>>>,

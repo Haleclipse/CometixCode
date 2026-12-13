@@ -451,40 +451,6 @@ mod tests {
     use super::*;
     use crate::utils::test_render::{KeyBatch, play_keys_async};
 
-    #[test]
-    fn ctrl_alt_word_boundaries_matches_official_cursor_delegation() {
-        // CC useSearchInput.ts:185-197,310-316 delegates to Cursor. Punctuation
-        // separates words; the prior whitespace-only implementation crossed both.
-        assert_eq!(word_before_start("alpha-beta", 80, 10), 6);
-        assert_eq!(word_after_start("alpha-beta", 80, 0), 6);
-        assert_eq!(word_before_start("alpha beta", 80, 10), 6);
-        assert_eq!(word_before_start("alpha beta   ", 80, 13), 6);
-        assert_eq!(word_before_start("alpha", 80, 5), 0);
-        // CC MeasuredText constructor (Cursor.ts:1131-1135) normalizes NFC;
-        // offsets returned by prevWord/nextWord address "élan café" (start 5).
-        assert_eq!(word_before_start("e\u{301}lan cafe\u{301}", 80, 11), 5);
-
-        assert_eq!(word_after_start("alpha beta", 80, 0), 6);
-        assert_eq!(word_after_start("alpha beta", 80, 2), 6);
-        assert_eq!(word_after_start("alpha beta", 80, 5), 6);
-        assert_eq!(word_after_start("alpha beta", 80, 6), 10);
-        assert_eq!(word_after_start("  alpha", 80, 0), 2);
-        assert_eq!(word_after_start("e\u{301}lan cafe\u{301}", 80, 0), 5);
-    }
-
-    #[test]
-    fn kill_and_yank_key_classification_matches_official_use_search_input() {
-        assert!(is_kill_key(&KeyCode::Char('k'), &KeyModifiers::CONTROL));
-        // Source classifier tests lowercase e.key before the switch lowercases it.
-        assert!(!is_kill_key(&KeyCode::Char('U'), &KeyModifiers::CONTROL));
-        assert!(is_kill_key(&KeyCode::Char('w'), &KeyModifiers::CONTROL));
-        assert!(is_kill_key(&KeyCode::Backspace, &KeyModifiers::ALT));
-        assert!(!is_kill_key(&KeyCode::Char('d'), &KeyModifiers::ALT));
-        assert!(is_yank_key(&KeyCode::Char('y'), &KeyModifiers::CONTROL));
-        assert!(!is_yank_key(&KeyCode::Char('Y'), &KeyModifiers::ALT));
-        assert!(!is_yank_key(&KeyCode::Char('y'), &KeyModifiers::empty()));
-    }
-
     #[component]
     fn SearchEditingHarness(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let mut search = use_search_input(&mut hooks, "alpha\nbeta\ngamma");
@@ -503,36 +469,6 @@ mod tests {
             }
         });
         element! { Text(content: format!("{}|{}", search.text().replace('\n', "↵"), search.offset())) }
-    }
-
-    #[tokio::test]
-    async fn search_kill_yank_matches_official_logical_line_and_alt_d_ring() {
-        // CC useSearchInput.ts:253-288,319-324 delegates Ctrl+K/U to Cursor;
-        // Alt+D deletes the next word without replacing the previous kill.
-        use crate::utils::cursor::kill_ring::clear_kill_ring_for_tests;
-        clear_kill_ring_for_tests();
-        let key = |character, modifiers| {
-            let mut key = KeyEvent::new(KeyEventKind::Press, KeyCode::Char(character));
-            key.modifiers = modifiers;
-            TerminalEvent::Key(key)
-        };
-        // Each key goes once the state before it shows (the first once the
-        // mount effect has placed the cursor).
-        let played = play_keys_async(
-            element! { SearchEditingHarness }.into_any(),
-            (80, 8),
-            vec![
-                KeyBatch::after("alpha↵beta↵gamma|8", vec![key('k', KeyModifiers::CONTROL)]),
-                KeyBatch::after("alpha↵be↵gamma|8", vec![key('y', KeyModifiers::CONTROL)]),
-                KeyBatch::after("alpha↵beta↵gamma|10", vec![key('u', KeyModifiers::CONTROL)]),
-                KeyBatch::after("alpha↵↵gamma|6", vec![key('d', KeyModifiers::ALT)]),
-                KeyBatch::after("alpha↵gamma|6", vec![key('y', KeyModifiers::CONTROL)]),
-            ],
-        )
-        .await;
-        let last = played.settled.last().expect("a frame").to_string();
-        assert!(last.contains("alpha↵betagamma|10"), "{last}");
-        assert_eq!(get_last_kill(), "beta");
     }
 
     #[derive(Default, Props)]

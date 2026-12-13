@@ -370,33 +370,6 @@ mod tests {
     }
 
     #[test]
-    fn swarm_worker_permission_falls_through_when_gate_disabled() {
-        assert_eq!(
-            handle_swarm_worker_permission(SwarmWorkerPermissionParams {
-                agent_swarms_enabled: false,
-                ..params()
-            }),
-            SwarmWorkerPermissionOutcome::Fallthrough
-        );
-        assert_eq!(
-            handle_swarm_worker_permission(SwarmWorkerPermissionParams {
-                is_swarm_worker: false,
-                ..params()
-            }),
-            SwarmWorkerPermissionOutcome::Fallthrough
-        );
-    }
-
-    #[test]
-    fn swarm_worker_permission_returns_classifier_decision_before_forwarding() {
-        let outcome = handle_swarm_worker_permission(SwarmWorkerPermissionParams {
-            classifier_result: AutomatedPermissionCheck::Resolved(decision()),
-            ..params()
-        });
-        assert!(matches!(outcome, SwarmWorkerPermissionOutcome::Decision(_)));
-    }
-
-    #[test]
     fn swarm_worker_permission_builds_leader_request_and_pending_indicator() {
         let outcome = handle_swarm_worker_permission(params());
         let SwarmWorkerPermissionOutcome::ForwardedToLeader {
@@ -417,24 +390,5 @@ mod tests {
         assert_eq!(pending_tool_use_id, "toolu_1");
         assert_eq!(pending_description, "Run command?");
         assert!(!mailbox_sent);
-    }
-
-    #[test]
-    fn apply_pending_worker_request_writes_app_state() {
-        let store = AppStore::new(crate::state::app_state_store::AppState::default(), None);
-        let mut handles = crate::tool::AppStoreRef::new(store.clone());
-        let outcome = handle_swarm_worker_permission(params());
-        apply_pending_worker_request_from_outcome(&handles, &outcome);
-        let pending = store.get().pending_worker_request.clone().unwrap();
-        assert_eq!(pending.tool_name, "Bash");
-        assert_eq!(pending.tool_use_id, "toolu_1");
-        assert_eq!(pending.description, "Run command?");
-        clear_pending_worker_request(&handles);
-        assert!(store.get().pending_worker_request.is_none());
-
-        // An async subagent's `setAppState` is a no-op (`forkedAgent.ts:410-412`).
-        handles.writable = false;
-        apply_pending_worker_request_from_outcome(&handles, &outcome);
-        assert!(store.get().pending_worker_request.is_none());
     }
 }

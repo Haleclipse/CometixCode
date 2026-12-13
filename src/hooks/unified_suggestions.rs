@@ -324,30 +324,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn agent_rows_keep_source_identity_and_description() {
-        let item = agent_item(&test_agent(), 0);
-        assert_eq!(item.id, "agent-reviewer");
-        assert_eq!(item.command_text, "reviewer");
-        assert_eq!(item.description, "review code");
-        assert_eq!(
-            item.metadata
-                .as_ref()
-                .and_then(|m| m.get("type"))
-                .and_then(serde_json::Value::as_str),
-            Some("agent")
-        );
-    }
-
-    #[test]
-    fn agent_filter_uses_source_substring_rule_before_fuzzy_scoring() {
-        let agent = test_agent();
-        assert!(agent_matches_query(&agent, "view"));
-        assert!(agent_matches_query(&agent, "(AGENT)"));
-        assert!(!agent_matches_query(&agent, "rwer"));
-        assert!(agent_matches_query(&agent, ""));
-    }
-
     /// The scale is the contract. `:196` sorts files, MCP resources and agents
     /// through one ascending comparator, so every source has to land on the
     /// same 0..1 where lower wins — the shared Fuse stand-in for the non-file

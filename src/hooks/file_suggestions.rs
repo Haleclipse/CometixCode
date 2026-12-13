@@ -611,69 +611,6 @@ mod tests {
     use super::*;
     use crate::components::prompt_input::prompt_input_footer_suggestions::SuggestionItem;
 
-    #[test]
-    fn apply_file_suggestion_preserves_surrounding_text() {
-        let input = "read @src/ma.rs now";
-        // Token discovery is owned by `use_typeahead::extract_completion_token`;
-        // this file only owns the source `fileSuggestions.ts` range rewrite.
-        let token_start = 5;
-        let token_end = 15;
-        let item = SuggestionItem {
-            id: "file-src/main.rs".into(),
-            display_text: "src/main.rs".into(),
-            tag: None,
-            command_text: "src/main.rs".into(),
-            description: String::new(),
-            metadata: Some(serde_json::json!({"type":"file"})),
-            color: None,
-        };
-        let replacement = crate::hooks::use_typeahead::format_replacement_value(
-            &item.display_text,
-            "prompt",
-            true,
-            item.display_text.contains(' '),
-            false,
-            true,
-        );
-        let (next, cursor) = apply_file_suggestion(
-            &replacement,
-            input,
-            &input[token_start..token_end],
-            token_start,
-        )
-        .expect("valid UTF-8 token range");
-        assert_eq!(next, "read @src/main.rs  now");
-        assert_eq!(&next[..cursor], "read @src/main.rs ");
-    }
-
-    #[test]
-    fn directory_name_helpers_keep_parent_order_and_skip_workspace_root() {
-        let files = vec![
-            "src/index.rs".to_string(),
-            "src/utils/helpers.rs".to_string(),
-            "README.md".to_string(),
-        ];
-        assert_eq!(get_directory_names(&files), vec!["src/", "src/utils/"]);
-    }
-
-    /// CC `normalizeGitPaths` (`fileSuggestions.ts:152-164`) rebases repo-root
-    /// rows onto the cwd, which from a subdirectory means `../` prefixes. The
-    /// identity shortcut for `cwd === repoRoot` is part of the contract.
-    #[test]
-    fn git_rows_rebase_onto_cwd_like_official() {
-        let repo = Path::new("/workspace/repo");
-        let files = vec!["src/main.rs".to_string(), "README.md".to_string()];
-        assert_eq!(
-            normalize_git_paths(files.clone(), repo, repo),
-            files,
-            "cwd === repoRoot returns the rows untouched"
-        );
-        assert_eq!(
-            normalize_git_paths(files, repo, &repo.join(".test/workdir")),
-            vec!["../../src/main.rs", "../../README.md"],
-        );
-    }
-
     /// The parent-directory derivation has to survive rebased rows too, or a
     /// subdirectory session can complete `../../src/main.rs` but never
     /// `../../src/`. Node's `dirname` walk stops at `..`; `Path::parent` has

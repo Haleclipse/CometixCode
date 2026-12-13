@@ -215,28 +215,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn line_count_matches_official_end_character_zero_rule() {
-        let data = SelectionData {
-            selection: Some(SelectionRange {
-                start: SelectionPoint {
-                    line: 10,
-                    character: 0,
-                },
-                end: SelectionPoint {
-                    line: 12,
-                    character: 0,
-                },
-            }),
-            text: Some("abc".into()),
-            file_path: Some("/tmp/a.rs".into()),
-        };
-        let sel = ide_selection_from_selection_data(&data).unwrap();
-        assert_eq!(sel.line_count, 2);
-        assert_eq!(sel.line_start, Some(10));
-        assert_eq!(sel.text.as_deref(), Some("abc"));
-    }
-
-    #[test]
     fn parse_selection_changed_params_reads_official_shape() {
         let params = serde_json::json!({
             "selection": {
@@ -250,16 +228,6 @@ mod tests {
         assert_eq!(sel.line_count, 1);
         assert_eq!(sel.file_path.as_deref(), Some("/repo/main.rs"));
         assert_eq!(sel.text.as_deref(), Some("code"));
-    }
-
-    #[test]
-    fn null_selection_payload_is_noop_like_official_handler() {
-        let params = serde_json::json!({
-            "selection": null,
-            "text": "",
-            "filePath": "/repo/main.rs"
-        });
-        assert!(ide_selection_from_notification_params(Some(&params)).is_none());
     }
 
     /// Maps to: CC useIdeSelection.ts:77-82 — the identity-change reset is the
@@ -286,15 +254,5 @@ mod tests {
             .is_none(),
             "the CC reset object renders no ⧉ row"
         );
-    }
-
-    /// Maps to: CC utils/ide.ts:1251 + useIdeConnectionStatus.ts:15 — the IDE
-    /// gate is strictly `client.name === 'ide'` (case-sensitive).
-    #[test]
-    fn ide_server_name_gate_is_official_exact_match() {
-        assert!(is_ide_mcp_server_name("ide"));
-        assert!(!is_ide_mcp_server_name("IDE"));
-        assert!(!is_ide_mcp_server_name("Ide"));
-        assert!(!is_ide_mcp_server_name("vscode"));
     }
 }

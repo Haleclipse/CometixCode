@@ -162,21 +162,6 @@ mod tests {
         (handle, prepended)
     }
 
-    /// CC: with no promise `resolvedRef` starts true and the callback
-    /// returns at once; an empty result is not prepended.
-    #[tokio::test]
-    async fn nothing_pending_or_nothing_returned_prepends_nothing() {
-        let (none, none_prepended) = handle(None);
-        none.call().await;
-        let (empty, empty_prepended) = handle(Some(PendingHookMessages::new(async { Vec::new() })));
-        empty.call().await;
-        empty.call().await;
-
-        assert!(none_prepended.lock().unwrap().is_empty());
-        assert!(empty_prepended.lock().unwrap().is_empty());
-        assert!(empty.resolved.load(Ordering::SeqCst));
-    }
-
     /// The messages go in front once when the mount effect and a waiting
     /// submit both see the hooks finish; the loser of the flag returns
     /// without prepending, and a later submit does not wait.

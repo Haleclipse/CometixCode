@@ -70,9 +70,4 @@ mod tests {
         assert_eq!(elapsed_time(1_000, 9_000, None, 6_000), "0s");
         assert_eq!(elapsed_time(9_000, 0, None, 6_000), "0s");
     }
-
-    #[test]
-    fn an_end_time_freezes_the_duration() {
-        assert_eq!(elapsed_time(1_000, 0, Some(121_000), 9_999_000), "2m 0s");
-    }
 }

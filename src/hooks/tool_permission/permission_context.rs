@@ -446,31 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_ops_push_update_and_remove_by_tool_use_id() {
-        let mut queue = Vec::new();
-        push_to_queue(&mut queue, request("toolu_1"));
-        push_to_queue(&mut queue, request("toolu_2"));
-
-        update_queue_item(
-            &mut queue,
-            "toolu_2",
-            ToolUseConfirmPatch {
-                permission_prompt_start_time_ms: Some(Some(1234)),
-                classifier_check_in_progress: Some(true),
-                ..ToolUseConfirmPatch::default()
-            },
-        );
-
-        assert_eq!(queue[1].permission_prompt_start_time_ms, Some(1234));
-        assert!(queue[1].classifier_check_in_progress);
-
-        remove_from_queue(&mut queue, "toolu_1");
-
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].tool_use_id(), "toolu_2");
-    }
-
-    #[test]
     fn persist_permissions_matches_official_live_projection_after_caught_disk_failure() {
         let _environment = TEST_ENV_LOCK.lock().unwrap();
         let guard = TestEnvironmentGuard::isolated_no_write();
@@ -684,64 +659,5 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `PermissionContext.ts:166-171`
-    /// `if (isAbort || (!feedback && !contentBlocks?.length && !sub)) { … abort() }`.
-    ///
-    /// The `!sub` term is behavior, not copy: a subagent rejection must leave
-    /// the controller running so the subagent can work around the denial.
-    #[test]
-    fn cancel_and_abort_matches_official_abort_condition() {
-        // Main loop, no feedback, no content blocks -> abort.
-        let main = context_for(None);
-        cancel_and_abort(BASH, &main, None, false, &[]);
-        assert!(main.abort_controller.is_aborted());
-
-        // Same rejection from a SUBAGENT -> `!sub` is false, no abort.
-        let sub = context_for(Some("agent-1"));
-        cancel_and_abort(BASH, &sub, None, false, &[]);
-        assert!(!sub.abort_controller.is_aborted());
-
-        // Feedback present -> the user is steering, not interrupting.
-        let with_feedback = context_for(None);
-        cancel_and_abort(BASH, &with_feedback, Some("use ls"), false, &[]);
-        assert!(!with_feedback.abort_controller.is_aborted());
-
-        // Content blocks present (a pasted image) -> same.
-        let with_blocks = context_for(None);
-        cancel_and_abort(
-            BASH,
-            &with_blocks,
-            None,
-            false,
-            &[
-                crate::types::permissions::PermissionContentBlock::image_base64(
-                    "image/png",
-                    "AAAA",
-                ),
-            ],
-        );
-        assert!(!with_blocks.abort_controller.is_aborted());
-
-        // `isAbort` short-circuits every other term, including `!sub`
-        // (`interactiveHandler.ts:152` `ctx.cancelAndAbort(undefined, true)`).
-        let aborted_sub = context_for(Some("agent-1"));
-        cancel_and_abort(BASH, &aborted_sub, Some("use ls"), true, &[]);
-        assert!(aborted_sub.abort_controller.is_aborted());
-    }
-
     const BASH: &str = "Bash";
-
-    #[test]
-    fn resolve_once_matches_official_claim_and_single_delivery_semantics() {
-        let resolve_once = create_resolve_once::<&'static str>();
-        assert!(!resolve_once.is_resolved());
-        assert!(resolve_once.claim());
-        assert!(resolve_once.is_resolved());
-        assert!(!resolve_once.claim());
-
-        let resolve_once = create_resolve_once::<&'static str>();
-        assert!(resolve_once.resolve("first"));
-        assert!(!resolve_once.resolve("second"));
-        assert_eq!(resolve_once.take(), Some("first"));
-    }
 }

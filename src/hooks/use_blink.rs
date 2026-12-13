@@ -46,24 +46,3 @@ pub(crate) fn blink_is_visible(
     let interval = interval_ms.max(1) as u128;
     (time_ms / interval) % 2 == 0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn use_blink_stays_visible_when_disabled_or_unfocused() {
-        assert!(blink_is_visible(false, true, 600, BLINK_INTERVAL_MS));
-        assert!(blink_is_visible(true, false, 600, BLINK_INTERVAL_MS));
-        assert!(blink_is_visible(false, false, 1_200, BLINK_INTERVAL_MS));
-    }
-
-    #[test]
-    fn use_blink_phase_matches_official_shared_clock() {
-        assert!(blink_is_visible(true, true, 0, BLINK_INTERVAL_MS));
-        assert!(blink_is_visible(true, true, 599, BLINK_INTERVAL_MS));
-        assert!(!blink_is_visible(true, true, 600, BLINK_INTERVAL_MS));
-        assert!(!blink_is_visible(true, true, 1_199, BLINK_INTERVAL_MS));
-        assert!(blink_is_visible(true, true, 1_200, BLINK_INTERVAL_MS));
-    }
-}

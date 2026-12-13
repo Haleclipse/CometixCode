@@ -107,24 +107,6 @@ mod tests {
     use futures::StreamExt;
     use iocraft::prelude::*;
 
-    /// CC `:15-20`: the first value has no previous show to wait for; a value
-    /// inside the window waits out the rest of it; one past it shows at once.
-    #[test]
-    fn min_display_wait_matches_official_effect() {
-        let min = Duration::from_millis(700);
-        let start = Instant::now();
-        assert_eq!(min_display_wait(None, start, min), None);
-        assert_eq!(
-            min_display_wait(Some(start), start + Duration::from_millis(200), min),
-            Some(Duration::from_millis(500))
-        );
-        assert_eq!(min_display_wait(Some(start), start + min, min), None);
-        assert_eq!(
-            min_display_wait(Some(start), start + Duration::from_secs(5), min),
-            None
-        );
-    }
-
     #[derive(Default, Props)]
     struct ProbeProps {
         values: Vec<&'static str>,

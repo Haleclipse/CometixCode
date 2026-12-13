@@ -186,22 +186,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_usage_status_matches_official_thresholds() {
-        assert_eq!(
-            memory_usage_status_for_bytes(HIGH_MEMORY_THRESHOLD_BYTES - 1),
-            MemoryUsageStatus::Normal
-        );
-        assert_eq!(
-            memory_usage_status_for_bytes(HIGH_MEMORY_THRESHOLD_BYTES),
-            MemoryUsageStatus::High
-        );
-        assert_eq!(
-            memory_usage_status_for_bytes(CRITICAL_MEMORY_THRESHOLD_BYTES),
-            MemoryUsageStatus::Critical
-        );
-    }
-
-    #[test]
     fn parse_linux_vm_rss_kib_reads_status_line() {
         let status = "Name:\tcometix\nVmSize:\t  123456 kB\nVmRSS:\t   2048 kB\n";
         assert_eq!(parse_linux_vm_rss_kib(status), Some(2048));

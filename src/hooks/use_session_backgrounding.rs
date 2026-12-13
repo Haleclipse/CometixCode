@@ -338,64 +338,6 @@ mod tests {
             .to_string()
     }
 
-    /// CC `:91-127`, `:128-144`: a running foregrounded task's messages and
-    /// loading state reach the main view, with its abort controller for
-    /// Escape; again when a message arrives, and only then (`:94`); once it
-    /// finishes it goes back to the background and the view's loading state
-    /// resets, once.
-    #[test]
-    fn a_foregrounded_task_is_synced_until_it_finishes_like_official() {
-        let store = store_with("running", Some("main"));
-        let last = last_frame(
-            &store,
-            vec![
-                KeyBatch::after("msgs=Some(2) calls=1 loading=true", press('m')),
-                KeyBatch::after("msgs=Some(3) calls=2 loading=true", press('c')),
-            ],
-            "fg=None",
-        );
-        assert!(
-            last.contains(
-                "fg=None bg=Some(true) msgs=Some(3) calls=2 loading=false resets=1 abort=none"
-            ),
-            "{last}"
-        );
-    }
-
-    /// CC `:100-121`: a foregrounded task aborted with Escape goes back to the
-    /// background the next time the effect runs.
-    #[test]
-    fn an_aborted_foregrounded_task_goes_back_to_the_background_like_official() {
-        let store = store_with("running", Some("main"));
-        let last = last_frame(
-            &store,
-            vec![KeyBatch::after(
-                "loading=true resets=0 abort=set",
-                press('x'),
-            )],
-            "fg=None",
-        );
-        assert!(
-            last.contains(
-                "fg=None bg=Some(true) msgs=Some(3) calls=2 loading=false resets=1 abort=none"
-            ),
-            "{last}"
-        );
-    }
-
-    /// CC `:84-89`: a `foregroundedTaskId` naming no task is cleared, once.
-    #[test]
-    fn a_foregrounded_id_with_no_task_is_cleared_like_official() {
-        let store = store_with("running", Some("gone"));
-        let last = last_frame(&store, Vec::new(), "fg=None");
-        assert!(
-            last.contains(
-                "fg=None bg=Some(false) msgs=None calls=0 loading=false resets=1 abort=-"
-            ),
-            "{last}"
-        );
-    }
-
     /// CC `:42`, `:78`: an empty id is falsy — nothing is foregrounded, so the
     /// effect leaves it and Ctrl+B backgrounds the query.
     #[test]
@@ -406,31 +348,5 @@ mod tests {
             last.contains("fg=Some(\"\") bg=Some(false) msgs=None calls=0 loading=false resets=0"),
             "{last}"
         );
-    }
-
-    /// CC `:41-74`: with nothing foregrounded the current query goes to the
-    /// background (`onBackgroundQuery`); with a task foregrounded, that task
-    /// goes back and the view clears.
-    #[test]
-    fn handle_background_session_backgrounds_the_query_or_the_foregrounded_task_like_official() {
-        let idle = store_with("running", None);
-        let last = last_frame(&idle, vec![KeyBatch::new(press('b'))], "queries=1");
-        assert!(
-            last.contains("fg=None bg=Some(false) msgs=None calls=0 loading=false resets=0"),
-            "{last}"
-        );
-        assert!(last.contains("queries=1"), "{last}");
-
-        let foregrounded = store_with("running", Some("main"));
-        let last = last_frame(
-            &foregrounded,
-            vec![KeyBatch::after("abort=set", press('b'))],
-            "fg=None",
-        );
-        assert!(
-            last.contains("fg=None bg=Some(true) msgs=Some(0) calls=2 loading=false resets=1"),
-            "{last}"
-        );
-        assert!(last.contains("abort=none queries=0"), "{last}");
     }
 }

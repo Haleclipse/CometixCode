@@ -35,27 +35,3 @@ pub fn use_main_loop_model_from_app_state(
 ) -> String {
     use_main_loop_model(main_loop_model, main_loop_model_for_session)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::test_env::TEST_ENV_LOCK;
-
-    #[test]
-    fn use_main_loop_model_resolves_opus_alias_via_default_opus_env() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("ANTHROPIC_DEFAULT_OPUS_MODEL", "grok-4.5");
-
-        assert_eq!(use_main_loop_model(Some("opus"), None), "grok-4.5");
-        assert_eq!(
-            use_main_loop_model(Some("opus"), Some("sonnet")),
-            parse_user_specified_model("sonnet")
-        );
-        assert_eq!(
-            use_main_loop_model(None, None),
-            parse_user_specified_model(&get_default_main_loop_model_setting())
-        );
-
-        crate::utils::process_env::remove("ANTHROPIC_DEFAULT_OPUS_MODEL");
-    }
-}

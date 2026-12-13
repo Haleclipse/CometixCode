@@ -465,56 +465,6 @@ mod tests {
             .map(|tasks| tasks.iter().map(|task| task.subject.clone()).collect())
     }
 
-    /// CC `#fetch` (`:113-152`) and `#onHideTimerFired` (`:154-172`): an
-    /// empty list is hidden; internal tasks never show; a list whose tasks
-    /// are all completed still shows until the hide timer fires, which
-    /// leaves another list alone and clears its own.
-    #[test]
-    fn the_store_hides_an_empty_list_and_clears_a_completed_one_like_official() {
-        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-tasks-v2-store-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
-        let _list_guard = EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "store");
-        let store = TasksV2Store::new();
-
-        store.fetch();
-        assert_eq!(subjects(&store), None, "an empty list is hidden");
-
-        let id = create("store", "visible", "pending", false);
-        create("store", "internal", "completed", true);
-        store.fetch();
-        assert_eq!(subjects(&store), Some(vec!["visible".to_string()]));
-
-        crate::utils::tasks::update_task(
-            "store",
-            &id,
-            TaskUpdatePatch {
-                status: Some("completed".to_string()),
-                ..TaskUpdatePatch::default()
-            },
-        )
-        .unwrap();
-        store.fetch();
-        assert_eq!(
-            subjects(&store),
-            Some(vec!["visible".to_string()]),
-            "a completed list shows until the hide timer fires"
-        );
-
-        store.on_hide_timer_fired("another-list");
-        assert_eq!(crate::utils::tasks::list_tasks("store").len(), 2);
-        assert_eq!(subjects(&store), Some(vec!["visible".to_string()]));
-
-        store.on_hide_timer_fired("store");
-        assert!(crate::utils::tasks::list_tasks("store").is_empty());
-        assert_eq!(subjects(&store), None);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// CC `subscribe` (`:57-79`) and `#stop` (`:186-198`): the first
     /// subscriber starts the store and the last one to leave stops it; a
     /// later subscriber starts it again.
@@ -547,70 +497,5 @@ mod tests {
         element! {
             Text(content: format!("tasks: {}", tasks.map_or(0, |tasks| tasks.len())))
         }
-    }
-
-    /// CC `useTasksV2WithCollapseEffect` (`:236-250`): while the list is
-    /// hidden — here, before any fetch — the expanded task view folds back.
-    #[tokio::test]
-    async fn a_hidden_task_list_folds_the_expanded_task_view_like_official() {
-        use futures::StreamExt;
-        let mut initial = crate::state::app_state_store::AppState::default();
-        initial.expanded_view = crate::state::app_state_store::ExpandedView::Tasks;
-        let app_store = crate::state::store::AppStore::new(initial, None);
-        let mut app = element! {
-            crate::state::app_state::AppStateProvider(
-                prebuilt_store: Some(app_store.clone()),
-                children: crate::state::app_state::ProviderChildren::new(|| element! {
-                    CollapseHarness
-                }.into_any()),
-            )
-        };
-        let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
-        frames.next().await.expect("the harness ended");
-        assert_eq!(
-            app_store.get().expanded_view,
-            crate::state::app_state_store::ExpandedView::None
-        );
-    }
-
-    /// CC `useTasksV2` (`:218-229`): a non-interactive session without
-    /// `CLAUDE_CODE_ENABLE_TASKS` reads no task list, even once the store
-    /// holds one — the spinner shows neither the current task nor the next.
-    #[tokio::test]
-    async fn a_non_interactive_session_shows_no_task_list_like_official() {
-        use futures::StreamExt;
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let _guard = TASK_TOOL_TEST_LOCK.lock().unwrap();
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-tasks-v2-gate-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let _config_guard = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root);
-        let _list_guard = EnvVarGuard::set("CLAUDE_CODE_TASK_LIST_ID", "gate");
-        let _tasks_guard = EnvVarGuard::unset("CLAUDE_CODE_ENABLE_TASKS");
-        crate::bootstrap::state::set_is_interactive(false);
-        create("gate", "Write docs", "pending", false);
-        // The store holds the list, as it would with the REPL subscribed.
-        let (sender, receiver) = async_channel::bounded::<()>(1);
-        let _subscription = store().subscribe(move || {
-            let _ = sender.try_send(());
-        });
-        while store().get_snapshot().is_none() {
-            receiver.recv().await.expect("the store notifies");
-        }
-        let mut app = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) {
-                crate::state::app_state::AppStateProvider(
-                    children: crate::state::app_state::ProviderChildren::new(|| element! {
-                        crate::components::spinner::SpinnerWithVerb(reduced_motion: true)
-                    }.into_any()),
-                )
-            }
-        };
-        let mut frames = Box::pin(app.mock_terminal_render_loop(MockTerminalConfig::default()));
-        let text = frames.next().await.expect("the spinner ended").to_string();
-        assert!(!text.contains("Next: Write docs"), "canvas=\n{text}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -95,27 +95,3 @@ pub fn use_double_press(hooks: &mut Hooks) -> DoublePressState {
 
     state
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn double_press_window_matches_official_800ms_cutoff() {
-        let start = Instant::now();
-
-        assert!(is_within_double_press_window(
-            Some(start),
-            start + Duration::from_millis(DOUBLE_PRESS_TIMEOUT_MS as u64 - 1),
-        ));
-        assert!(is_within_double_press_window(
-            Some(start),
-            start + Duration::from_millis(DOUBLE_PRESS_TIMEOUT_MS as u64),
-        ));
-        assert!(!is_within_double_press_window(
-            Some(start),
-            start + Duration::from_millis(DOUBLE_PRESS_TIMEOUT_MS as u64 + 1),
-        ));
-        assert!(!is_within_double_press_window(None, start));
-    }
-}

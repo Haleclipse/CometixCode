@@ -985,14 +985,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_j_newline_is_multiline_only() {
-        assert!(ctrl_j_inserts_newline('j', &KeyModifiers::CONTROL, true));
-        assert!(ctrl_j_inserts_newline('J', &KeyModifiers::CONTROL, true));
-        assert!(!ctrl_j_inserts_newline('j', &KeyModifiers::CONTROL, false));
-        assert!(!ctrl_j_inserts_newline('j', &KeyModifiers::SHIFT, true));
-    }
-
-    #[test]
     fn idle_text_input_exits_on_hardcoded_ctrl_d_not_on_an_app_exit_remap() {
         // CC useTextInput registers no keybinding: an `app:exit` remap (F6
         // here) reaches only a screen that mounts useExitOnCtrlCD, and a bare

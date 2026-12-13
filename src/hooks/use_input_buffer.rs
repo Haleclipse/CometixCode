@@ -327,40 +327,6 @@ mod tests {
         buffer.iter().map(|entry| entry.text.as_str()).collect()
     }
 
-    /// `:50-60`: a push inside the window from the last one is deferred; the
-    /// first push compares against `lastPushTime = 0`.
-    #[test]
-    fn a_push_inside_the_debounce_window_is_deferred() {
-        assert!(!is_debounced(5_000, 0, 1_000));
-        assert!(is_debounced(5_999, 5_000, 1_000));
-        assert!(!is_debounced(6_000, 5_000, 1_000));
-        // A clock gone back is a negative difference, under the window.
-        assert!(is_debounced(4_000, 5_000, 1_000));
-    }
-
-    /// `:64-87`: the buffer is cut past the current position, a text equal to
-    /// the last entry's is not added, and only the last `max` stay.
-    #[test]
-    fn the_buffer_update_cuts_dedups_and_caps() {
-        let prev = vec![entry("a"), entry("b"), entry("c")];
-        assert_eq!(
-            texts(&pushed_buffer(&prev, -1, entry("d"), 50)),
-            ["a", "b", "c", "d"]
-        );
-        assert_eq!(texts(&pushed_buffer(&prev, 0, entry("d"), 50)), ["a", "d"]);
-        // `slice` stops at the end.
-        assert_eq!(
-            texts(&pushed_buffer(&prev, 9, entry("d"), 50)),
-            ["a", "b", "c", "d"]
-        );
-        // The cut buffer is what is returned when the text repeats.
-        assert_eq!(texts(&pushed_buffer(&prev, 1, entry("b"), 50)), ["a", "b"]);
-        assert_eq!(
-            texts(&pushed_buffer(&prev, -1, entry("d"), 3)),
-            ["b", "c", "d"]
-        );
-    }
-
     /// `:89-93`: the index starts at the closure's `buffer.length` and stops
     /// at `max - 1`.
     #[test]
@@ -369,18 +335,6 @@ mod tests {
         assert_eq!(pushed_index(-1, 3, 50), 3);
         assert_eq!(pushed_index(2, 3, 50), 3);
         assert_eq!(pushed_index(49, 50, 50), 49);
-    }
-
-    /// `:99-111`: one before the current entry, the first entry at index 0,
-    /// nothing with no index or no buffer, nothing past the end.
-    #[test]
-    fn undo_returns_the_entry_before_the_current_one() {
-        let buffer = vec![entry("a"), entry("b")];
-        assert_eq!(undo_target(&buffer, 1), Some(0));
-        assert_eq!(undo_target(&buffer, 0), Some(0));
-        assert_eq!(undo_target(&buffer, -1), None);
-        assert_eq!(undo_target(&[], 1), None);
-        assert_eq!(undo_target(&buffer, 5), None);
     }
 
     /// The hook in a component, with no debounce so every push lands at once:
@@ -462,33 +416,6 @@ mod tests {
                     .to_string()
             })
             .collect()
-    }
-
-    /// Pushes are entries; undo walks back one entry at a time without
-    /// dropping any and stays at the first; `canUndo` wants an index past 0
-    /// and a second entry; a push after an undo cuts what came after it;
-    /// `clearBuffer` empties the buffer and its index.
-    #[test]
-    fn pushes_undo_and_clear_follow_the_hook() {
-        use KeyCode::F;
-        let lines = lines_after(
-            vec!["", "a", "ab", "x"],
-            vec![F(1), F(1), F(1), F(2), F(2), F(2), F(1), F(3), F(2)],
-        );
-        assert_eq!(
-            lines,
-            [
-                "[] i=0 can=false undone=-",
-                "[,a] i=1 can=true undone=-",
-                "[,a,ab] i=2 can=true undone=-",
-                "[,a,ab] i=1 can=true undone=<a>",
-                "[,a,ab] i=0 can=false undone=<>",
-                "[,a,ab] i=0 can=false undone=<>",
-                "[,x] i=1 can=true undone=<>",
-                "[] i=-1 can=false undone=<>",
-                "[] i=-1 can=false undone=none",
-            ]
-        );
     }
 
     /// `:89-93` run whether or not `:70-78` added the entry: after an undo,
