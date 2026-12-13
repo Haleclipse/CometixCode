@@ -2333,6 +2333,28 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, PinnedProjectDir, TEST_ENV_LOCK};
     use std::path::Path;
 
+    /// The four sandbox gates read the keys CC writes to the shared
+    /// `settings.json` (`sandbox.enabled`, `autoAllowBashIfSandboxed`,
+    /// `allowUnsandboxedCommands`, `failIfUnavailable`). Each is a JSON pointer
+    /// literal; a misspelled one would fall back to its default without a
+    /// word, and `allowUnsandboxedCommands` defaults to `true`.
+    #[test]
+    fn sandbox_setting_gates_read_the_official_settings_keys() {
+        let settings: SettingsJson = serde_json::from_value(serde_json::json!({
+            "sandbox": {
+                "enabled": true,
+                "autoAllowBashIfSandboxed": false,
+                "allowUnsandboxedCommands": false,
+                "failIfUnavailable": true
+            }
+        }))
+        .unwrap();
+        assert!(get_sandbox_enabled_setting(&settings));
+        assert!(!is_auto_allow_bash_if_sandboxed_enabled(&settings));
+        assert!(!are_unsandboxed_commands_allowed(&settings));
+        assert!(is_sandbox_required(&settings));
+    }
+
     /// Expected values from sandbox-runtime 0.0.44's own `isSymlinkOutsideBoundary`
     /// and `globToRegex`, run under Node 24 and Bun (identical).
     #[test]
