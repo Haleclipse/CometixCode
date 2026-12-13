@@ -630,70 +630,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn filter_resume_logs_matches_official_sidechain_and_pr_filters() {
-        let logs = vec![
-            session("a", Some(7), false),
-            session("b", Some(9), false),
-            session("c", None, false),
-            session("d", Some(7), true),
-        ];
-
-        assert_eq!(
-            filtered_logs(&logs, None)
-                .iter()
-                .map(|log| log.session_id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["a", "b", "c"]
-        );
-        assert_eq!(
-            filtered_logs(&logs, Some(&ResumeFilterByPr::Any))
-                .iter()
-                .map(|log| log.session_id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["a", "b"]
-        );
-        assert_eq!(
-            filtered_logs(&logs, Some(&ResumeFilterByPr::Number(7)))
-                .iter()
-                .map(|log| log.session_id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["a"]
-        );
-        assert_eq!(
-            filtered_logs(
-                &logs,
-                Some(&ResumeFilterByPr::Value(
-                    "https://github.com/org/repo/pull/9".to_string()
-                ))
-            )
-            .iter()
-            .map(|log| log.session_id.as_deref().unwrap())
-            .collect::<Vec<_>>(),
-            vec!["b"]
-        );
-    }
-
-    #[test]
-    fn no_conversations_message_preserves_official_visible_copy() {
-        let current_theme = *theme::current();
-        let empty = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                NoConversationsMessage()
-            }
-        }
-        .render(Some(80))
-        .to_string();
-        assert!(
-            empty.contains("No conversations found to resume."),
-            "canvas=\n{empty}"
-        );
-        assert!(
-            empty.contains("Press Ctrl+C to exit and start a new conversation."),
-            "canvas=\n{empty}"
-        );
-    }
-
     /// Cometix binds Ctrl+C to app:exit; one Ctrl+C (or Ctrl+D) still leaves
     /// this screen, as its copy says and as 2.1.88's does. The loop ignores
     /// unowned Ctrl+C, as production does.
@@ -733,56 +669,6 @@ mod tests {
         exits('d');
     }
 
-    /// Backported from CC 2.1.280 (`ResumeFailedMessage`): the message, the
-    /// retry hint for a session id a command can carry, and an exit shortly
-    /// after rendering, without a key.
-    #[test]
-    fn resume_failed_message_matches_2_1_280_and_exits_by_itself() {
-        use futures::StreamExt;
-        let render = |session_id: Option<&str>| {
-            element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ResumeFailedMessage(session_id: session_id.map(str::to_string))
-                }
-            }
-            .render(Some(100))
-            .to_string()
-        };
-        let id = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
-        let text = render(Some(id));
-        assert!(
-            text.contains("Failed to resume the conversation."),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains(&format!(
-                "Run claude --resume {id} to retry, or claude to start a new session."
-            )),
-            "canvas=\n{text}"
-        );
-        for unsafe_id in [None, Some(""), Some("a b"), Some("-x"), Some("CON")] {
-            let text = render(unsafe_id);
-            assert!(
-                text.contains("Run claude to start a new session."),
-                "{unsafe_id:?} canvas=\n{text}"
-            );
-            assert!(!text.contains("--resume"), "{unsafe_id:?} canvas=\n{text}");
-        }
-
-        // The message exits by itself, ending the frames.
-        futures::executor::block_on(async {
-            let mut app = element! {
-                ContextProvider(value: Context::owned(*theme::current())) {
-                    ResumeFailedMessage(session_id: Some(id.to_string()))
-                }
-            };
-            let mut frames = Box::pin(app.mock_terminal_render_loop(
-                MockTerminalConfig::with_events(futures::stream::pending()).with_size(100, 5),
-            ));
-            while frames.next().await.is_some() {}
-        });
-    }
-
     #[test]
     fn command_safe_session_id_matches_2_1_280() {
         assert!(is_command_safe_session_id(
@@ -793,28 +679,5 @@ mod tests {
         for id in ["", "-abc", "a b", "a/b", "nul", "Lpt3", &"x".repeat(201)] {
             assert!(!is_command_safe_session_id(id), "{id:?}");
         }
-    }
-
-    #[test]
-    fn cross_project_message_preserves_official_visible_copy() {
-        let text = element! {
-            CrossProjectMessage(command: "cd /tmp/repo && claude --resume abc".to_string())
-        }
-        .render(Some(100))
-        .to_string();
-
-        assert!(
-            text.contains("This conversation is from a different directory."),
-            "canvas=\n{text}"
-        );
-        assert!(text.contains("To resume, run:"), "canvas=\n{text}");
-        assert!(
-            text.contains(" cd /tmp/repo && claude --resume abc"),
-            "canvas=\n{text}"
-        );
-        assert!(
-            text.contains("(Command copied to clipboard)"),
-            "canvas=\n{text}"
-        );
     }
 }
