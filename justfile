@@ -235,6 +235,16 @@ unhost := 'env -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES 
 fence := justfile_directory() / "tests/fixtures/fence-bin"
 nt := 'cargo nextest run --lib --no-fail-fast'
 
+# Every build and test recipe below runs its command through this wrapper,
+# which appends the run's timing to ~/.cache/cometix-timing/runs.jsonl and
+# returns the command's exit status unchanged; `just timing` summarises it.
+# The leading `env` in the test recipes takes over the variable assignments
+# that used to prefix the command, so the pinned environment is the same.
+# The public mirror carries this justfile but not scripts/; there, or on a host
+# without /usr/bin/perl, the label lands in `$0` of a plain
+# `sh -c 'exec "$@"'` and the command runs untimed.
+timed := if path_exists(justfile_directory() / "scripts/timed.pl") + path_exists("/usr/bin/perl") == "truetrue" { quote(justfile_directory() / "scripts/timed.pl") } else { "sh -c 'exec \"$@\"'" }
+
 # Rebuild generated state and serialize the one trusted project through a JSON
 # encoder; path text is never interpolated into JSON syntax.
 [private]
@@ -378,22 +388,22 @@ default:
 # No env pinning: nothing here executes a test body, so the host state the
 # test recipes pin cannot be read.
 check *args:
-    cargo check --lib --tests {{args}}
+    {{timed}} check cargo check --lib --tests {{args}}
 
 # Same, for the binary and its release profile.
 check-release *args:
-    cargo check --release {{args}}
+    {{timed}} check-release cargo check --release {{args}}
 
 # Release build of the binary — what a manual terminal smoke test runs as
 # target/release/cometix. No env pinning: nothing executes here.
 build-release *args:
-    cargo build --release {{args}}
+    {{timed}} build-release cargo build --release {{args}}
 
 # Release build with symbols (the `profiling` profile: not stripped, debug
 # info) as target/profiling/cometix — for symbolized panic backtraces from a
 # smoke run.
 build-profiling *args:
-    cargo build --profile profiling {{args}}
+    {{timed}} build-profiling cargo build --profile profiling {{args}}
 
 # rustfmt over the crate, per rustfmt.toml. `just fmt --check` only reports.
 fmt *args:
@@ -404,20 +414,22 @@ fmt *args:
 # Deny-by-default lints still fail the run. The one
 # lint enforced at deny level by this repo is `env-clippy` below.
 clippy *args:
-    cargo clippy --lib --bins --tests {{args}}
-    cargo clippy --lib --bins --tests --features anthropic_internal {{args}}
+    {{timed}} clippy cargo clippy --lib --bins --tests {{args}}
+    {{timed}} clippy-ant cargo clippy --lib --bins --tests --features anthropic_internal {{args}}
 
-# Full suite — the gate. Trustworthy, so batches no longer scope themselves to
-# the directly-touched modules.
+# Default-audience full suite. Trustworthy under per-test processes, so a run
+# is never scoped to the directly-touched modules. When it runs at all is set
+# by docs/PORTING_METHODOLOGY.md §2.6-2.7 (phase validation), not per batch.
+[doc("Default-audience full suite (nextest, host state pinned)")]
 test *args:
     @just _prep {{quote(home)}} {{quote(project)}} {{quote(scratch)}}
-    CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} {{args}}
+    {{timed}} test env CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} {{args}}
 
 # Quick substring filter: `just t state::store`
 # Extra args pass through to nextest, e.g. `just t state::store --no-capture`.
 t pattern *args:
     @just _prep {{quote(home)}} {{quote(project)}} {{quote(scratch)}}
-    CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} -E {{quote("test(/" + pattern + "/)")}} {{args}}
+    {{timed}} t env CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} -E {{quote("test(/" + pattern + "/)")}} {{args}}
 
 # Full nextest filterset: `just test-one 'binary(cometix-code) and test(foo)'`
 # Extra args pass through to nextest. Diagnostics that need a passing test's
@@ -426,13 +438,13 @@ t pattern *args:
 # producing "passes when run directly" conclusions the gate contradicts.
 test-one filter *args:
     @just _prep {{quote(home)}} {{quote(project)}} {{quote(scratch)}}
-    CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} -E {{quote(filter)}} {{args}}
+    {{timed}} test-one env CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} -E {{quote(filter)}} {{args}}
 
 # nextest does not run doctests. Pinned and fenced like the nextest recipes,
 # so a doctest that ever runs sees the same host state.
 test-doc:
     @just _prep {{quote(home)}} {{quote(project)}} {{quote(scratch)}}
-    CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} cargo test --doc
+    {{timed}} test-doc env CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} cargo test --doc
 
 # --- Anthropic-internal build profile ---------------------------------------
 #
@@ -450,26 +462,34 @@ test-doc:
 #    29  tests that exist only under the feature   — invisible to `just test`
 #
 # The 50 attribute-gated sites are the real hazard: a signature change in shared
-# code cannot break them visibly, because rustc never sees them. Run `just
-# check-ant` after any cross-cutting refactor; run `just test-ant` before
-# claiming a batch is green.
+# code cannot break them visibly, because rustc never sees them. In phase
+# validation, run `just check-ant` when the phase holds a cross-cutting
+# refactor, and `just test-ant` (or `just test-all-audiences`) before calling
+# the phase validated for both audiences.
+[doc("Type/borrow check under the anthropic_internal build")]
 check-ant *args:
-    cargo check --lib --tests --features anthropic_internal {{args}}
+    {{timed}} check-ant cargo check --lib --tests --features anthropic_internal {{args}}
 
 test-ant *args:
     @just _prep {{quote(home)}} {{quote(project)}} {{quote(scratch)}}
-    CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} --features anthropic_internal {{args}}
+    {{timed}} test-ant env CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} --features anthropic_internal {{args}}
 
 # Substring filter under the internal build: `just t-ant sandbox_permission`.
 # `test-ant *args` word-splits, so a filterset containing `(` needs this form.
 t-ant pattern:
     @just _prep {{quote(home)}} {{quote(project)}} {{quote(scratch)}}
-    CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} --features anthropic_internal -E {{quote("test(/" + pattern + "/)")}}
+    {{timed}} t-ant env CLAUDE_CONFIG_DIR={{quote(home)}} {{iso}} {{unhost}} {{nt}} --features anthropic_internal -E {{quote("test(/" + pattern + "/)")}}
 
-# Both audiences, for a release-shaped gate. Runs BOTH even when the first
-# fails — a bare `just test; just test-ant` aborts on the first non-zero exit,
-# which would silently skip the audience this recipe exists to cover.
+# Both audiences — complete acceptance in phase validation. Runs BOTH even
+# when the first fails — a bare `just test; just test-ant` aborts on the first
+# non-zero exit, which would silently skip the audience this recipe exists to
+# cover. The outer run is timed as a whole; the two inner runs are recorded
+# under it.
+[doc("Both audiences' full suites; runs the second even if the first fails")]
 test-all-audiences:
+    {{timed}} test-all-audiences just _test-all-audiences
+
+_test-all-audiences:
     #!/usr/bin/env bash
     set -uo pipefail
     rc=0
@@ -524,5 +544,5 @@ test-known-failures:
 # code go unchecked) and the default and internal feature sets; `-A warnings`
 # would also hide a clippy.toml path clippy failed to resolve.
 env-clippy:
-    cargo clippy --lib --bins -- -A warnings -D clippy::disallowed_methods
-    cargo clippy --lib --bins --features anthropic_internal -- -A warnings -D clippy::disallowed_methods
+    {{timed}} env-clippy cargo clippy --lib --bins -- -A warnings -D clippy::disallowed_methods
+    {{timed}} env-clippy-ant cargo clippy --lib --bins --features anthropic_internal -- -A warnings -D clippy::disallowed_methods

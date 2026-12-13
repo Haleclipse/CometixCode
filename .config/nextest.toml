@@ -1,5 +1,5 @@
-# nextest profile for `just test` (the gate). See the justfile header for why
-# nextest rather than `cargo test`.
+# nextest profile for the justfile's test recipes. See the justfile header for
+# why nextest rather than `cargo test`.
 #
 # A hung test must fail, not park the gate. On 2026-09-24 a single sandbox
 # proxy test (`seatbelt_routes_allowed_http_through_domain_filtering_proxy`,
@@ -7,3 +7,9 @@
 # it. Typical tests finish in ~2s; three minutes is generous headroom.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Written to target/nextest/default/junit.xml on every run. scripts/timed.pl
+# reads the run time and test counts from it, and keeps a full suite's report
+# for per-test durations.
+[profile.default.junit]
+path = "junit.xml"
