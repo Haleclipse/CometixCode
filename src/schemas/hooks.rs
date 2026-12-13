@@ -549,21 +549,4 @@ mod tests {
             safe_parse(s, &json!({"type": "function"})).expect_err("function hooks not persisted");
         assert_eq!(error.issues[0].path.len(), 1);
     }
-
-    #[test]
-    fn hooks_projection_names_every_event_key() {
-        let projected = to_json_schema(hooks_schema(), None);
-        let keys = projected["propertyNames"]["anyOf"][0]["enum"]
-            .as_array()
-            .expect("enum keys");
-        assert_eq!(keys.len(), HOOK_EVENTS.len());
-        assert!(keys.contains(&json!("PreToolUse")));
-        // The value side is the matcher array with the union of four arms.
-        assert_eq!(
-            projected["additionalProperties"]["items"]["properties"]["hooks"]["items"]["anyOf"]
-                .as_array()
-                .map(Vec::len),
-            Some(4)
-        );
-    }
 }

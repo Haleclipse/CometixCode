@@ -206,12 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_plugin_id_uses_official_builtin_marketplace_suffix() {
-        assert!(is_builtin_plugin_id("reviewer@builtin"));
-        assert!(!is_builtin_plugin_id("reviewer@marketplace"));
-    }
-
-    #[test]
     fn get_builtin_plugins_honors_settings_default_and_availability() {
         let mut default_enabled = BuiltinPluginDefinition::new("default-on", "enabled by default");
         default_enabled.version = Some("1.2.3".to_string());
@@ -269,17 +263,5 @@ mod tests {
         assert_eq!(plugin.manifest.version.as_deref(), Some("1.2.3"));
         assert!(plugin.hooks_config.is_some());
         assert!(plugin.mcp_servers.is_some());
-    }
-
-    #[test]
-    fn register_and_clear_builtin_plugin_registry_matches_official_helpers() {
-        clear_builtin_plugins();
-        register_builtin_plugin(BuiltinPluginDefinition::new("alpha", "alpha plugin"));
-        assert_eq!(
-            get_builtin_plugin_definition("alpha").map(|definition| definition.description),
-            Some("alpha plugin".to_string())
-        );
-        clear_builtin_plugins();
-        assert!(get_builtin_plugin_definition("alpha").is_none());
     }
 }

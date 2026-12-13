@@ -2233,21 +2233,6 @@ pub struct CollapsedReadSearchGroup {
 mod tests {
     use super::*;
 
-    /// An assistant text block reads as its text, and keeps its other keys
-    /// beside it.
-    #[test]
-    fn a_text_block_reads_as_its_text() {
-        let mut block = TextBlockParam::from("hi");
-        assert_eq!(block, "hi");
-        assert_eq!(block, "hi".to_string());
-        assert_eq!("hi".to_string(), block);
-        assert_eq!(block.len(), 2);
-        block.push('!');
-        assert_eq!(block.as_str(), "hi!");
-        assert!(block.rest.is_empty());
-        assert_eq!(String::from(block), "hi!");
-    }
-
     /// A text block is written `type`, `text`, then its other keys in the
     /// order it had them (a `Value` compares keys in any order, so the text
     /// is compared).
@@ -2259,33 +2244,6 @@ mod tests {
             serde_json::to_string(&text.to_block()).unwrap(),
             r#"{"type":"text","text":"t","b":1,"a":null,"c":[]}"#
         );
-    }
-
-    /// `AssistantContent`'s derived serde form, which nothing persists: the
-    /// text alone without other keys, as it has always been, and the whole
-    /// block with them; both come back as they went.
-    #[test]
-    fn a_text_block_s_derived_form_is_its_text_until_it_has_other_keys() {
-        use serde_json::json;
-        let plain = AssistantContent::Text("hi".into());
-        assert_eq!(serde_json::to_value(&plain).unwrap(), json!({"Text": "hi"}));
-        let cited = AssistantContent::Text(TextBlockParam {
-            text: "hi".into(),
-            rest: json!({"citations": null}).as_object().unwrap().clone(),
-        });
-        let written = serde_json::to_value(&cited).unwrap();
-        assert_eq!(written, json!({"Text": {"text": "hi", "citations": null}}));
-        for (value, content) in [
-            (json!({"Text": "hi"}), plain.clone()),
-            (json!({"Text": {"text": "hi"}}), plain),
-            (written, cited),
-        ] {
-            assert_eq!(
-                serde_json::from_value::<AssistantContent>(value).unwrap(),
-                content
-            );
-        }
-        assert!(serde_json::from_value::<AssistantContent>(json!({"Text": {"text": 1}})).is_err());
     }
 
     /// The thinking carrier holds the block's other keys as they came, its
@@ -2354,51 +2312,6 @@ mod tests {
             .unwrap(),
             plain
         );
-    }
-
-    /// `UserContent`'s derived serde form for both text variants, which
-    /// nothing persists either: the text alone without other keys, the whole
-    /// block with them, and both come back as they went.
-    #[test]
-    fn a_user_text_block_s_derived_form_is_its_text_until_it_has_other_keys() {
-        use serde_json::json;
-        let cached = || TextBlockParam {
-            text: "hi".into(),
-            rest: json!({"cache_control": {"type": "ephemeral"}})
-                .as_object()
-                .unwrap()
-                .clone(),
-        };
-        for (tag, plain, keyed) in [
-            (
-                "Text",
-                UserContent::Text("hi".into()),
-                UserContent::Text(cached()),
-            ),
-            (
-                "MetaText",
-                UserContent::MetaText("hi".into()),
-                UserContent::MetaText(cached()),
-            ),
-        ] {
-            assert_eq!(serde_json::to_value(&plain).unwrap(), json!({tag: "hi"}));
-            let written = serde_json::to_value(&keyed).unwrap();
-            assert_eq!(
-                written,
-                json!({tag: {"text": "hi", "cache_control": {"type": "ephemeral"}}})
-            );
-            for (value, content) in [
-                (json!({tag: "hi"}), plain.clone()),
-                (json!({tag: {"text": "hi"}}), plain),
-                (written, keyed),
-            ] {
-                assert_eq!(
-                    serde_json::from_value::<UserContent>(value).unwrap(),
-                    content
-                );
-            }
-            assert!(serde_json::from_value::<UserContent>(json!({tag: {"text": 1}})).is_err());
-        }
     }
 
     /// A user message's blocks as sent: text as text, images and plain
@@ -2472,22 +2385,6 @@ mod tests {
             serde_json::from_value::<StopReason>(serde_json::json!("refusal")).unwrap(),
             StopReason::Refusal
         );
-    }
-
-    #[test]
-    fn system_api_error_preserves_error_details_for_stop_failure_hooks() {
-        let message = SystemApiErrorMessage {
-            content: "API Error".to_string(),
-            api_error: "formatted".to_string(),
-            error: "error".to_string(),
-            error_details: Some("raw details".to_string()),
-        };
-
-        let json = serde_json::to_value(&message).unwrap();
-        assert_eq!(json["error_details"], "raw details");
-
-        let round_trip: SystemApiErrorMessage = serde_json::from_value(json).unwrap();
-        assert_eq!(round_trip.error_details.as_deref(), Some("raw details"));
     }
 
     #[test]

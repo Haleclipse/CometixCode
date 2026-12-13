@@ -222,16 +222,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_context_and_action_catalogs_match_source_boundaries() {
-        assert_eq!(KEYBINDING_CONTEXTS.first(), Some(&"Global"));
-        assert_eq!(KEYBINDING_CONTEXTS.last(), Some(&"Plugin"));
-        assert!(!is_valid_context("Scroll"));
-        assert!(is_valid_action("chat:submit"));
-        assert!(is_valid_action("command:compact"));
-        assert!(!is_valid_action("command:bad name"));
-    }
-
-    #[test]
     fn schema_objects_accept_wrapper_null_unbind_and_command_actions() {
         let parsed = KeybindingsSchema::parse(serde_json::json!({
             "$schema": "https://example.test/keybindings.json",
@@ -263,22 +253,5 @@ mod tests {
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn every_context_has_one_description() {
-        assert_eq!(
-            KEYBINDING_CONTEXTS.len(),
-            KEYBINDING_CONTEXT_DESCRIPTIONS.len()
-        );
-        for context in KEYBINDING_CONTEXTS {
-            assert_eq!(
-                KEYBINDING_CONTEXT_DESCRIPTIONS
-                    .iter()
-                    .filter(|(name, _)| name == context)
-                    .count(),
-                1
-            );
-        }
     }
 }

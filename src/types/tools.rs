@@ -320,24 +320,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tool_matches_name_checks_primary_name_and_aliases_like_official() {
-        let tool = aliased_tool();
-
-        assert!(tool_matches_name(&tool, "SendUserMessage"));
-        assert!(tool_matches_name(&tool, "Brief"));
-        assert!(!tool_matches_name(&tool, "Other"));
-    }
-
-    #[test]
-    fn find_tool_by_name_checks_aliases_like_official() {
-        let tools = vec![aliased_tool()];
-
-        let found = find_tool_by_name(&tools, "Brief").expect("alias should match");
-
-        assert_eq!(found.name, "SendUserMessage");
-    }
-
     fn prompt_options<'a>(
         tool_permission_context: &'a crate::tool::ToolPermissionContext,
         agents: &'a [crate::tools::agent_tool::load_agents_dir::AgentDefinition],

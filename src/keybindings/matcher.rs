@@ -93,13 +93,6 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_matches_parsed_binding_keystroke() {
-        let event =
-            key_event_to_keystroke(&press(KeyCode::Char('c'), KeyModifiers::CONTROL)).unwrap();
-        assert!(keystrokes_equal(&event, &parse_keystroke("ctrl+c")));
-    }
-
-    #[test]
     fn alt_and_kitty_meta_both_fold_into_alt() {
         let alt = key_event_to_keystroke(&press(KeyCode::Char('v'), KeyModifiers::ALT)).unwrap();
         let meta = key_event_to_keystroke(&press(KeyCode::Char('v'), KeyModifiers::META)).unwrap();

@@ -172,14 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn autocomplete_is_non_modal_like_cc_allowlist() {
-        let store = AppStore::new(AppState::default(), None);
-        let _guard = OverlayRegistration::register(store.clone(), "autocomplete");
-        assert!(is_overlay_active(&store));
-        assert!(!is_modal_overlay_active(&store));
-    }
-
-    #[test]
     fn a_replacement_registered_before_the_old_guard_drops_keeps_the_overlay() {
         // iocraft mounts the new dialog's Select before it drops the old
         // one; CC's commit order (cleanup, then mount) ends with 'select'

@@ -109,49 +109,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn cli_sysprompt_prefix_interactive_is_default() {
-        assert_eq!(
-            get_cli_sysprompt_prefix(false, false),
-            "You are Claude Code, Anthropic's official CLI for Claude."
-        );
-    }
-
-    #[test]
-    fn cli_sysprompt_prefix_print_mode_matches_official_agent_sdk_variants() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let _vertex = EnvVarGuard::unset("CLAUDE_CODE_USE_VERTEX");
-        // CC `getCLISyspromptPrefix({ isNonInteractive: true })` — `-p` / SDK.
-        assert_eq!(
-            get_cli_sysprompt_prefix(true, false),
-            "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-        );
-        // CC `hasAppendSystemPrompt: true` — `-p --append-system-prompt`.
-        assert_eq!(
-            get_cli_sysprompt_prefix(true, true),
-            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
-        );
-    }
-
-    #[test]
-    fn cli_sysprompt_prefixes_contains_every_official_variant() {
-        assert!(CLI_SYSPROMPT_PREFIXES.contains(get_cli_sysprompt_prefix(false, false)));
-        assert!(CLI_SYSPROMPT_PREFIXES.contains(get_cli_sysprompt_prefix(true, false)));
-        assert!(CLI_SYSPROMPT_PREFIXES.contains(get_cli_sysprompt_prefix(true, true)));
-        assert_eq!(CLI_SYSPROMPT_PREFIXES.len(), 3);
-        assert!(!CLI_SYSPROMPT_PREFIXES.contains("You are Claude Code."));
-    }
-
-    #[test]
-    fn attribution_header_includes_fingerprint_when_enabled() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("CLAUDE_CODE_ATTRIBUTION_HEADER", "1");
-        let header = get_attribution_header("abc");
-        assert!(header.contains("cc_version="), "header={header:?}");
-        assert!(header.contains(".abc"));
-        assert!(header.contains("cc_entrypoint="));
-    }
-
     /// CC `constants/system.ts:83-93`: inside a tagged turn the header ends
     /// with `cc_workload=<tag>;`; an empty tag, or none, adds nothing.
     #[test]

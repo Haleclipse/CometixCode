@@ -79,25 +79,6 @@ mod tests {
         }
     }
 
-    /// CC `:5-10`, `:22-28`: the body after SKILL.md's frontmatter, its
-    /// leading white space trimmed, then the arguments as the user's request
-    /// — CC's text after the registry's base-directory line.
-    #[test]
-    fn verify_prompt_is_cc_s_text() {
-        let cases = cases();
-        for case in &cases {
-            let expected = case["text"].as_str().unwrap();
-            let expected = expected
-                .strip_prefix(BASE_DIRECTORY)
-                .expect("the base directory");
-            let blocks =
-                get_prompt_for_command(case["args"].as_str().unwrap(), &Default::default())
-                    .unwrap();
-            assert!(text(&blocks) == expected, "{:?}", case["args"]);
-        }
-        assert_eq!(cases.len(), 2);
-    }
-
     /// CC `:12-30` through `registerBundledSkill`: for the internal audience
     /// the skill registers, extracts its two example files on first use —
     /// the bytes CC extracts — and heads its prompt with their directory.

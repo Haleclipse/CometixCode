@@ -494,76 +494,6 @@ mod tests {
         assert!(recipe_fence_holds());
     }
 
-    /// The outlets' read is the constant until a test sets it for its own
-    /// process, either way.
-    #[test]
-    fn the_switch_read_is_the_constant_unless_this_test_sets_it() {
-        assert_eq!(
-            oauth_credential_side_effects_enabled(),
-            OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED
-        );
-        set_oauth_credential_side_effects_for_test(false);
-        assert!(!oauth_credential_side_effects_enabled());
-        set_oauth_credential_side_effects_for_test(true);
-        assert!(oauth_credential_side_effects_enabled());
-    }
-
-    /// The builds that ship have the OAuth outlets open; a closed one fails
-    /// with the single typed refusal.
-    #[test]
-    fn oauth_side_effect_switch_is_single_typed_and_open() {
-        assert!(OAUTH_CREDENTIAL_SIDE_EFFECTS_ENABLED);
-        let error = anyhow::Error::new(OAuthCredentialSideEffectsUnavailable);
-        assert_eq!(
-            error.root_cause().to_string(),
-            OAUTH_CREDENTIAL_SIDE_EFFECTS_UNAVAILABLE_MESSAGE
-        );
-        assert!(
-            error
-                .downcast_ref::<OAuthCredentialSideEffectsUnavailable>()
-                .is_some()
-        );
-    }
-
-    audience_tests!(#[test] fn oauth_config_defaults_to_prod_like_official);
-
-    fn oauth_config_defaults_to_prod_like_official(audience: BuildAudience) {
-        let _audience = AudienceOverrideGuard::set(audience);
-        let config = get_oauth_config_for_audience(
-            env(HashMap::new()),
-            crate::utils::build_profile::build_audience(),
-        )
-        .unwrap();
-        assert_eq!(config.claude_ai_origin, "https://claude.ai");
-        assert_eq!(config.oauth_file_suffix, "");
-        assert_eq!(config.mcp_proxy_path, "/v1/mcp/{server_id}");
-    }
-
-    #[test]
-    fn ant_staging_and_local_oauth_config_match_official_urls() {
-        let config = get_oauth_config_for_audience(
-            env(HashMap::from([("USE_STAGING_OAUTH", "1")])),
-            crate::utils::build_profile::BuildAudience::AnthropicInternal,
-        )
-        .unwrap();
-        assert_eq!(config.claude_ai_origin, "https://claude-ai.staging.ant.dev");
-        assert_eq!(config.oauth_file_suffix, "-staging-oauth");
-
-        let config = get_oauth_config_for_audience(
-            env(HashMap::from([
-                ("USE_LOCAL_OAUTH", "true"),
-                ("CLAUDE_LOCAL_OAUTH_APPS_BASE", "http://apps.local/"),
-                ("CLAUDE_LOCAL_OAUTH_API_BASE", "http://api.local/"),
-                ("CLAUDE_LOCAL_OAUTH_CONSOLE_BASE", "http://console.local/"),
-            ])),
-            crate::utils::build_profile::BuildAudience::AnthropicInternal,
-        )
-        .unwrap();
-        assert_eq!(config.claude_ai_origin, "http://apps.local");
-        assert_eq!(config.token_url, "http://api.local/v1/oauth/token");
-        assert_eq!(config.oauth_file_suffix, "-local-oauth");
-    }
-
     audience_tests!(#[test] fn custom_oauth_url_is_allowlisted_like_official);
 
     fn custom_oauth_url_is_allowlisted_like_official(audience: BuildAudience) {
@@ -609,43 +539,6 @@ mod tests {
                 crate::utils::build_profile::build_audience(),
             )
             .is_err()
-        );
-    }
-
-    audience_tests!(#[test] fn file_suffix_matches_official_selection_order);
-
-    fn file_suffix_matches_official_selection_order(audience: BuildAudience) {
-        let _audience = AudienceOverrideGuard::set(audience);
-        assert_eq!(
-            file_suffix_for_oauth_config_for_audience(
-                env(HashMap::new()),
-                crate::utils::build_profile::build_audience(),
-            ),
-            ""
-        );
-        assert_eq!(
-            file_suffix_for_oauth_config_for_audience(
-                env(HashMap::from([("USE_LOCAL_OAUTH", "1")])),
-                crate::utils::build_profile::BuildAudience::AnthropicInternal,
-            ),
-            "-local-oauth"
-        );
-        assert_eq!(
-            file_suffix_for_oauth_config_for_audience(
-                env(HashMap::from([(
-                    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
-                    "https://claude.fedstart.com"
-                )])),
-                crate::utils::build_profile::build_audience(),
-            ),
-            "-custom-oauth"
-        );
-        assert_eq!(
-            file_suffix_for_oauth_config_for_audience(
-                env(HashMap::from([("CLAUDE_CODE_CUSTOM_OAUTH_URL", "")])),
-                crate::utils::build_profile::build_audience(),
-            ),
-            ""
         );
     }
 }

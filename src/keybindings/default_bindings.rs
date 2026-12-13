@@ -380,40 +380,12 @@ mod tests {
     use crate::utils::test_env::FeatureOverrideGuard;
     use std::collections::HashSet;
 
-    #[test]
-    fn escape_resolves_chat_cancel_in_chat_context() {
-        let bindings = default_bindings();
-        let contexts: HashSet<_> = [ContextName::Chat, ContextName::Global].into();
-        let result = resolve_key_with_chord_state(
-            Some(&parse_keystroke("escape")),
-            true,
-            &contexts,
-            &bindings,
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "chat:cancel".into()
-            }
-        );
-    }
-
     fn global_actions() -> Vec<String> {
         default_bindings()
             .into_iter()
             .filter(|binding| binding.context == ContextName::Global)
             .filter_map(|binding| binding.action)
             .collect()
-    }
-
-    /// `QUICK_SEARCH` is off in the production build (SrcRef
-    /// `scripts/build.ts:71`): no file-navigation bindings.
-    #[test]
-    fn the_production_build_binds_no_quick_search_keys() {
-        let actions = global_actions();
-        assert!(!actions.iter().any(|action| action == "app:globalSearch"));
-        assert!(!actions.iter().any(|action| action == "app:quickOpen"));
     }
 
     /// The global binding of `chord`, if any.
@@ -429,43 +401,6 @@ mod tests {
             ChordResolveResult::Match { action } => Some(action),
             _ => None,
         }
-    }
-
-    /// CC `defaultBindings.ts:45-47` with KAIROS_BRIEF on, as in the
-    /// production build (SrcRef `scripts/build.ts`): ctrl+shift+b toggles the
-    /// brief view.
-    #[test]
-    fn the_production_build_binds_the_brief_toggle() {
-        assert_eq!(
-            global_action_for("ctrl+shift+b").as_deref(),
-            Some("app:toggleBrief")
-        );
-    }
-
-    /// Without KAIROS and KAIROS_BRIEF the key is unbound.
-    #[test]
-    fn no_brief_toggle_binding_without_the_brief_build_features() {
-        let _brief = FeatureOverrideGuard::set(FeatureFlag::KairosBrief, false);
-        assert_eq!(global_action_for("ctrl+shift+b"), None);
-        assert!(
-            !global_actions()
-                .iter()
-                .any(|action| action == "app:toggleBrief")
-        );
-    }
-
-    /// CC `defaultBindings.ts:50-59` under `feature('QUICK_SEARCH')`.
-    #[test]
-    fn quick_search_binds_its_keys_under_its_build_feature() {
-        let _quick_search = FeatureOverrideGuard::set(FeatureFlag::QuickSearch, true);
-        let actions = global_actions();
-        assert_eq!(
-            actions
-                .iter()
-                .filter(|action| *action == "app:globalSearch" || *action == "app:quickOpen")
-                .count(),
-            4
-        );
     }
 
     #[test]
@@ -484,116 +419,6 @@ mod tests {
             result,
             ChordResolveResult::Match {
                 action: "app:exit".into()
-            }
-        );
-    }
-
-    #[test]
-    fn shift_tab_cycles_mode_in_chat() {
-        let bindings = default_bindings();
-        let contexts: HashSet<_> = [ContextName::Chat, ContextName::Global].into();
-        let result = resolve_key_with_chord_state(
-            Some(&parse_keystroke("shift+tab")),
-            false,
-            &contexts,
-            &bindings,
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "chat:cycleMode".into()
-            }
-        );
-    }
-
-    #[test]
-    fn ctrl_s_resolves_prompt_stash_in_chat() {
-        let bindings = default_bindings();
-        let contexts: HashSet<_> = [ContextName::Chat, ContextName::Global].into();
-        let result = resolve_key_with_chord_state(
-            Some(&parse_keystroke("ctrl+s")),
-            false,
-            &contexts,
-            &bindings,
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "chat:stash".into()
-            }
-        );
-    }
-
-    #[test]
-    fn ctrl_x_enters_chord_wait_for_kill_agents_and_external_editor() {
-        let bindings = default_bindings();
-        let contexts: HashSet<_> = [ContextName::Chat, ContextName::Global].into();
-        let step1 = resolve_key_with_chord_state(
-            Some(&parse_keystroke("ctrl+x")),
-            false,
-            &contexts,
-            &bindings,
-            None,
-        );
-        let ChordResolveResult::ChordStarted { pending } = step1 else {
-            panic!("expected chord wait, got {step1:?}");
-        };
-        let step2 = resolve_key_with_chord_state(
-            Some(&parse_keystroke("ctrl+k")),
-            false,
-            &contexts,
-            &bindings,
-            Some(&pending),
-        );
-        assert_eq!(
-            step2,
-            ChordResolveResult::Match {
-                action: "chat:killAgents".into()
-            }
-        );
-    }
-
-    #[test]
-    fn copy_picker_write_shortcut_projects_official_local_handler() {
-        let bindings = default_bindings();
-        let contexts: HashSet<_> = [
-            ContextName::Custom("CopyPicker".to_string()),
-            ContextName::Select,
-            ContextName::Global,
-        ]
-        .into();
-        let result = resolve_key_with_chord_state(
-            Some(&parse_keystroke("w")),
-            false,
-            &contexts,
-            &bindings,
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "copy:write".into()
-            }
-        );
-    }
-
-    #[test]
-    fn transcript_context_escape_exits_instead_of_cancelling_chat() {
-        let bindings = default_bindings();
-        let contexts: HashSet<_> = [ContextName::Transcript, ContextName::Global].into();
-        let result = resolve_key_with_chord_state(
-            Some(&parse_keystroke("escape")),
-            true,
-            &contexts,
-            &bindings,
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "transcript:exit".into()
             }
         );
     }

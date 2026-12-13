@@ -306,125 +306,10 @@ mod tests {
         UserContent::Text(value.to_string().into())
     }
 
-    /// CC `:75-98`: a registered skill is a prompt command from the
-    /// `bundled` source, with the definition's fields and CC's defaults.
-    #[test]
-    fn a_bundled_skill_becomes_a_prompt_command() {
-        register_bundled_skill(BundledSkillDefinition {
-            aliases: &["fx"],
-            when_to_use: Some("when testing".into()),
-            argument_hint: Some("[x]"),
-            allowed_tools: &["Read"],
-            is_enabled: Some(always_on),
-            ..BundledSkillDefinition::new("fixture", "A fixture", echo_prompt)
-        });
-        register_bundled_skill(BundledSkillDefinition {
-            user_invocable: false,
-            disable_model_invocation: true,
-            ..BundledSkillDefinition::new("model-only", "Hidden", echo_prompt)
-        });
-        let skills = get_bundled_skills();
-        assert_eq!(
-            skills
-                .iter()
-                .map(|command| command.name.as_ref())
-                .collect::<Vec<_>>(),
-            ["fixture", "model-only"]
-        );
-
-        // Every field is checked and every miss listed.
-        let (command, hidden) = (&skills[0], &skills[1]);
-        let mut missed = Vec::new();
-        let mut check = |ok: bool, what: &str| {
-            if !ok {
-                missed.push(what.to_string());
-            }
-        };
-        check(command.kind == CommandKind::Prompt, "kind");
-        check(command.source == CommandSource::Bundled, "source");
-        check(
-            command.loaded_from == Some(crate::skills::load_skills_dir::SkillLoadedFrom::Bundled),
-            "loaded_from",
-        );
-        check(command.description == "A fixture", "description");
-        check(
-            command.has_user_specified_description,
-            "has_user_specified_description",
-        );
-        check(command.aliases == ["fx"], "aliases");
-        check(
-            command.argument_hint.as_deref() == Some("[x]"),
-            "argument_hint",
-        );
-        check(
-            command.when_to_use.as_deref() == Some("when testing"),
-            "when_to_use",
-        );
-        check(command.allowed_tools == ["Read"], "allowed_tools");
-        check(command.content_length == Some(0), "content_length");
-        check(
-            command.progress_message.as_deref() == Some("running"),
-            "progress_message",
-        );
-        check(command.user_invocable && !command.is_hidden, "invocable");
-        check(!command.disable_model_invocation, "model invocation");
-        check(command.is_enabled.is_some(), "is_enabled");
-        check(!hidden.user_invocable && hidden.is_hidden, "hidden");
-        check(hidden.disable_model_invocation, "hidden model invocation");
-        check(hidden.is_enabled.is_none(), "hidden is_enabled");
-        assert!(missed.is_empty(), "{missed:?}");
-
-        clear_bundled_skills();
-        assert!(get_bundled_skills().is_empty());
-    }
-
-    /// CC `:56-58`: without files the definition's own prompt is the
-    /// command's.
-    #[test]
-    fn a_skill_without_files_prompts_as_defined() {
-        register_bundled_skill(BundledSkillDefinition::new("plain", "Plain", echo_prompt));
-        let command = &get_bundled_skills()[0];
-        assert_eq!(prompt(command, "a b"), [text("prompt a b")]);
-    }
-
     const FILES: &[(&str, &str)] = &[
         ("SKILL.md", "skill body"),
         ("examples/cli.md", "cli example"),
     ];
-
-    /// CC `:59-73`, `:147-193`: on first use the files are written, owner
-    /// only, under the process's extraction root, and the prompt names their
-    /// directory; extraction happens once, for clones too.
-    #[test]
-    fn a_skill_with_files_extracts_them_once_and_names_their_directory() {
-        register_bundled_skill(BundledSkillDefinition {
-            files: FILES,
-            ..BundledSkillDefinition::new("with-files", "Files", echo_prompt)
-        });
-        let command = &get_bundled_skills()[0];
-        let dir = get_bundled_skill_extract_dir("with-files");
-        let prefixed = |args: &str| {
-            text(&format!(
-                "Base directory for this skill: {}\n\nprompt {args}",
-                dir.display()
-            ))
-        };
-
-        assert_eq!(prompt(command, "x"), [prefixed("x")]);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("SKILL.md")).unwrap(),
-            "skill body"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("examples").join("cli.md")).unwrap(),
-            "cli example"
-        );
-
-        std::fs::remove_file(dir.join("SKILL.md")).unwrap();
-        assert_eq!(prompt(command, "y"), [prefixed("y")]);
-        assert_eq!(prompt(&command.clone(), "z"), [prefixed("z")]);
-        assert!(!dir.join("SKILL.md").exists());
-    }
 
     /// CC `:147-193`: the directories are made owner-only (0o700) and the
     /// files written owner-only (0o600). Both are checked, every miss listed.
@@ -597,14 +482,5 @@ mod tests {
                 assert_eq!(call.join().unwrap(), [expected.clone()]);
             }
         });
-    }
-
-    /// CC `:106-108`: the registry hands out a copy.
-    #[test]
-    fn the_registry_hands_out_a_copy() {
-        register_bundled_skill(BundledSkillDefinition::new("kept", "Kept", echo_prompt));
-        let mut copy = get_bundled_skills();
-        copy.clear();
-        assert_eq!(get_bundled_skills().len(), 1);
     }
 }

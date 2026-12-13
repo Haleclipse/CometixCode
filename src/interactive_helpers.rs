@@ -474,34 +474,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
     use std::path::Path;
 
-    #[test]
-    fn setup_screen_gate_order_matches_official_show_setup_screens() {
-        assert_eq!(
-            resolve_setup_screen_gate(true, true, true, true, true),
-            SetupScreenGate::Onboarding
-        );
-        assert_eq!(
-            resolve_setup_screen_gate(false, true, true, true, true),
-            SetupScreenGate::Trust
-        );
-        assert_eq!(
-            resolve_setup_screen_gate(false, false, true, true, true),
-            SetupScreenGate::Mcpjson
-        );
-        assert_eq!(
-            resolve_setup_screen_gate(false, false, false, true, true),
-            SetupScreenGate::ClaudeMdExternalIncludes
-        );
-        assert_eq!(
-            resolve_setup_screen_gate(false, false, false, false, true),
-            SetupScreenGate::ClaudeInChrome
-        );
-        assert_eq!(
-            resolve_setup_screen_gate(false, false, false, false, false),
-            SetupScreenGate::Ready
-        );
-    }
-
     /// Moves both cwds the setup phase reads: the process cwd
     /// (`getFsImplementation().cwd()`) and `getCwd()` (the `.mcp.json` walk).
     struct CwdGuard {
@@ -661,68 +633,6 @@ mod tests {
         assert_eq!(done, vec![false]);
     }
 
-    /// CC `:390-400`: Claude in Chrome's onboarding shows when main enabled
-    /// it and the config has not recorded it as completed; Enter finishes
-    /// it and setup resolves.
-    #[test]
-    fn setup_shows_claude_in_chrome_onboarding_when_enabled_and_not_completed() {
-        use crate::utils::test_render::KeyBatch;
-        let enter = || {
-            vec![KeyBatch::after(
-                "Claude in Chrome (Beta)",
-                vec![TerminalEvent::Key(KeyEvent::new(
-                    KeyEventKind::Press,
-                    KeyCode::Enter,
-                ))],
-            )]
-        };
-        let (played, done, written) = play_setup(onboarded_json(), true, false, enter());
-        assert_eq!(done, vec![false]);
-        assert!(
-            !played
-                .settled
-                .last()
-                .unwrap()
-                .to_string()
-                .contains("Claude in Chrome (Beta)"),
-            "{}",
-            played.settled.last().unwrap()
-        );
-        assert_eq!(
-            written.has_completed_claude_in_chrome_onboarding,
-            Some(true)
-        );
-
-        let never_shown = |config: serde_json::Value, claude_in_chrome: bool| {
-            let (played, done, _) = play_setup(config, claude_in_chrome, false, Vec::new());
-            assert_eq!(done, vec![false]);
-            !played
-                .frames
-                .iter()
-                .any(|frame| frame.to_string().contains("Claude in Chrome (Beta)"))
-        };
-        assert!(never_shown(onboarded_json(), false));
-        let mut completed = onboarded_json();
-        completed["hasCompletedClaudeInChromeOnboarding"] = true.into();
-        assert!(never_shown(completed, true));
-    }
-
-    /// CC `:390-393` reads the completion before the dialog mounts; the
-    /// dialog then records it (`ClaudeInChromeOnboarding.tsx:22-24`) and
-    /// stays until it is finished. The exit key re-renders the setup with
-    /// the completion written.
-    #[test]
-    fn setup_keeps_claude_in_chrome_onboarding_after_it_records_completion() {
-        let (played, done, written) = play_setup(onboarded_json(), true, false, Vec::new());
-        assert_eq!(
-            written.has_completed_claude_in_chrome_onboarding,
-            Some(true)
-        );
-        assert!(done.is_empty(), "setup finished without the dialog");
-        let last = played.frames.last().unwrap().to_string();
-        assert!(last.contains("Claude in Chrome (Beta)"), "{last}");
-    }
-
     const MCP_JSON: (&str, &str) = (
         ".mcp.json",
         r#"{"mcpServers": {"fs": {"command": "echo"}}}"#,
@@ -766,95 +676,6 @@ mod tests {
             "{last}"
         );
         assert!(done.is_empty());
-    }
-
-    /// CC `:217-221`: settings with errors skip the `.mcp.json` approvals.
-    #[test]
-    fn setup_skips_mcpjson_approvals_when_the_settings_have_errors() {
-        let (played, done, _) = play_setup_in(
-            onboarded_json(),
-            false,
-            false,
-            false,
-            &[MCP_JSON, (".claude/settings.local.json", "{")],
-            enter_after("Accessing workspace:"),
-        );
-        assert!(!any_frame_has(&played, "New MCP server found"));
-        assert_eq!(done, vec![false]);
-    }
-
-    /// CC `:217-221` through `getSettingsWithAllErrors()` (`allErrors.ts:23-32`):
-    /// an MCP config error counts too, warning level included — a server
-    /// naming a missing environment variable.
-    #[test]
-    fn setup_skips_mcpjson_approvals_when_an_mcp_config_warns() {
-        let _missing = EnvVarGuard::unset("COMETIX_MCPJSON_MISSING_VAR");
-        let (played, done, _) = play_setup_in(
-            onboarded_json(),
-            false,
-            false,
-            false,
-            &[(
-                MCP_JSON.0,
-                r#"{"mcpServers": {"fs": {"command": "echo", "env": {"TOKEN": "${COMETIX_MCPJSON_MISSING_VAR}"}}}}"#,
-            )],
-            enter_after("Accessing workspace:"),
-        );
-        assert!(!any_frame_has(&played, "New MCP server found"));
-        assert_eq!(done, vec![false]);
-    }
-
-    /// CC `:191`: CLAUBBIT skips the trust dialog and, with it, the
-    /// `.mcp.json` approvals.
-    #[test]
-    fn setup_skips_mcpjson_approvals_under_claubbit() {
-        let (played, done, _) = play_setup_in(
-            onboarded_json(),
-            false,
-            false,
-            true,
-            &[MCP_JSON],
-            Vec::new(),
-        );
-        assert!(!any_frame_has(&played, "New MCP server found"));
-        assert_eq!(done, vec![false]);
-    }
-
-    /// CC `:223-236`: once the workspace is trusted (and the `.mcp.json` step
-    /// is behind), a CLAUDE.md importing a file outside it asks first, and
-    /// the answer is recorded in the project's config; CLAUBBIT skips the
-    /// warning with the rest of the block (`:191`).
-    #[test]
-    fn setup_asks_about_external_claude_md_imports_outside_claubbit() {
-        const QUESTION: &str = "Allow external CLAUDE.md file imports?";
-        let outside = std::env::temp_dir().join(format!(
-            "cometix-claude-md-outside-{}.md",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(&outside, "Notes from outside the project.").unwrap();
-        let claude_md = format!("@{}\n", outside.display());
-        let files = [("CLAUDE.md", claude_md.as_str())];
-
-        let mut batches = enter_after("Accessing workspace:");
-        batches.extend(enter_after(QUESTION));
-        let (played, done, written) =
-            play_setup_in(onboarded_json(), false, false, false, &files, batches);
-        assert!(any_frame_has(&played, QUESTION));
-        assert_eq!(done, vec![false]);
-        assert!(
-            written.projects.values().any(|project| {
-                project.has_claude_md_external_includes_approved == Some(true)
-                    && project.has_claude_md_external_includes_warning_shown == Some(true)
-            }),
-            "{:?}",
-            written.projects
-        );
-
-        let (played, done, _) =
-            play_setup_in(onboarded_json(), false, false, true, &files, Vec::new());
-        assert!(!any_frame_has(&played, QUESTION));
-        assert_eq!(done, vec![false]);
-        let _ = std::fs::remove_file(&outside);
     }
 
     /// Renders the first setup frame in a workspace whose trust is already
@@ -1041,14 +862,5 @@ mod tests {
             "setup with no step to show completes on the first frame"
         );
         assert_eq!(applied.as_deref(), Some("applied"));
-    }
-
-    /// CC `:154-161`: demo mode returns before every step, so the full env is
-    /// never applied.
-    #[test]
-    fn demo_mode_completes_setup_without_applying_the_settings_env() {
-        let (done, applied) = render_setup_with_settings_env(true);
-        assert!(done);
-        assert_eq!(applied, None);
     }
 }

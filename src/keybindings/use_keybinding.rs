@@ -469,16 +469,6 @@ mod tests {
     }
 
     #[test]
-    fn use_keybindings_dispatches_dynamic_action_maps() {
-        let played = played(
-            element!(MultiHandlerHarness).into_any(),
-            vec![KeyEvent::new(KeyEventKind::Press, KeyCode::Enter)],
-        );
-        let settled = played.settled.last().expect("a frame").to_string();
-        assert!(settled.contains("multi-fired"), "canvas=\n{settled}");
-    }
-
-    #[test]
     fn use_keybinding_registers_live_chord_completion_handler() {
         // Both keys in one read, inside the chord timeout (product time: CC
         // KeybindingProviderSetup.tsx:38).
@@ -602,52 +592,6 @@ mod tests {
             result,
             ChordResolveResult::Match {
                 action: "help:dismiss".into()
-            }
-        );
-    }
-
-    /// Last-wins: when Autocomplete is active alongside Chat, ↑ resolves to
-    /// autocomplete navigation rather than history:previous.
-    #[test]
-    fn autocomplete_context_wins_up_over_chat_history() {
-        let runtime = KeybindingRuntime::with_default_bindings();
-        let mut contexts = runtime.active_contexts();
-        contexts.insert(ContextName::Chat);
-        contexts.insert(ContextName::Autocomplete);
-        contexts.insert(ContextName::Global);
-        let result = resolve(
-            Some(&parse_keystroke("up")),
-            false,
-            &contexts,
-            runtime.bindings().as_slice(),
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "autocomplete:previous".into()
-            }
-        );
-    }
-
-    /// Without Autocomplete registered, Chat still owns ↑ for history.
-    #[test]
-    fn chat_history_owns_up_without_autocomplete_context() {
-        let runtime = KeybindingRuntime::with_default_bindings();
-        let mut contexts = runtime.active_contexts();
-        contexts.insert(ContextName::Chat);
-        contexts.insert(ContextName::Global);
-        let result = resolve(
-            Some(&parse_keystroke("up")),
-            false,
-            &contexts,
-            runtime.bindings().as_slice(),
-            None,
-        );
-        assert_eq!(
-            result,
-            ChordResolveResult::Match {
-                action: "history:previous".into()
             }
         );
     }

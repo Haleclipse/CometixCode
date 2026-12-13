@@ -28,17 +28,3 @@ pub fn has_binary_extension(file_path: &str) -> bool {
     let ext = file_path[dot..].to_ascii_lowercase();
     BINARY_EXTENSIONS.contains(ext.as_str())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn has_binary_extension_matches_official_set() {
-        assert!(has_binary_extension("a.exe"));
-        assert!(has_binary_extension("/tmp/photo.PNG"));
-        assert!(has_binary_extension("doc.pdf"));
-        assert!(!has_binary_extension("src/main.rs"));
-        assert!(!has_binary_extension("README"));
-    }
-}

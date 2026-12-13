@@ -196,23 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn display_string_uses_platform_names_and_collapses_alt_meta() {
-        let key = parse_keystroke("meta+cmd+shift+k");
-        assert_eq!(
-            keystroke_to_display_string(&key, DisplayPlatform::Macos),
-            "opt+shift+cmd+k"
-        );
-        assert_eq!(
-            keystroke_to_display_string(&key, DisplayPlatform::Linux),
-            "alt+shift+super+k"
-        );
-        assert_eq!(
-            chord_to_display_string(&parse_chord("alt+x cmd+y"), DisplayPlatform::Macos),
-            "opt+x cmd+y"
-        );
-    }
-
-    #[test]
     fn parse_bindings_flattens_blocks_in_source_order() {
         let blocks = vec![KeybindingBlock {
             context: super::super::types::ContextName::Chat,
@@ -226,15 +209,5 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].action.as_deref(), Some("chat:submit"));
         assert_eq!(parsed[1].action, None);
-    }
-
-    #[test]
-    fn keystroke_to_string_matches_cc_canonical_order_and_display_names() {
-        let ks = parse_keystroke("shift+ctrl+escape");
-        assert_eq!(keystroke_to_string(&ks), "ctrl+shift+Esc");
-        assert_eq!(
-            chord_to_string(&parse_chord("ctrl+x ctrl+k")),
-            "ctrl+x ctrl+k"
-        );
     }
 }

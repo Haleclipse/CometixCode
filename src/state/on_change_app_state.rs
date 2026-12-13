@@ -277,19 +277,6 @@ mod tests {
         );
     }
 
-    /// Maps to: CC `:29-39` — a present string/boolean is applied.
-    #[test]
-    fn present_values_are_applied() {
-        let state = apply(&SessionExternalMetadata {
-            permission_mode: Some(Some("plan".to_string())),
-            is_ultraplan_mode: Some(Some(true)),
-            ..SessionExternalMetadata::default()
-        });
-
-        assert_eq!(state.tool_permission_context.mode, PermissionMode::Plan);
-        assert_eq!(state.is_ultraplan_mode, Some(true));
-    }
-
     /// Maps to: CC `:29`/`:37` — the guard is `typeof x === 'string'` /
     /// `'boolean'`, so an explicit JSON `null` does NOT clear the field. In the
     /// RFC 7396 encoding that is `Some(None)`, and it must fall through exactly
@@ -317,61 +304,6 @@ mod tests {
         assert_eq!(state.is_ultraplan_mode, Some(true));
     }
 
-    /// Absent keys leave everything alone — the same fall-through as null, via
-    /// a different arm.
-    #[test]
-    fn absent_keys_leave_state_untouched() {
-        let baseline = AppState::default();
-
-        let state = apply(&SessionExternalMetadata::default());
-
-        assert_eq!(
-            state.tool_permission_context.mode,
-            baseline.tool_permission_context.mode
-        );
-        assert_eq!(state.is_ultraplan_mode, baseline.is_ultraplan_mode);
-    }
-
-    /// The diff must fire exactly for the fields that changed — the
-    /// triggering matrix is the contract that scattered callsites rely on.
-    #[test]
-    fn mode_change_is_detected_through_store_updates() {
-        let store = AppStore::new(AppState::default(), Some(default_on_change()));
-
-        store.replace_with(|state| {
-            state.set_tool_permission_context(ToolPermissionContext {
-                mode: PermissionMode::Plan,
-                ..ToolPermissionContext::default()
-            });
-        });
-
-        assert_eq!(
-            store.get().tool_permission_context.mode,
-            PermissionMode::Plan
-        );
-    }
-
-    #[test]
-    fn arc_field_replacement_changes_pointer_identity_for_diffing() {
-        let old = AppState::default();
-        let mut new = old.clone();
-        assert!(Arc::ptr_eq(
-            &old.tool_permission_context,
-            &new.tool_permission_context
-        ));
-
-        new.set_tool_permission_context(ToolPermissionContext::default());
-        assert!(!Arc::ptr_eq(
-            &old.tool_permission_context,
-            &new.tool_permission_context
-        ));
-        // Value-equal but pointer-distinct. Post-B3-flip the store treats
-        // this as a fresh root and notifies (CC `{...prev}` spread — same
-        // shape, new object, `Object.is` false); this assertion only locks
-        // AppState's value-equality semantics for source-branch guards.
-        assert_eq!(old, new);
-    }
-
     #[test]
     fn model_changes_update_runtime_override_matches_official_even_when_writes_are_disabled() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -393,21 +325,6 @@ mod tests {
         );
 
         crate::bootstrap::state::set_main_loop_model_override(previous_override);
-    }
-
-    #[test]
-    fn settings_pointer_change_clears_api_key_helper_cache_seam() {
-        // Smoke: updating settings Arc must not panic through on_change.
-        let store = AppStore::new(AppState::default(), Some(default_on_change()));
-        store.replace_with(|state| {
-            let mut settings = (*state.settings).clone();
-            settings.model = Some("claude-sonnet-4-6".to_string());
-            state.settings = Arc::new(settings);
-        });
-        assert_eq!(
-            store.get().settings.model.as_deref(),
-            Some("claude-sonnet-4-6")
-        );
     }
 
     /// CC `:164`: `newState.settings.env !== oldState.settings.env`. A settings

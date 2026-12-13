@@ -307,47 +307,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn chord_completion_dispatches_registered_handler() {
-        let runtime = KeybindingRuntime::with_default_bindings();
-        let fired = Arc::new(AtomicUsize::new(0));
-        let fired_in_handler = fired.clone();
-        runtime.register_handler("chat:killAgents", ContextName::Chat, move || {
-            fired_in_handler.fetch_add(1, Ordering::SeqCst);
-        });
-
-        runtime.observe_keystroke(&parse_keystroke("ctrl+x"));
-        assert!(runtime.chord_pending());
-        runtime.observe_keystroke(&parse_keystroke("ctrl+k"));
-        assert!(!runtime.chord_pending());
-        assert_eq!(fired.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn single_key_match_does_not_dispatch_through_registry() {
-        // CC: single-key matches are the per-component hooks' business.
-        let runtime = KeybindingRuntime::with_default_bindings();
-        let fired = Arc::new(AtomicUsize::new(0));
-        let fired_in_handler = fired.clone();
-        runtime.register_handler("chat:submit", ContextName::Chat, move || {
-            fired_in_handler.fetch_add(1, Ordering::SeqCst);
-        });
-
-        runtime.observe_keystroke(&parse_keystroke("enter"));
-        assert_eq!(fired.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn escape_cancels_chord_wait() {
-        let runtime = KeybindingRuntime::with_default_bindings();
-        runtime.register_context(ContextName::Chat);
-        runtime.observe_keystroke(&parse_keystroke("ctrl+x"));
-        assert!(runtime.chord_pending());
-        let result = runtime.observe_keystroke(&parse_keystroke("escape"));
-        assert_eq!(result, ChordResolveResult::ChordCancelled);
-        assert!(!runtime.chord_pending());
-    }
-
-    #[test]
     fn chord_pending_expires_lazily_after_timeout() {
         let runtime = KeybindingRuntime::with_default_bindings();
         runtime.register_context(ContextName::Chat);

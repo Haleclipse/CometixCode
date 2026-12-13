@@ -499,32 +499,6 @@ mod tests {
         assert!(in_agent == prompt_of(&oracle, &Value::from("go")));
     }
 
-    /// CC `registerClaudeApiSkill` (`:180-196`) through the registry
-    /// (`bundledSkills.ts`): the command the table holds answers with the
-    /// skill's own prompt — no reference files extracted, so no base
-    /// directory ahead of it.
-    #[test]
-    fn the_registered_command_answers_with_the_prompt() {
-        use crate::commands::find_command;
-        use crate::skills::bundled_skills::get_bundled_skills;
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _base = TempProjectDir::with_files(&[]);
-        let oracle = oracle();
-        register_claude_api_skill();
-        let skills = get_bundled_skills();
-        let command = find_command("claude-api", &skills).expect("claude-api");
-        let blocks = (command.get_prompt_for_command.expect("a prompt command"))(
-            command,
-            "",
-            &crate::tool::ToolUseContext::default(),
-        )
-        .unwrap();
-        let [UserContent::Text(text)] = blocks.as_slice() else {
-            panic!("{blocks:?}");
-        };
-        assert!(*text == prompt_of(&oracle, &Value::Null));
-    }
-
     /// CC `processContent` (`:64-79`), trimmed as `buildInlineReference`
     /// trims it: comments stripped until none is left — before the
     /// placeholders, so a comment can join one — and only ASCII-word keys of

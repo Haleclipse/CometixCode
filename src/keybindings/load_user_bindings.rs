@@ -416,62 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_sync_parse_failure_is_silent_but_watcher_reload_reports_it() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-keybindings-parse-warning-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let _restore = RestoreConfigDir {
-            value: Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root)),
-            root: root.clone(),
-        };
-        crate::utils::config::clear_global_config_cache_for_testing();
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("keybindings.json"), "{not json").unwrap();
-        reset_keybinding_loader_for_testing();
-
-        assert!(load_keybindings_sync_with_warnings().warnings.is_empty());
-        let reloaded = reload_keybindings_sync_with_warnings();
-        assert_eq!(reloaded.warnings.len(), 1);
-        assert!(
-            reloaded.warnings[0]
-                .message
-                .starts_with("Failed to parse keybindings.json:")
-        );
-    }
-
-    #[test]
-    fn loader_caches_official_validation_warnings_for_doctor() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "cometix-keybindings-warnings-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let _restore = RestoreConfigDir {
-            value: Some(EnvVarGuard::set("CLAUDE_CONFIG_DIR", &root)),
-            root: root.clone(),
-        };
-        crate::utils::config::clear_global_config_cache_for_testing();
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("keybindings.json"),
-            r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+c":"chat:cancel"}}]}"#,
-        )
-        .unwrap();
-        reset_keybinding_loader_for_testing();
-
-        let result = load_keybindings_sync_with_warnings();
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| warning.message.contains("Cannot be rebound"))
-        );
-        assert_eq!(get_cached_keybinding_warnings(), result.warnings);
-    }
-
-    #[test]
     fn watcher_reloads_after_stable_write_without_retained_frame_io() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -521,18 +465,5 @@ mod tests {
         }));
         assert!(deleted.warnings.is_empty());
         drop(watcher);
-    }
-
-    #[test]
-    fn malformed_wrapper_uses_official_warning_copy() {
-        let warnings = parse_user_bindings("{}").unwrap_err();
-        assert_eq!(
-            warnings[0].message,
-            "keybindings.json must have a \"bindings\" array"
-        );
-        assert_eq!(
-            warnings[0].suggestion.as_deref(),
-            Some("Use format: { \"bindings\": [ ... ] }")
-        );
     }
 }

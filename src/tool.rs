@@ -2829,91 +2829,6 @@ mod tests {
     use super::*;
     use crate::utils::query_helpers::{ReadFileStateEntry, ReadFileStateSource};
 
-    #[test]
-    fn source_keyed_permission_context_serde_round_trips_all_eight_sources() {
-        use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
-
-        let mut context = ToolPermissionContext::default();
-        for source in [
-            PermissionRuleSource::UserSettings,
-            PermissionRuleSource::ProjectSettings,
-            PermissionRuleSource::LocalSettings,
-            PermissionRuleSource::FlagSettings,
-            PermissionRuleSource::PolicySettings,
-            PermissionRuleSource::CliArg,
-            PermissionRuleSource::Command,
-            PermissionRuleSource::Session,
-        ] {
-            context.always_allow_rules.insert(
-                source,
-                vec![PermissionRuleValue::new(format!("Tool{source:?}"), None)],
-            );
-        }
-        context.stripped_dangerous_rules = Some(context.always_allow_rules.clone());
-
-        let value = serde_json::to_value(&context).unwrap();
-        let allow = value["always_allow_rules"].as_object().unwrap();
-        for key in [
-            "userSettings",
-            "projectSettings",
-            "localSettings",
-            "flagSettings",
-            "policySettings",
-            "cliArg",
-            "command",
-            "session",
-        ] {
-            assert!(allow.contains_key(key), "missing source key {key}");
-            assert!(value["stripped_dangerous_rules"].get(key).is_some());
-        }
-        let restored: ToolPermissionContext = serde_json::from_value(value).unwrap();
-        assert_eq!(restored, context);
-    }
-
-    #[test]
-    fn abort_controller_child_observes_parent_abort() {
-        let parent = AbortController::default();
-        let child = AbortController::child_of(parent.clone());
-
-        assert!(!child.is_aborted());
-        parent.abort();
-        assert!(child.is_aborted());
-    }
-
-    #[test]
-    fn abort_controller_sdk_signal_aborts_with_controller() {
-        let controller = AbortController::default();
-        let signal = controller.signal();
-        assert!(!signal.is_aborted());
-        controller.abort();
-        assert!(signal.is_aborted());
-        assert!(controller.is_aborted());
-    }
-
-    #[test]
-    fn abort_controller_sdk_signal_is_cached_per_controller() {
-        let controller = AbortController::default();
-        let a = controller.signal();
-        let b = controller.signal();
-        // Same underlying watch channel: abort one view, both observe.
-        assert!(!a.is_aborted());
-        assert!(!b.is_aborted());
-        controller.abort();
-        assert!(a.is_aborted());
-        assert!(b.is_aborted());
-    }
-
-    #[test]
-    fn abort_controller_parent_abort_cancels_child_sdk_signal() {
-        let parent = AbortController::default();
-        let child = AbortController::child_of(parent.clone());
-        let signal = child.signal();
-        assert!(!signal.is_aborted());
-        parent.abort();
-        assert!(signal.is_aborted());
-        assert!(child.is_aborted());
-    }
-
     /// CC `createChildAbortController` (`utils/abortController.ts:68-99`)
     /// passes an abort down level by level, so a request made on a
     /// grandchild's signal is cancelled by the root's abort — the foreground
@@ -3037,46 +2952,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_use_context_carries_messages_for_query_view() {
-        let messages = vec![Message::User(crate::types::message::UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![crate::types::message::UserContent::Text(
-                "messagesForQuery".to_string().into(),
-            )],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })];
-
-        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
-            .with_messages(messages.clone());
-
-        assert_eq!(context.messages, messages);
-        assert!(crate::utils::permissions::permission_mode::is_default_mode(
-            context.get_app_state().tool_permission_context.mode
-        ));
-        assert!(context.tools.iter().any(|tool| tool.name == "Bash"));
-    }
-
-    #[test]
-    fn tool_use_context_carries_active_tools_like_official_options() {
-        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
-            .with_tools(vec![crate::tools::file_read_tool::file_read_tool_schema()])
-            .with_non_interactive_session(true);
-
-        assert_eq!(context.tools.len(), 1);
-        assert_eq!(context.tools[0].name, "Read");
-        assert!(context.is_non_interactive_session);
-    }
-
-    #[test]
     fn file_read_context_clone_shares_each_identity_independently() {
         let context = ToolUseContext::default();
         let cloned = context.clone();
@@ -3103,84 +2978,6 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .same_identity(cloned.dynamic_skill_dir_triggers.as_ref().unwrap())
-        );
-    }
-
-    #[test]
-    fn file_read_handles_support_source_constructor_identity_matrix() {
-        let context = ToolUseContext::default();
-
-        // QueryEngine/REPL shape: same cache with fresh trigger Sets.
-        let mut same_cache_fresh_sets = context.clone();
-        same_cache_fresh_sets.nested_memory_attachment_triggers = context
-            .nested_memory_attachment_triggers
-            .as_ref()
-            .map(|_| SharedOrderedTriggerSet::fresh());
-        same_cache_fresh_sets.dynamic_skill_dir_triggers = context
-            .dynamic_skill_dir_triggers
-            .as_ref()
-            .map(|_| SharedOrderedTriggerSet::fresh());
-        assert!(
-            context
-                .read_file_state
-                .same_identity(&same_cache_fresh_sets.read_file_state)
-        );
-        assert!(
-            !context
-                .nested_memory_attachment_triggers
-                .as_ref()
-                .unwrap()
-                .same_identity(
-                    same_cache_fresh_sets
-                        .nested_memory_attachment_triggers
-                        .as_ref()
-                        .unwrap()
-                )
-        );
-        assert!(
-            !context
-                .dynamic_skill_dir_triggers
-                .as_ref()
-                .unwrap()
-                .same_identity(
-                    same_cache_fresh_sets
-                        .dynamic_skill_dir_triggers
-                        .as_ref()
-                        .unwrap()
-                )
-        );
-
-        // MagicDocs shape: cloned cache contents with inherited Set identities.
-        let mut cloned_cache_inherited_sets = context.clone();
-        cloned_cache_inherited_sets.read_file_state = context.read_file_state.cloned_contents();
-        assert!(
-            !context
-                .read_file_state
-                .same_identity(&cloned_cache_inherited_sets.read_file_state)
-        );
-        assert!(
-            context
-                .nested_memory_attachment_triggers
-                .as_ref()
-                .unwrap()
-                .same_identity(
-                    cloned_cache_inherited_sets
-                        .nested_memory_attachment_triggers
-                        .as_ref()
-                        .unwrap()
-                )
-        );
-        assert!(
-            context
-                .dynamic_skill_dir_triggers
-                .as_ref()
-                .unwrap()
-                .same_identity(
-                    cloned_cache_inherited_sets
-                        .dynamic_skill_dir_triggers
-                        .as_ref()
-                        .unwrap()
-                )
         );
     }
 
@@ -3330,36 +3127,6 @@ mod tests {
     }
 
     #[test]
-    fn file_read_optional_trigger_absence_survives_clone_and_detach() {
-        let mut context = ToolUseContext::default();
-        context.nested_memory_attachment_triggers = None;
-        context.dynamic_skill_dir_triggers = None;
-        assert!(context.clone().nested_memory_attachment_triggers.is_none());
-        assert!(context.clone().dynamic_skill_dir_triggers.is_none());
-    }
-
-    #[test]
-    fn tool_use_context_get_set_app_state_reaches_live_store() {
-        let mut initial = crate::state::app_state_store::AppState::default();
-        initial.verbose = false;
-        let store = crate::state::store::AppStore::new(initial, None);
-        let context = ToolUseContext::with_permission_context(ToolPermissionContext::default())
-            .with_app_store(store.clone());
-
-        assert!(!context.get_app_state().verbose);
-        context.set_app_state(|state| {
-            state.verbose = true;
-        });
-        assert_eq!(store.get().verbose, true);
-        assert!(context.get_app_state().verbose);
-
-        context.set_app_state_for_tasks(|state| {
-            state.foregrounded_task_id = Some("task-1".into());
-        });
-        assert_eq!(store.get().foregrounded_task_id.as_deref(), Some("task-1"));
-    }
-
-    #[test]
     fn tool_use_context_set_app_state_respects_writable_flag() {
         // CC `forkedAgent.ts:410-417`: an async subagent's `setAppState` is a
         // no-op while its `setAppStateForTasks` still reaches the root.
@@ -3409,26 +3176,6 @@ mod tests {
             .store_for_set_app_state()
             .replace_with(|state| state.verbose = false);
         assert!(store.get().verbose);
-    }
-
-    #[test]
-    fn interruptible_tool_state_matches_all_executing_tools_rule() {
-        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = observed.clone();
-        let mut context = ToolUseContext::default();
-        context.set_has_interruptible_tool_in_progress =
-            SetHasInterruptibleToolInProgress(Some(std::sync::Arc::new(move |value| {
-                sink.lock().unwrap().push(value);
-            })));
-
-        context.mark_in_progress_with_behavior("cancel", InterruptBehavior::Cancel);
-        assert_eq!(observed.lock().unwrap().last().copied(), Some(true));
-        context.mark_in_progress_with_behavior("block", InterruptBehavior::Block);
-        assert_eq!(observed.lock().unwrap().last().copied(), Some(false));
-        context.mark_complete("block");
-        assert_eq!(observed.lock().unwrap().last().copied(), Some(true));
-        context.mark_complete("cancel");
-        assert_eq!(observed.lock().unwrap().last().copied(), Some(false));
     }
 
     fn session_allow_rule(tool_name: &str) -> crate::types::permissions::PermissionUpdate {

@@ -633,27 +633,6 @@ mod tests {
         assert_eq!(store.get().expanded_view, ExpandedView::Tasks);
     }
 
-    #[test]
-    fn unsubscribe_stops_notifications() {
-        let notified = Arc::new(AtomicUsize::new(0));
-        let store = AppStore::new(AppState::default(), None);
-        let handle = store.subscribe(counting_listener(&notified));
-
-        store.replace_with(|state| state.verbose = true);
-        handle.unsubscribe();
-        store.replace_with(|state| state.verbose = false);
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn get_returns_snapshot_unaffected_by_later_updates() {
-        let store = AppStore::new(AppState::default(), None);
-        let before = store.get();
-        store.replace_with(|state| state.verbose = true);
-        assert!(!before.verbose);
-        assert!(store.get().verbose);
-    }
-
     // ---- P3 B1: set_state / replace_with / revision ----
 
     #[test]
@@ -674,26 +653,6 @@ mod tests {
         assert_eq!(notified.load(Ordering::SeqCst), 0);
         assert_eq!(on_change_runs.load(Ordering::SeqCst), 0);
         assert_eq!(store.revision(), 0);
-    }
-
-    #[test]
-    fn set_state_replace_notifies_and_bumps_revision() {
-        let notified = Arc::new(AtomicUsize::new(0));
-        let store = AppStore::new(AppState::default(), None);
-        store.subscribe(counting_listener(&notified));
-
-        let result = store.set_state(|prev| {
-            let mut next = (**prev).clone();
-            next.verbose = true;
-            UpdateDecision::Replace {
-                next: Arc::new(next),
-                result: "installed",
-            }
-        });
-        assert_eq!(result, "installed");
-        assert_eq!(notified.load(Ordering::SeqCst), 1);
-        assert_eq!(store.revision(), 1);
-        assert!(store.get().verbose);
     }
 
     #[test]

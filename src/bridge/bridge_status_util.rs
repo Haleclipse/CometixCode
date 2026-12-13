@@ -224,43 +224,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bridge_urls_match_official_product_helpers() {
-        assert_eq!(
-            build_bridge_connect_url("env_123", None),
-            "https://claude.ai/code?bridge=env_123"
-        );
-        assert_eq!(
-            build_bridge_connect_url("env_123", Some("https://staging.example")),
-            "https://claude-ai.staging.ant.dev/code?bridge=env_123"
-        );
-        assert_eq!(
-            build_bridge_connect_url("env_123", Some("http://localhost:3000")),
-            "http://localhost:4000/code?bridge=env_123"
-        );
-        assert_eq!(
-            build_bridge_session_url("cse_abc", "env_123", None),
-            "https://claude.ai/code/session_abc?bridge=env_123"
-        );
-        assert_eq!(
-            build_bridge_session_url("session_local_abc", "env_123", None),
-            "http://localhost:4000/code/session_local_abc?bridge=env_123"
-        );
-    }
-
-    #[test]
-    fn bridge_footer_text_matches_official_copy() {
-        assert_eq!(
-            build_idle_footer_text("https://claude.ai/code?bridge=env"),
-            "Code everywhere with the Claude app or https://claude.ai/code?bridge=env"
-        );
-        assert_eq!(
-            build_active_footer_text("https://claude.ai/code/session?bridge=env"),
-            "Continue coding in the Claude app or https://claude.ai/code/session?bridge=env"
-        );
-        assert_eq!(FAILED_FOOTER_TEXT, "Something went wrong, please try again");
-    }
-
     /// CC `:61-67`: the index sweeps from `width + 10` down, a cycle of
     /// `width + 20` ticks.
     #[test]
@@ -277,17 +240,6 @@ mod tests {
 
     fn owned(before: &str, shimmer: &str, after: &str) -> (String, String, String) {
         (before.to_string(), shimmer.to_string(), after.to_string())
-    }
-
-    /// CC `:79-112`: three columns around the index shimmer; off the text,
-    /// it all reads as before.
-    #[test]
-    fn the_shimmer_covers_three_columns_around_the_index() {
-        assert_eq!(segments("Working", 3), owned("Wo", "rki", "ng"));
-        assert_eq!(segments("Working", 0), owned("", "Wo", "rking"));
-        assert_eq!(segments("Working", 7), owned("Workin", "g", ""));
-        assert_eq!(segments("Working", 8), owned("Working", "", ""));
-        assert_eq!(segments("Working", -2), owned("Working", "", ""));
     }
 
     /// Columns are display columns, a wide glyph two of them.

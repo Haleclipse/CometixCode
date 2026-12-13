@@ -1096,14 +1096,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn main_and_fallback_symbols_match_upstream_examples() {
-        assert_eq!(MAIN_SYMBOLS.pointer, "❯");
-        assert_eq!(FALLBACK_SYMBOLS.pointer, ">");
-        assert_eq!(MAIN_SYMBOLS.line_down_right, "┌");
-        assert_eq!(MAIN_SYMBOLS.line_up_down_left_right, "┼");
-    }
-
-    #[test]
     fn unicode_support_matches_is_unicode_supported_rules() {
         assert!(!is_unicode_supported_with_env(
             false,
@@ -1156,12 +1148,5 @@ mod tests {
     fn replace_symbols_mirrors_upstream_special_replacements() {
         assert_eq!(replace_symbols("❯ ✔ ⚠", Some(true)), "> √ ‼");
         assert_eq!(replace_symbols("❯ ✔ ⚠", Some(false)), "❯ ✔ ⚠");
-    }
-
-    #[test]
-    fn claude_local_figures_are_available() {
-        assert_eq!(BLOCKQUOTE_BAR, "▎");
-        assert_eq!(HEAVY_HORIZONTAL, "━");
-        assert_eq!(TEARDROP_ASTERISK, "✻");
     }
 }

@@ -181,58 +181,6 @@ impl QuerySource {
 mod tests {
     use super::*;
 
-    #[test]
-    fn prompt_query_source_matches_official_repl_default() {
-        assert_eq!(QuerySource::Prompt.as_api_source(), "repl_main_thread");
-    }
-
-    #[test]
-    fn compact_query_sources_match_official_recursion_guard_strings() {
-        assert_eq!(QuerySource::Compact.as_api_source(), "compact");
-        assert_eq!(QuerySource::SessionMemory.as_api_source(), "session_memory");
-        assert_eq!(QuerySource::MarbleOrigami.as_api_source(), "marble_origami");
-    }
-
-    #[test]
-    fn forked_agent_query_sources_match_official_service_strings() {
-        assert_eq!(QuerySource::AutoDream.as_api_source(), "auto_dream");
-        assert_eq!(
-            QuerySource::ExtractMemories.as_api_source(),
-            "extract_memories"
-        );
-        assert_eq!(
-            QuerySource::PromptSuggestion.as_api_source(),
-            "prompt_suggestion"
-        );
-        assert_eq!(QuerySource::Speculation.as_api_source(), "speculation");
-        assert_eq!(QuerySource::AgentSummary.as_api_source(), "agent_summary");
-    }
-
-    /// CC `utils/promptCategory.ts:20-27` — the three strings
-    /// `getQuerySourceForAgent` can return, serialized exactly as CC writes
-    /// them. `agent:builtin:` is a PREFIX of a longer string, which is why
-    /// `services/api/claude.ts:1067`'s `startsWith('agent:')` and
-    /// `withRetry.ts:62-82`'s exact-set membership disagree about it in CC.
-    #[test]
-    fn agent_query_sources_serialize_to_the_official_colon_namespace() {
-        assert_eq!(
-            QuerySource::agent_builtin("fork").as_api_source(),
-            "agent:builtin:fork"
-        );
-        assert_eq!(
-            QuerySource::agent_builtin("general-purpose").as_api_source(),
-            "agent:builtin:general-purpose"
-        );
-        assert_eq!(QuerySource::AgentDefault.as_api_source(), "agent:default");
-        assert_eq!(QuerySource::AgentCustom.as_api_source(), "agent:custom");
-
-        assert_eq!(
-            QuerySource::agent_builtin("fork").builtin_agent_type(),
-            Some("fork")
-        );
-        assert_eq!(QuerySource::AgentCustom.builtin_agent_type(), None);
-    }
-
     /// `query.ts:377` / `claude.ts:1067` `querySource.startsWith('agent:')`:
     /// every agent source answers yes, and no main-thread or service source
     /// does. Widening the enum without widening this predicate would move

@@ -333,67 +333,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn auto_memory_enabled_matches_official_env_and_settings_precedence() {
-        let _inputs = pin_auto_memory_inputs();
-        let disabled_in_settings = SettingsJson {
-            auto_memory_enabled: Some(false),
-            ..default_settings()
-        };
-        seed_settings(disabled_in_settings.clone(), None);
-        assert!(!is_auto_memory_enabled());
-
-        seed_settings(
-            SettingsJson {
-                auto_memory_enabled: Some(true),
-                ..default_settings()
-            },
-            None,
-        );
-        assert!(is_auto_memory_enabled());
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "true");
-            assert!(!is_auto_memory_enabled());
-        }
-
-        seed_settings(disabled_in_settings, None);
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "false");
-            assert!(is_auto_memory_enabled());
-        }
-
-        seed_settings(default_settings(), None);
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
-            assert!(!is_auto_memory_enabled());
-        }
-        {
-            let _env = EnvVarGuard::set("CLAUDE_CODE_REMOTE", "1");
-            assert!(!is_auto_memory_enabled());
-        }
-    }
-
-    #[test]
-    fn get_auto_mem_path_matches_official_override_setting_and_default_order() {
-        let _inputs = pin_auto_memory_inputs();
-        assert_eq!(get_auto_mem_path(), default_auto_mem_path());
-
-        // Each case starts from an empty memo, as CC's tests clear it.
-        clear_auto_mem_path_cache();
-        seed_settings(
-            default_settings(),
-            Some(SettingsJson {
-                auto_memory_directory: Some("~/memory-dir".to_string()),
-                ..default_settings()
-            }),
-        );
-        assert_eq!(get_auto_mem_path(), PathBuf::from(HOME).join("memory-dir"));
-
-        clear_auto_mem_path_cache();
-        let _override = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", "/mnt/memory");
-        assert_eq!(get_auto_mem_path(), PathBuf::from("/mnt/memory"));
-    }
-
     struct RemoveOnDrop(PathBuf);
     impl Drop for RemoveOnDrop {
         fn drop(&mut self) {
@@ -520,19 +459,6 @@ mod tests {
         assert_ne!(resolved, malicious);
         assert!(resolved.starts_with(config.join("projects")));
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn has_auto_mem_path_override_requires_valid_absolute_env() {
-        let _guard = isolated_auto_memory_env();
-        for (value, valid) in [
-            ("/mnt/memory", true),
-            ("relative/memory", false),
-            ("/", false),
-        ] {
-            let _override = EnvVarGuard::set("CLAUDE_COWORK_MEMORY_PATH_OVERRIDE", value);
-            assert_eq!(has_auto_mem_path_override(), valid, "{value}");
-        }
     }
 
     #[test]

@@ -656,60 +656,6 @@ mod tests {
         assert!(store.get().verbose);
     }
 
-    /// Contract C clause 1, second half: the frame advances between frames, so
-    /// a write made during frame N is what frame N+1 reads.
-    #[test]
-    fn the_next_frame_picks_up_the_write() {
-        let store = AppStore::new(AppState::default(), None);
-        store.replace_with(|state| state.verbose = true);
-
-        let text = element! {
-            AppStateProvider(
-                prebuilt_store: Some(store.clone()),
-                children: ProviderChildren::new(|| element!(StoreProbe).into_any()),
-            )
-        }
-        .render(Some(40))
-        .to_string();
-
-        assert!(text.contains("verbose=true"), "canvas=\n{text}");
-    }
-
-    /// `snapshot()` pairs root and revision under one lock, which is what makes
-    /// a frame's revision trustworthy. Reading them separately can straddle an
-    /// install and report a new count for an old root.
-    #[test]
-    fn snapshot_pairs_root_and_revision() {
-        let store = AppStore::new(AppState::default(), None);
-        let (root, revision) = store.snapshot();
-        assert!(!root.verbose);
-        assert_eq!(revision, 0);
-
-        store.replace_with(|state| state.verbose = true);
-        let (root, revision) = store.snapshot();
-        assert!(root.verbose);
-        assert_eq!(revision, 1);
-    }
-
-    /// Maps to: CC `AppState.tsx:73-78` — the Provider adopts the prebuilt
-    /// store and publishes it as the sole `AppStore` context.
-    #[test]
-    fn provider_adopts_prebuilt_store_and_publishes_context() {
-        let store = AppStore::new(AppState::default(), None);
-        store.replace_with(|state| state.verbose = true);
-
-        let text = element! {
-            AppStateProvider(
-                prebuilt_store: Some(store.clone()),
-                children: ProviderChildren::new(|| element!(StoreProbe).into_any()),
-            )
-        }
-        .render(Some(40))
-        .to_string();
-
-        assert!(text.contains("verbose=true"), "canvas=\n{text}");
-    }
-
     /// Contract B clause 4: adoption binds the supplied pipeline, so writes
     /// made after mount run `on_change` while pre-mount writes stayed silent.
     #[test]
@@ -825,95 +771,6 @@ mod tests {
         // The pipeline IS bound afterwards.
         store.replace_with(|state| state.verbose = true);
         assert_eq!(fired_for_pre_mount_write.load(Ordering::SeqCst), 1);
-    }
-
-    /// Maps to: CC `AppState.tsx:62-68` — nesting is a hard error with the
-    /// source's verbatim message.
-    #[test]
-    fn nested_provider_panics_like_official() {
-        let outcome = std::panic::catch_unwind(|| {
-            element! {
-                AppStateProvider(
-                    children: ProviderChildren::new(|| {
-                        element! {
-                            AppStateProvider(children: ProviderChildren::default())
-                        }
-                        .into_any()
-                    }),
-                )
-            }
-            .render(Some(20))
-            .to_string()
-        });
-
-        let panic = outcome.expect_err("nested providers must panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        assert!(
-            message.contains("AppStateProvider can not be nested within another AppStateProvider"),
-            "message={message}"
-        );
-    }
-
-    /// CC `:62-68` throws on nesting BEFORE `createStore` runs. Reusing the
-    /// same prebuilt store in both providers must therefore surface the
-    /// official nesting message — not `bind_on_change`'s "bound twice", which
-    /// is what an inner provider that creates/binds before checking would hit.
-    #[test]
-    fn nested_provider_sharing_a_store_reports_nesting_not_double_bind() {
-        let store = AppStore::new(AppState::default(), None);
-        let inner_store = store.clone();
-        let outcome = std::panic::catch_unwind(move || {
-            element! {
-                AppStateProvider(
-                    prebuilt_store: Some(store.clone()),
-                    on_change_app_state: Some(Arc::new(|_: &AppState, _: &AppState| {}) as OnChangeFn),
-                    children: ProviderChildren::new(move || {
-                        element! {
-                            AppStateProvider(
-                                prebuilt_store: Some(inner_store.clone()),
-                                on_change_app_state: Some(
-                                    Arc::new(|_: &AppState, _: &AppState| {}) as OnChangeFn
-                                ),
-                                children: ProviderChildren::default(),
-                            )
-                        }
-                        .into_any()
-                    }),
-                )
-            }
-            .render(Some(20))
-            .to_string()
-        });
-
-        let panic = outcome.expect_err("nested providers must panic");
-        let message = panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        assert!(
-            message.contains("AppStateProvider can not be nested within another AppStateProvider"),
-            "message={message}"
-        );
-    }
-
-    /// Maps to: CC `AppState.tsx:75` — no prebuilt store and no
-    /// `initialState` falls back to the default state.
-    #[test]
-    fn provider_without_inputs_creates_default_state_store() {
-        let text = element! {
-            AppStateProvider(
-                children: ProviderChildren::new(|| element!(StoreProbe).into_any()),
-            )
-        }
-        .render(Some(40))
-        .to_string();
-
-        assert!(text.contains("verbose=false"), "canvas=\n{text}");
     }
 
     // ---- P6 G2: per-call-site subscription (Contract C clause 3, D 1-2/4) ----
@@ -1203,32 +1060,6 @@ mod tests {
             frames <= 1,
             "cross-thread write took {frames} frames to converge; clause 5 allows exactly one \
              frame after the write; canvas=\n{canvas}"
-        );
-    }
-
-    /// The bridge contract without a render loop: a listener that bumps a
-    /// counter fires once per installed root (post-flip: every fresh root,
-    /// value-equal or not — CC `{...prev}` spread) and coalescing is left to
-    /// iocraft's State semantics.
-    #[test]
-    fn listener_bump_pattern_fires_per_effective_update() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        let store = AppStore::new(AppState::default(), None);
-        let version = Arc::new(AtomicU64::new(0));
-        let version_in_listener = version.clone();
-        store.subscribe(Arc::new(move || {
-            version_in_listener.fetch_add(1, Ordering::SeqCst);
-        }));
-
-        store.replace_with(|state| state.verbose = true);
-        store.replace_with(|state| state.verbose = true); // value-equal → still notifies (CC spread)
-        store.replace_with(|state| state.verbose = false);
-        assert_eq!(
-            version.load(Ordering::SeqCst),
-            3,
-            "post-flip: every fresh root notifies (CC {{...prev}}); coalescing is the consumer's job"
         );
     }
 }

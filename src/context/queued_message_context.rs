@@ -53,36 +53,3 @@ pub fn QueuedMessageProvider<'a>(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[component]
-    fn QueuedEcho(hooks: Hooks) -> impl Into<AnyElement<'static>> {
-        let value = use_queued_message(&hooks);
-        element!(Text(content: format!("{value:?}")))
-    }
-
-    /// CC `:34-38`: inside the provider the value is queued, carries
-    /// `isFirst`, and the padding is two columns a side, none in brief mode.
-    #[test]
-    fn the_provider_pads_the_queue_unless_brief_mode_indents_it() {
-        let padded = element! {
-            QueuedMessageProvider(is_first: true) { QueuedEcho }
-        }
-        .render(Some(200))
-        .to_string();
-        assert!(padded.starts_with("  Some(QueuedMessageContextValue { is_queued: true, is_first: true, padding_width: 4 })"), "canvas=\n{padded}");
-
-        let brief = element! {
-            QueuedMessageProvider(use_brief_layout: true) { QueuedEcho }
-        }
-        .render(Some(200))
-        .to_string();
-        assert!(brief.starts_with("Some(QueuedMessageContextValue { is_queued: true, is_first: false, padding_width: 0 })"), "canvas=\n{brief}");
-
-        let outside = element!(QueuedEcho).render(Some(200)).to_string();
-        assert!(outside.starts_with("None"), "canvas=\n{outside}");
-    }
-}

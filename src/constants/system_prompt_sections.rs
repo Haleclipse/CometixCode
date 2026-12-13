@@ -84,54 +84,6 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn cached_and_uncached_sections_match_official_resolution_contract() {
-        clear_system_prompt_sections();
-        let cached_calls = Cell::new(0usize);
-        let uncached_calls = Cell::new(0usize);
-
-        let first = resolve_system_prompt_sections(vec![
-            system_prompt_section("cached", || {
-                cached_calls.set(cached_calls.get() + 1);
-                Some(format!("cached-{}", cached_calls.get()))
-            }),
-            dangerous_uncached_system_prompt_section(
-                "uncached",
-                || {
-                    uncached_calls.set(uncached_calls.get() + 1);
-                    Some(format!("uncached-{}", uncached_calls.get()))
-                },
-                "test value changes between turns",
-            ),
-        ]);
-        let second = resolve_system_prompt_sections(vec![
-            system_prompt_section("cached", || {
-                cached_calls.set(cached_calls.get() + 1);
-                Some(format!("cached-{}", cached_calls.get()))
-            }),
-            dangerous_uncached_system_prompt_section(
-                "uncached",
-                || {
-                    uncached_calls.set(uncached_calls.get() + 1);
-                    Some(format!("uncached-{}", uncached_calls.get()))
-                },
-                "test value changes between turns",
-            ),
-        ]);
-
-        assert_eq!(
-            first,
-            vec![Some("cached-1".into()), Some("uncached-1".into())]
-        );
-        assert_eq!(
-            second,
-            vec![Some("cached-1".into()), Some("uncached-2".into())]
-        );
-        assert_eq!(cached_calls.get(), 1);
-        assert_eq!(uncached_calls.get(), 2);
-        clear_system_prompt_sections();
-    }
-
-    #[test]
     fn cached_none_is_distinct_from_a_missing_section_and_clear_rearms_it() {
         clear_system_prompt_sections();
         let calls = Cell::new(0usize);

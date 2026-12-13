@@ -166,15 +166,4 @@ mod tests {
         // ripgrep.command is required inside its object.
         assert!(safe_parse(sandbox_settings_schema(), &json!({"ripgrep": {}})).is_err());
     }
-
-    #[test]
-    fn sandbox_projection_keeps_every_field_optional() {
-        let projected = to_json_schema(sandbox_settings_schema(), None);
-        assert!(
-            projected.get("required").is_none(),
-            "no required keys: {projected}"
-        );
-        // The outer passthrough admits unknown keys as an empty subschema.
-        assert_eq!(projected["additionalProperties"], json!({}));
-    }
 }

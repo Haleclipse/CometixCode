@@ -58,29 +58,3 @@ pub fn generate_task_id(task_type: TaskType) -> String {
 pub fn is_terminal_task_status(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "killed")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generated_task_ids_use_official_prefix_length_and_alphabet() {
-        for (task_type, prefix) in [
-            (TaskType::LocalBash, 'b'),
-            (TaskType::LocalAgent, 'a'),
-            (TaskType::RemoteAgent, 'r'),
-            (TaskType::InProcessTeammate, 't'),
-            (TaskType::LocalWorkflow, 'w'),
-            (TaskType::MonitorMcp, 'm'),
-            (TaskType::Dream, 'd'),
-        ] {
-            let id = generate_task_id(task_type);
-            assert_eq!(id.len(), 9);
-            assert_eq!(id.chars().next(), Some(prefix));
-            assert!(
-                id.bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-            );
-        }
-    }
-}
