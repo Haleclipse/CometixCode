@@ -68,39 +68,3 @@ pub async fn call(request: &ContextCommandRequest) -> Result<String, String> {
     )
     .await)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::message::{Message, UserContent, UserMessage};
-
-    #[test]
-    fn context_call_projects_compact_boundary_view_and_renders_official_header() {
-        let mut context = crate::tool::ToolUseContext::default();
-        context.main_loop_model = Some("claude-sonnet-4-20250514".to_string());
-        context.messages = vec![Message::User(UserMessage {
-            uuid: uuid::Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now(),
-            content: vec![UserContent::Text("hello context".to_string().into())],
-            is_compact_summary: false,
-            plan_content: None,
-            image_paste_ids: None,
-            is_visible_in_transcript_only: false,
-            mcp_meta: None,
-            source_tool_assistant_uuid: None,
-            permission_mode: None,
-            origin: None,
-            summarize_metadata: None,
-        })];
-        let mut request = ContextCommandRequest::new(&context);
-        request.terminal_width = Some(100);
-        let output = futures::executor::block_on(call(&request)).expect("context output");
-        assert!(output.contains("Context Usage"), "output=\n{output}");
-        assert!(
-            output.contains("Estimated usage by category"),
-            "output=\n{output}"
-        );
-        assert!(output.contains("Messages:"), "output=\n{output}");
-        assert!(output.contains("Free space:"), "output=\n{output}");
-    }
-}

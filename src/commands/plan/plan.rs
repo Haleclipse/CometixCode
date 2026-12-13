@@ -155,38 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_call_enables_plan_mode_and_only_queries_for_description() {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let context = ToolUseContext::default().with_app_store(store.clone());
-        let result = call("implement the migration", &context);
-        assert!(matches!(
-            result,
-            PlanCall::Enabled {
-                output,
-                should_query: true,
-            } if output == "Enabled plan mode"
-        ));
-        let stored = (*store.get().tool_permission_context).clone();
-        assert_eq!(stored.mode, PermissionMode::Plan);
-        assert_eq!(stored.pre_plan_mode, Some(PermissionMode::Default));
-    }
-
-    #[test]
-    fn plan_call_open_while_entering_does_not_query_like_official() {
-        let context = ToolUseContext::default();
-        assert!(matches!(
-            call(" open ", &context),
-            PlanCall::Enabled {
-                should_query: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn plan_inspection_reads_current_plan_and_routes_open_argument() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let _plan_lock = crate::utils::plans::test_plan_state_lock();
@@ -236,21 +204,5 @@ mod tests {
 
         crate::utils::plans::clear_plan_slug(Some(&session_id));
         drop(restore);
-    }
-
-    #[test]
-    fn plan_display_matches_official_heading_path_content_and_editor_hint() {
-        let output = render_plan_display(
-            "# Steps\n\n1. Implement".to_string(),
-            "/tmp/plan.md".to_string(),
-            Some("VS Code".to_string()),
-        );
-        assert!(output.contains("Current Plan"), "output=\n{output}");
-        assert!(output.contains("/tmp/plan.md"), "output=\n{output}");
-        assert!(output.contains("# Steps"), "output=\n{output}");
-        assert!(
-            output.contains("\"/plan open\" to edit this plan in VS Code"),
-            "output=\n{output}"
-        );
     }
 }

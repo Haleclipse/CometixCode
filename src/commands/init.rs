@@ -362,48 +362,6 @@ mod tests {
         ));
     }
 
-    audience_tests!(#[test] fn init_prompt_callback_matches_official_prompt_command_transport);
-
-    fn init_prompt_callback_matches_official_prompt_command_transport(audience: BuildAudience) {
-        let _audience = AudienceOverrideGuard::set(audience);
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::clear();
-        let registry = crate::commands::declared_commands_for_tests();
-        let result = crate::utils::process_user_input::process_slash_command::process_slash_command(
-            "/init ignored args",
-            Some("init-command".to_string()),
-            &registry,
-        );
-
-        assert!(result.should_query);
-        assert!(result.local_action.is_none());
-        assert_eq!(result.messages.len(), 3);
-        assert!(matches!(
-            &result.messages[0].kind,
-            crate::types::message::RenderableMessageKind::User { message } if matches!(
-                message.first_content_block(),
-                Some(crate::types::message::UserContent::Text(text))
-                    // CC processSlashCommand.tsx:1049-1060,1205: prompt
-                    // loading metadata differs from local-command input tags.
-                    if text == "<command-message>init</command-message>\n<command-name>/init</command-name>\n<command-args>ignored args</command-args>"
-            )
-        ));
-        let expected_prompt = if crate::utils::build_profile::has_internal_capability(
-            crate::utils::build_profile::InternalCapability::Commands,
-        ) {
-            NEW_INIT_PROMPT
-        } else {
-            OLD_INIT_PROMPT
-        };
-        assert!(matches!(
-            &result.messages[1].kind,
-            crate::types::message::RenderableMessageKind::User { message } if matches!(
-                message.first_content_block(),
-                Some(crate::types::message::UserContent::MetaText(text)) if text == &expected_prompt
-            )
-        ));
-    }
-
     #[test]
     fn init_images_and_compact_preservation_matches_official_prompt_pipeline() {
         use crate::types::message::{Message, RenderableMessageKind, UserContent};

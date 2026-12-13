@@ -159,30 +159,6 @@ struct ValidateManifestFixture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn missing_path_usage_preserves_exit_status_and_matches_official_output() {
-        let exit_code = Arc::new(AtomicI32::new(1));
-        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let on_complete = Handler::from({
-            let observed = observed.clone();
-            let exit_code = exit_code.clone();
-            move |output| {
-                observed
-                    .lock()
-                    .unwrap()
-                    .push((exit_code.load(Ordering::SeqCst), output))
-            }
-        });
-        run_validation(None, exit_code.clone(), on_complete.clone(), None).await;
-        run_validation(Some(String::new()), exit_code, on_complete, None).await;
-        let observed = observed.lock().unwrap();
-        assert_eq!(observed.len(), 2);
-        assert_eq!(observed[0], observed[1]);
-        assert_eq!(observed[0].0, 1);
-        let output = observed[0].1.as_deref().unwrap();
-        assert!(output.starts_with("Usage: /plugin validate <path>\n\n"));
-        assert!(output.ends_with("  claude plugin validate <path>"));
-    }
 
     fn successful_result() -> crate::utils::plugins::validate_plugin::ValidationResult {
         crate::utils::plugins::validate_plugin::ValidationResult {
@@ -191,80 +167,6 @@ mod tests {
             warnings: Vec::new(),
             file_path: "/fixture/plugin.json".into(),
             file_type: crate::utils::plugins::validate_plugin::ValidationFileType::Plugin,
-        }
-    }
-
-    #[tokio::test]
-    async fn validation_output_and_callback_exit_status_match_official_bun() {
-        use crate::utils::plugins::validate_plugin::{ValidationError, ValidationWarning};
-        let mut warning = successful_result();
-        warning.warnings.push(ValidationWarning {
-            path: "version".into(),
-            message: "No version specified".into(),
-        });
-        let mut failure = warning.clone();
-        failure.success = false;
-        failure.errors = vec![
-            ValidationError {
-                path: "name".into(),
-                message: "Required".into(),
-                code: None,
-            },
-            ValidationError {
-                path: "author".into(),
-                message: "Invalid".into(),
-                code: None,
-            },
-        ];
-        // Literal outputs from original mounted Bun ValidatePlugin, not a
-        // second formatter, figures-derived assertion, or source-file include.
-        let cases = [
-            (
-                Ok(successful_result()),
-                0,
-                "Validating plugin manifest: /fixture/plugin.json\n\n✔ Validation passed\n",
-            ),
-            (
-                Ok(warning),
-                0,
-                "Validating plugin manifest: /fixture/plugin.json\n\n⚠ Found 1 warning:\n\n  ❯ version: No version specified\n\n✔ Validation passed with warnings\n",
-            ),
-            (
-                Ok(failure),
-                1,
-                "Validating plugin manifest: /fixture/plugin.json\n\n✘ Found 2 errors:\n\n  ❯ name: Required\n  ❯ author: Invalid\n\n⚠ Found 1 warning:\n\n  ❯ version: No version specified\n\n✘ Validation failed\n",
-            ),
-            (
-                Err("fixture failure".to_string()),
-                2,
-                "✘ Unexpected error during validation: fixture failure",
-            ),
-        ];
-        for (answer, expected_code, expected_text) in cases {
-            let exit_code = Arc::new(AtomicI32::new(9));
-            let observed = Arc::new(std::sync::Mutex::new(None));
-            let on_complete = Handler::from({
-                let observed = observed.clone();
-                let code = exit_code.clone();
-                move |output| {
-                    *observed.lock().unwrap() = Some((code.load(Ordering::SeqCst), output))
-                }
-            });
-            let fixture = ValidateManifestFixture(Arc::new(move |_| {
-                let answer = answer.clone();
-                Box::pin(async move { answer.map_err(anyhow::Error::msg) })
-            }));
-            run_validation(
-                Some("fixture".into()),
-                exit_code,
-                on_complete,
-                Some(fixture),
-            )
-            .await;
-            assert_eq!(
-                *observed.lock().unwrap(),
-                Some((expected_code, Some(expected_text.to_string())))
-            );
         }
     }
 

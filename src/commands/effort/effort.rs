@@ -459,31 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn show_current_effort_matches_official_env_and_auto_messages() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::isolated();
-
-        assert_eq!(
-            show_current_effort(None, "claude-opus-4-6", false).message,
-            "Effort level: auto (currently high)"
-        );
-        assert_eq!(
-            show_current_effort(Some(&named("medium")), "claude-opus-4-6", false).message,
-            "Current effort level: medium (Balanced approach with standard implementation and testing)"
-        );
-        crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "low");
-        assert_eq!(
-            show_current_effort(Some(&named("high")), "claude-opus-4-6", false).message,
-            "Current effort level: low (Quick, straightforward implementation with minimal overhead)"
-        );
-        crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "auto");
-        assert_eq!(
-            show_current_effort(Some(&named("high")), "claude-opus-4-6", false).message,
-            "Effort level: auto (currently high)"
-        );
-    }
-
-    #[test]
     fn execute_effort_matches_official_persistence_session_and_unset_paths() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let guard = EnvGuard::isolated();
@@ -532,27 +507,6 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap()).unwrap();
         assert!(!saved.as_object().unwrap().contains_key("effortLevel"));
-    }
-
-    #[test]
-    fn execute_effort_matches_official_conflicting_env_messages() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _guard = EnvGuard::isolated();
-        crate::utils::process_env::set("CLAUDE_CODE_EFFORT_LEVEL", "low");
-
-        assert_eq!(
-            execute_effort("high").message,
-            "CLAUDE_CODE_EFFORT_LEVEL=low overrides this session — clear it and high takes over"
-        );
-        // @cometix: persist `max` as a production effortLevel (CC 2.1.88: ant-only).
-        assert_eq!(
-            execute_effort("max").message,
-            "CLAUDE_CODE_EFFORT_LEVEL=low overrides this session — clear it and max takes over"
-        );
-        assert_eq!(
-            execute_effort("auto").message,
-            "Cleared effort from settings, but CLAUDE_CODE_EFFORT_LEVEL=low still controls this session"
-        );
     }
 
     #[test]

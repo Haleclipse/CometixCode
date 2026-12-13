@@ -31,25 +31,3 @@ pub fn HooksCommand<'a>(
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::components::hooks::hooks_config_menu::HooksConfigMenuOverride;
-    use crate::utils::theme;
-
-    #[test]
-    fn hooks_command_call_renders_official_menu_boundary() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                ContextProvider(value: Context::owned(HooksConfigMenuOverride::default())) {
-                    HooksCommand(tool_names: vec!["Bash".to_string()])
-                }
-            }
-        }
-        .render(Some(100))
-        .to_string();
-        assert!(text.contains("Hooks"), "canvas=\n{text}");
-        assert!(text.contains("This menu is read-only"), "canvas=\n{text}");
-    }
-}

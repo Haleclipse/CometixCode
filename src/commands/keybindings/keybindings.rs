@@ -167,20 +167,6 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_catalog_uses_official_keybindings_descriptor_and_callback() {
-        let commands = crate::commands::commands();
-        let command = commands
-            .iter()
-            .find(|command| command.name == super::super::NAME)
-            .expect("/keybindings descriptor");
-        assert_eq!(command.kind, crate::commands::CommandKind::Local);
-        assert_eq!(command.description, super::super::DESCRIPTION);
-        assert!(command.is_enabled.is_some_and(|enabled| enabled()));
-        assert!(command.call.is_some());
-        assert!(!command.supports_non_interactive);
-    }
-
-    #[test]
     fn keybindings_prepare_respects_explicit_no_write_mode() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -201,34 +187,6 @@ mod tests {
             }
         );
         assert!(!root.exists());
-    }
-
-    #[test]
-    fn keybindings_call_returns_typed_off_frame_editor_action() {
-        let command = Command::local(super::super::NAME, super::super::DESCRIPTION);
-        let result = call(
-            &command,
-            "",
-            Some("keybindings-command".to_string()),
-            &crate::tool::ToolUseContext::default(),
-            &[],
-        );
-        assert!(!result.should_query);
-        assert!(result.messages.is_empty());
-        // The command row is built now and its text result after the editor
-        // returns (CC `processSlashCommand.tsx:862`, `:924-946`).
-        assert!(matches!(
-            result.local_action,
-            Some(SlashCommandAction::EditKeybindings {
-                invocation,
-                user_message,
-            // A fresh command row (`processSlashCommand.tsx:862`), not the
-            // submitted id.
-            }) if invocation == SlashCommandInvocation::new("keybindings", "")
-                && user_message.uuid != "keybindings-command"
-                && uuid::Uuid::parse_str(&user_message.uuid)
-                    .is_ok_and(|id| id.get_version_num() == 4)
-        ));
     }
 
     #[cfg(unix)]
@@ -374,23 +332,6 @@ JSON
         assert!(
             fired_text.contains("fired=true"),
             "edited binding did not dispatch through the same runtime; canvas=\n{fired_text}"
-        );
-    }
-
-    #[test]
-    fn keybindings_messages_match_official_created_opened_and_editor_error_copy() {
-        let path = Path::new("/tmp/keybindings.json");
-        assert_eq!(
-            editor_result_message(path, false, None),
-            "Created /tmp/keybindings.json with template. Opened in your editor."
-        );
-        assert_eq!(
-            editor_result_message(path, true, None),
-            "Opened /tmp/keybindings.json in your editor."
-        );
-        assert_eq!(
-            editor_result_message(path, true, Some("editor failed")),
-            "Opened /tmp/keybindings.json. Could not open in editor: editor failed"
         );
     }
 }

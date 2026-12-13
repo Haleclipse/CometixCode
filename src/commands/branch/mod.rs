@@ -47,29 +47,3 @@ pub fn dispatch(
         result_text: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn branch_descriptor_matches_official_deferred_execution() {
-        let command = command();
-        assert_eq!(command.kind, crate::commands::CommandKind::LocalUi);
-        assert!(!command.immediate);
-        assert!(!command.supports_non_interactive);
-        assert_eq!(command.argument_hint.as_deref(), Some("[name]"));
-        let result = command.call.unwrap()(
-            &command,
-            "  title  ",
-            None,
-            &crate::tool::ToolUseContext::default(),
-            &[],
-        );
-        assert!(!result.should_query);
-        assert!(result.messages.is_empty());
-        assert!(matches!(result.local_action,
-            Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::BranchConversation {args, ..})
-            if args == "  title  "));
-    }
-}

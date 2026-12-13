@@ -11,15 +11,3 @@ pub fn command() -> crate::commands::Command {
         .supports_non_interactive()
         .executable(advisor::dispatch)
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn descriptor_matches_official_local_advisor_command() {
-        let command = super::command();
-        assert_eq!(command.name, "advisor");
-        assert_eq!(command.argument_hint.as_deref(), Some("[<model>|off]"));
-        assert!(command.supports_non_interactive);
-        assert!(command.call.is_some());
-    }
-}

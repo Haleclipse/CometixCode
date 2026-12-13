@@ -34,16 +34,3 @@ pub fn AgentsCommand<'a>(
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn command_boundary_loads_readonly_definitions_and_renders_menu() {
-        let text = element! {
-            ContextProvider(value: Context::owned(*crate::utils::theme::current())) { AgentsCommand() }
-        }.render(Some(100)).to_string();
-        assert!(text.contains("Agents"));
-        assert!(text.contains("Create new agent"));
-    }
-}

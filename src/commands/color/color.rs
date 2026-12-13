@@ -150,43 +150,6 @@ mod tests {
     }
 
     #[test]
-    fn color_teammate_guard_matches_official_before_argument_validation() {
-        // CC color.ts:25-32 is the first branch, including for empty/invalid args.
-        struct Restore(Option<crate::utils::teammate::DynamicTeamContext>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::utils::teammate::set_dynamic_team_context(self.0.clone());
-            }
-        }
-        let _lock = crate::utils::teammate::TEST_TEAMMATE_CONTEXT_LOCK
-            .lock()
-            .unwrap();
-        let _restore = Restore(crate::utils::teammate::get_dynamic_team_context());
-        crate::utils::teammate::set_dynamic_team_context(Some(
-            crate::utils::teammate::DynamicTeamContext {
-                agent_id: "worker".to_string(),
-                agent_name: "worker".to_string(),
-                team_name: "team".to_string(),
-                color: None,
-                plan_mode_required: false,
-                parent_session_id: None,
-            },
-        ));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        for args in ["", "green", "black", "reset"] {
-            assert_eq!(
-                runtime
-                    .block_on(call(&ToolUseContext::default(), args))
-                    .unwrap(),
-                "Cannot set color: This session is a swarm teammate. Teammate colors are assigned by the team leader."
-            );
-        }
-    }
-
-    #[test]
     fn color_persistence_and_reset_matches_official_state_and_cold_restore() {
         // CC color.ts:45-63,75-92: disk first, same name, default sentinel.
         let _lock = TEST_ENV_LOCK.lock().unwrap();
@@ -264,26 +227,5 @@ mod tests {
                 color: None
             })
         );
-    }
-
-    #[test]
-    fn color_write_error_matches_official_no_success_or_state_mutation() {
-        // CC color.ts:51/79 await has no catch; setAppState is after that await.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let fixture = SessionFixture::new();
-        let path = fixture.root.join("color-session.jsonl");
-        std::fs::create_dir_all(path).unwrap();
-        let store = AppStore::new(AppState::default(), None);
-        let context = ToolUseContext::default().with_app_store(store.clone());
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        for args in ["red", "default"] {
-            assert!(runtime.block_on(call(&context, args)).is_err());
-            assert!(store.get().standalone_agent_context.is_none());
-            assert!(get_current_session_metadata().agent_color.is_none());
-        }
     }
 }

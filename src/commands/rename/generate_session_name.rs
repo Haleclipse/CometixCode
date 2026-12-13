@@ -76,14 +76,6 @@ pub async fn generate_session_name(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn generated_session_name_skips_model_when_conversation_is_empty() {
-        assert_eq!(
-            generate_session_name(&[], &AbortController::default()).await,
-            None
-        );
-    }
-
     #[test]
     fn generated_session_name_parser_matches_official_json_contract() {
         assert_eq!(

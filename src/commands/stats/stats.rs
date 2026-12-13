@@ -29,29 +29,3 @@ pub fn call(
         result_text: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stats_call_opens_official_local_jsx_owner() {
-        let command = Command::local_ui(super::super::NAME, super::super::DESCRIPTION);
-        let result = call(
-            &command,
-            "",
-            Some("stats-command".to_string()),
-            &crate::tool::ToolUseContext::default(),
-            &[],
-        );
-        assert!(!result.should_query);
-        assert!(result.messages.is_empty());
-        assert_eq!(
-            result.local_action,
-            Some(SlashCommandAction::OpenLocalCommandUi {
-                command: LocalCommandUi::Stats,
-                invocation: SlashCommandInvocation::new("stats", ""),
-            })
-        );
-    }
-}

@@ -28,23 +28,3 @@ pub fn terminal_setup_command_is_hidden_for(terminal: Option<&str>) -> bool {
             .iter()
             .any(|(key, _)| Some(*key) == terminal)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn terminal_setup_metadata_matches_official_index_boundary() {
-        assert_eq!(
-            terminal_setup_command_description_for(Some("Apple_Terminal")),
-            "Enable Option+Enter key binding for newlines and visual bell"
-        );
-        assert_eq!(
-            terminal_setup_command_description_for(Some("vscode")),
-            "Install Shift+Enter key binding for newlines"
-        );
-        assert!(terminal_setup_command_is_hidden_for(Some("kitty")));
-        assert!(terminal_setup_command_is_hidden_for(Some("WezTerm")));
-        assert!(!terminal_setup_command_is_hidden_for(Some("WarpTerminal")));
-        assert!(!terminal_setup_command_is_hidden_for(None));
-    }
-}

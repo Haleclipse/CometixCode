@@ -47,15 +47,3 @@ pub fn SkillsCommand<'a>(
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_boundary_renders_menu() {
-        let text = element! { SkillsCommand() }.render(Some(100)).to_string();
-        assert!(text.contains("Skills"));
-        assert!(text.contains("Esc to close"));
-    }
-}

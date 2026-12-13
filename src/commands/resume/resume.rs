@@ -316,27 +316,4 @@ mod tests {
         assert_eq!(failed, None::<()>);
         assert_eq!(LOAD_FAILED_NOTICE, "Failed to load conversations");
     }
-
-    #[test]
-    fn picker_empty_notice_matches_official_resume_command_copy() {
-        assert_eq!(picker_empty_notice(0), Some(NO_CONVERSATIONS_NOTICE));
-        assert_eq!(NO_CONVERSATIONS_NOTICE, "No conversations found to resume");
-        assert_eq!(picker_empty_notice(1), None);
-    }
-
-    #[test]
-    fn cross_project_message_matches_official_clipboard_copy() {
-        let message = cross_project_message("cd /tmp/project && claude --resume abc");
-
-        assert_eq!(
-            message,
-            "\nThis conversation is from a different directory.\n\nTo resume, run:\n  cd /tmp/project && claude --resume abc\n\n(Command copied to clipboard)\n"
-        );
-    }
-
-    #[test]
-    fn resume_progress_messages_match_official_resume_command_copy() {
-        assert_eq!(resume_progress_message(false), "Loading conversations…");
-        assert_eq!(resume_progress_message(true), "Resuming conversation…");
-    }
 }

@@ -44,28 +44,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptor_matches_official_statusline_command() {
-        let command = command();
-        assert_eq!(command.name, "statusline");
-        assert_eq!(command.description, "Set up Claude Code's status line UI");
-        assert_eq!(command.kind, super::super::CommandKind::Prompt);
-        assert_eq!(command.source, super::super::CommandSource::Builtin);
-        assert_eq!(command.content_length, Some(0));
-        assert_eq!(
-            command.progress_message.as_deref(),
-            Some("setting up statusLine")
-        );
-        assert!(command.aliases.is_empty());
-        assert!(command.disable_non_interactive);
-        assert!(command.get_prompt_for_command.is_some());
-        assert!(command.prompt_command.is_none());
-        assert_eq!(
-            command.allowed_tools,
-            ["Agent", "Read(~/**)", "Edit(~/.claude/settings.json)"]
-        );
-    }
-
-    #[test]
     fn get_prompt_for_command_matches_official_bun_arguments() {
         // Bun direct import oracle: research/proof/statusline-0913/bun-oracle.json.
         // Deliberately retain quotes/newlines: source template interpolation

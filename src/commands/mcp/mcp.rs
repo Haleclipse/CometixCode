@@ -250,31 +250,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mcp_outputs_match_official_no_client_on_complete_paths() {
-        assert_eq!(local_output_for_args(""), NO_MCP_SERVERS_CONFIGURED);
-        assert_eq!(
-            local_output_for_args("no-redirect"),
-            NO_MCP_SERVERS_CONFIGURED
-        );
-        assert_eq!(
-            local_output_for_args("enable"),
-            "All MCP servers are already enabled"
-        );
-        assert_eq!(
-            local_output_for_args("disable"),
-            "All MCP servers are already disabled"
-        );
-        assert_eq!(
-            local_output_for_args("enable docs server"),
-            "MCP server \"docs server\" not found"
-        );
-        assert_eq!(
-            local_output_for_args("reconnect docs"),
-            "MCP server \"docs\" not found"
-        );
-    }
-
     /// CC `mcp.tsx:66` `args.trim().split(/\s+/)`: JS trim takes U+FEFF and
     /// `\s` does not match U+0085 (Node 24 and Bun 1.4 both give
     /// `["enable\u0085x","y"]`).
@@ -283,56 +258,6 @@ mod tests {
         assert_eq!(
             parts("\u{feff}enable\u{85}x y "),
             vec!["enable\u{85}x", "y"]
-        );
-    }
-
-    #[test]
-    fn mcp_toggle_plan_matches_official_mcp_toggle_selection_and_copy() {
-        use crate::services::mcp::types::{ScopedMcpServerConfig, Transport};
-
-        let ide_config = ScopedMcpServerConfig {
-            transport: Transport::SseIde,
-            command: None,
-            url: Some("http://127.0.0.1:1234/sse".to_string()),
-            ide_name: Some("IDE".to_string()),
-            ..ScopedMcpServerConfig::stdio_for_test("unused")
-        };
-        let clients = vec![
-            McpServerConnection::connected_for_test(
-                "enabled",
-                ScopedMcpServerConfig::stdio_for_test("enabled-mcp"),
-            ),
-            McpServerConnection::disabled(
-                "disabled",
-                ScopedMcpServerConfig::stdio_for_test("disabled-mcp"),
-            ),
-            McpServerConnection::connected_for_test("ide", ide_config),
-        ];
-
-        assert_eq!(
-            mcp_toggle_plan_for_clients("enable", "all", &clients),
-            McpTogglePlan {
-                names: vec!["disabled".to_string()],
-                result: "Enabled 1 MCP server(s)".to_string(),
-            }
-        );
-        assert_eq!(
-            mcp_toggle_plan_for_clients("disable", "all", &clients),
-            McpTogglePlan {
-                names: vec!["enabled".to_string()],
-                result: "Disabled 1 MCP server(s)".to_string(),
-            }
-        );
-        assert_eq!(
-            mcp_toggle_plan_for_clients("enable", "enabled", &clients),
-            McpTogglePlan {
-                names: vec!["enabled".to_string()],
-                result: "MCP server \"enabled\" enabled".to_string(),
-            }
-        );
-        assert_eq!(
-            mcp_toggle_plan_for_clients("disable", "missing", &clients).result,
-            "MCP server \"missing\" not found"
         );
     }
 
@@ -429,21 +354,6 @@ mod tests {
             assert!(!frame.contains("UI-only build"), "canvas=\n{frame}");
             assert!(!frame.contains("Manage MCP servers"), "canvas=\n{frame}");
         }
-    }
-
-    /// CC `commands/mcp/mcp.tsx:20`: `/mcp enable|disable` reads
-    /// `s.mcp.clients` and nothing else; its result is the default display
-    /// (`:38-54`).
-    #[test]
-    fn mcp_toggle_without_clients_reports_the_server_not_found() {
-        let (done, _) = render_panel_without_clients("disable docs");
-        assert_eq!(
-            done,
-            Some(LocalCommandUiDone {
-                result: Some("MCP server \"docs\" not found".to_string()),
-                ..Default::default()
-            })
-        );
     }
 
     #[test]

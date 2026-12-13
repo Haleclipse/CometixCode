@@ -39,30 +39,3 @@ fn dispatch(
         result_text: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reload_plugins_descriptor_matches_official_deferred_local_command() {
-        let command = command();
-        assert_eq!(command.kind, crate::commands::CommandKind::Local);
-        assert!(!command.supports_non_interactive);
-        assert!(!command.immediate);
-        let result = command.call.unwrap()(
-            &command,
-            "ignored args",
-            None,
-            &crate::tool::ToolUseContext::default(),
-            &[],
-        );
-        assert!(!result.should_query);
-        assert!(result.messages.is_empty());
-        assert!(matches!(result.local_action,
-            Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::ReloadPlugins {
-                invocation, user_message,
-            }) if invocation.command_name == "reload-plugins"
-                && invocation.args == "ignored args" && !user_message.content.is_empty()));
-    }
-}

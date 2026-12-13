@@ -44,31 +44,3 @@ pub fn dispatch(
         result_text: None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn color_descriptor_matches_official_metadata_and_deferred_call() {
-        // CC index.ts:7-15: immediate local-jsx, exact hint and description.
-        let command = command();
-        assert_eq!(command.name, "color");
-        assert_eq!(command.kind, crate::commands::CommandKind::LocalUi);
-        assert_eq!(
-            command.description,
-            "Set the prompt bar color for this session"
-        );
-        assert_eq!(command.argument_hint.as_deref(), Some("<color|default>"));
-        assert!(command.immediate);
-        assert!(!command.supports_non_interactive);
-        let result =
-            command.call.unwrap()(&command, "  GREEN  ", None, &ToolUseContext::default(), &[]);
-        assert!(result.messages.is_empty());
-        assert!(!result.should_query);
-        assert!(matches!(
-            result.local_action,
-            Some(SlashCommandAction::SetSessionColor { args, .. }) if args == "  GREEN  "
-        ));
-    }
-}

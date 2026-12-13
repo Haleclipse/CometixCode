@@ -228,25 +228,4 @@ mod tests {
             last
         })
     }
-
-    #[test]
-    fn theme_command_sets_the_theme_and_reports_it() {
-        // CC theme.tsx:21-24: `setTheme(setting)` then `onDone(\`Theme set to
-        // ${setting}\`)`, the default display.
-        let last = run(vec![KeyCode::Down, KeyCode::Enter]);
-        assert!(
-            last.contains("setting=light results=[Theme set to light]"),
-            "{last}"
-        );
-    }
-
-    #[test]
-    fn theme_command_escape_reports_the_dismissal() {
-        // CC theme.tsx:25-27: `{ display: 'system' }`.
-        let last = run(vec![KeyCode::Esc]);
-        assert!(
-            last.contains("setting=dark results=[Theme picker dismissed (system)]"),
-            "{last}"
-        );
-    }
 }

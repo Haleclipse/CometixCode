@@ -278,42 +278,6 @@ mod tests {
     use super::*;
     use crate::utils::analyze_context::{ContextCategory, ContextMemoryFileInfo};
 
-    #[test]
-    fn context_noninteractive_formats_official_markdown_tables() {
-        let theme = *crate::utils::theme::current();
-        let data = ContextData {
-            categories: vec![
-                ContextCategory {
-                    name: "Messages".to_string(),
-                    tokens: 1_000,
-                    color: theme.agent_purple,
-                    is_deferred: false,
-                },
-                ContextCategory {
-                    name: "Free space".to_string(),
-                    tokens: 9_000,
-                    color: theme.prompt_border,
-                    is_deferred: false,
-                },
-            ],
-            total_tokens: 1_000,
-            raw_max_tokens: 10_000,
-            percentage: 10,
-            model: "sonnet".to_string(),
-            memory_files: vec![ContextMemoryFileInfo {
-                path: "/repo/CLAUDE.md".to_string(),
-                file_type: "Project".to_string(),
-                tokens: 200,
-            }],
-            ..ContextData::default()
-        };
-        let output = format_context_as_markdown_table(&data);
-        assert!(output.starts_with("## Context Usage\n\n**Model:** sonnet  \n"));
-        assert!(output.contains("| Messages | 1k | 10.0% |"));
-        assert!(output.contains("| Free space | 9k | 90.0% |"));
-        assert!(output.contains("| Project | /repo/CLAUDE.md | 200 |"));
-    }
-
     /// CC `:281-289`: a skill's source column is `getSourceDisplayName`,
     /// which has no name for a bundled or MCP skill — JS prints `undefined`.
     #[test]

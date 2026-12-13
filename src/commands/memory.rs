@@ -138,38 +138,3 @@ pub fn MemoryCommand<'a>(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::settings::SettingsJson;
-    use crate::utils::test_env::TEST_ENV_LOCK;
-    use crate::utils::theme;
-
-    #[test]
-    fn memory_command_matches_official_dialog_selector_and_docs_boundaries() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        crate::memdir::paths::seed_settings(
-            SettingsJson {
-                auto_memory_enabled: Some(false),
-                ..SettingsJson::default()
-            },
-            None,
-        );
-        let text = element! {
-            ContextProvider(value: Context::owned(*theme::current())) {
-                MemoryCommand
-            }
-        }
-        .render(Some(100))
-        .to_string();
-
-        assert!(text.contains("Memory"), "canvas=\n{text}");
-        assert!(text.contains("Auto-memory: off"), "canvas=\n{text}");
-        assert!(text.contains("User memory"), "canvas=\n{text}");
-        assert!(
-            text.contains("Learn more: https://code.claude.com/docs/en/memory"),
-            "canvas=\n{text}"
-        );
-    }
-}

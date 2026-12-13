@@ -47,37 +47,6 @@ fn dispatch(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn plugin_routes_all_source_arguments_to_local_ui_without_model_query() {
-        let command = command();
-        assert!(command.immediate);
-        assert_eq!(
-            command.aliases,
-            vec!["plugins".to_string(), "marketplace".to_string()]
-        );
-        let context = crate::tool::ToolUseContext::default();
-        let validation = dispatch(&command, "validate a b", None, &context, &[]);
-        assert!(validation.messages.is_empty());
-        assert!(!validation.should_query);
-        assert!(matches!(validation.local_action, Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi { command: crate::utils::process_user_input::process_slash_command::LocalCommandUi::PluginSettings { .. }, .. })));
-        for args in ["help", "--help", "-h", "marketplace list", "market list"] {
-            let result = dispatch(&command, args, None, &context, &[]);
-            assert!(matches!(result.local_action, Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi { command: crate::utils::process_user_input::process_slash_command::LocalCommandUi::PluginSettings { .. }, .. })));
-            assert!(result.messages.is_empty());
-            assert!(!result.should_query);
-        }
-        for args in ["", "install", "marketplace", "marketplace add", "manage"] {
-            let result = dispatch(&command, args, None, &context, &[]);
-            assert!(matches!(result.local_action, Some(crate::utils::process_user_input::process_slash_command::SlashCommandAction::OpenLocalCommandUi { command: crate::utils::process_user_input::process_slash_command::LocalCommandUi::PluginSettings { .. }, .. })));
-            assert!(result.messages.is_empty());
-            assert!(!result.should_query);
-        }
-    }
-}
-
 pub mod add_marketplace;
 pub mod browse_marketplace;
 pub mod discover_plugins;

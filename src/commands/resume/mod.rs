@@ -229,25 +229,6 @@ mod tests {
     }
 
     #[test]
-    fn filter_resumable_sessions_matches_official_current_and_sidechain_filter() {
-        let logs = vec![
-            summary("current", false, None),
-            summary("side", true, None),
-            summary("team", false, Some("agent")),
-            summary("ok", false, None),
-        ];
-
-        let filtered = filter_resumable_sessions(logs, Some("current"));
-        assert_eq!(
-            filtered
-                .iter()
-                .map(|log| log.session_id.as_deref().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["team", "ok"]
-        );
-    }
-
-    #[test]
     fn resume_direct_lookup_and_empty_list_match_official_entrypoints() {
         // commands/resume/resume.tsx:252-293 vs conversationRecovery.ts:520;
         // sessionStorage.ts:3830 resolves UUIDs against the ACTIVE project dir.

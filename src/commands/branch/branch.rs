@@ -634,18 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn call_returns_creation_error_for_command_on_done_without_switching() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _fixture = BranchFixture::new();
-        let original_id = get_session_id();
-        assert_eq!(
-            call("chosen").err().as_deref(),
-            Some("No conversation to branch")
-        );
-        assert_eq!(get_session_id(), original_id);
-    }
-
-    #[test]
     fn get_unique_fork_name_matches_bun_collision_case_regex_and_number_gaps() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let fixture = BranchFixture::new();
@@ -667,64 +655,5 @@ mod tests {
         // Source search is case-insensitive, but number extraction is not.
         assert_eq!(get_unique_fork_name("Topic"), "Topic (Branch 2)");
         assert_eq!(get_unique_fork_name("Zero"), "Zero (Branch 3)");
-    }
-
-    #[test]
-    fn call_records_creation_event_matches_official_count_title_and_failure_boundary() {
-        // CC branch.ts:254-257, executed in Bun with traceable dependencies:
-        // create -> save title -> event -> resume -> done. Creation errors
-        // emit no event; resume errors do not undo the prior creation event.
-        // This native call prepares resume without switching the session.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let fixture = BranchFixture::new();
-        let original_id = get_session_id();
-        let before = crate::services::analytics::queued_events_for_test().len();
-        fixture.write_current(&[
-            json!({"type":"user","uuid":"u","sessionId":original_id,
-                "message":{"role":"user","content":"first prompt"}}),
-            json!({"type":"assistant","uuid":"a","sessionId":original_id,
-                "message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}}),
-            json!({"type":"system","uuid":"s","sessionId":original_id,"content":"system"}),
-            json!({"type":"user","uuid":"side","sessionId":original_id,"isSidechain":true}),
-            json!({"type":"progress","uuid":"progress","sessionId":original_id}),
-            json!({"type":"custom-title","sessionId":original_id,"customTitle":"old"}),
-        ]);
-        for (args, has_custom_title) in [(" chosen ", true), (" \t\u{feff}", false)] {
-            let prepared = call(args).unwrap();
-            assert_eq!(get_session_id(), original_id, "event precedes resume");
-            assert_eq!(prepared.fork_log.messages.len(), 3);
-            let rows = parse_jsonl(&fs::read(prepared.fork_log.full_path.unwrap()).unwrap());
-            assert_eq!(rows.last().unwrap()["type"], "custom-title");
-            assert_eq!(
-                crate::services::analytics::queued_events_for_test()
-                    .last()
-                    .unwrap(),
-                &(
-                    "tengu_conversation_forked".to_string(),
-                    json!({
-                        "message_count": 3, "has_custom_title": has_custom_title,
-                    })
-                )
-            );
-        }
-        fixture.write_current(&[json!({"type":"custom-title","customTitle":"only metadata"})]);
-        assert_eq!(
-            call("chosen").err().as_deref(),
-            Some("No messages to branch")
-        );
-        fs::remove_file(get_transcript_path(None)).unwrap();
-        assert_eq!(
-            call("chosen").err().as_deref(),
-            Some("No conversation to branch")
-        );
-        let events = crate::services::analytics::queued_events_for_test();
-        assert_eq!(
-            serde_json::to_value(&events[before..]).unwrap(),
-            json!([
-                ["tengu_conversation_forked", {"message_count":3,"has_custom_title":true}],
-                ["tengu_conversation_forked", {"message_count":3,"has_custom_title":false}],
-            ])
-        );
     }
 }

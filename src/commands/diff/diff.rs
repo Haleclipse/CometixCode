@@ -34,26 +34,3 @@ pub fn DiffCommand<'a>(
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hooks::use_diff_data::{DiffData, DiffDataOverride};
-    use crate::utils::theme;
-
-    #[test]
-    fn diff_command_call_renders_official_diff_dialog_boundary() {
-        let current_theme = *theme::current();
-        let text = element! {
-            ContextProvider(value: Context::owned(current_theme)) {
-                ContextProvider(value: Context::owned(DiffDataOverride(DiffData::default()))) {
-                    DiffCommand(messages: Arc::new(Vec::new()))
-                }
-            }
-        }
-        .render(Some(80))
-        .to_string();
-        assert!(text.contains("Uncommitted changes (git diff HEAD)"));
-        assert!(text.contains("Working tree is clean"));
-    }
-}

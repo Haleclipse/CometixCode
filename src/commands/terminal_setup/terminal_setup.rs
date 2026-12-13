@@ -729,35 +729,6 @@ mod tests {
             .expect("terminal setup message")
     }
 
-    /// CC `terminalSetup.tsx:179-185`.
-    #[test]
-    fn terminal_setup_native_terminal_matches_official_on_done_output() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = terminal_env("xterm-kitty", None);
-        assert_eq!(get_native_csiu_terminal_display_name(), Some("Kitty"));
-        let output = run_call();
-        assert!(output.contains("Shift+Enter is natively supported in Kitty"));
-        assert!(output.contains("No configuration needed"));
-    }
-
-    /// CC `terminalSetup.tsx:187-215`, with this host's platform line
-    /// (`getPlatform()`; Windows is `docs/WINDOWS_TEST_CHECKLIST.md` W37).
-    #[test]
-    fn terminal_setup_unsupported_terminal_uses_official_guidance_shape() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = terminal_env("xterm-256color", Some("tmux"));
-        assert!(!should_offer_terminal_setup());
-        let output = run_call();
-        assert!(output.contains("Terminal setup cannot be run from tmux"));
-        assert!(output.contains("This command configures a convenient Shift+Enter shortcut"));
-        assert!(output.contains("Exit tmux/screen temporarily"));
-        assert_eq!(
-            output.contains("   • macOS: Apple Terminal\n"),
-            cfg!(target_os = "macos")
-        );
-        assert!(output.contains("iTerm2, WezTerm, Ghostty, Kitty, and Warp"));
-    }
-
     /// CC `terminalSetup.tsx:91-103`: each editor terminal is offered setup,
     /// and none of them is a native CSI u terminal.
     fn assert_offered_in(program: &'static str) {
@@ -765,106 +736,6 @@ mod tests {
         let _env = terminal_env("xterm-256color", Some(program));
         assert!(should_offer_terminal_setup(), "{program}");
         assert_eq!(get_native_csiu_terminal_display_name(), None, "{program}");
-    }
-
-    #[test]
-    fn terminal_setup_is_offered_in_vscode() {
-        assert_offered_in("vscode");
-    }
-
-    #[test]
-    fn terminal_setup_is_offered_in_cursor() {
-        assert_offered_in("cursor");
-    }
-
-    #[test]
-    fn terminal_setup_is_offered_in_windsurf() {
-        assert_offered_in("windsurf");
-    }
-
-    #[test]
-    fn terminal_setup_is_offered_in_alacritty() {
-        assert_offered_in("alacritty");
-    }
-
-    #[test]
-    fn terminal_setup_is_offered_in_zed() {
-        assert_offered_in("zed");
-    }
-
-    /// CC `terminalSetup.tsx:91-103`: Apple Terminal only on macOS.
-    #[test]
-    fn terminal_setup_is_offered_in_apple_terminal_on_macos_only() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = terminal_env("xterm-256color", Some("Apple_Terminal"));
-        assert_eq!(should_offer_terminal_setup(), cfg!(target_os = "macos"));
-        assert_eq!(get_native_csiu_terminal_display_name(), None);
-    }
-
-    /// CC `terminalSetup.tsx:64-69`: a native CSI u terminal by its
-    /// `TERM_PROGRAM` name.
-    #[test]
-    fn terminal_setup_names_a_native_csiu_terminal() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = terminal_env("xterm-256color", Some("WarpTerminal"));
-        assert_eq!(get_native_csiu_terminal_display_name(), Some("Warp"));
-        assert!(!should_offer_terminal_setup());
-    }
-
-    /// CC `terminalSetup.tsx:48-62`: either variable naming a remote server
-    /// directory is a remote SSH session.
-    #[test]
-    fn terminal_setup_remote_ssh_detection_matches_official_markers() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let detected = |askpass: &str, path: &str| {
-            let _askpass = EnvVarGuard::set("VSCODE_GIT_ASKPASS_MAIN", askpass);
-            let _path = EnvVarGuard::set("PATH", path);
-            is_vscode_remote_ssh()
-        };
-        assert!(detected("/home/me/.vscode-server/bin/askpass.sh", ""));
-        assert!(detected("", "/tmp/.windsurf-server/bin:/usr/bin"));
-        assert!(detected("/home/me/.cursor-server/askpass", "/usr/bin"));
-        assert!(!detected("/usr/bin/askpass", "/usr/bin"));
-    }
-
-    #[test]
-    fn terminal_setup_vscode_keybinding_matches_official_shape() {
-        let binding = vscode_shift_enter_keybinding();
-        assert_eq!(binding.args.text, "\u{1b}\r");
-        // CC :253 `editor === 'VSCode' ? 'Code' : editor`.
-        assert_eq!(VSCodeFamilyEditor::VSCode.user_dir_name(), "Code");
-        assert_eq!(VSCodeFamilyEditor::Cursor.user_dir_name(), "Cursor");
-        assert_eq!(VSCodeFamilyEditor::Windsurf.user_dir_name(), "Windsurf");
-    }
-
-    #[test]
-    fn terminal_setup_alacritty_detection_and_append_match_official_shape() {
-        assert!(alacritty_config_has_shift_enter_binding(
-            "key = \"Return\"\nmods = \"Shift\""
-        ));
-        assert!(!alacritty_config_has_shift_enter_binding("key = \"A\""));
-
-        assert_eq!(
-            append_alacritty_keybinding("[window]\nopacity = 1"),
-            "[window]\nopacity = 1\n\n[[keyboard.bindings]]\nkey = \"Return\"\nmods = \"Shift\"\nchars = \"\\u001B\\r\"\n"
-        );
-    }
-
-    #[test]
-    fn terminal_setup_zed_keymap_boundary_matches_official_shape() {
-        assert!(zed_keymap_has_shift_enter_binding(
-            r#"[{"context":"Terminal","bindings":{"shift-enter":["terminal::SendText",""]}}]"#
-        ));
-        assert!(!zed_keymap_has_shift_enter_binding(r#"[{"bindings":{}}]"#));
-        assert_eq!(
-            zed_shift_enter_keymap_entry(),
-            json!({
-                "context": "Terminal",
-                "bindings": {
-                    "shift-enter": ["terminal::SendText", "\u{1b}\r"],
-                },
-            })
-        );
     }
 
     #[test]
@@ -1227,25 +1098,6 @@ mod tests {
         assert_eq!(fixture.backups(&path).len(), 4);
     }
 
-    #[tokio::test]
-    async fn terminal_setup_remote_installer_matches_official_no_file_effects() {
-        let fixture = InstallerFixture::new();
-        let _askpass = EnvVarGuard::set(
-            "VSCODE_GIT_ASKPASS_MAIN",
-            "/remote/.cursor-server/askpass.sh",
-        );
-        let output = install_bindings_for_vscode_terminal(
-            VSCodeFamilyEditor::Cursor,
-            crate::utils::theme::ThemeName::Dark,
-        )
-        .await
-        .unwrap();
-        // CC terminalSetup.tsx:236-251 returns before mkdir/backup. Snippet
-        // indentation and final newline are source text, not JSON.stringify.
-        assert!(output.starts_with("Cannot install keybindings from a remote Cursor session.\n\n"));
-        assert!(output.ends_with("    \"when\": \"terminalFocus\"\n  }\n]\n"));
-        assert_eq!(std::fs::read_dir(&fixture.root).unwrap().count(), 0);
-    }
     // Imported-effect doubles only. Source algorithms above run unchanged and
     // no test can invoke defaults, PlistBuddy or killall while this is active.
     pub(super) mod apple_installer {

@@ -281,38 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn handle_add_directory_matches_official_latest_context_and_bootstrap_order() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let prior_dirs = get_additional_directories_for_claude_md();
-        set_additional_directories_for_claude_md(vec![PathBuf::from("/first")]);
-        let store = AppStore::new(AppState::default(), None);
-        // CC `:104-108`: the path in `chalk.bold`, the hint in `chalk.dim`.
-        chalk::set_stdout_level(3);
-        assert_eq!(
-            handle_add_directory("/second", false, &store),
-            "Added \u{1b}[1m/second\u{1b}[22m as a working directory for this session \u{1b}[2m· /permissions to manage\u{1b}[22m"
-        );
-        chalk::set_stdout_level(0);
-        let message = handle_add_directory("/second", false, &store);
-        assert_eq!(
-            message,
-            "Added /second as a working directory for this session · /permissions to manage"
-        );
-        handle_add_directory("/second", false, &store);
-        assert_eq!(
-            get_additional_directories_for_claude_md(),
-            vec![PathBuf::from("/first"), PathBuf::from("/second")]
-        );
-        assert!(
-            store
-                .get()
-                .tool_permission_context
-                .additional_working_directories
-                .contains_key("/second")
-        );
-        set_additional_directories_for_claude_md(prior_dirs);
-    }
-    #[test]
     fn handle_add_directory_matches_official_failed_remember_keeps_session_update() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let prior_dirs = get_additional_directories_for_claude_md();

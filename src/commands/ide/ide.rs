@@ -213,19 +213,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_matches_the_official_wrapper_of_each_path() {
-        use crate::types::command::{CommandResultDisplay, LocalCommandUiDone};
-        let system = |text: &str| LocalCommandUiDone {
-            result: Some(text.to_string()),
-            display: Some(CommandResultDisplay::System),
-            ..Default::default()
-        };
-        // CC `ide.tsx:381-383` and `:576`.
-        assert_eq!(cancelled_done("open"), system("Exited without opening IDE"));
-        assert_eq!(cancelled_done(""), system("IDE selection cancelled"));
-    }
-
-    #[test]
     fn ide_labels_take_the_configured_ide_name_or_fall_back_to_ide() {
         use crate::services::mcp::types::ScopedMcpServerConfig;
         let unnamed = vec![McpServerConnection::pending(

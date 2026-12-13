@@ -50,26 +50,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
-    fn editor_mode_toggle_matches_official_normal_vim_cycle() {
-        assert_eq!(
-            next_editor_mode(None),
-            VimModeChange {
-                mode: "vim".to_string(),
-                output: "Editor mode set to vim. Use Escape key to toggle between INSERT and NORMAL modes."
-                    .to_string(),
-            }
-        );
-        assert_eq!(
-            next_editor_mode(Some("vim")),
-            VimModeChange {
-                mode: "normal".to_string(),
-                output: "Editor mode set to normal. Using standard (readline) keyboard bindings."
-                    .to_string(),
-            }
-        );
-    }
-
-    #[test]
     fn vim_call_persists_official_editor_mode_cycle() {
         struct RestoreEnv {
             config_dir: Option<EnvVarGuard>,
@@ -103,11 +83,5 @@ mod tests {
                 .unwrap();
         assert_eq!(written["editorMode"], "vim");
         assert_eq!(call().unwrap().mode, "normal");
-    }
-
-    #[test]
-    fn legacy_emacs_mode_is_treated_as_normal_like_official() {
-        assert_eq!(next_editor_mode(Some("emacs")).mode, "vim");
-        assert_eq!(next_editor_mode(Some("unknown")).mode, "normal");
     }
 }

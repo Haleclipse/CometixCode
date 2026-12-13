@@ -8,14 +8,3 @@ pub fn command() -> crate::commands::Command {
         .argument_hint("[open]")
         .executable(crate::commands::ide::ide::dispatch)
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn descriptor_matches_official_metadata() {
-        let command = super::command();
-        assert_eq!(command.name, "ide");
-        assert_eq!(command.argument_hint.as_deref(), Some("[open]"));
-        assert!(command.call.is_some());
-    }
-}

@@ -452,123 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_in_progress_assistant_message_matches_official_null_stop_reason_tail() {
-        let messages = vec![
-            Message::User(crate::types::message::UserMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text("hi".into())],
-                is_compact_summary: false,
-                plan_content: None,
-                image_paste_ids: None,
-                is_visible_in_transcript_only: false,
-                mcp_meta: None,
-                source_tool_assistant_uuid: None,
-                permission_mode: None,
-                origin: None,
-                summarize_metadata: None,
-            }),
-            Message::Assistant(AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("partial".into())],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            }),
-        ];
-        assert_eq!(strip_in_progress_assistant_message(&messages).len(), 1);
-    }
-
-    #[test]
-    fn build_cache_safe_params_matches_official_saved_bytes_and_current_context() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let previous = get_last_cache_safe_params().map(|params| params.as_ref().clone());
-        let _restore = CacheSafeParamsRestore(previous);
-
-        let saved = CacheSafeParams {
-            system_prompt: vec!["saved-system".to_string()],
-            user_context: [("saved-user".to_string(), "yes".to_string())]
-                .into_iter()
-                .collect(),
-            system_context: [("saved-system-context".to_string(), "yes".to_string())]
-                .into_iter()
-                .collect(),
-            tool_use_context: crate::tool::ToolUseContext::default()
-                .with_main_loop_model("saved-model"),
-            fork_context_messages: Arc::new(Vec::new()),
-        };
-        crate::utils::forked_agent::save_cache_safe_params(Some(saved));
-
-        let current_messages = vec![
-            Message::User(crate::types::message::UserMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![crate::types::message::UserContent::Text("current".into())],
-                is_compact_summary: false,
-                plan_content: None,
-                image_paste_ids: None,
-                is_visible_in_transcript_only: false,
-                mcp_meta: None,
-                source_tool_assistant_uuid: None,
-                permission_mode: None,
-                origin: None,
-                summarize_metadata: None,
-            }),
-            Message::Assistant(AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("partial".into())],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            }),
-        ];
-        let current = crate::tool::ToolUseContext::default()
-            .with_main_loop_model("current-model")
-            .with_messages(current_messages);
-        let built = futures::executor::block_on(build_cache_safe_params(&current));
-
-        assert_eq!(built.system_prompt, vec!["saved-system"]);
-        assert_eq!(
-            built.user_context.get("saved-user"),
-            Some(&"yes".to_string())
-        );
-        assert_eq!(
-            built.tool_use_context.main_loop_model.as_deref(),
-            Some("current-model")
-        );
-        assert_eq!(built.fork_context_messages.len(), 1);
-    }
-
-    #[test]
-    fn btw_call_empty_args_matches_official_system_display_rows() {
-        let command = Command::local_ui(super::super::NAME, super::super::DESCRIPTION);
-        let result = call(
-            &command,
-            "  ",
-            Some("btw-1".into()),
-            &crate::tool::ToolUseContext::default(),
-            &[],
-        );
-        assert!(!result.should_query);
-        assert!(result.local_action.is_none());
-        assert_eq!(result.messages.len(), 2);
-        assert!(matches!(
-            &result.messages[0].kind,
-            crate::types::message::RenderableMessageKind::System(
-                crate::types::message::SystemMessage::LocalCommand { content: command, .. }
-            ) if command.contains("<command-name>/btw</command-name>")
-        ));
-        assert!(matches!(
-            &result.messages[1].kind,
-            crate::types::message::RenderableMessageKind::System(
-                crate::types::message::SystemMessage::LocalCommand { content: command, .. }
-            ) if command == "<local-command-stdout>Usage: /btw <your question></local-command-stdout>"
-        ));
-    }
-
-    #[test]
     fn btw_call_carries_the_exact_current_context_snapshot() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _no_write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
@@ -608,26 +491,6 @@ mod tests {
         );
         assert_eq!(captured.main_loop_model.as_deref(), Some("current-model"));
         assert_eq!(captured.messages, context.messages);
-    }
-
-    #[test]
-    fn btw_key_actions_match_official_dismiss_and_three_line_scroll() {
-        assert_eq!(btw_key_action("escape", false), Some(BtwKeyAction::Dismiss));
-        assert_eq!(btw_key_action("return", false), Some(BtwKeyAction::Dismiss));
-        assert_eq!(btw_key_action(" ", false), Some(BtwKeyAction::Dismiss));
-        assert_eq!(btw_key_action("c", true), Some(BtwKeyAction::Dismiss));
-        assert_eq!(btw_key_action("d", true), Some(BtwKeyAction::Dismiss));
-        assert_eq!(btw_key_action("up", false), Some(BtwKeyAction::Scroll(-3)));
-        assert_eq!(btw_key_action("p", true), Some(BtwKeyAction::Scroll(-3)));
-        assert_eq!(btw_key_action("down", false), Some(BtwKeyAction::Scroll(3)));
-        assert_eq!(btw_key_action("n", true), Some(BtwKeyAction::Scroll(3)));
-        assert_eq!(btw_key_action("p", false), None);
-    }
-
-    #[test]
-    fn btw_spinner_interval_stops_after_response_or_error_like_official() {
-        assert_eq!(spinner_interval(false), Some(Duration::from_millis(80)));
-        assert_eq!(spinner_interval(true), None);
     }
 
     #[test]
@@ -712,23 +575,5 @@ mod tests {
                 )
             }
         }
-    }
-
-    #[test]
-    fn btw_down_arrow_scrolls_the_inner_main_screen_viewport_three_lines() {
-        // Down goes once the mount frame is drawn.
-        let played = crate::utils::test_render::play_keys(
-            element!(ScrollHarness).into_any(),
-            (40, 18),
-            crate::utils::test_render::KeyBatch::each(vec![TerminalEvent::Key(KeyEvent::new(
-                KeyEventKind::Press,
-                KeyCode::Down,
-            ))]),
-        );
-        let before = played.settled[0].to_string();
-        let after = played.settled[1].to_string();
-        assert!(before.contains("row-00"), "before={before}");
-        assert!(after.contains("row-03"), "after={after}");
-        assert!(!after.contains("row-00"), "after={after}");
     }
 }

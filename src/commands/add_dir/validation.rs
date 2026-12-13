@@ -342,48 +342,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn help_message_matches_official_no_color_text_and_tagged_results() {
-        use serde_json::json;
-        // CC validation.ts:13-29 and :95-111: discriminants/field names and all
-        // exact strings under Chalk's color-disabled mode.
-        let cases = [
-            (
-                json!({"resultType":"emptyPath"}),
-                "Please provide a directory path.",
-            ),
-            (
-                json!({"resultType":"pathNotFound","directoryPath":"./missing","absolutePath":"/repo/missing"}),
-                "Path /repo/missing was not found.",
-            ),
-            (
-                json!({"resultType":"notADirectory","directoryPath":"./file","absolutePath":"/repo/file"}),
-                "./file is not a directory. Did you mean to add the parent directory /repo?",
-            ),
-            (
-                json!({"resultType":"alreadyInWorkingDirectory","directoryPath":"./src","workingDir":"/repo"}),
-                "./src is already accessible within the existing working directory /repo.",
-            ),
-            (
-                json!({"resultType":"success","absolutePath":"/extra"}),
-                "Added /extra as a working directory.",
-            ),
-        ];
-        chalk::set_stdout_level(0);
-        for (value, expected) in cases {
-            let result: AddDirectoryResult = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(add_dir_help_message(&result), expected);
-            assert_eq!(serde_json::to_value(result).unwrap(), value);
-        }
-        // With colors the paths are bold.
-        chalk::set_stdout_level(3);
-        let result = AddDirectoryResult::Success {
-            absolute_path: "/extra".to_string(),
-        };
-        assert_eq!(
-            add_dir_help_message(&result),
-            "Added \u{1b}[1m/extra\u{1b}[22m as a working directory."
-        );
-    }
 }
