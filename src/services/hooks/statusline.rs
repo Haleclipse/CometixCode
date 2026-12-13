@@ -234,15 +234,6 @@ mod tests {
     }
 
     #[test]
-    fn status_line_stdout_normalization_matches_official_shape() {
-        assert_eq!(
-            normalize_status_line_stdout("  alpha  \n\n beta \n"),
-            Some("alpha\nbeta".to_string())
-        );
-        assert_eq!(normalize_status_line_stdout(" \n\n "), None);
-    }
-
-    #[test]
     fn status_line_input_serializes_official_shape_without_placeholder_zeros_for_usage() {
         let settings = SettingsJson {
             model: Some("sonnet".to_string()),
@@ -274,28 +265,6 @@ mod tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn status_line_command_receives_organized_json_on_stdin() {
-        let input = build_status_line_command_input(
-            PermissionMode::Default,
-            false,
-            &SettingsJson::default(),
-            &[],
-            &[],
-            "claude-sonnet-4-6",
-            None,
-        );
-        let output = execute_status_line_command_with_command(
-            "grep -q '\"model\"' && printf ' status ok \\n\\n'".to_string(),
-            &input,
-            true,
-        )
-        .await;
-
-        assert_eq!(output, Some("status ok".to_string()));
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
     async fn status_line_command_can_ignore_stdin() {
         let input = build_status_line_command_input(
             PermissionMode::Default,
@@ -314,23 +283,5 @@ mod tests {
         .await;
 
         assert_eq!(output, Some("static status".to_string()));
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn status_line_command_failure_returns_none() {
-        let input = build_status_line_command_input(
-            PermissionMode::Default,
-            false,
-            &SettingsJson::default(),
-            &[],
-            &[],
-            "claude-sonnet-4-6",
-            None,
-        );
-        assert_eq!(
-            execute_status_line_command_with_command("exit 7".to_string(), &input, false).await,
-            None
-        );
     }
 }

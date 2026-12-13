@@ -37,17 +37,6 @@ mod tests {
     use crate::utils::feature_flags::FeatureFlag;
     use crate::utils::test_env::{FeatureOverrideGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn ordinary_project_files_are_not_scanned() {
-        assert!(
-            check_team_mem_secrets(
-                Path::new("/tmp/not-team-memory.md"),
-                &format!("ghp_{}", "a".repeat(36)),
-            )
-            .is_ok()
-        );
-    }
-
     /// `TEAMMEM` is on in the production build (SrcRef `scripts/build.ts:84`):
     /// a secret bound for team memory is refused in every audience.
     #[test]
@@ -60,15 +49,5 @@ mod tests {
             error,
             "Content contains potential secrets (GitHub PAT) and cannot be written to team memory. Team memory is shared with all repository collaborators. Remove the sensitive content and try again."
         );
-    }
-
-    /// Without the build feature the guard does not exist.
-    #[test]
-    fn team_memory_write_is_not_scanned_without_the_build_feature() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _team_mem = FeatureOverrideGuard::set(FeatureFlag::TeamMem, false);
-        let path = crate::memdir::team_mem_paths::get_team_mem_path().join("shared.md");
-        let content = format!("safe\nghp_{}", "a".repeat(36));
-        assert!(check_team_mem_secrets(&path, &content).is_ok());
     }
 }

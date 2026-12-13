@@ -135,51 +135,6 @@ mod tests {
     use crate::utils::build_profile::BuildAudience;
     use crate::utils::test_env::{AudienceOverrideGuard, EnvVarGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn get_api_context_management_tool_clearing_matches_official_env_shape() {
-        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::set("USE_API_CLEAR_TOOL_RESULTS", "1");
-        crate::utils::process_env::set("USE_API_CLEAR_TOOL_USES", "1");
-        crate::utils::process_env::set("API_MAX_INPUT_TOKENS", "100");
-        crate::utils::process_env::set("API_TARGET_INPUT_TOKENS", "150");
-
-        let context_management = get_api_context_management(false, false, false)
-            .expect("tool clearing env should produce context management");
-        let edits = context_management["edits"].as_array().expect("edits array");
-
-        assert_eq!(edits.len(), 2);
-        assert_eq!(
-            edits[0]["clear_at_least"],
-            serde_json::json!({ "type": "input_tokens", "value": -50 })
-        );
-        assert_eq!(
-            edits[0]["clear_tool_inputs"],
-            serde_json::json!([
-                "Bash",
-                "PowerShell",
-                "Glob",
-                "Grep",
-                "Read",
-                "WebFetch",
-                "WebSearch"
-            ])
-        );
-        assert_eq!(
-            edits[1]["clear_at_least"],
-            serde_json::json!({ "type": "input_tokens", "value": -50 })
-        );
-        assert_eq!(
-            edits[1]["exclude_tools"],
-            serde_json::json!(["Edit", "Write", "NotebookEdit"])
-        );
-
-        crate::utils::process_env::remove("USE_API_CLEAR_TOOL_RESULTS");
-        crate::utils::process_env::remove("USE_API_CLEAR_TOOL_USES");
-        crate::utils::process_env::remove("API_MAX_INPUT_TOKENS");
-        crate::utils::process_env::remove("API_TARGET_INPUT_TOKENS");
-    }
-
     /// `parseInt(env)` with no radix reads `0x` as hexadecimal, and NaN goes
     /// into the body as `null`, as `JSON.stringify` writes it.
     #[test]

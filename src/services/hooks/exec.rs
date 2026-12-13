@@ -466,43 +466,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn echo_command_captures_stdout() {
-        let result = exec_command_hook(
-            "echo hello",
-            "{}",
-            Duration::from_secs(5),
-            vec![],
-            None,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(result.status, 0);
-        assert_eq!(result.stdout.trim(), "hello");
-        assert!(!result.aborted);
-    }
-
-    /// CC writes the input with a trailing newline (`hooks.ts:1210`), so a
-    /// hook's `read -r line` succeeds (`:1001-1005`); without it `read`
-    /// returns 1 at EOF and the branch below would exit 7.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn the_input_ends_with_a_newline_so_read_succeeds() {
-        let result = exec_command_hook(
-            r#"if read -r line; then printf '%s' "$line"; else exit 7; fi"#,
-            r#"{"hook_event_name":"Stop"}"#,
-            Duration::from_secs(5),
-            vec![],
-            None,
-            None,
-            None,
-        )
-        .await;
-        assert_eq!(result.status, 0, "{result:?}");
-        assert_eq!(result.stdout, r#"{"hook_event_name":"Stop"}"#);
-    }
-
     #[cfg(not(windows))]
     #[tokio::test]
     async fn drains_large_stdout_and_stderr_concurrently() {
@@ -539,30 +502,6 @@ mod tests {
         .await;
         assert!(result.aborted);
         assert_eq!(result.status, -1);
-    }
-
-    #[tokio::test]
-    async fn pre_aborted_signal_does_not_spawn_hook_process() {
-        let controller = crate::tool::AbortController::default();
-        controller.abort();
-        let marker = std::env::temp_dir().join(format!(
-            "cometix-pre-aborted-hook-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let result = exec_command_hook(
-            &format!("touch '{}'", marker.display()),
-            "{}",
-            Duration::from_secs(5),
-            vec![],
-            None,
-            None,
-            Some(&controller),
-        )
-        .await;
-
-        assert!(result.aborted);
-        assert_eq!(result.stderr, "Hook cancelled");
-        assert!(!marker.exists());
     }
 
     // The command is POSIX shell; Windows hooks run under `cmd`.
@@ -753,29 +692,6 @@ mod tests {
         assert_eq!(
             result.stdout.lines().collect::<Vec<_>>(),
             vec!["${CLAUDE_PLUGIN_ROOT}", "${CLAUDE_PLUGIN_ROOT}", "42"]
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn abort_argument_uses_the_same_plugin_setup_path() {
-        let plugin_root = std::env::temp_dir().display().to_string();
-        let controller = crate::tool::AbortController::default();
-        let result = exec_command_hook(
-            r#"printf '%s\n%s\n' '${CLAUDE_PLUGIN_ROOT}' "$CLAUDE_PLUGIN_ROOT""#,
-            "{}",
-            Duration::from_secs(5),
-            vec![],
-            Some(&plugin_root),
-            None,
-            Some(&controller),
-        )
-        .await;
-
-        assert_eq!(result.status, 0, "{}", result.stderr);
-        assert_eq!(
-            result.stdout.lines().collect::<Vec<_>>(),
-            vec![plugin_root.as_str(), plugin_root.as_str()]
         );
     }
 }

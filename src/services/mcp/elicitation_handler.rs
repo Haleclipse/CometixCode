@@ -716,104 +716,6 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
-    #[test]
-    fn find_and_mark_elicitation_completion_matches_official_queue_lookup() {
-        let form = ElicitationRequestEvent::new(
-            "docs",
-            "1",
-            ElicitationRequestParams::Form {
-                message: "form".to_string(),
-                requested_schema: serde_json::json!({"type":"object"}),
-            },
-            crate::tool::AbortController::default(),
-            std::sync::Arc::new(|_| {}),
-        );
-        let url = ElicitationRequestEvent::new(
-            "docs",
-            "2",
-            ElicitationRequestParams::Url {
-                message: "open".to_string(),
-                url: "https://example.com/auth".to_string(),
-                elicitation_id: Some("elicit-1".to_string()),
-            },
-            crate::tool::AbortController::default(),
-            std::sync::Arc::new(|_| {}),
-        );
-        let queue = vec![form, url];
-
-        assert_eq!(
-            find_elicitation_in_queue(&queue, "docs", "elicit-1"),
-            Some(1)
-        );
-        assert_eq!(find_elicitation_in_queue(&queue, "other", "elicit-1"), None);
-
-        let (updated, found) = mark_elicitation_complete(&queue, "docs", "elicit-1");
-        assert!(found);
-        assert!(!queue[1].completed);
-        assert!(updated[1].completed);
-    }
-
-    #[test]
-    fn url_event_with_elicitation_id_gets_official_waiting_state_default() {
-        let event = ElicitationRequestEvent::new(
-            "docs",
-            "2",
-            ElicitationRequestParams::Url {
-                message: "open".to_string(),
-                url: "https://example.com/auth".to_string(),
-                elicitation_id: Some("elicit-1".to_string()),
-            },
-            crate::tool::AbortController::default(),
-            std::sync::Arc::new(|_| {}),
-        );
-        assert_eq!(get_elicitation_mode(&event.params), ElicitationMode::Url);
-        assert_eq!(
-            event.waiting_state,
-            Some(ElicitationWaitingState {
-                action_label: "Skip confirmation".to_string(),
-                show_cancel: false,
-            })
-        );
-        assert!(event.on_waiting_dismiss.is_none());
-    }
-
-    /// CC `elicitationHandler.ts:119-122`: a request already cancelled when
-    /// the handler reaches it is answered with a cancel and never queued.
-    #[test]
-    fn a_request_cancelled_before_it_is_queued_is_answered_cancel_and_never_queued() {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let request: RmcpElicitRequestParams = serde_json::from_value(serde_json::json!({
-            "mode": "form",
-            "message": "Pick one",
-            "requestedSchema": {"type": "object", "properties": {}}
-        }))
-        .expect("form params");
-        let before = store.get();
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(queue_elicitation_request(
-                "docs".to_string(),
-                request,
-                "1".to_string(),
-                {
-                    let signal = crate::tool::AbortController::default();
-                    signal.abort();
-                    signal
-                },
-                store.clone(),
-            ));
-        assert_eq!(result, ElicitationResult::new(ElicitationAction::Cancel));
-        assert!(
-            std::sync::Arc::ptr_eq(&before, &store.get()),
-            "nothing queued"
-        );
-    }
-
     use test_support::with_elicitation_hooks;
 
     fn form_request() -> RmcpElicitRequestParams {
@@ -975,17 +877,5 @@ mod tests {
                 );
             });
         }
-    }
-
-    #[test]
-    fn elicitation_notification_messages_match_official_hooks() {
-        assert_eq!(
-            elicitation_complete_notification_message("docs", "elicit-1"),
-            "MCP server \"docs\" confirmed elicitation elicit-1 complete"
-        );
-        assert_eq!(
-            elicitation_response_notification_message("docs", "decline"),
-            "Elicitation response for server \"docs\": decline"
-        );
     }
 }

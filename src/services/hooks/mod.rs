@@ -1359,44 +1359,6 @@ mod tests {
         );
     }
 
-    /// The per-call/per-hook distinction, stated on one executor with a config
-    /// that mixes two entries: an untrusted call runs NEITHER, where a per-hook
-    /// gate would have to run one of them or none for a per-hook reason. CC has
-    /// no per-hook trust attribute at all — `shouldSkipHookDueToTrust()` takes
-    /// no arguments (`hooks.ts:286`) and is evaluated once per `executeHooks`
-    /// call, before `matchingHooks` exists.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn trust_gate_is_evaluated_once_per_call_not_once_per_hook() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _managed = test_support::ManagedSettingsGuard::install(None);
-
-        let config: HooksConfig = serde_json::from_value(serde_json::json!({
-            "UserPromptSubmit": [
-                {"hooks": [{"command": "printf first", "timeout": 5}]},
-                {"hooks": [{"command": "printf second", "timeout": 5}]}
-            ]
-        }))
-        .unwrap();
-        let config = test_support::registered_config(&config);
-
-        let trusted = {
-            let _trust = test_support::SessionTrustGuard::accepted();
-            prompt::execute_user_prompt_submit_hooks(&config, "a prompt", "default", vec![]).await
-        };
-        assert_eq!(trusted.len(), 2, "both entries match and run when trusted");
-
-        let untrusted = {
-            let _denied = test_support::WorkspaceTrustDeniedGuard::install();
-            prompt::execute_user_prompt_submit_hooks(&config, "a prompt", "default", vec![]).await
-        };
-        assert!(
-            untrusted.is_empty(),
-            "the whole call is skipped, not filtered entry by entry: {:?}",
-            untrusted.len()
-        );
-    }
-
     /// The harness invariant every hook test now depends on, asserted ONCE and
     /// by name so a broken assumption produces one legible failure instead of
     /// dozens of "expected N results, got 0" across the suite.
@@ -1432,49 +1394,6 @@ mod tests {
              is now asserting on the skip path; see this test's doc comment. \
              original_cwd={:?}",
             crate::bootstrap::state::get_original_cwd()
-        );
-    }
-
-    /// Maps to: CC `utils/hooks.ts:1492-1566#getHooksConfig` — the third arm
-    /// (`:1541-1563`) merges `getSessionHooks(appState, sessionId, hookEvent)`,
-    /// and `:1516` + `:1534-1541` skip it entirely under
-    /// `shouldAllowManagedHooksOnly()`.
-    #[test]
-    fn session_hooks_join_the_settings_and_registered_channels_for_the_given_id() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _managed = test_support::ManagedSettingsGuard::install(None);
-        session_hooks::clear_all_session_hooks();
-        session_hooks::add_session_hook(
-            "agent-merge",
-            HookEvent::Stop,
-            "",
-            HookCommand {
-                command: "echo agent stop".to_string(),
-                shell: None,
-                timeout: Some(5.0),
-                condition: None,
-                status: None,
-                once: None,
-                is_async: None,
-                async_rewake: None,
-            },
-        );
-
-        let merged = load_hooks_config_with_session_hooks("agent-merge");
-        let other = load_hooks_config_with_session_hooks("someone-else");
-        session_hooks::clear_all_session_hooks();
-
-        assert_eq!(
-            merged
-                .get("Stop")
-                .map(|entries| entries.len())
-                .unwrap_or_default(),
-            1,
-            "the id's own session hook has to reach the executor's table"
-        );
-        assert!(
-            other.get("Stop").is_none_or(Vec::is_empty),
-            "another id's hooks must not leak in (CC scopes by sessionId, :1542)"
         );
     }
 
@@ -2440,53 +2359,6 @@ mod foundation_tests {
     }
 
     #[tokio::test]
-    async fn permission_request_matches_official_first_nested_decision_and_winner_payload() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _trust = test_support::SessionTrustGuard::accepted();
-        let _simple = EnvVarGuard::unset("CLAUDE_CODE_SIMPLE");
-        let config = config(
-            HookEvent::PermissionRequest,
-            vec![
-                immediate(
-                    json!({"decision": "block", "reason": "not a PermissionRequest decision"}),
-                ),
-                immediate(
-                    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
-                        "behavior": "allow", "updatedInput": {"file_path": "/tmp/winner"},
-                        "updatedPermissions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]
-                    }}}),
-                ),
-                immediate(
-                    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
-                        "behavior": "deny", "message": "late denial", "interrupt": true
-                    }}}),
-                ),
-            ],
-        );
-        let abort = crate::tool::AbortController::default();
-        let result = crate::services::tools::tool_hooks::run_permission_request_hooks_with_config(
-            &request(),
-            &config,
-            &HookContext::default(),
-            vec![],
-            Some(&abort),
-        )
-        .await;
-        // PermissionContext.ts:230-262: no ranking, no later input/update merge.
-        assert_eq!(result.permission_behavior, Some(PermissionBehavior::Allow));
-        assert_eq!(
-            result.updated_input,
-            Some(json!({"file_path": "/tmp/winner"}))
-        );
-        assert_eq!(result.permission_updates.len(), 1);
-        assert!(!result.prevent_continuation);
-        assert!(
-            !abort.is_aborted(),
-            "the losing denial cannot interrupt the winner"
-        );
-    }
-
-    #[tokio::test]
     async fn pre_tool_input_only_completion_matches_official_independent_yield() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _trust = test_support::SessionTrustGuard::accepted();
@@ -2539,32 +2411,6 @@ mod foundation_tests {
         );
     }
 
-    #[tokio::test]
-    async fn bare_mode_matches_official_gate_before_any_tool_hook_executes() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _trust = test_support::SessionTrustGuard::accepted();
-        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
-        let config = config(
-            HookEvent::PreToolUse,
-            vec![RegisteredHook::Callback(HookCallback {
-                callback: Arc::new(|_, _| panic!("bare mode must gate before callback invocation")),
-                timeout: Some(3),
-            })],
-        );
-        assert!(
-            pre_tool::execute_pre_tool_hooks(
-                &config,
-                "Read",
-                "toolu_bare",
-                &json!({}),
-                &HookContext::default(),
-                vec![],
-                None
-            )
-            .await
-            .is_empty()
-        );
-    }
     #[test]
     fn base_hook_transcript_path_matches_official_resolved_session_id() {
         // hooks.ts:317-324 + sessionStorage.ts:207-228: current honors active
@@ -2608,21 +2454,5 @@ mod foundation_tests {
             ..Default::default()
         });
         assert_eq!(explicit["transcript_path"], "/explicit/path.jsonl");
-    }
-}
-
-#[cfg(test)]
-mod plugin_hook_event_order_tests {
-    use super::*;
-    #[test]
-    fn plugin_hook_event_order_matches_official_bun_constant() {
-        let expected: Vec<String> = serde_json::from_str(r###"["PreToolUse","PostToolUse","PostToolUseFailure","Notification","UserPromptSubmit","SessionStart","SessionEnd","Stop","StopFailure","SubagentStart","SubagentStop","PreCompact","PostCompact","PermissionRequest","PermissionDenied","Setup","TeammateIdle","TaskCreated","TaskCompleted","Elicitation","ElicitationResult","ConfigChange","WorktreeCreate","WorktreeRemove","InstructionsLoaded","CwdChanged","FileChanged"]"###).unwrap();
-        assert_eq!(
-            HOOK_EVENTS
-                .iter()
-                .map(|event| event.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
     }
 }

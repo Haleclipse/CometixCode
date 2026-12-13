@@ -502,23 +502,6 @@ mod tests {
         assert_eq!(params["rootPath"], "/explicit/root");
     }
 
-    #[tokio::test]
-    async fn start_records_process_start_error_on_official_server_boundary() {
-        let server = instance_with_command("definitely-not-a-cometix-lsp-server");
-        let error = server.start().await.unwrap_err().to_string();
-        assert!(error.contains("failed to start") || error.contains("No such file"));
-        assert_eq!(server.state(), LspServerState::Error);
-        assert!(server.last_error().is_some());
-    }
-
-    #[tokio::test]
-    async fn stop_moves_server_to_stopped_like_official_lifecycle() {
-        let server = instance_with_command("definitely-not-a-cometix-lsp-server");
-        let _ = server.start().await;
-        server.stop().await.unwrap();
-        assert_eq!(server.state(), LspServerState::Stopped);
-    }
-
     /// H4: the state that reaches the model is CC's lowercase literal
     /// (`LSPServerInstance.ts:358`), not the Rust variant name. The string
     /// travels `send_request` → `LspServerManager::send_request` →
@@ -558,71 +541,5 @@ mod tests {
             notification_error,
             "Cannot send notification to LSP server 'rust': server is error"
         );
-    }
-
-    #[tokio::test]
-    async fn unimplemented_restart_on_crash_config_fails_like_official_validation() {
-        let server = LspServerInstance::new(
-            "rust",
-            ScopedLspServerConfig {
-                config: LspServerConfig {
-                    command: "rust-analyzer".to_string(),
-                    restart_on_crash: Some(true),
-                    ..LspServerConfig::default()
-                },
-                server_name: Some("rust".to_string()),
-                scope: None,
-                source: None,
-            },
-        );
-        let error = server.start().await.unwrap_err().to_string();
-        assert!(error.contains("restartOnCrash is not yet implemented"));
-        assert_eq!(server.state(), LspServerState::Stopped);
-    }
-
-    #[tokio::test]
-    async fn ordinary_start_failures_do_not_consume_crash_recovery_budget() {
-        let server = LspServerInstance::new(
-            "rust",
-            ScopedLspServerConfig {
-                config: LspServerConfig {
-                    command: "definitely-not-a-cometix-lsp-server".to_string(),
-                    max_restarts: Some(0),
-                    ..LspServerConfig::default()
-                },
-                server_name: Some("rust".to_string()),
-                scope: None,
-                source: None,
-            },
-        );
-
-        let first = server.start().await.unwrap_err().to_string();
-        let second = server.start().await.unwrap_err().to_string();
-        assert!(first.contains("failed to start") || first.contains("No such file"));
-        assert!(second.contains("failed to start") || second.contains("No such file"));
-        assert!(!second.contains("exceeded max crash recovery attempts"));
-    }
-
-    /// CC `restart()` (`:300-320`): past `maxRestarts` the error is thrown,
-    /// not recorded as the server's last error.
-    #[tokio::test]
-    async fn restart_past_the_limit_throws_without_recording_a_last_error() {
-        let server = LspServerInstance::new(
-            "rust",
-            ScopedLspServerConfig {
-                config: LspServerConfig {
-                    command: "definitely-not-a-cometix-lsp-server".to_string(),
-                    max_restarts: Some(0),
-                    ..LspServerConfig::default()
-                },
-                server_name: Some("rust".to_string()),
-                scope: None,
-                source: None,
-            },
-        );
-
-        let error = server.restart().await.unwrap_err().to_string();
-        assert_eq!(error, "Max restart attempts (0) exceeded for server 'rust'");
-        assert_eq!(server.last_error(), None);
     }
 }

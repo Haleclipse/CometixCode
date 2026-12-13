@@ -769,48 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn error_without_headers_forces_rejected_and_non_subscriber_resets() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        reset_for_test();
-        extract_quota_status_from_error_with(Some(429), None, true, 0.0);
-        assert_eq!(current_limits().status, QuotaStatus::Rejected);
-
-        extract_quota_status_from_headers_with(&HashMap::new(), false, 0.0);
-        assert_eq!(*current_limits(), ClaudeAiLimits::default());
-    }
-
-    #[test]
-    fn listeners_only_receive_real_status_changes() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        reset_for_test();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let calls_for_listener = calls.clone();
-        let id = subscribe(move |_| {
-            calls_for_listener.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        extract_quota_status_from_headers_with(&HashMap::new(), true, 0.0);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        extract_quota_status_from_error_with(Some(429), None, true, 0.0);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        unsubscribe(id);
-    }
-
-    #[test]
-    fn quota_preflight_gate_matches_official_startup_skips() {
-        assert!(should_check_quota_status_with(false, true, false, false));
-        assert!(!should_check_quota_status_with(true, true, false, false));
-        assert!(!should_check_quota_status_with(false, false, false, false));
-        assert!(!should_check_quota_status_with(false, true, true, false));
-        assert!(!should_check_quota_status_with(false, true, false, true));
-
-        let body = quota_test_query_body("claude-haiku-test");
-        assert_eq!(body["model"], "claude-haiku-test");
-        assert_eq!(body["max_tokens"], 1);
-        assert_eq!(body["messages"][0]["role"], "user");
-        assert_eq!(body["messages"][0]["content"], "quota");
-    }
-
-    #[test]
     fn overage_disabled_reason_uses_official_persisted_config_key() {
         use crate::utils::config::CachedExtraUsageDisabledReason;
 

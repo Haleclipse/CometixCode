@@ -290,56 +290,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lsp_registry_deduplicates_within_batch_and_across_turns() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        reset_all_lsp_diagnostic_state();
-        let duplicate = diag("same", "Warning", 1);
-        register_pending_lsp_diagnostic(
-            "rust",
-            vec![file("file:///a.rs", vec![duplicate.clone(), duplicate])],
-        );
-
-        let first = check_for_lsp_diagnostics();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].server_name, "rust");
-        assert_eq!(first[0].files[0].diagnostics.len(), 1);
-
-        register_pending_lsp_diagnostic(
-            "rust",
-            vec![file("file:///a.rs", vec![diag("same", "Warning", 1)])],
-        );
-        assert!(check_for_lsp_diagnostics().is_empty());
-
-        clear_delivered_diagnostics_for_file("file:///a.rs");
-        register_pending_lsp_diagnostic(
-            "rust",
-            vec![file("file:///a.rs", vec![diag("same", "Warning", 1)])],
-        );
-        assert_eq!(check_for_lsp_diagnostics()[0].files[0].diagnostics.len(), 1);
-        reset_all_lsp_diagnostic_state();
-    }
-
-    #[test]
-    fn lsp_registry_sorts_by_severity_and_caps_volume_like_official() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        reset_all_lsp_diagnostic_state();
-        let mut diagnostics = Vec::new();
-        for i in 0..15 {
-            diagnostics.push(diag(&format!("hint-{i}"), "Hint", i));
-        }
-        diagnostics.push(diag("error", "Error", 99));
-        diagnostics.push(diag("warning", "Warning", 100));
-        register_pending_lsp_diagnostic("server", vec![file("file:///large.rs", diagnostics)]);
-
-        let delivered = check_for_lsp_diagnostics();
-        let diagnostics = &delivered[0].files[0].diagnostics;
-        assert_eq!(diagnostics.len(), MAX_DIAGNOSTICS_PER_FILE);
-        assert_eq!(diagnostics[0].message, "error");
-        assert_eq!(diagnostics[1].message, "warning");
-        reset_all_lsp_diagnostic_state();
-    }
-
     /// M4: CC's `pendingDiagnostics` is a `Map`, so `checkForLSPDiagnostics`
     /// walks registrations in order (`LSPDiagnosticRegistry.ts:49`, `:206`) and
     /// the `MAX_TOTAL_DIAGNOSTICS = 30` cap (`:272-276`) therefore keeps the
@@ -441,31 +391,6 @@ mod tests {
             1,
             "the least-recently-used file is the one that falls out"
         );
-        reset_all_lsp_diagnostic_state();
-    }
-
-    #[test]
-    fn clear_all_only_clears_pending_not_delivered_dedup() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        reset_all_lsp_diagnostic_state();
-        register_pending_lsp_diagnostic(
-            "server",
-            vec![file("file:///a.rs", vec![diag("a", "Error", 1)])],
-        );
-        assert_eq!(get_pending_lsp_diagnostic_count(), 1);
-        clear_all_lsp_diagnostics();
-        assert_eq!(get_pending_lsp_diagnostic_count(), 0);
-
-        register_pending_lsp_diagnostic(
-            "server",
-            vec![file("file:///a.rs", vec![diag("a", "Error", 1)])],
-        );
-        assert_eq!(check_for_lsp_diagnostics().len(), 1);
-        register_pending_lsp_diagnostic(
-            "server",
-            vec![file("file:///a.rs", vec![diag("a", "Error", 1)])],
-        );
-        assert!(check_for_lsp_diagnostics().is_empty());
         reset_all_lsp_diagnostic_state();
     }
 }

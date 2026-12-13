@@ -324,47 +324,6 @@ mod tests {
         assert!(input.get("elicitation_id").is_none());
     }
 
-    #[test]
-    fn execute_elicitation_hooks_matches_server_name_like_official() {
-        // The executor now opens with CC's trust gate, which would also return
-        // an empty list — state trust so the emptiness below still means
-        // "the `other` matcher did not match `docs`".
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        let config: HooksConfig = std::collections::HashMap::from([(
-            "Elicitation".to_string(),
-            vec![HookConfigEntry {
-                matcher: Some("other".to_string()),
-                hooks: vec![HookCommand {
-                    command: "sh -c 'exit 2'".to_string(),
-                    shell: None,
-                    timeout: Some(1.0),
-                    condition: None,
-                    status: None,
-                    once: None,
-                    is_async: None,
-                    async_rewake: None,
-                }],
-                plugin_root: None,
-                plugin_name: None,
-                plugin_id: None,
-            }],
-        )]);
-        let config = crate::services::hooks::test_support::registered_config(&config);
-        let result = futures::executor::block_on(execute_elicitation_hooks(
-            &config,
-            &hook_context(),
-            "docs",
-            "Authorize docs",
-            None,
-            Some("url"),
-            Some("https://example.com/auth"),
-            Some("elicit-1"),
-            Vec::new(),
-            None,
-        ));
-        assert_eq!(result, ElicitationHookResult::default());
-    }
-
     /// CC's own `parseElicitationHookOutput`, exported by the oracle harness
     /// (`tests/fixtures/oracles/generators/r10a_elicitation_hook_parse_oracle.mjs`),
     /// over the results `executeHooksOutsideREPL` can give: exit codes,

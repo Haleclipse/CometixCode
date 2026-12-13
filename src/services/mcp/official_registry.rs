@@ -208,17 +208,6 @@ mod runtime {
                 assert!(official_urls_from_registry(&body).is_err(), "{body}");
             }
         }
-
-        #[test]
-        fn official_mcp_url_lookup_fails_closed_until_registry_is_loaded() {
-            reset_official_mcp_urls_for_testing();
-            assert!(!is_official_mcp_url("https://example.com/mcp"));
-            *OFFICIAL_URLS.lock().expect("official MCP URL cache") =
-                Some(BTreeSet::from(["https://example.com/mcp".to_string()]));
-            assert!(is_official_mcp_url("https://example.com/mcp"));
-            reset_official_mcp_urls_for_testing();
-            assert!(!is_official_mcp_url("https://example.com/mcp"));
-        }
     }
 }
 

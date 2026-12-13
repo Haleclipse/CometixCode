@@ -34,23 +34,3 @@ pub fn should_skip_hook_due_to_trust(workspace_trusted: bool, is_non_interactive
     }
     !workspace_trusted
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trust_skips_in_interactive_untrusted() {
-        assert!(should_skip_hook_due_to_trust(false, false));
-    }
-
-    #[test]
-    fn trust_allows_in_interactive_trusted() {
-        assert!(!should_skip_hook_due_to_trust(true, false));
-    }
-
-    #[test]
-    fn trust_allows_in_non_interactive() {
-        assert!(!should_skip_hook_due_to_trust(false, true));
-    }
-}

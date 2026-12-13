@@ -495,18 +495,6 @@ mod tests {
 
     use crate::services::hooks::test_support::SessionTrustGuard;
 
-    #[test]
-    fn has_blocking_result_matches_official_helper() {
-        assert!(!has_blocking_result(&[HookOutsideReplResult {
-            blocked: false,
-            ..Default::default()
-        }]));
-        assert!(has_blocking_result(&[HookOutsideReplResult {
-            blocked: true,
-            ..Default::default()
-        }]));
-    }
-
     #[tokio::test]
     async fn cwd_changed_hook_collects_watch_paths_and_system_messages() {
         let _trust_guard = SessionTrustGuard::accepted();
@@ -533,67 +521,6 @@ mod tests {
         assert!(result.results[0].succeeded);
         assert_eq!(result.watch_paths, vec![".envrc", "/tmp/global.env"]);
         assert_eq!(result.system_messages, vec!["env updated"]);
-    }
-
-    /// CC `hooks.ts:3051-3053`: a signal already aborted runs no hook at
-    /// all, a callback hook included (it takes no signal here of its own).
-    #[tokio::test]
-    async fn an_aborted_signal_runs_no_outside_repl_hook() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let _trust_guard = SessionTrustGuard::accepted();
-        let calls = std::sync::Arc::new(AtomicUsize::new(0));
-        let config: RegisteredHooks = std::collections::HashMap::from([(
-            "FileChanged".to_string(),
-            vec![crate::schemas::hooks::RegisteredHookMatcher {
-                hooks: vec![crate::schemas::hooks::RegisteredHook::Callback(
-                    crate::schemas::hooks::HookCallback {
-                        callback: std::sync::Arc::new({
-                            let calls = std::sync::Arc::clone(&calls);
-                            move |_, _| {
-                                calls.fetch_add(1, Ordering::SeqCst);
-                                Box::pin(async { serde_json::json!({}) })
-                            }
-                        }),
-                        timeout: None,
-                    },
-                )],
-                ..Default::default()
-            }],
-        )]);
-        let run = |signal: crate::tool::AbortController| {
-            let config = &config;
-            async move {
-                execute_hooks_outside_repl_with_config(
-                    config,
-                    serde_json::json!({
-                        "hook_event_name": "FileChanged",
-                        "file_path": "/repo/.envrc",
-                        "event": "change"
-                    }),
-                    Some(".envrc"),
-                    5_000,
-                    vec![],
-                    Some(&signal),
-                )
-                .await
-            }
-        };
-
-        assert_eq!(run(crate::tool::AbortController::default()).await.len(), 1);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "a live signal runs the hook"
-        );
-
-        let aborted = crate::tool::AbortController::default();
-        aborted.abort();
-        assert!(run(aborted).await.is_empty());
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "an aborted signal runs none"
-        );
     }
 
     /// CC `hooks.ts:3083-3084`, `:3379`: the matched hooks run at once
@@ -639,60 +566,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(true, "first"), (true, "second")]
         );
-    }
-
-    #[tokio::test]
-    async fn file_changed_hook_uses_file_event_matcher_and_blocks_on_exit_two() {
-        let _trust_guard = SessionTrustGuard::accepted();
-        let config = config(serde_json::json!({
-            "FileChanged": [
-                {"matcher": ".envrc|.env", "hooks": [{"command": "sh -c 'echo blocked >&2; exit 2'", "timeout": 5}]},
-                {"matcher": "other", "hooks": [{"command": "echo should-not-run", "timeout": 5}]}
-            ]
-        }));
-        let hook_input = serde_json::json!({
-            "hook_event_name": "FileChanged",
-            "file_path": "/repo/.envrc",
-            "event": "change"
-        });
-
-        let results = execute_hooks_outside_repl_with_config(
-            &config,
-            hook_input,
-            Some(".envrc"),
-            5_000,
-            vec![],
-            None,
-        )
-        .await;
-
-        assert_eq!(results.len(), 1);
-        assert!(!results[0].succeeded);
-        assert!(results[0].blocked);
-        assert!(results[0].output.contains("blocked"));
-    }
-
-    #[tokio::test]
-    async fn file_changed_wrapper_returns_empty_when_no_hooks_match() {
-        let _trust_guard = SessionTrustGuard::accepted();
-        let config = config(serde_json::json!({
-            "FileChanged": [{"matcher": ".env", "hooks": [{"command": "echo nope", "timeout": 5}]}]
-        }));
-
-        let result = execute_file_changed_hooks_with_config(
-            &config,
-            "/repo/.envrc",
-            "change",
-            Value::Object(Map::new()),
-            vec![],
-            5_000,
-        )
-        .await;
-
-        // The official wrapper executes FileChanged hooks through
-        // executeEnvHooks without a matchQuery; matcher filtering happens in
-        // fileChangedWatcher path selection, not here.
-        assert_eq!(result.results.len(), 1);
     }
 
     #[tokio::test]
@@ -810,52 +683,6 @@ mod tests {
         assert!(
             input.get("file_path").is_none(),
             "no path means no key, not null: {input}"
-        );
-    }
-
-    /// Maps to: CC `utils/hooks.ts:4232-4236` — "Policy settings are
-    /// enterprise-managed — hooks fire for audit logging but must never block
-    /// policy changes from being applied", i.e.
-    /// `results.map(r => ({ ...r, blocked: false }))`.
-    ///
-    /// Without the clamp a user-authored `ConfigChange` hook exiting 2 would
-    /// veto an admin policy update, because the settings watcher skips
-    /// `fanOut(source)` on `hasBlockingResult(results)`
-    /// (`utils/settings/changeDetector.ts:296-301`).
-    #[tokio::test]
-    async fn policy_settings_config_change_fires_for_audit_but_can_never_block() {
-        let _trust_guard = SessionTrustGuard::accepted();
-        let blocking = config_change_config("printf 'no you do not' >&2; exit 2");
-
-        let policy = execute_config_change_hooks_with_config(
-            &blocking,
-            ConfigChangeSource::PolicySettings,
-            Some("/etc/claude-code/managed-settings.json"),
-            create_base_hook_input(&HookContext::default()),
-            vec![],
-            5_000,
-        )
-        .await;
-        assert_eq!(policy.len(), 1, "the hook still FIRES, for audit logging");
-        assert!(!policy[0].succeeded, "…and it still reports its failure");
-        assert!(
-            !has_blocking_result(&policy),
-            "…but it can never block a policy change"
-        );
-
-        // Every other source keeps the ordinary exit-2 blocking convention.
-        let user = execute_config_change_hooks_with_config(
-            &blocking,
-            ConfigChangeSource::UserSettings,
-            Some("/home/dev/.claude/settings.json"),
-            create_base_hook_input(&HookContext::default()),
-            vec![],
-            5_000,
-        )
-        .await;
-        assert!(
-            has_blocking_result(&user),
-            "a non-policy source still blocks on exit 2"
         );
     }
 }

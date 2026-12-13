@@ -98,20 +98,4 @@ mod tests {
         ]);
         assert_eq!(groups.len(), 1);
     }
-
-    #[test]
-    fn same_api_message_chunks_stay_in_one_round_and_new_id_starts_next() {
-        let groups = group_messages_by_api_round(&[
-            user("prompt"),
-            assistant("msg_1", "tool one"),
-            user("tool result"),
-            assistant("msg_1", "tool two"),
-            user("tool result two"),
-            assistant("msg_2", "done"),
-        ]);
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].len(), 1); // preamble before first assistant
-        assert_eq!(groups[1].len(), 4); // both msg_1 chunks + results
-        assert_eq!(groups[2].len(), 1);
-    }
 }

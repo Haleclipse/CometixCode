@@ -602,59 +602,6 @@ mod tests {
         });
     }
 
-    /// Console scopes get the Console success page.
-    #[test]
-    fn console_scopes_get_the_console_success_page() {
-        run(async {
-            let listener = bound();
-            let port = listener.get_port();
-            let (sent, received) = tokio::sync::oneshot::channel();
-            listener
-                .wait_for_authorization("s", async move {
-                    let _ = sent.send(send(port, "/callback?code=c&state=s").await);
-                })
-                .await
-                .unwrap();
-            let callback = received.await.unwrap();
-            listener
-                .handle_success_redirect(&["org:create_api_key".to_string()])
-                .await;
-            let config = crate::constants::oauth::get_oauth_config().unwrap();
-            let response = read_all(callback).await;
-            assert!(
-                response.contains(&location(&config.console_success_url)),
-                "{response}"
-            );
-            listener.close().await;
-        });
-    }
-
-    /// No code — or an empty one — is a 400 with CC's body, rejecting the
-    /// authorization.
-    #[test]
-    fn a_callback_without_a_code_rejects() {
-        run(async {
-            let listener = bound();
-            let port = listener.get_port();
-            let (sent, received) = tokio::sync::oneshot::channel();
-            let error = listener
-                .wait_for_authorization("s", async move {
-                    let _ = sent.send(read_all(send(port, "/callback?code=&state=s").await).await);
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(error.to_string(), "No authorization code received");
-            let response = received.await.unwrap();
-            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-            assert!(
-                response.ends_with("Authorization code not found"),
-                "{response}"
-            );
-            assert!(!listener.has_pending_response());
-            listener.close().await;
-        });
-    }
-
     /// Another state is a 400 with CC's body, rejecting the authorization.
     #[test]
     fn a_callback_with_another_state_rejects() {

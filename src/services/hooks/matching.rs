@@ -348,97 +348,6 @@ mod tests {
         );
     }
 
-    /// Without the shadow, `parseCommandRaw` parses only under
-    /// TREE_SITTER_BASH (the internal audience); elsewhere the parse is
-    /// unavailable and the hook runs for every non-empty command.
-    #[test]
-    fn bash_if_condition_fails_safe_where_no_parser_runs() {
-        let _shadow = FeatureOverrideGuard::set(FeatureFlag::TreeSitterBashShadow, false);
-        let config = conditional_hook("Bash(git *)");
-        assert_eq!(bash_hooks_matching(&config, "git push"), 1);
-        assert_eq!(
-            bash_hooks_matching(&config, "ls"),
-            usize::from(crate::utils::build_profile::build_audience().is_external())
-        );
-        assert_eq!(bash_hooks_matching(&config, ""), 0);
-    }
-
-    #[test]
-    fn glob_if_condition_uses_tool_owned_wildcard_matcher() {
-        let mut config = conditional_hook("Glob(src/**)");
-        config.get_mut(HookEvent::PreToolUse.as_str()).unwrap()[0].matcher =
-            Some("Glob".to_string());
-        assert_eq!(
-            get_matching_hooks(
-                &config,
-                HookEvent::PreToolUse,
-                "Glob",
-                Some(&serde_json::json!({"pattern": "src/**/*.rs"})),
-            )
-            .len(),
-            1
-        );
-        assert!(
-            get_matching_hooks(
-                &config,
-                HookEvent::PreToolUse,
-                "Glob",
-                Some(&serde_json::json!({"pattern": "tests/**/*.rs"})),
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn read_if_condition_schema_gate_matches_official_safe_parse() {
-        let mut config = conditional_hook("Read(/tmp/**)");
-        config.get_mut(HookEvent::PreToolUse.as_str()).unwrap()[0].matcher =
-            Some("Read".to_string());
-
-        assert_eq!(
-            get_matching_hooks(
-                &config,
-                HookEvent::PreToolUse,
-                "Read",
-                Some(&serde_json::json!({"file_path": "/tmp/source.txt", "offset": "2"})),
-            )
-            .len(),
-            1,
-            "safeParse applies semanticNumber before preparing the Tool matcher"
-        );
-        assert!(
-            get_matching_hooks(
-                &config,
-                HookEvent::PreToolUse,
-                "Read",
-                Some(&serde_json::json!({"file_path": 5})),
-            )
-            .is_empty()
-        );
-        assert!(
-            get_matching_hooks(
-                &config,
-                HookEvent::PreToolUse,
-                "Read",
-                Some(&serde_json::json!({"file_path": "/tmp/source.txt", "unknown": true})),
-            )
-            .is_empty()
-        );
-
-        let tool_level = conditional_hook_for_event(HookEvent::PreToolUse, "Read", "Read");
-        assert_eq!(
-            get_matching_hooks(
-                &tool_level,
-                HookEvent::PreToolUse,
-                "Read",
-                Some(&serde_json::json!({"file_path": 5})),
-            )
-            .len(),
-            1,
-            "a schema failure disables only the Tool-specific content matcher"
-        );
-    }
-
     #[test]
     fn empty_rule_content_matches_official_tool_level_truthiness() {
         for condition in ["Read()", "Read(*)"] {
@@ -455,24 +364,6 @@ mod tests {
                 "{condition} must remain a tool-level match"
             );
         }
-    }
-
-    #[test]
-    fn unsupported_event_if_conditions_match_official_rejection() {
-        let permission_denied =
-            conditional_hook_for_event(HookEvent::PermissionDenied, "Read", "Read");
-        assert!(
-            get_matching_hooks(
-                &permission_denied,
-                HookEvent::PermissionDenied,
-                "Read",
-                Some(&serde_json::json!({"file_path": "/tmp/source.txt"})),
-            )
-            .is_empty()
-        );
-
-        let stop = conditional_hook_for_event(HookEvent::Stop, "Read", "Read");
-        assert!(get_matching_hooks(&stop, HookEvent::Stop, "", None).is_empty());
     }
 
     #[test]

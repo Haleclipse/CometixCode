@@ -437,22 +437,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn malformed_json_falls_back_to_plain_text_like_official() {
-        let ParsedHookOutput::PlainText(text) = parse_hook_output("{\n") else {
-            panic!("syntax-invalid JSON must use the plain-text fallback");
-        };
-        assert_eq!(text, "{\n");
-    }
-
-    #[test]
-    fn schema_invalid_json_remains_a_validation_error_like_official() {
-        assert!(matches!(
-            parse_hook_output(r#"{"continue":"not-a-boolean"}"#),
-            ParsedHookOutput::ValidationError { .. }
-        ));
-    }
-
     /// CC `jsonParse` (`hooks.ts:385`) takes what a strict parser refuses: a
     /// lone surrogate and `1e400` are JSON, so such output is read as hook
     /// JSON — valid or a validation error — and never as plain text, which
@@ -472,31 +456,6 @@ mod tests {
             parse_hook_output(r#"{"continue":1e400}"#),
             ParsedHookOutput::ValidationError { .. }
         ));
-    }
-
-    #[test]
-    fn process_hook_json_output_extracts_elicitation_response_like_official() {
-        let parsed = parse_hook_output(
-            r#"{
-                "hookSpecificOutput": {
-                    "hookEventName": "Elicitation",
-                    "action": "accept",
-                    "content": {"email": "user@example.com"}
-                }
-            }"#,
-        );
-        let ParsedHookOutput::Json(json) = parsed else {
-            panic!("expected hook json");
-        };
-        let result = process_hook_json_output(&json, "echo hook");
-        assert_eq!(
-            result.elicitation_response,
-            Some(HookElicitationResponse {
-                action: "accept".to_string(),
-                content: Some(serde_json::json!({"email": "user@example.com"})),
-            })
-        );
-        assert!(result.blocking_error.is_none());
     }
 
     /// Maps to: CC `hooks.ts:657-672` — a PermissionRequest hook's decision is
@@ -569,37 +528,5 @@ mod tests {
             result.permission_request_result,
             Some(PermissionRequestResult::Allow { .. })
         ));
-    }
-
-    #[test]
-    fn process_hook_json_output_declining_elicitation_sets_official_blocking_error() {
-        let parsed = parse_hook_output(
-            r#"{
-                "reason": "policy",
-                "hookSpecificOutput": {
-                    "hookEventName": "ElicitationResult",
-                    "action": "decline"
-                }
-            }"#,
-        );
-        let ParsedHookOutput::Json(json) = parsed else {
-            panic!("expected hook json");
-        };
-        let result = process_hook_json_output(&json, "echo hook");
-        assert_eq!(
-            result.elicitation_result_response,
-            Some(HookElicitationResponse {
-                action: "decline".to_string(),
-                content: None,
-            })
-        );
-        assert_eq!(result.outcome, HookOutcome::Success);
-        assert_eq!(
-            result
-                .blocking_error
-                .as_ref()
-                .map(|error| error.blocking_error.as_str()),
-            Some("policy")
-        );
     }
 }

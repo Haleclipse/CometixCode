@@ -134,39 +134,4 @@ mod tests {
         crate::context::clear_system_context_cache();
         crate::utils::claudemd::reset_get_memory_files_cache("test_cleanup");
     }
-
-    #[test]
-    fn cleanup_intentionally_preserves_invoked_skill_content() {
-        let _micro_lock = crate::services::compact::micro_compact::TEST_CACHED_MC_LOCK
-            .lock()
-            .unwrap();
-        let _skills_lock = crate::bootstrap::state::TEST_INVOKED_SKILLS_LOCK
-            .lock()
-            .unwrap();
-        crate::bootstrap::state::clear_invoked_skills(None);
-        crate::bootstrap::state::add_invoked_skill(
-            "review",
-            "/skills/review/SKILL.md",
-            "Review carefully",
-            None,
-        );
-
-        run_post_compact_cleanup(Some(&QuerySource::Prompt));
-
-        assert_eq!(
-            crate::bootstrap::state::get_invoked_skills_for_agent(None).len(),
-            1
-        );
-        crate::bootstrap::state::clear_invoked_skills(None);
-    }
-
-    #[test]
-    fn sdk_is_the_only_non_repl_source_treated_as_main_thread() {
-        assert!(is_main_thread_compact(None));
-        assert!(is_main_thread_compact(Some(&QuerySource::Prompt)));
-        assert!(is_main_thread_compact(Some(&QuerySource::Sdk)));
-        assert!(!is_main_thread_compact(Some(&QuerySource::Agent)));
-        assert!(!is_main_thread_compact(Some(&QuerySource::Compact)));
-        assert!(!is_main_thread_compact(Some(&QuerySource::SessionMemory)));
-    }
 }

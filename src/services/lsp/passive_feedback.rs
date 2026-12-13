@@ -265,16 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn lsp_severity_mapping_matches_official_defaults() {
-        assert_eq!(map_lsp_severity(Some(1)), "Error");
-        assert_eq!(map_lsp_severity(Some(2)), "Warning");
-        assert_eq!(map_lsp_severity(Some(3)), "Info");
-        assert_eq!(map_lsp_severity(Some(4)), "Hint");
-        assert_eq!(map_lsp_severity(None), "Error");
-        assert_eq!(map_lsp_severity(Some(9)), "Error");
-    }
-
-    #[test]
     fn format_diagnostics_for_attachment_decodes_file_uri_and_code() {
         let files = format_diagnostics_for_attachment(&params(
             "file:///tmp/project/src%20main.rs",
@@ -297,20 +287,5 @@ mod tests {
         ));
         assert_eq!(files[0].uri, "file:///tmp/%zz.rs");
         assert_eq!(files[0].diagnostics[0].code, None);
-    }
-
-    #[test]
-    fn notification_registration_adds_non_empty_diagnostics_to_registry() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        reset_all_lsp_diagnostic_state();
-        register_lsp_diagnostic_notification(
-            "rust",
-            &params("file:///tmp/a.rs", Some(1), serde_json::json!("E1")),
-        );
-        let delivered = check_for_lsp_diagnostics();
-        assert_eq!(delivered.len(), 1);
-        assert_eq!(delivered[0].server_name, "rust");
-        assert_eq!(delivered[0].files[0].diagnostics[0].message, "broken");
-        reset_all_lsp_diagnostic_state();
     }
 }

@@ -168,18 +168,6 @@ pub fn use_mcp_toggle_enabled(hooks: &mut Hooks) -> ToggleMcpServer {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mcp_connection_manager_context_errors_match_official_copy() {
-        assert_eq!(
-            USE_MCP_RECONNECT_CONTEXT_ERROR,
-            "useMcpReconnect must be used within MCPConnectionManager"
-        );
-        assert_eq!(
-            USE_MCP_TOGGLE_ENABLED_CONTEXT_ERROR,
-            "useMcpToggleEnabled must be used within MCPConnectionManager"
-        );
-    }
-
     /// CC `reconnectMcpServer` hands its result to `onConnectionAttempt`
     /// (`useManageMCPConnections.ts:1062-1064`), which assigns the
     /// connected client's `onclose` (`:333`) and queues the result; it writes

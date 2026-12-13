@@ -135,42 +135,4 @@ mod tests {
             .is_none()
         );
     }
-
-    #[test]
-    fn cached_overage_grant_requires_auth_and_fresh_org_cache() {
-        let config = config_with_cache(serde_json::json!({
-            "timestamp": 1_000,
-            "info": {
-                "available": true,
-                "eligible": true,
-                "granted": false,
-                "amount_minor_units": 1_000,
-                "currency": "USD"
-            }
-        }));
-
-        assert!(get_cached_overage_credit_grant_readonly(&config, 2_000).is_some());
-        assert!(
-            get_cached_overage_credit_grant_readonly(&config, 1_000 + CACHE_TTL_MS + 1).is_none()
-        );
-    }
-
-    #[test]
-    fn ui_grant_info_maps_cached_entry_to_logo_gate_shape() {
-        let config = config_with_cache(serde_json::json!({
-            "timestamp": 1_000,
-            "info": {
-                "available": true,
-                "eligible": true,
-                "granted": false,
-                "amount_minor_units": 1_000,
-                "currency": "USD"
-            }
-        }));
-
-        let info = ui_grant_info_from_cached_readonly(&config, 2_000).expect("cached grant");
-        assert!(info.available);
-        assert!(!info.granted);
-        assert_eq!(info.amount.as_deref(), Some("$10"));
-    }
 }

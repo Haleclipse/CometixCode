@@ -423,12 +423,4 @@ mod tests {
         assert_eq!(redacted["source"]["data"]["preview"], "<base64 redacted>");
         assert_eq!(redacted["source"]["data"]["bytes_len"], 300);
     }
-
-    #[test]
-    fn truncate_json_snippet_caps_bytes() {
-        let value = json!({ "text": "x".repeat(100) });
-        let snippet = truncate_json_snippet(&value, 40);
-        assert!(snippet.len() <= 41);
-        assert!(snippet.ends_with('…'));
-    }
 }

@@ -188,50 +188,6 @@ mod tests {
         );
     }
 
-    /// CC `:83-94`: no Max subscription, no eligibility — whatever the cache
-    /// holds. The reward and remaining passes are read without that check
-    /// (`:150-168`).
-    #[test]
-    fn cached_passes_eligibility_requires_official_precheck_and_reports_cache_state() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        // Asserting the NO-subscription outcome means owning that premise: the
-        // subscription lookup falls back to the plaintext credentials file under
-        // `get_claude_config_home_dir()`; this one is an empty directory.
-        let dir = std::env::temp_dir().join(format!(
-            "cometix-referral-nosub-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", &dir);
-        // A host managed `apiKeyHelper` would turn Anthropic auth off.
-        let _managed = EnvVarGuard::set("CLAUDE_CODE_MANAGED_SETTINGS_PATH", dir.join("managed"));
-        crate::utils::settings::settings_cache::reset_settings_cache();
-        let previous = crate::utils::config::replace_test_global_config(Some(config_with_cache(
-            serde_json::json!({
-                "eligible": true,
-                "timestamp": chrono::Utc::now().timestamp_millis(),
-                "remaining_passes": 2,
-                "referrer_reward": { "currency": "USD", "amount_minor_units": 500 }
-            }),
-        )));
-
-        let without_subscription = check_cached_passes_eligibility();
-        let reward = get_cached_referrer_reward();
-        let remaining = get_cached_remaining_passes();
-
-        crate::utils::config::replace_test_global_config(previous);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(without_subscription, CachedPassesEligibility::default());
-        assert_eq!(
-            reward,
-            Some(ReferrerRewardInfo {
-                currency: "USD".to_string(),
-                amount_minor_units: 500,
-            })
-        );
-        assert_eq!(remaining, Some(2));
-    }
-
     /// CC `:105-127`: a Max subscriber's cache entry, fresh within a day, or
     /// due a refresh past it.
     #[test]

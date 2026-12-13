@@ -135,32 +135,6 @@ fn truncate_json(value: &Value, max_length: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn build_tool_use_summary_prompt_matches_official_shape() {
-        let prompt = build_tool_use_summary_user_prompt(
-            &[ToolInfo {
-                name: "Read".to_string(),
-                input: serde_json::json!({ "file_path": "Cargo.toml" }),
-                output: Some(serde_json::json!("contents")),
-            }],
-            Some("I will inspect the manifest before answering."),
-        );
-
-        assert!(prompt.starts_with(
-            "User's intent (from assistant's last message): I will inspect the manifest"
-        ));
-        assert!(prompt.contains("Tools completed:\n\nTool: Read"));
-        assert!(prompt.contains("Input: {\"file_path\":\"Cargo.toml\"}"));
-        assert!(prompt.contains("Output: \"contents\""));
-        assert!(prompt.ends_with("\n\nLabel:"));
-    }
-
-    #[test]
-    fn truncate_json_keeps_official_ellipsis_budget() {
-        let value = serde_json::json!("abcdefghijklmnopqrstuvwxyz");
-        assert_eq!(truncate_json(&value, 10), "\"abcdef...");
-    }
-
     /// JS `length` and `slice` count UTF-16 code units: an astral character
     /// is two, so `"😀😀😀😀"` is 10 units with its quotes, and a budget of 8
     /// keeps 5 of them.

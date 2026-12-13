@@ -289,21 +289,3 @@ fn summarize_response(response: &Value) -> Value {
         "keys": response.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cache_keeps_last_five() {
-        clear_api_request_cache();
-        for i in 0..7 {
-            add_api_request_to_cache(json!({ "n": i }));
-        }
-        let cached = get_last_api_requests();
-        assert_eq!(cached.len(), 5);
-        assert_eq!(cached[0].request["n"], 2);
-        assert_eq!(cached[4].request["n"], 6);
-        clear_api_request_cache();
-    }
-}

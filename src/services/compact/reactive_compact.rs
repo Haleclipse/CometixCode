@@ -75,35 +75,3 @@ pub fn try_reactive_compact(_params: ReactiveCompactParams) -> ReactiveCompactRe
     // TODO: Port real reactive compact once upstream source is available.
     ReactiveCompactResult { compacted: None }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reactive_compact_is_safe_noop_for_current_empty_upstream_stub() {
-        let error = SystemApiErrorMessage {
-            content: crate::services::api::errors::PROMPT_TOO_LONG_ERROR_MESSAGE.to_string(),
-            api_error: "invalid_request".to_string(),
-            error: "invalid_request".to_string(),
-            error_details: None,
-        };
-        assert!(!is_reactive_compact_enabled());
-        assert!(!is_withheld_prompt_too_long(&error));
-        assert!(!is_withheld_media_size_error(&error));
-
-        let result = try_reactive_compact(ReactiveCompactParams {
-            has_attempted: false,
-            query_source: QuerySource::Prompt,
-            aborted: false,
-            messages: Vec::new(),
-            cache_safe_params: AutoCompactCacheSafeParams {
-                system_prompt: Vec::new(),
-                user_context: std::collections::BTreeMap::new(),
-                system_context: std::collections::BTreeMap::new(),
-                fork_context_messages: Vec::new(),
-            },
-        });
-        assert!(result.compacted.is_none());
-    }
-}

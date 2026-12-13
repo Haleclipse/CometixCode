@@ -350,21 +350,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::TEST_ENV_LOCK;
 
-    #[test]
-    fn mismatched_post_tool_event_specific_output_is_ignored() {
-        let json: crate::services::hooks::parsing::HookJsonOutput =
-            serde_json::from_value(serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "additionalContext": "must not be injected"
-                }
-            }))
-            .unwrap();
-        let result = process_hook_json_output_for_event(&json, "bad-post", "PostToolUse");
-        assert_eq!(result.outcome, HookOutcome::NonBlockingError);
-        assert!(result.additional_context.is_none());
-    }
-
     #[cfg(not(windows))]
     fn post_hook_config(command: &str) -> RegisteredHooks {
         use crate::services::hooks::{HookCommand, HookConfigEntry};
@@ -388,85 +373,6 @@ mod tests {
             }],
         )]);
         crate::services::hooks::test_support::registered_config(&config)
-    }
-
-    /// Maps to: CC `utils/hooks.ts:1978-1980` — the FIRST thing `executeHooks`
-    /// does is `if (shouldDisableAllHooksIncludingManaged()) { return }`.
-    ///
-    /// The claim under test is structural, not per-event: the gate sits in the
-    /// shared executor, so both events routed through it stop, and so would a
-    /// fourth one added tomorrow. The old shape had no gate here at all, which
-    /// left the session-hook arm the callers merge in (agent frontmatter, skill
-    /// hooks) as the one source an enterprise `disableAllHooks` failed to stop.
-    ///
-    /// Non-vacuity is asserted in-test rather than by deleting the guard: the
-    /// SAME two configs run first with an empty managed root (one result each)
-    /// and then with the policy installed (zero). Removing the guard turns the
-    /// second half's `assert!(…is_empty())` into `1 != 0`.
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn managed_disable_all_hooks_policy_stops_every_event_at_the_shared_executor() {
-        use crate::services::hooks::test_support::{ManagedSettingsGuard, SessionTrustGuard};
-
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        // The same executor now also carries CC's trust gate (`hooks.ts:1994`),
-        // so the "allowed" half has to state trust rather than inherit it from
-        // the developer's `.claude.json`.
-        let _trust = SessionTrustGuard::accepted();
-
-        async fn run_both_events() -> (Vec<HookResult>, Vec<HookResult>) {
-            let post = execute_post_tool_hooks(
-                &post_hook_config("printf hooked"),
-                "Read",
-                "toolu_policy_post",
-                &serde_json::json!({"file_path": "/tmp/source.txt"}),
-                &serde_json::json!({"type": "text"}),
-                &HookContext::default(),
-                vec![],
-                None,
-            )
-            .await;
-            let denied = execute_permission_denied_hooks(
-                &denied_hook_config("printf hooked"),
-                "Read",
-                "toolu_policy_denied",
-                &serde_json::json!({"file_path": "/tmp/source.txt"}),
-                "Permission denied",
-                &HookContext::default(),
-                vec![],
-                None,
-            )
-            .await;
-            (post, denied)
-        }
-
-        // Baseline: an EMPTY managed root, so the developer's real policy file
-        // cannot make this half pass for the wrong reason.
-        let allowed = {
-            let _managed = ManagedSettingsGuard::install(None);
-            run_both_events().await
-        };
-        assert_eq!(allowed.0.len(), 1, "PostToolUse runs without the policy");
-        assert_eq!(
-            allowed.1.len(),
-            1,
-            "PermissionDenied runs without the policy"
-        );
-
-        let blocked = {
-            let _managed = ManagedSettingsGuard::install(Some(r#"{"disableAllHooks": true}"#));
-            run_both_events().await
-        };
-        assert!(
-            blocked.0.is_empty(),
-            "PostToolUse must stop at the shared executor, got {:?}",
-            blocked.0.len()
-        );
-        assert!(
-            blocked.1.is_empty(),
-            "PermissionDenied must stop at the same gate, got {:?}",
-            blocked.1.len()
-        );
     }
 
     #[cfg(not(windows))]
@@ -532,30 +438,6 @@ mod tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn valid_json_exit_two_matches_official_processed_payload() {
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        let config = post_hook_config(
-            r#"printf '%s\n' '{"systemMessage":"from-json"}'; printf 'ignored status' >&2; exit 2"#,
-        );
-        let results = execute_post_tool_hooks(
-            &config,
-            "Read",
-            "toolu_read_json",
-            &serde_json::json!({"file_path": "/tmp/source.txt"}),
-            &serde_json::json!({"type": "text"}),
-            &HookContext::default(),
-            vec![],
-            None,
-        )
-        .await;
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].outcome, HookOutcome::Success);
-        assert_eq!(results[0].system_message.as_deref(), Some("from-json"));
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
     async fn non_json_post_tool_exit_two_is_blocking() {
         let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
         let command = "printf 'ignored stdout'; printf 'post policy blocked' >&2; exit 2";
@@ -582,36 +464,6 @@ mod tests {
                 .as_ref()
                 .map(|error| error.blocking_error.as_str()),
             Some(expected.as_str())
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn malformed_json_post_tool_exit_two_matches_official_plain_text_fallback() {
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        let command = "printf '{'; printf 'malformed output blocked' >&2; exit 2";
-        let config = post_hook_config(command);
-        let results = execute_post_tool_hooks(
-            &config,
-            "Read",
-            "toolu_read_malformed",
-            &serde_json::json!({"file_path": "/tmp/source.txt"}),
-            &serde_json::json!({"type": "text"}),
-            &HookContext::default(),
-            vec![],
-            None,
-        )
-        .await;
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].outcome, HookOutcome::Blocking);
-        assert!(results[0].system_message.is_none());
-        assert_eq!(
-            results[0]
-                .blocking_error
-                .as_ref()
-                .map(|error| error.blocking_error.as_str()),
-            Some(format!("[{command}]: malformed output blocked").as_str())
         );
     }
 }

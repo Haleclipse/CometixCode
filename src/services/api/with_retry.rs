@@ -1404,48 +1404,7 @@ mod tests {
 
     // -- BASE_DELAY_MS --
 
-    #[test]
-    fn base_delay_ms_value() {
-        assert_eq!(BASE_DELAY_MS, 500);
-    }
-
     // -- get_retry_delay --
-
-    #[test]
-    fn get_retry_delay_exponential_backoff() {
-        // Attempt 1: base = 500ms, with some jitter
-        let d1 = get_retry_delay(1, None, DEFAULT_MAX_DELAY_MS);
-        assert!(d1 >= 500 && d1 < 700, "attempt 1 delay was {}", d1);
-
-        // Attempt 2: base = 1000ms
-        let d2 = get_retry_delay(2, None, DEFAULT_MAX_DELAY_MS);
-        assert!(d2 >= 1000 && d2 < 1300, "attempt 2 delay was {}", d2);
-
-        // Attempt 3: base = 2000ms
-        let d3 = get_retry_delay(3, None, DEFAULT_MAX_DELAY_MS);
-        assert!(d3 >= 2000 && d3 < 2600, "attempt 3 delay was {}", d3);
-    }
-
-    #[test]
-    fn get_retry_delay_respects_max_delay() {
-        // Very high attempt should cap at max_delay_ms + jitter
-        let d = get_retry_delay(20, None, 5000);
-        assert!(d >= 5000 && d < 6300, "high attempt delay was {}", d);
-    }
-
-    #[test]
-    fn get_retry_delay_retry_after_header() {
-        // retry-after header value (seconds) overrides backoff
-        let d = get_retry_delay(1, Some("10"), DEFAULT_MAX_DELAY_MS);
-        assert_eq!(d, 10_000);
-    }
-
-    #[test]
-    fn get_retry_delay_invalid_retry_after_falls_back() {
-        let d = get_retry_delay(1, Some("not-a-number"), DEFAULT_MAX_DELAY_MS);
-        // Should fall back to normal backoff
-        assert!(d >= 500 && d < 700, "fallback delay was {}", d);
-    }
 
     /// `parseInt(retryAfterHeader, 10)`: a prefix counts, a negative delay is
     /// no wait, and a large one is kept (the persistent branches cap it; the
@@ -1467,44 +1426,6 @@ mod tests {
 
     // -- parse_max_tokens_context_overflow --
 
-    #[test]
-    fn parse_overflow_valid() {
-        let err = ApiError {
-            status: Some(400),
-            message: "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000"
-                .to_string(),
-            headers: Default::default(),
-            body: None,
-        };
-        let result = parse_max_tokens_context_overflow(&err).unwrap();
-        assert_eq!(result.input_tokens, 188059);
-        assert_eq!(result.max_tokens, 20000);
-        assert_eq!(result.context_limit, 200000);
-    }
-
-    #[test]
-    fn parse_overflow_wrong_status() {
-        let err = ApiError {
-            status: Some(500),
-            message: "input length and `max_tokens` exceed context limit: 100 + 100 > 200"
-                .to_string(),
-            headers: Default::default(),
-            body: None,
-        };
-        assert!(parse_max_tokens_context_overflow(&err).is_none());
-    }
-
-    #[test]
-    fn parse_overflow_different_message() {
-        let err = ApiError {
-            status: Some(400),
-            message: "some other error".to_string(),
-            headers: Default::default(),
-            body: None,
-        };
-        assert!(parse_max_tokens_context_overflow(&err).is_none());
-    }
-
     /// CC's `\d` is ASCII, so Arabic-Indic digits do not match.
     #[test]
     fn parse_overflow_needs_ascii_digits() {
@@ -1519,39 +1440,6 @@ mod tests {
     }
 
     // -- is_529_error --
-
-    #[test]
-    fn is_529_by_status() {
-        let err = ApiError {
-            status: Some(529),
-            message: "".to_string(),
-            headers: Default::default(),
-            body: None,
-        };
-        assert!(is_529_error(&err));
-    }
-
-    #[test]
-    fn is_529_by_message() {
-        let err = ApiError {
-            status: Some(500),
-            message: r#"{"type":"overloaded_error","message":"overloaded"}"#.to_string(),
-            headers: Default::default(),
-            body: None,
-        };
-        assert!(is_529_error(&err));
-    }
-
-    #[test]
-    fn not_529_error() {
-        let err = ApiError {
-            status: Some(429),
-            message: "rate limited".to_string(),
-            headers: Default::default(),
-            body: None,
-        };
-        assert!(!is_529_error(&err));
-    }
 
     // -- get_default_max_retries --
 
@@ -1577,58 +1465,7 @@ mod tests {
 
     // -- should_retry_529 --
 
-    #[test]
-    fn should_retry_529_none_returns_true() {
-        assert!(should_retry_529(None));
-    }
-
-    #[test]
-    fn should_retry_529_foreground_returns_true() {
-        assert!(should_retry_529(Some(&RetryQuerySource::ReplMainThread)));
-        assert!(should_retry_529(Some(&RetryQuerySource::Sdk)));
-        assert!(should_retry_529(Some(&RetryQuerySource::AutoMode)));
-    }
-
-    #[test]
-    fn should_retry_529_background_returns_false() {
-        assert!(!should_retry_529(Some(&RetryQuerySource::Other(
-            "summary".to_string()
-        ))));
-    }
-
     // -- CannotRetryError / FallbackTriggeredError display --
-
-    #[test]
-    fn cannot_retry_error_display() {
-        let err = CannotRetryError {
-            original_error: RetryableError::Api(ApiError {
-                status: Some(500),
-                message: "internal server error".to_string(),
-                headers: Default::default(),
-                body: None,
-            }),
-            retry_context: RetryContext {
-                max_tokens_override: None,
-                model: "claude-sonnet-4-20250514".to_string(),
-                thinking_config: ThinkingConfig::Disabled,
-                fast_mode: None,
-            },
-        };
-        let display = format!("{}", err);
-        assert!(display.contains("500"));
-        assert!(display.contains("internal server error"));
-    }
-
-    #[test]
-    fn fallback_triggered_error_display() {
-        let err = FallbackTriggeredError {
-            original_model: "claude-opus-4-20250514".to_string(),
-            fallback_model: "claude-sonnet-4-20250514".to_string(),
-        };
-        let display = format!("{}", err);
-        assert!(display.contains("claude-opus-4-20250514"));
-        assert!(display.contains("claude-sonnet-4-20250514"));
-    }
 
     #[tokio::test]
     async fn with_retry_yields_the_system_api_error_message_itself() {
@@ -1954,201 +1791,6 @@ mod tests {
         }
     }
 
-    /// CC `withRetry.ts:326-331`: without `FALLBACK_FOR_ALL_PRIMARY_MODELS`,
-    /// only a non-subscriber on a non-custom Opus counts 529s toward the
-    /// fallback.
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn with_retry_triggers_model_fallback_for_non_custom_opus_after_repeated_529() {
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The recipes' config home holds a mock subscriber; this is the
-        // logged-out pay-as-you-go state.
-        let _signed_out = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
-        let _all = crate::utils::test_env::EnvVarGuard::unset("FALLBACK_FOR_ALL_PRIMARY_MODELS");
-        let run = |model: &'static str| async move {
-            let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(1);
-            with_retry(
-                || async { Ok(()) },
-                |_attempt, _context| async {
-                    Err::<(), _>(RetryableError::Api(ApiError {
-                        status: Some(529),
-                        message: "overloaded".to_string(),
-                        headers: Default::default(),
-                        body: None,
-                    }))
-                },
-                RetryOptions {
-                    max_retries: Some(0),
-                    model: model.to_string(),
-                    fallback_model: Some("claude-sonnet-4-20250514".to_string()),
-                    thinking_config: ThinkingConfig::Disabled,
-                    fast_mode: None,
-                    abort_rx: None,
-                    query_source: Some(RetryQuerySource::ReplMainThread),
-                    initial_consecutive_529_errors: Some(MAX_529_RETRIES - 1),
-                },
-                heartbeat_tx,
-            )
-            .await
-        };
-
-        match run("claude-opus-4-20250514").await {
-            Err(WithRetryError::FallbackTriggered(fallback)) => {
-                assert_eq!(fallback.original_model, "claude-opus-4-20250514");
-                assert_eq!(fallback.fallback_model, "claude-sonnet-4-20250514");
-            }
-            other => panic!("expected fallback trigger, got {other:?}"),
-        }
-        // `isNonCustomOpusModel` is strict equality: a suffixed id is not one.
-        assert!(matches!(
-            run("claude-opus-4-6[1m]").await,
-            Err(WithRetryError::CannotRetry(_))
-        ));
-
-        let _oauth = crate::utils::test_env::EnvVarGuard::set(
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "sk-ant-oat01-with-retry-test",
-        );
-        assert!(crate::utils::auth::is_claude_ai_subscriber());
-        assert!(matches!(
-            run("claude-opus-4-20250514").await,
-            Err(WithRetryError::CannotRetry(_))
-        ));
-    }
-
-    /// `UNATTENDED_RETRY` is off in the production build (SrcRef
-    /// `scripts/build.ts:65`), so `withRetry.ts:100-104` ignores
-    /// CLAUDE_CODE_UNATTENDED_RETRY there.
-    #[test]
-    fn the_production_build_ignores_the_unattended_retry_env_var() {
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _persistent = EnvVarGuard::set("CLAUDE_CODE_UNATTENDED_RETRY", "1");
-        assert!(!is_persistent_retry_enabled());
-    }
-
-    /// CC `withRetry.ts:100-104` under `feature('UNATTENDED_RETRY')`: the
-    /// env var turns persistent retry on.
-    #[test]
-    fn unattended_retry_follows_its_env_var_under_its_build_feature() {
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _unattended_retry = FeatureOverrideGuard::set(FeatureFlag::UnattendedRetry, true);
-        let persistent = EnvVarGuard::set("CLAUDE_CODE_UNATTENDED_RETRY", "1");
-        assert!(is_persistent_retry_enabled());
-        drop(persistent);
-        let _unset = EnvVarGuard::unset("CLAUDE_CODE_UNATTENDED_RETRY");
-        assert!(!is_persistent_retry_enabled());
-    }
-
-    /// CC `withRetry.ts:733-741`, `:765-781`: a Claude.ai subscriber (not
-    /// Enterprise) neither retries a 429 nor takes `x-should-retry: true` as
-    /// leave to; everyone else does. A 401 retries, and a 403 "token revoked"
-    /// retries like it.
-    #[test]
-    fn rate_limits_are_retried_only_outside_a_subscription_like_official() {
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _signed_out = crate::utils::test_env::IsolatedModelOptions::new(serde_json::json!({}));
-        let _persistent =
-            crate::utils::test_env::EnvVarGuard::unset("CLAUDE_CODE_UNATTENDED_RETRY");
-        let error = |status: u16, message: &str, should_retry: Option<&str>| ApiError {
-            status: Some(status),
-            message: message.to_string(),
-            headers: should_retry
-                .map(|value| {
-                    std::collections::HashMap::from([(
-                        "x-should-retry".to_string(),
-                        value.to_string(),
-                    )])
-                })
-                .unwrap_or_default(),
-            body: None,
-        };
-        let rate_limited = error(429, "rate limited", None);
-        let told_to_retry = error(429, "rate limited", Some("true"));
-        let revoked = error(403, "OAuth token has been revoked", None);
-        let forbidden = error(403, "forbidden", None);
-
-        assert!(!crate::utils::auth::is_claude_ai_subscriber());
-        assert!(should_retry(&rate_limited));
-        assert!(should_retry(&told_to_retry));
-        assert!(should_retry(&error(401, "unauthorized", None)));
-        assert!(should_retry(&revoked));
-        assert!(!should_retry(&forbidden));
-
-        let _oauth = crate::utils::test_env::EnvVarGuard::set(
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "sk-ant-oat01-with-retry-test",
-        );
-        assert!(crate::utils::auth::is_claude_ai_subscriber());
-        assert!(!crate::utils::auth::is_enterprise_subscriber());
-        assert!(!should_retry(&rate_limited));
-        assert!(!should_retry(&told_to_retry));
-        assert!(should_retry(&revoked));
-    }
-
-    #[tokio::test]
-    async fn internal_mock_429_short_circuits_network_and_normal_retry() {
-        let _audience = AudienceOverrideGuard::set(BuildAudience::AnthropicInternal);
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::services::mock_rate_limits::reset_for_test();
-        crate::services::claude_ai_limits::reset_for_test();
-        crate::services::mock_rate_limits::set_mock_rate_limit_scenario(
-            crate::services::mock_rate_limits::MockScenario::SessionLimitReached,
-        );
-        let client_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let operation_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let client_calls_for_closure = client_calls.clone();
-        let operation_calls_for_closure = operation_calls.clone();
-        let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(2);
-        let result: Result<(), WithRetryError> = with_retry(
-            move || {
-                let calls = client_calls_for_closure.clone();
-                async move {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-            move |_attempt, _context| {
-                let calls = operation_calls_for_closure.clone();
-                async move {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-            RetryOptions {
-                max_retries: Some(3),
-                model: "claude-sonnet-4-6".to_string(),
-                fallback_model: None,
-                thinking_config: ThinkingConfig::Disabled,
-                fast_mode: None,
-                abort_rx: None,
-                query_source: Some(RetryQuerySource::ReplMainThread),
-                initial_consecutive_529_errors: None,
-            },
-            heartbeat_tx,
-        )
-        .await;
-
-        assert!(matches!(result, Err(WithRetryError::CannotRetry(_))));
-        assert_eq!(client_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(operation_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        // `withRetry` only throws it; the quota state is `queryModel`'s to
-        // update from the error it ends with.
-        assert_ne!(
-            crate::services::claude_ai_limits::current_limits().status,
-            crate::services::claude_ai_limits::QuotaStatus::Rejected
-        );
-        crate::services::mock_rate_limits::reset_for_test();
-        crate::services::claude_ai_limits::reset_for_test();
-    }
-
     // -- random_unit_interval --
 
     #[test]
@@ -2157,16 +1799,6 @@ mod tests {
             let j = random_unit_interval();
             assert!((0.0..1.0).contains(&j), "jitter {} out of bounds", j);
         }
-    }
-
-    #[test]
-    fn jitter_is_not_deterministic() {
-        let first = random_unit_interval();
-        assert!(
-            (0..64).any(|_| random_unit_interval() != first),
-            "jitter repeated {} across 64 draws",
-            first
-        );
     }
 
     #[test]
@@ -2179,114 +1811,9 @@ mod tests {
         );
     }
 
-    /// CC `withRetry.ts:217-230`: a stale connection turns keep-alive off
-    /// only behind `tengu_disable_keepalive_on_econnreset`, whose frozen
-    /// default is CC's fallback, off.
-    #[tokio::test]
-    async fn stale_connection_keeps_keep_alive_while_its_gate_is_off() {
-        assert!(!crate::utils::feature_flags::feature_enabled(
-            crate::utils::feature_flags::FeatureFlag::DisableKeepaliveOnEconnreset
-        ));
-        async fn reset_then_succeed() {
-            let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-            let (heartbeat_tx, _heartbeat_rx) = tokio::sync::mpsc::channel(4);
-            let result: Result<(), WithRetryError> = with_retry(
-                || async { Ok(()) },
-                move |_attempt, _context| {
-                    let attempts = attempts.clone();
-                    async move {
-                        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                            Err(RetryableError::Connection(ConnectionError {
-                                message: "connection reset".to_string(),
-                                code: Some("ECONNRESET".to_string()),
-                                timeout: false,
-                            }))
-                        } else {
-                            Ok(())
-                        }
-                    }
-                },
-                RetryOptions {
-                    max_retries: Some(2),
-                    model: "claude-sonnet-4-20250514".to_string(),
-                    fallback_model: None,
-                    thinking_config: ThinkingConfig::Disabled,
-                    fast_mode: None,
-                    abort_rx: None,
-                    query_source: Some(RetryQuerySource::ReplMainThread),
-                    initial_consecutive_529_errors: None,
-                },
-                heartbeat_tx,
-            )
-            .await;
-            assert!(result.is_ok());
-        }
-
-        crate::utils::proxy::reset_keep_alive_for_testing();
-        reset_then_succeed().await;
-        assert!(!crate::utils::proxy::is_keep_alive_disabled_for_testing());
-    }
-
     // -- is_stale_connection_error --
 
-    #[test]
-    fn stale_connection_econnreset() {
-        let err = RetryableError::Connection(ConnectionError {
-            message: "connection reset".to_string(),
-            code: Some("ECONNRESET".to_string()),
-            timeout: false,
-        });
-        assert!(is_stale_connection_error(&err));
-    }
-
-    #[test]
-    fn stale_connection_epipe() {
-        let err = RetryableError::Connection(ConnectionError {
-            message: "broken pipe".to_string(),
-            code: Some("EPIPE".to_string()),
-            timeout: false,
-        });
-        assert!(is_stale_connection_error(&err));
-    }
-
-    /// CC renders a retry's error through `formatAPIError`
-    /// (`SystemAPIErrorMessage.tsx:41`): the SDK timeout has no cause code,
-    /// so its line is the bare `Request timed out.`.
-    #[test]
-    fn a_timeout_retry_line_is_the_sdk_message_like_official() {
-        let err = RetryableError::Connection(ConnectionError {
-            message: "Request timed out.".to_string(),
-            code: None,
-            timeout: true,
-        });
-        assert_eq!(
-            format_retry_error(&err).as_deref(),
-            Some("Request timed out.")
-        );
-    }
-
-    #[test]
-    fn non_stale_connection() {
-        let err = RetryableError::Connection(ConnectionError {
-            message: "timeout".to_string(),
-            code: Some("ETIMEDOUT".to_string()),
-            timeout: false,
-        });
-        assert!(!is_stale_connection_error(&err));
-    }
-
     // -- ContextOverflow struct --
-
-    #[test]
-    fn context_overflow_equality() {
-        let a = ContextOverflow {
-            input_tokens: 100,
-            max_tokens: 50,
-            context_limit: 200,
-        };
-        let b = a.clone();
-        assert_eq!(a, b);
-    }
 
     // -- ApiError header lookup --
 

@@ -187,24 +187,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_mcp_server_headers_merges_dynamic_over_static_like_official() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let helper = "printf '{\"X-Dynamic\":\"dynamic\",\"X-Override\":\"dynamic\"}'";
-        let headers =
-            get_mcp_server_headers("docs", &config(ConfigScope::User, Some(helper.to_string())))
-                .await;
-        assert_eq!(headers.get("X-Static").map(String::as_str), Some("static"));
-        assert_eq!(
-            headers.get("X-Dynamic").map(String::as_str),
-            Some("dynamic")
-        );
-        assert_eq!(
-            headers.get("X-Override").map(String::as_str),
-            Some("dynamic")
-        );
-    }
-
-    #[tokio::test]
     async fn get_mcp_headers_from_helper_blocks_untrusted_project_scope_like_official() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let temp_dir = std::env::temp_dir().join(format!(

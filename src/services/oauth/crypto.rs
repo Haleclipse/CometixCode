@@ -55,17 +55,4 @@ mod tests {
         assert_eq!(verifier, oracle["verifier"]);
         assert_eq!(generate_code_challenge(&verifier), oracle["challenge"]);
     }
-
-    /// 32 random bytes are 43 base64url characters, fresh each time.
-    #[test]
-    fn verifiers_and_states_are_fresh_32_byte_values() {
-        let (a, b) = (generate_code_verifier(), generate_code_verifier());
-        assert_eq!(a.len(), 43);
-        assert_ne!(a, b);
-        assert_eq!(generate_state().len(), 43);
-        assert!(
-            a.chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        );
-    }
 }

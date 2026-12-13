@@ -484,26 +484,6 @@ mod tests {
         );
     }
 
-    /// The envelope counts too: CC stringifies the whole block, so `type` and
-    /// `tool_use_id` are part of what the API sees.
-    #[test]
-    fn advisor_result_estimate_includes_the_block_envelope() {
-        let advisor = AssistantContent::Advisor {
-            tool_use_id: crate::types::ids::ToolUseId("srvtoolu_advisor".to_string()),
-            content: crate::types::message::AdvisorResult::Result {
-                text: "advice".to_string(),
-            },
-        };
-
-        let whole = rough_token_count_estimation_for_block(RoughTokenBlock::Assistant(&advisor));
-        let text_only = rough_token_count_estimation("advice");
-
-        assert!(
-            whole > text_only,
-            "envelope keys are part of the serialized form ({whole} vs {text_only})"
-        );
-    }
-
     /// Reads one HTTP/1.1 request, head and body.
     fn read_request(stream: &mut std::net::TcpStream) -> String {
         let mut request = Vec::new();

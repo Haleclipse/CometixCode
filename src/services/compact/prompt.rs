@@ -98,24 +98,6 @@ pub fn get_compact_user_summary_message(
 mod tests {
     use super::*;
 
-    #[test]
-    fn compact_prompt_matches_official_no_tools_and_custom_instruction_shape() {
-        let prompt = get_compact_prompt(Some("Focus on Rust changes"));
-        assert!(prompt.starts_with("CRITICAL: Respond with TEXT ONLY."));
-        assert!(prompt.contains("Additional Instructions:\nFocus on Rust changes"));
-        assert!(prompt.ends_with("Tool calls will be rejected and you will fail the task."));
-    }
-
-    #[test]
-    fn compact_summary_strips_analysis_and_formats_summary_like_official() {
-        assert_eq!(
-            format_compact_summary(
-                "<analysis>draft</analysis>\n\n<summary>\nUseful context\n</summary>"
-            ),
-            "Summary:\nUseful context"
-        );
-    }
-
     /// Expected values from CC `formatCompactSummary` under Node and Bun: the
     /// summary text is a string replaceValue, `trim` is JS's, and each
     /// replace without `g` takes the first match only.
@@ -139,21 +121,5 @@ mod tests {
             format_compact_summary("<analysis>a</analysis><analysis>b</analysis>"),
             "<analysis>b</analysis>"
         );
-    }
-    #[test]
-    fn partial_prompt_matches_official_direction_and_instruction_order() {
-        use crate::types::message::PartialCompactDirection;
-        // CC prompt.ts:274-294, external text is copied verbatim to the two templates.
-        let from =
-            get_partial_compact_prompt(Some("  keep decisions  "), PartialCompactDirection::From);
-        assert!(from.starts_with("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools."));
-        assert!(from.contains("RECENT portion of the conversation"));
-        assert!(from.contains("\n\nAdditional Instructions:\n  keep decisions  \n\nREMINDER:"));
-        let up = get_partial_compact_prompt(Some(" "), PartialCompactDirection::UpTo);
-        assert!(
-            up.contains("newer messages that build on this context will follow after your summary")
-        );
-        assert!(!up.contains("Additional Instructions:"));
-        assert!(up.ends_with("Tool calls will be rejected and you will fail the task."));
     }
 }

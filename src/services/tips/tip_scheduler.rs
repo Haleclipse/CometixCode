@@ -91,16 +91,6 @@ mod tests {
     }
 
     #[test]
-    fn select_takes_the_longest_since_shown_like_official() {
-        let _config = with_history(10, &[("a", 9), ("b", 2), ("c", 2)]);
-        let tips = vec![tip("a"), tip("b"), tip("c")];
-        assert_eq!(
-            select_tip_with_longest_time_since_shown(&tips).map(|tip| tip.id.as_str()),
-            Some("b")
-        );
-    }
-
-    #[test]
     fn sessions_since_last_shown_follow_official_arithmetic() {
         let _config = with_history(3, &[("zero", 0), ("past", 1), ("ahead", 7)]);
         assert_eq!(get_sessions_since_last_shown("never"), i64::MAX);

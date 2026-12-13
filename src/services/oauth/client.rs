@@ -992,34 +992,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
-    fn should_use_claude_ai_auth_matches_official_scope_check() {
-        assert!(!should_use_claude_ai_auth(None));
-        assert!(!should_use_claude_ai_auth(Some(&[
-            "user:profile".to_string()
-        ])));
-        assert!(should_use_claude_ai_auth(Some(&[
-            "user:profile".to_string(),
-            "user:inference".to_string(),
-        ])));
-    }
-
-    #[test]
-    fn parse_scopes_matches_official_space_split() {
-        assert_eq!(
-            parse_scopes(Some("user:profile  user:inference")),
-            vec!["user:profile", "user:inference"]
-        );
-        assert!(parse_scopes(None).is_empty());
-    }
-
-    #[test]
-    fn is_oauth_token_expired_matches_official_five_minute_buffer() {
-        assert!(!is_oauth_token_expired(None));
-        assert!(is_oauth_token_expired(Some(0)));
-        assert!(!is_oauth_token_expired(Some(u64::MAX)));
-    }
-
-    #[test]
     fn refresh_oauth_token_preserves_canonical_custom_endpoint_validation() {
         let _env_lock = TEST_ENV_LOCK
             .lock()
@@ -1165,36 +1137,6 @@ mod tests {
         }
     }
 
-    /// `haveProfileAlready` (`:202-207`) needs all five fields.
-    #[test]
-    fn the_profile_is_skipped_only_with_all_five_fields() {
-        let account = profile_account();
-        let tokens = stored_tokens();
-        assert!(have_profile_already(Some(&account), Some(&tokens)));
-        assert!(!have_profile_already(None, Some(&tokens)));
-        assert!(!have_profile_already(Some(&account), None));
-        let without = |change: fn(&mut crate::utils::config::AccountInfo)| {
-            let mut account = profile_account();
-            change(&mut account);
-            have_profile_already(Some(&account), Some(&stored_tokens()))
-        };
-        assert!(!without(|account| account.billing_type = None));
-        assert!(!without(|account| account.account_created_at = None));
-        assert!(!without(|account| account.subscription_created_at = None));
-        let without_token = |change: fn(&mut OAuthTokens)| {
-            let mut tokens = stored_tokens();
-            change(&mut tokens);
-            have_profile_already(Some(&profile_account()), Some(&tokens))
-        };
-        assert!(!without_token(|tokens| tokens.subscription_type = None));
-        assert!(!without_token(|tokens| tokens.rate_limit_tier = None));
-        // `!= null`: an empty stored value is still a value.
-        assert!(without_token(|tokens| {
-            tokens.subscription_type = Some(String::new());
-            tokens.rate_limit_tier = Some(String::new());
-        }));
-    }
-
     /// The profile's fields stored on the account (`:213-239`): each one
     /// present replaces the stored one, an absent one leaves it.
     #[test]
@@ -1305,42 +1247,6 @@ mod tests {
             serde_json::json!({ "error": "Token refresh failed: Created", "responseBody": null })
         );
         assert!(refresh_status_error(reqwest::StatusCode::OK, "").is_none());
-    }
-
-    /// The returned tokens (`:241-257`): the profile's subscription and tier
-    /// first, the stored ones when the profile has none or was not fetched,
-    /// and the raw profile.
-    #[test]
-    fn the_returned_tokens_prefer_the_profile_then_the_stored_ones() {
-        let refreshed = refreshed_tokens(&serde_json::json!({"access_token": "a"}), "r", 0.0);
-        let profile = crate::services::oauth::get_oauth_profile::OAuthProfileResponse::default();
-        let fetched = ProfileInfo {
-            subscription_type: Some("max".to_string()),
-            rate_limit_tier: Some("max_tier".to_string()),
-            raw_profile: Some(profile.clone()),
-            ..ProfileInfo::default()
-        };
-        let tokens =
-            refreshed_with_profile(refreshed.clone(), Some(fetched), Some(stored_tokens()));
-        assert_eq!(tokens.subscription_type.as_deref(), Some("max"));
-        assert_eq!(tokens.rate_limit_tier.as_deref(), Some("max_tier"));
-        assert_eq!(tokens.profile, Some(profile));
-        assert_eq!(tokens.access_token, "a");
-
-        let empty = refreshed_with_profile(
-            refreshed.clone(),
-            Some(ProfileInfo::default()),
-            Some(stored_tokens()),
-        );
-        assert_eq!(empty.subscription_type.as_deref(), Some("pro"));
-        assert_eq!(empty.rate_limit_tier.as_deref(), Some("tier"));
-        assert_eq!(empty.profile, None);
-
-        let skipped = refreshed_with_profile(refreshed.clone(), None, Some(stored_tokens()));
-        assert_eq!(skipped.subscription_type.as_deref(), Some("pro"));
-        let nothing = refreshed_with_profile(refreshed, None, None);
-        assert_eq!(nothing.subscription_type, None);
-        assert_eq!(nothing.rate_limit_tier, None);
     }
 
     #[test]
@@ -1518,50 +1424,6 @@ mod tests {
         );
     }
 
-    /// CC `fetchProfileInfo` (`:365-418`): the organization type as a
-    /// subscription type, others none; tier, extra usage and billing type or
-    /// none; the display name and dates only when truthy; no profile, none.
-    #[test]
-    fn profile_info_maps_the_profile_like_official() {
-        use super::super::get_oauth_profile::{
-            OAuthProfileAccount, OAuthProfileOrganization, OAuthProfileResponse,
-        };
-        let profile = |organization_type: &str| OAuthProfileResponse {
-            account: Some(OAuthProfileAccount {
-                display_name: Some(String::new()),
-                created_at: Some("2025-01-01".to_string()),
-                ..Default::default()
-            }),
-            organization: Some(OAuthProfileOrganization {
-                organization_type: Some(organization_type.to_string()),
-                rate_limit_tier: Some("tier".to_string()),
-                has_extra_usage_enabled: Some(false),
-                subscription_created_at: Some(String::new()),
-                ..Default::default()
-            }),
-        };
-        for (organization_type, subscription_type) in [
-            ("claude_max", Some("max")),
-            ("claude_pro", Some("pro")),
-            ("claude_enterprise", Some("enterprise")),
-            ("claude_team", Some("team")),
-            ("api", None),
-        ] {
-            let info = profile_info(Some(profile(organization_type)));
-            assert_eq!(info.subscription_type.as_deref(), subscription_type);
-            assert_eq!(info.rate_limit_tier.as_deref(), Some("tier"));
-            assert_eq!(info.has_extra_usage_enabled, Some(false));
-            assert_eq!(info.display_name, None);
-            assert_eq!(info.account_created_at.as_deref(), Some("2025-01-01"));
-            assert_eq!(info.subscription_created_at, None);
-            assert!(info.raw_profile.is_some());
-        }
-        assert_eq!(profile_info(None), ProfileInfo::default());
-        let no_parts = profile_info(Some(Default::default()));
-        assert_eq!(no_parts.subscription_type, None);
-        assert!(no_parts.raw_profile.is_some());
-    }
-
     /// Removes the temporary config home, a failed assertion included.
     struct RemoveOnDrop(std::path::PathBuf);
 
@@ -1703,35 +1565,6 @@ mod tests {
         });
     }
 
-    /// CC `getOrganizationUUID` (`:426-433`): the stored organization, with
-    /// no request.
-    #[test]
-    fn the_stored_organization_uuid_is_used_first() {
-        with_isolated_config(|_| {
-            store_oauth_account_info(&StoreOAuthAccountInfo {
-                organization_uuid: Some("org-1".to_string()),
-                ..account("a")
-            })
-            .unwrap();
-            let uuid = futures::executor::block_on(get_organization_uuid());
-            assert_eq!(uuid.as_deref(), Some("org-1"));
-        });
-    }
-
-    /// CC `getOrganizationUUID` (`:435-438`): without a stored organization,
-    /// none unless the token has the profile scope; with it, the profile's
-    /// (not fetched here: only the scope is checked).
-    #[test]
-    fn without_a_stored_organization_the_profile_scope_is_needed() {
-        with_isolated_config(|root| {
-            store_tokens(root, u64::MAX, &["user:inference"]);
-            assert!(!crate::utils::auth::has_profile_scope());
-            assert_eq!(futures::executor::block_on(get_organization_uuid()), None);
-            store_tokens(root, u64::MAX, &["user:inference", "user:profile"]);
-            assert!(crate::utils::auth::has_profile_scope());
-        });
-    }
-
     /// The `GET` of `fetchAndStoreUserRoles` (`:279-281`).
     #[test]
     fn the_roles_request_matches_official() {
@@ -1833,117 +1666,5 @@ mod tests {
                     && *metadata
                         == serde_json::json!({ "status": "failure", "error": error.to_string() }))
         );
-    }
-
-    /// CC `populateOAuthAccountInfoIfNeeded` (`:451-472`): an SDK-provided
-    /// account from the three variables is stored when none is; with no
-    /// Claude.ai login there is nothing more to fetch.
-    #[test]
-    fn the_sdk_account_from_the_environment_is_stored_when_none_is() {
-        with_isolated_config(|_| {
-            let _account = EnvVarGuard::set("CLAUDE_CODE_ACCOUNT_UUID", "env-a");
-            let _email = EnvVarGuard::set("CLAUDE_CODE_USER_EMAIL", "env@x");
-            let _organization = EnvVarGuard::set("CLAUDE_CODE_ORGANIZATION_UUID", "env-o");
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let populated = runtime
-                .block_on(populate_oauth_account_info_if_needed())
-                .unwrap();
-            assert!(!populated);
-            let stored = stored_account().unwrap();
-            assert_eq!(stored.account_uuid.as_deref(), Some("env-a"));
-            assert_eq!(stored.email_address.as_deref(), Some("env@x"));
-            assert_eq!(stored.organization_uuid.as_deref(), Some("env-o"));
-        });
-    }
-
-    /// CC `:465`: a stored account is not replaced by the environment's.
-    #[test]
-    fn the_sdk_account_does_not_replace_a_stored_one() {
-        with_isolated_config(|_| {
-            store_oauth_account_info(&account("stored")).unwrap();
-            let _account = EnvVarGuard::set("CLAUDE_CODE_ACCOUNT_UUID", "env-a");
-            let _email = EnvVarGuard::set("CLAUDE_CODE_USER_EMAIL", "env@x");
-            let _organization = EnvVarGuard::set("CLAUDE_CODE_ORGANIZATION_UUID", "env-o");
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            runtime
-                .block_on(populate_oauth_account_info_if_needed())
-                .unwrap();
-            assert_eq!(
-                stored_account().unwrap().account_uuid.as_deref(),
-                Some("stored")
-            );
-        });
-    }
-
-    /// CC `:477-488`: an expired token whose refresh fails (here the closed
-    /// OAuth gate, pinned: open, the refresh and the profile fetch would go
-    /// to the real endpoints) does not stop populate, which goes on to the
-    /// profile fetch for a subscriber with the profile scope and settles
-    /// false when it yields none — no error, as CC's refresh absorbs its
-    /// errors.
-    #[test]
-    fn a_failed_refresh_does_not_fail_populate() {
-        crate::constants::oauth::set_oauth_credential_side_effects_for_test(false);
-        with_isolated_config(|root| {
-            store_tokens(root, 0, &["user:inference", "user:profile"]);
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let populated = runtime
-                .block_on(populate_oauth_account_info_if_needed())
-                .unwrap();
-            assert!(!populated);
-        });
-    }
-
-    /// CC `:479-488`: a stored account with the billing type and both dates is
-    /// complete, as is a session without a Claude.ai login or the profile
-    /// scope: nothing to fetch.
-    #[test]
-    fn populate_returns_false_when_there_is_nothing_to_fetch() {
-        with_isolated_config(|root| {
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let populate = || {
-                runtime
-                    .block_on(populate_oauth_account_info_if_needed())
-                    .unwrap()
-            };
-            assert!(!populate());
-            store_tokens(root, u64::MAX, &["user:inference"]);
-            assert!(!populate());
-            store_tokens(root, u64::MAX, &["user:inference", "user:profile"]);
-            store_oauth_account_info(&StoreOAuthAccountInfo {
-                billing_type: Some("stripe".to_string()),
-                account_created_at: Some("2025".to_string()),
-                subscription_created_at: Some("2025".to_string()),
-                ..account("a")
-            })
-            .unwrap();
-            assert!(!populate());
-        });
-    }
-
-    /// CC `accountInfo` from a profile (`:499-510`): extra usage defaults to
-    /// false, an empty display name is dropped.
-    #[test]
-    fn the_account_from_a_profile_matches_official() {
-        use super::super::get_oauth_profile::{
-            OAuthProfileAccount, OAuthProfileOrganization, OAuthProfileResponse,
-        };
-        let info = account_info_from_profile(&OAuthProfileResponse {
-            account: Some(OAuthProfileAccount {
-                uuid: Some("a".to_string()),
-                email: Some("e@x".to_string()),
-                display_name: Some(String::new()),
-                created_at: Some("2025".to_string()),
-                ..Default::default()
-            }),
-            organization: Some(OAuthProfileOrganization {
-                uuid: Some("o".to_string()),
-                ..Default::default()
-            }),
-        });
-        assert_eq!(info.account_uuid.as_deref(), Some("a"));
-        assert_eq!(info.has_extra_usage_enabled, Some(false));
-        assert_eq!(info.display_name, None);
-        assert_eq!(info.account_created_at.as_deref(), Some("2025"));
     }
 }

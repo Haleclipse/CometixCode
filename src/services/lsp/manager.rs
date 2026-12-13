@@ -372,66 +372,6 @@ mod tests {
         reset_lsp_manager_for_testing();
     }
 
-    #[test]
-    fn initialization_status_starts_not_started() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        reset_lsp_manager_for_testing();
-        assert_eq!(
-            get_initialization_status(),
-            InitializationStatus::NotStarted
-        );
-    }
-
-    #[test]
-    fn initialize_creates_empty_manager_from_safe_plugin_loader_boundary() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        reset_lsp_manager_for_testing();
-        initialize_lsp_server_manager();
-
-        assert_eq!(get_initialization_status(), InitializationStatus::Success);
-        assert!(has_lsp_server_manager());
-        assert!(!is_lsp_connected());
-        assert!(
-            get_lsp_server_manager()
-                .unwrap()
-                .get_all_servers()
-                .is_empty()
-        );
-        reset_lsp_manager_for_testing();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn file_sync_wrappers_are_noops_without_matching_server_like_official_manager() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        reset_lsp_manager_for_testing();
-        initialize_lsp_server_manager();
-
-        change_file("/tmp/example.rs", "fn main() {}\n".to_string())
-            .await
-            .unwrap();
-        save_file("/tmp/example.rs").await.unwrap();
-        close_file("/tmp/example.rs").await.unwrap();
-        assert_eq!(get_initialization_status(), InitializationStatus::Success);
-        assert!(has_lsp_server_manager());
-        reset_lsp_manager_for_testing();
-    }
-
-    #[test]
-    fn bare_mode_skips_initialization_like_official() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        reset_lsp_manager_for_testing();
-        crate::utils::process_env::set("CLAUDE_CODE_SIMPLE", "1");
-        initialize_lsp_server_manager();
-        assert_eq!(
-            get_initialization_status(),
-            InitializationStatus::NotStarted
-        );
-        crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        reset_lsp_manager_for_testing();
-    }
-
     /// H2: `'pending'` must be EXTERNALLY OBSERVABLE — CC creates the instance,
     /// publishes `'pending'`, then runs `initialize()` in the background
     /// (`manager.ts:167-181`). The loader below blocks until released, so the

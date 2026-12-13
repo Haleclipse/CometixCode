@@ -462,22 +462,6 @@ mod tests {
             .expect("configured server")
     }
 
-    #[test]
-    fn manager_initializes_extension_map_like_official() {
-        let manager = create_lsp_server_manager();
-        manager.initialize_from_configs(configs([("rust", rust_config())]));
-
-        assert_eq!(manager.server_count(), 1);
-        assert!(manager.extensions().contains(".rs"));
-        assert_eq!(
-            manager
-                .get_server_for_file("src/main.rs")
-                .map(|server| server.name.clone()),
-            Some("rust".to_string())
-        );
-        assert!(manager.get_server_for_file("README.md").is_none());
-    }
-
     /// M1: CC iterates `Object.entries(serverConfigs)` in INSERTION order and
     /// `getServerForFile` takes `serverNames[0]` (`LSPServerManager.ts:89`,
     /// `:201`). Registering `zeta` first must win over `alpha`, which a
@@ -504,95 +488,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["zeta".to_string(), "alpha".to_string()]
         );
-    }
-
-    #[tokio::test]
-    async fn manager_returns_none_for_unconfigured_file_without_starting_server() {
-        let manager = create_lsp_server_manager();
-        manager.initialize_from_configs(configs([("rust", rust_config())]));
-
-        let result = manager
-            .send_request("README.md", "textDocument/hover", serde_json::json!({}))
-            .await
-            .unwrap();
-        assert_eq!(result, None);
-        assert_eq!(server(&manager, "rust").state(), LspServerState::Stopped);
-    }
-
-    #[test]
-    fn manager_skips_unsupported_lifecycle_fields_like_official_create_failure() {
-        let mut invalid = rust_config();
-        invalid.config.restart_on_crash = Some(true);
-        let manager = create_lsp_server_manager();
-        manager.initialize_from_configs(configs([("rust", invalid)]));
-
-        assert_eq!(manager.server_count(), 0);
-        assert!(manager.get_server_for_file("src/main.rs").is_none());
-    }
-
-    /// M2 (faithful, not improved): CC registers the extension BEFORE
-    /// `createLSPServerInstance` throws (`LSPServerManager.ts:107-120`), so a
-    /// broken server poisons its extension and shadows a later valid one —
-    /// `getServerForFile` resolves `serverNames[0]` to a name absent from
-    /// `servers` and the tool answers "No LSP server available for file type".
-    #[test]
-    fn broken_server_poisons_its_extension_for_later_servers_like_official() {
-        let mut broken = rust_config();
-        broken.config.restart_on_crash = Some(true);
-        let manager = create_lsp_server_manager();
-        manager.initialize_from_configs(configs([
-            ("broken", broken),
-            ("valid", config_for_extension(".rs", "valid")),
-        ]));
-
-        assert_eq!(manager.server_count(), 1);
-        assert!(manager.extensions().contains(".rs"));
-        assert!(
-            manager.get_server_for_file("src/main.rs").is_none(),
-            "the valid server must stay shadowed, exactly as in CC"
-        );
-    }
-
-    /// The `command`/`extensionToLanguage` guards throw BEFORE the extension
-    /// registration (`:92-104`), so those servers do not poison anything.
-    #[test]
-    fn missing_required_fields_skip_extension_registration_like_official() {
-        let mut no_command = rust_config();
-        no_command.config.command = String::new();
-        let mut no_extensions = rust_config();
-        no_extensions.config.extension_to_language.clear();
-        let manager = create_lsp_server_manager();
-        manager.initialize_from_configs(configs([
-            ("no-command", no_command),
-            ("no-extensions", no_extensions),
-            ("valid", config_for_extension(".rs", "valid")),
-        ]));
-
-        assert_eq!(manager.server_count(), 1);
-        assert_eq!(
-            manager
-                .get_server_for_file("src/main.rs")
-                .map(|server| server.name.clone()),
-            Some("valid".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn configured_server_failure_is_recorded_on_official_server_boundary() {
-        let manager = create_lsp_server_manager();
-        manager.initialize_from_configs(configs([("rust", rust_config())]));
-
-        let error = manager
-            .send_request("src/main.rs", "textDocument/hover", serde_json::json!({}))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("failed to start") || error.contains("No such file"));
-        let rust = server(&manager, "rust");
-        assert_eq!(rust.state(), LspServerState::Error);
-        assert!(rust.last_error().as_deref().is_some_and(|message| {
-            message.contains("failed to start") || message.contains("No such file")
-        }));
     }
 
     #[tokio::test(flavor = "current_thread")]

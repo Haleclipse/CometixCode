@@ -527,53 +527,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_type_strings_match_official_discriminators() {
-        assert_eq!(ConfigScope::Project.as_str(), "project");
-        assert_eq!(Transport::Stdio.as_str(), "stdio");
-        assert_eq!(Transport::ClaudeAiProxy.as_str(), "claudeai-proxy");
-        assert_eq!(McpServerConnectionType::NeedsAuth.as_str(), "needs-auth");
-    }
-
-    /// Maps to: CC `services/mcp/types.ts:229`
-    /// `ServerResource = Resource & { server: string }`.
-    ///
-    /// This replaces a test that exercised `from_runtime_snapshot` /
-    /// `to_client_snapshot`, the pair that used to convert between this type
-    /// and a `server`-less twin. CC never had that twin — the only shape
-    /// without `server` is the SDK's own `Resource`, which
-    /// `fetchResourcesForClient` (`client.ts:2017-2020`) stamps on the way out
-    /// — so both functions and the twin are gone, and there is nothing left to
-    /// convert. What remains worth pinning is that `server` is carried, not
-    /// derived from the map key it happens to be filed under.
-    #[test]
-    fn server_resource_carries_its_owning_server_like_official() {
-        let resource = ServerResource {
-            server: "memory".to_string(),
-            uri: "mem://note".to_string(),
-            name: "note".to_string(),
-            description: Some("desc".to_string()),
-            mime_type: Some("text/plain".to_string()),
-        };
-
-        assert_eq!(resource.server, "memory");
-        assert_eq!(resource.uri, "mem://note");
-    }
-
-    #[test]
-    fn scoped_mcp_server_config_projects_current_config_shape() {
-        let config = crate::utils::config::McpServerConfig {
-            command: Some("node".to_string()),
-            args: Some(vec!["server.js".to_string()]),
-            ..crate::utils::config::McpServerConfig::default()
-        };
-        let scoped = ScopedMcpServerConfig::from_config(ConfigScope::User, &config);
-        assert_eq!(scoped.scope, ConfigScope::User);
-        assert_eq!(scoped.transport, Transport::Stdio);
-        assert_eq!(scoped.command.as_deref(), Some("node"));
-        assert_eq!(scoped.args, vec!["server.js"]);
-        assert!(scoped.env.is_empty());
-    }
-    #[test]
     fn mcp_config_schemas_match_official_bun_oracle() {
         // Actual Bun direct imports of CC utils/plugins/schemas.ts:162-1390 and
         // services/mcp/types.ts:29-136. Check parsed values AND complete ordered

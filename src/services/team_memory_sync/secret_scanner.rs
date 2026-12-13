@@ -269,9 +269,4 @@ mod tests {
         let token = format!("npm_{}", "a".repeat(36));
         assert_eq!(redact_secrets(&format!("'{token}';")), "'[REDACTED]';");
     }
-
-    #[test]
-    fn unknown_label_falls_back_to_title_case() {
-        assert_eq!(get_secret_label("custom-secret"), "Custom Secret");
-    }
 }

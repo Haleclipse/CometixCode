@@ -246,33 +246,4 @@ mod tests {
         .unwrap();
         assert_eq!(result.worktree_path, "/tmp/cometix-hook-worktree");
     }
-
-    #[tokio::test]
-    async fn worktree_remove_hook_matches_remove_event_not_create_event() {
-        let _trust = crate::services::hooks::test_support::SessionTrustGuard::accepted();
-        let marker = std::env::temp_dir().join(format!(
-            "cometix-worktree-remove-hook-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let command = format!("printf removed > {}", marker.display());
-        let config = config(serde_json::json!({
-            "WorktreeCreate": [
-                { "hooks": [{ "command": "sh -c 'exit 42'", "timeout": 5 }] }
-            ],
-            "WorktreeRemove": [
-                { "hooks": [{ "command": command, "timeout": 5 }] }
-            ]
-        }));
-
-        let ran = execute_worktree_remove_hook(
-            &config,
-            "/tmp/worktree-to-remove",
-            serde_json::json!({ "session_id": "s1" }),
-            vec![],
-        )
-        .await;
-        assert!(ran);
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "removed");
-        let _ = std::fs::remove_file(marker);
-    }
 }

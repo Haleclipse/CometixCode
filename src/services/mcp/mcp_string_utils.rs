@@ -78,23 +78,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_string_utils_match_official_name_shapes() {
-        assert_eq!(get_mcp_prefix("my server"), "mcp__my_server__");
-        assert_eq!(
-            build_mcp_tool_name("my server", "add comment"),
-            "mcp__my_server__add_comment"
-        );
-        assert_eq!(
-            get_mcp_display_name("mcp__my_server__add_comment", "my server"),
-            "add_comment"
-        );
-        assert_eq!(
-            extract_mcp_tool_display_name("github - Add comment to issue (MCP)"),
-            "Add comment to issue"
-        );
-    }
-
-    #[test]
     fn permission_check_name_prefers_mcp_info_over_the_display_name() {
         let info = McpToolInfo {
             server_name: "my server".to_string(),

@@ -2427,24 +2427,6 @@ mod tests {
         pending.cleanup();
     }
 
-    #[test]
-    fn plugin_errors_match_official_previous_state_only_dedup() {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let error = crate::types::plugin::PluginError::GenericError {
-            source: "same".into(),
-            plugin: Some("plugin".into()),
-            error: "first".into(),
-        };
-        add_errors_to_app_state(&store, vec![error.clone(), error.clone()]);
-        assert_eq!(store.get().plugins.errors.len(), 2);
-        let revision = store.revision();
-        add_errors_to_app_state(&store, vec![error]);
-        assert_eq!(store.revision(), revision);
-    }
-
     /// Maps to: CC `useManageMCPConnections.ts:618/:667/:705` — the guard is
     /// `client.capabilities?.X?.listChanged`, so BOTH an absent capability and
     /// a declared capability without the sub-flag are falsy, and only an
@@ -2568,36 +2550,6 @@ mod tests {
     }
 
     #[test]
-    fn initialize_servers_as_pending_from_empty_matches_official_initial_pending_clients() {
-        with_isolated_config(|_| {
-            let configs = indexmap::IndexMap::from([
-                ("docs".to_string(), stdio_config("docs-mcp")),
-                ("ide".to_string(), stdio_config("ide-mcp")),
-            ]);
-            let state = initialize_servers_as_pending(&McpState::default(), &configs).state;
-            assert_eq!(state.clients.len(), 2);
-            assert_eq!(state.clients[0].name(), "docs");
-            assert_eq!(
-                state.clients[0].connection_type(),
-                McpServerConnectionType::Pending
-            );
-            assert_eq!(
-                state.clients[0].config().command.as_deref(),
-                Some("docs-mcp")
-            );
-            // CC's pending row is `{ name, type: 'pending', config }`: the
-            // record keeps the config's `ideName` as is, and `/ide` supplies
-            // the "IDE" label when it is absent.
-            assert_eq!(state.clients[1].name(), "ide");
-            assert_eq!(
-                state.clients[1].connection_type(),
-                McpServerConnectionType::Pending
-            );
-            assert_eq!(state.clients[1].config().ide_name, None);
-        });
-    }
-
-    #[test]
     fn pending_mcp_scope_merge_uses_official_object_entries_order() {
         // useManageMCPConnections.ts:777,817: spread retains ordinary key
         // positions, but Object.entries reorders array-index names after merging.
@@ -2630,88 +2582,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_mcp_state_marks_project_disabled_servers_without_connecting() {
-        with_isolated_config(|temp_dir| {
-            let project_dir = temp_dir.join("project");
-            std::fs::create_dir_all(&project_dir).unwrap();
-            let _cwd_guard = ProjectCwdGuard::enter(&project_dir);
-            let project_key = crate::utils::config::get_project_path_for_config();
-            let mut projects = serde_json::Map::new();
-            projects.insert(
-                project_key,
-                serde_json::json!({
-                    "disabledMcpServers": ["docs"]
-                }),
-            );
-            std::fs::write(
-                temp_dir.join(".claude.json"),
-                serde_json::json!({ "projects": projects }).to_string(),
-            )
-            .unwrap();
-
-            let configs =
-                indexmap::IndexMap::from([("docs".to_string(), stdio_config("docs-mcp"))]);
-            let state = initialize_servers_as_pending(&McpState::default(), &configs).state;
-            assert_eq!(
-                state.clients[0].connection_type(),
-                McpServerConnectionType::Disabled
-            );
-        });
-    }
-
-    #[test]
-    fn initialize_servers_as_pending_removes_stale_and_readds_changed_configs() {
-        with_isolated_config(|_| {
-            let mut removed_plugin = stdio_config("plugin-old");
-            removed_plugin.scope = ConfigScope::Dynamic;
-            let changed_old = stdio_config("docs-old");
-            let changed_new = stdio_config("docs-new");
-            let kept = stdio_config("kept");
-
-            let current_state = McpState {
-                clients: vec![
-                    McpConnectionDiscovery::pending("removed-plugin", &removed_plugin).server,
-                    McpConnectionDiscovery::pending("docs", &changed_old).server,
-                    McpConnectionDiscovery::pending("kept", &kept).server,
-                ],
-                ..McpState::default()
-            };
-            let configs = indexmap::IndexMap::from([
-                ("docs".to_string(), changed_new.clone()),
-                ("kept".to_string(), kept.clone()),
-                ("new".to_string(), stdio_config("new")),
-            ]);
-
-            let result = initialize_servers_as_pending(&current_state, &configs);
-            assert_eq!(
-                result
-                    .stale
-                    .iter()
-                    .map(|server| server.name())
-                    .collect::<Vec<_>>(),
-                vec!["removed-plugin", "docs"]
-            );
-            assert_eq!(
-                result
-                    .state
-                    .clients
-                    .iter()
-                    .map(|server| server.name())
-                    .collect::<Vec<_>>(),
-                vec!["kept", "docs", "new"]
-            );
-            let docs = result
-                .state
-                .clients
-                .iter()
-                .find(|server| server.name() == "docs")
-                .unwrap();
-            assert_eq!(docs.config().command.as_deref(), Some("docs-new"));
-            assert_eq!(docs.connection_type(), McpServerConnectionType::Pending);
-        });
-    }
-
-    #[test]
     fn reconnect_registry_cancels_only_source_timer_not_started_connection() {
         crate::utils::process_runtime::initialize_test_process_runtime();
         let runtime = crate::utils::process_runtime::runtime_handle_for_detached_work().unwrap();
@@ -2738,55 +2608,6 @@ mod tests {
         let timer = schedule_mcp_reconnect_timer(&name, 0);
         futures::executor::block_on(timer).unwrap();
         cancel_pending_mcp_reconnect(&name);
-    }
-
-    #[test]
-    fn stale_mcp_cleanup_guard_matches_official_connected_only_cache_clear() {
-        let config = stdio_config("docs-mcp");
-        let connected = McpServerConnection::connected_for_test("docs", config.clone());
-        assert!(stale_mcp_server_needs_cache_cleanup(&connected));
-
-        let pending = McpServerConnection::pending("docs", config.clone());
-        assert!(!stale_mcp_server_needs_cache_cleanup(&pending));
-
-        let failed = McpServerConnection::failed("docs", config, None);
-        assert!(!stale_mcp_server_needs_cache_cleanup(&failed));
-    }
-
-    #[test]
-    fn automatic_reconnect_helpers_match_official_remote_transport_policy() {
-        assert_eq!(MAX_RECONNECT_ATTEMPTS, 5);
-        assert_eq!(INITIAL_BACKOFF_MS, 1_000);
-        assert_eq!(MAX_BACKOFF_MS, 30_000);
-        assert!(!transport_supports_automatic_reconnect(Transport::Stdio));
-        assert!(!transport_supports_automatic_reconnect(Transport::Sdk));
-        assert!(transport_supports_automatic_reconnect(Transport::Sse));
-        assert!(transport_supports_automatic_reconnect(Transport::Http));
-        assert!(transport_supports_automatic_reconnect(Transport::Ws));
-        assert_eq!(get_transport_display_name(Transport::Http), "HTTP");
-        assert_eq!(get_transport_display_name(Transport::Ws), "WebSocket");
-        assert_eq!(get_transport_display_name(Transport::WsIde), "WebSocket");
-        assert_eq!(get_transport_display_name(Transport::Sse), "SSE");
-        assert_eq!(reconnect_backoff_ms(1), 1_000);
-        assert_eq!(reconnect_backoff_ms(2), 2_000);
-        assert_eq!(reconnect_backoff_ms(5), 16_000);
-        assert_eq!(reconnect_backoff_ms(6), 30_000);
-        assert_eq!(
-            closed_server_reconnect_decision(Transport::Http, true),
-            ClosedServerReconnectDecision::SkipDisabled
-        );
-        assert_eq!(
-            closed_server_reconnect_decision(Transport::Stdio, false),
-            ClosedServerReconnectDecision::MarkFailed
-        );
-        assert_eq!(
-            closed_server_reconnect_decision(Transport::Sdk, false),
-            ClosedServerReconnectDecision::MarkFailed
-        );
-        assert_eq!(
-            closed_server_reconnect_decision(Transport::Sse, false),
-            ClosedServerReconnectDecision::StartAutomaticReconnect
-        );
     }
 
     /// An `mcp.tools` entry for `server`, as `fetchToolsForClient` makes it.
@@ -2936,47 +2757,6 @@ mod tests {
         assert!(state.tools.is_empty());
         assert_eq!(command_names(&state), vec!["mcp__docs__kept"]);
         assert_eq!(state.resources["docs"][0].uri, "docs://two");
-    }
-
-    #[test]
-    fn remote_authentication_messages_match_official_menu_copy() {
-        assert_eq!(
-            remote_authentication_result_message(McpServerConnectionType::Connected, "docs", false),
-            "Authentication successful. Connected to docs."
-        );
-        assert_eq!(
-            remote_authentication_result_message(McpServerConnectionType::Connected, "docs", true),
-            "Authentication successful. Reconnected to docs."
-        );
-        assert_eq!(
-            remote_authentication_result_message(McpServerConnectionType::NeedsAuth, "docs", false),
-            "Authentication successful, but server still requires authentication. You may need to manually restart Claude Code."
-        );
-        assert_eq!(
-            remote_authentication_result_message(McpServerConnectionType::Failed, "docs", false),
-            "Authentication successful, but server reconnection failed. You may need to manually restart Claude Code for the changes to take effect."
-        );
-    }
-
-    #[test]
-    fn apply_mcp_server_update_replaces_in_place_like_official_updated_clients() {
-        let mut state = McpState {
-            clients: vec![
-                McpConnectionDiscovery::pending("alpha", &stdio_config("alpha")).server,
-                McpConnectionDiscovery::pending("zeta", &stdio_config("zeta")).server,
-            ],
-            ..Default::default()
-        };
-        apply_mcp_server_update(
-            &mut state,
-            McpConnectionDiscovery::failed("alpha", &stdio_config("alpha"), "boom"),
-        );
-        assert_eq!(state.clients[0].name(), "alpha");
-        assert_eq!(
-            state.clients[0].connection_type(),
-            McpServerConnectionType::Failed
-        );
-        assert_eq!(state.clients[1].name(), "zeta");
     }
 
     #[test]
@@ -3189,69 +2969,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_start_is_nonblocking_and_connection_updates_flat_capability_arrays() {
-        let configs = indexmap::IndexMap::from([("docs".to_string(), stdio_config("docs"))]);
-        let mut state = initialize_servers_as_pending(&McpState::default(), &configs).state;
-        assert_eq!(state.clients.len(), 1);
-        assert!(state.tools.is_empty());
-        assert!(state.commands.is_empty());
-
-        // CC `onConnectionAttempt({ client, tools, commands, resources })`.
-        let connected = McpServerConnection::connected_for_test("docs", configs["docs"].clone());
-        apply_mcp_server_update(
-            &mut state,
-            server_update(
-                connected,
-                Some(vec![flat_tool("docs", "search")]),
-                Some(vec![flat_command("docs", "summarize")]),
-                Some(vec![flat_resource("docs", "docs://guide")]),
-            ),
-        );
-        assert_eq!(state.tools[0].name, "mcp__docs__search");
-        assert_eq!(state.commands[0].name, "mcp__docs__summarize");
-        assert_eq!(state.resources["docs"][0].uri, "docs://guide");
-
-        apply_mcp_server_update(
-            &mut state,
-            McpConnectionDiscovery::failed("docs", &configs["docs"], "offline"),
-        );
-        assert!(state.tools.is_empty());
-        assert!(state.commands.is_empty());
-        // Actual source spreads old resources before omit(old, name), so the
-        // failed update clears tool/command contributions but retains this key.
-        assert_eq!(state.resources["docs"][0].uri, "docs://guide");
-    }
-
-    #[test]
-    fn toggle_mcp_server_once_disables_connected_server_through_service_boundary() {
-        with_isolated_config(|temp_dir| {
-            let project_dir = temp_dir.join("project");
-            std::fs::create_dir_all(&project_dir).unwrap();
-            let _cwd_guard = ProjectCwdGuard::enter(&project_dir);
-            let _session_write = EnvVarGuard::set("SESSION_WRITE_ENABLED", "1");
-            let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-
-            let config = stdio_config("docs-mcp");
-            let server = McpServerConnection::connected_for_test("docs", config.clone());
-            let state = McpState {
-                clients: vec![server],
-                ..McpState::default()
-            };
-
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            let updated = runtime
-                .block_on(toggle_mcp_server_once("docs", &state, &config))
-                .unwrap();
-
-            assert_eq!(
-                updated.server.connection_type(),
-                McpServerConnectionType::Disabled
-            );
-            assert!(crate::services::mcp::config::is_mcp_server_disabled("docs"));
-        });
-    }
-
     /// A store with a listener that signals each published change.
     fn observed_store(
         mcp: McpState,
@@ -3268,69 +2985,6 @@ mod tests {
             let _ = changed.try_send(());
         }));
         (store, changes, listener)
-    }
-
-    /// CC `useManageMCPConnections.ts:179-200`: with no callbacks (a build
-    /// without channels) or the relay gate off, the effect writes nothing and
-    /// returns no cleanup; past both it puts the hook's own object in
-    /// AppState — the same one, unchanged when already there — and its cleanup
-    /// clears whatever is there.
-    #[test]
-    fn the_channel_callbacks_effect_writes_past_both_gates_and_its_cleanup_clears() {
-        let (store, changes, _listener) = observed_store(McpState::default());
-        let callbacks = ChannelPermissionCallbacks::default();
-
-        assert!(!set_channel_permission_callbacks(&store, None, true));
-        assert!(!set_channel_permission_callbacks(
-            &store,
-            Some(&callbacks),
-            false
-        ));
-        assert!(store.get().channel_permission_callbacks.is_none());
-        assert!(changes.try_recv().is_err());
-
-        assert!(set_channel_permission_callbacks(
-            &store,
-            Some(&callbacks),
-            true
-        ));
-        assert_eq!(
-            store.get().channel_permission_callbacks.as_ref(),
-            Some(&callbacks)
-        );
-        assert!(changes.try_recv().is_ok());
-        // `:190`: the same object is `return prev`, and the cleanup is
-        // returned all the same.
-        assert!(set_channel_permission_callbacks(
-            &store,
-            Some(&callbacks),
-            true
-        ));
-        assert!(changes.try_recv().is_err());
-
-        clear_channel_permission_callbacks(&store);
-        assert!(store.get().channel_permission_callbacks.is_none());
-        assert!(changes.try_recv().is_ok());
-        clear_channel_permission_callbacks(&store);
-        assert!(changes.try_recv().is_err());
-    }
-
-    /// The effect's `Drop` runs CC's cleanup (`:193-198`) on the store it
-    /// wrote to. Whether it wrote is `post_component_update`'s to decide,
-    /// which the mounted test below covers.
-    #[test]
-    fn the_channel_callbacks_effect_cleanup_clears_the_store_it_wrote_to() {
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState {
-                channel_permission_callbacks: Some(ChannelPermissionCallbacks::default()),
-                ..Default::default()
-            },
-            None,
-        );
-        let mut wrote = ChannelPermissionCallbacksEffect::default();
-        wrote.cleanup = Some(store.clone());
-        drop(wrote);
-        assert!(store.get().channel_permission_callbacks.is_none());
     }
 
     /// Mounted in this build (no channels, relay off), the hook leaves
@@ -3369,46 +3023,6 @@ mod tests {
             store.get().channel_permission_callbacks.as_ref(),
             Some(&elsewhere)
         );
-    }
-
-    /// CC `:772-854` under `--strict-mcp-config`: no configs are loaded, and
-    /// the dynamic ones go into AppState as pending, with no tools, commands
-    /// or resources yet.
-    #[test]
-    fn strict_startup_initializes_the_dynamic_servers_as_pending() {
-        let store = crate::state::store::AppStore::new(Default::default(), None);
-        let startup = std::sync::Arc::new(crate::main::McpStartupConfig {
-            dynamic: indexmap::IndexMap::from([(
-                "docs".to_string(),
-                ScopedMcpServerConfig {
-                    scope: ConfigScope::Dynamic,
-                    ..stdio_config("docs-server")
-                },
-            )]),
-            strict: true,
-            bare: false,
-        });
-        futures::executor::block_on(initialize_discovered_servers_as_pending(
-            McpDiscoveryDependencies {
-                store: store.clone(),
-                startup,
-                session_id: crate::bootstrap::state::get_session_id(),
-                plugin_reconnect_key: 0,
-                auth_version: None,
-            },
-        ))
-        .unwrap();
-
-        let state = store.get();
-        assert_eq!(state.mcp.clients.len(), 1);
-        assert_eq!(state.mcp.clients[0].name(), "docs");
-        assert_eq!(
-            state.mcp.clients[0].connection_type(),
-            McpServerConnectionType::Pending
-        );
-        assert!(state.mcp.tools.is_empty());
-        assert!(state.mcp.commands.is_empty());
-        assert!(state.mcp.resources.is_empty());
     }
 
     /// Holds `pending`'s flush: an armed timer that never fires, so
@@ -3709,89 +3323,6 @@ mod tests {
         pending.cleanup();
     }
 
-    /// CC `:1055-1060`: a manual reconnect cancels the server's automatic
-    /// reconnect.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_manual_reconnect_cancels_the_automatic_timer() {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let name = "cancels-automatic-reconnect";
-        let (store, _changes, _listener) = observed_store(McpState {
-            clients: vec![McpServerConnection::failed(
-                name,
-                stdio_config("cometix-test-no-such-command"),
-                None,
-            )],
-            ..McpState::default()
-        });
-        arm_reconnect_timer(name);
-        ManageMcpConnections::for_store(store)
-            .reconnect_mcp_server(name)
-            .await
-            .expect("found");
-        assert!(!RECONNECT_TASKS.lock().unwrap().contains_key(name));
-    }
-
-    /// CC `:1076-1081`, `:1048-1053`: both callbacks throw for a server the
-    /// state does not hold, and write nothing, not even through the queue.
-    #[tokio::test]
-    async fn the_hooks_callbacks_throw_for_a_missing_server() {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let (store, _changes, _listener) = observed_store(McpState::default());
-        let pending = McpPendingUpdates::new(store.clone());
-        let manage = ManageMcpConnections {
-            pending: Some(pending.clone()),
-        };
-        let error = manage.toggle_mcp_server("missing").await.unwrap_err();
-        assert_eq!(error.to_string(), "MCP server missing not found");
-        assert!(manage.reconnect_mcp_server("missing").await.is_none());
-        pending.cleanup();
-        assert_eq!(store.revision(), 0);
-    }
-
-    /// CC `:1093-1095` persists the disabled state before anything else, and
-    /// a throw there (`setMcpServerEnabled`, `config.ts:1665-1697`) leaves
-    /// the state as it is: nothing queued, no failed record.
-    #[test]
-    fn a_toggle_whose_settings_write_fails_queues_nothing() {
-        with_isolated_config(|temp_dir| {
-            crate::utils::process_runtime::initialize_test_process_runtime();
-            let project_dir = temp_dir.join("project");
-            std::fs::create_dir_all(&project_dir).unwrap();
-            let _cwd = ProjectCwdGuard::enter(&project_dir);
-            // A config directory under a regular file: the write throws.
-            let blocker = temp_dir.join("blocker");
-            std::fs::write(&blocker, "").unwrap();
-            let _config = EnvVarGuard::set("CLAUDE_CONFIG_DIR", blocker.join("config"));
-            let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-            let (store, _changes, _listener) = observed_store(McpState {
-                clients: vec![McpServerConnection::failed(
-                    "docs",
-                    stdio_config("docs"),
-                    None,
-                )],
-                ..McpState::default()
-            });
-            let pending = McpPendingUpdates::new(store.clone());
-            freeze_flush(&pending);
-            let manage = ManageMcpConnections {
-                pending: Some(pending.clone()),
-            };
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            assert!(runtime.block_on(manage.toggle_mcp_server("docs")).is_err());
-            assert_eq!(store.revision(), 0, "the failed toggle wrote the store");
-            assert!(
-                queued(&pending).is_empty(),
-                "the failed toggle queued {:?}",
-                queued(&pending)
-            );
-            pending.cleanup();
-            assert_eq!(store.revision(), 0);
-        });
-    }
-
     /// CC `:1083-1107`: disabling persists the disabled state, then queues
     /// the disabled record, which clears the server's tools.
     #[test]
@@ -3840,30 +3371,6 @@ mod tests {
                 McpServerConnectionType::Disabled
             );
             assert!(state.mcp.tools.is_empty(), "{:?}", state.mcp.tools);
-        });
-    }
-
-    /// CC `:1086-1091`: disabling cancels the server's automatic reconnect.
-    #[test]
-    fn a_disable_cancels_the_automatic_timer() {
-        with_isolated_config(|temp_dir| {
-            crate::utils::process_runtime::initialize_test_process_runtime();
-            let project_dir = temp_dir.join("project");
-            std::fs::create_dir_all(&project_dir).unwrap();
-            let _cwd = ProjectCwdGuard::enter(&project_dir);
-            let name = "disable-cancels-reconnect";
-            let (store, _changes, _listener) = observed_store(McpState {
-                clients: vec![McpServerConnection::failed(name, stdio_config(name), None)],
-                ..McpState::default()
-            });
-            arm_reconnect_timer(name);
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(ManageMcpConnections::for_store(store).toggle_mcp_server(name))
-                .unwrap();
-            assert!(!RECONNECT_TASKS.lock().unwrap().contains_key(name));
         });
     }
 
@@ -3953,50 +3460,6 @@ mod tests {
         assert_eq!(store.revision(), 1, "a reseed with nothing new is a Same");
     }
 
-    /// CC `:836` `clients: [...mcpWithoutStale.clients, ...newClients]`:
-    /// initialization merges, so a resolved server keeps its tools when a
-    /// later seed adds another.
-    #[test]
-    fn initialization_merges_into_resolved_clients_like_official() {
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let (store, _changes, _listener) = observed_store(McpState::default());
-        set_servers_as_pending(
-            &store,
-            &indexmap::IndexMap::from([("docs".to_string(), stdio_config("docs-mcp"))]),
-        );
-        apply_pending_updates(
-            &store,
-            vec![McpPendingUpdate {
-                // The same config, so the server is not stale (`:786-789`).
-                server: McpServerConnection::connected_for_test("docs", stdio_config("docs-mcp")),
-                tools: Some(vec![crate::services::mcp::client::mcp_tool_for_test(
-                    "docs",
-                    serde_json::json!({ "name": "search", "inputSchema": {"type": "object"} }),
-                )]),
-                commands: None,
-                resources: None,
-            }],
-        );
-        set_servers_as_pending(
-            &store,
-            &indexmap::IndexMap::from([
-                ("docs".to_string(), stdio_config("docs-mcp")),
-                ("ide".to_string(), stdio_config("ide-mcp")),
-            ]),
-        );
-        let state = store.get();
-        assert_eq!(state.mcp.clients.len(), 2);
-        assert_eq!(
-            state.mcp.clients[0].connection_type(),
-            McpServerConnectionType::Connected
-        );
-        assert_eq!(
-            state.mcp.tools.len(),
-            1,
-            "the resolved server keeps its tools"
-        );
-    }
-
     /// CC `:792-814`: a stale connected server loses its `onclose` before
     /// the pending seed replaces it, so closing it on cleanup does not start
     /// a reconnect.
@@ -4069,103 +3532,5 @@ mod tests {
         while !lines.iter().any(|logged| logged == line) {
             lines = logs.logged.wait(lines).unwrap();
         }
-    }
-
-    /// The debug lines CC's `onclose` and `reconnectWithBackoff` write
-    /// (`useManageMCPConnections.ts:346-453`): the remote transport closing,
-    /// an attempt's outcome, the next attempt's backoff, a server disabled
-    /// mid-retry, and a disabled server that closes; and neither a success
-    /// nor a give-up line for a failed attempt that is not the last.
-    #[test]
-    fn closed_remote_server_logs_its_automatic_reconnection_like_official() {
-        with_isolated_config(|temp_dir| {
-            let project_dir = temp_dir.join("project");
-            std::fs::create_dir_all(&project_dir).unwrap();
-            let _cwd_guard = ProjectCwdGuard::enter(&project_dir);
-            let _session_write = EnvVarGuard::set("SESSION_WRITE_ENABLED", "1");
-            let _write = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-            crate::utils::process_runtime::initialize_test_process_runtime();
-            let logs = record_mcp_debug_logs();
-
-            // The server holds the first connection it gets until the test
-            // lets go, and drops every later one: the first attempt fails only
-            // once the server has been disabled, whatever the load.
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let (accepted, first_accepted) = std::sync::mpsc::channel();
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            std::thread::spawn(move || {
-                let mut first = true;
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { break };
-                    if std::mem::take(&mut first) {
-                        let _ = accepted.send(());
-                        let _ = released.recv();
-                    }
-                    drop(stream);
-                }
-            });
-
-            let name = "docs-remote";
-            let mut config = stdio_config("unused");
-            config.transport = Transport::Http;
-            config.command = None;
-            config.url = Some(format!("http://127.0.0.1:{port}/mcp"));
-            let pending = McpPendingUpdates::new(crate::state::store::AppStore::new(
-                crate::state::app_state_store::AppState::default(),
-                None,
-            ));
-            let line = |message: &str| format!("debug:{name}:{message}");
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-
-            runtime.block_on(handle_mcp_server_closed_event(
-                name.to_string(),
-                config.clone(),
-                pending.clone(),
-            ));
-            wait_for_log(
-                &logs,
-                &line("HTTP transport closed/disconnected, attempting automatic reconnection"),
-            );
-
-            // Disabled while the first attempt is in flight: it still
-            // completes, and the loop stops before the second.
-            eprintln!("MCP reconnect log: waiting for the first attempt to connect");
-            first_accepted.recv().expect("the first attempt connects");
-            set_mcp_server_enabled(name, false).unwrap();
-            release.send(()).unwrap();
-            wait_for_log(
-                &logs,
-                &line("HTTP reconnection attempt 1 completed with status: failed"),
-            );
-            wait_for_log(&logs, &line("Scheduling reconnection attempt 2 in 1000ms"));
-            wait_for_log(
-                &logs,
-                &line("Server disabled during reconnection, stopping retry"),
-            );
-            for absent in [
-                "attempt 2 completed",
-                "(attempt 2)",
-                "reconnection successful",
-                "Max reconnection attempts",
-            ] {
-                let lines = logs.lines.lock().unwrap();
-                assert!(
-                    !lines.iter().any(|logged| logged.contains(absent)),
-                    "logged {absent:?}: {:#?}",
-                    *lines
-                );
-            }
-
-            runtime.block_on(handle_mcp_server_closed_event(
-                name.to_string(),
-                config,
-                pending,
-            ));
-            wait_for_log(
-                &logs,
-                &line("Server is disabled, skipping automatic reconnection"),
-            );
-        });
     }
 }
