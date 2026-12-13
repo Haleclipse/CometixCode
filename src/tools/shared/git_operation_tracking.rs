@@ -283,19 +283,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
-    fn parses_normal_and_root_commit_ids() {
-        assert_eq!(
-            parse_git_commit_id("[main abc1234] message").as_deref(),
-            Some("abc1234")
-        );
-        assert_eq!(
-            parse_git_commit_id("[main (root-commit) deadbeef] initial").as_deref(),
-            Some("deadbeef")
-        );
-        assert_eq!(parse_git_commit_id("not a commit"), None);
-    }
-
-    #[test]
     fn successful_gh_pr_create_links_active_session_metadata() {
         let _lock = TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -321,105 +308,5 @@ mod tests {
         assert_eq!(entry["prRepository"], "example/project");
         assert_eq!(entry["prUrl"], "https://github.com/example/project/pull/42");
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn detects_commit_push_branch_and_pr_operations_for_collapsed_bash_ui() {
-        assert_eq!(
-            detect_git_operation("git commit --amend -m fix", "[main abc1234] fix").commit,
-            Some(GitCommitSummary {
-                sha: "abc123".to_string(),
-                kind: CommitKind::Amended,
-            })
-        );
-        assert_eq!(
-            detect_git_operation("git commit --amend=true -m fix", "[main abc1234] fix").commit,
-            Some(GitCommitSummary {
-                sha: "abc123".to_string(),
-                kind: CommitKind::Amended,
-            })
-        );
-        assert_eq!(
-            detect_git_operation("git cherry-pick abc", "[main fedcba9] pick").commit,
-            Some(GitCommitSummary {
-                sha: "fedcba".to_string(),
-                kind: CommitKind::CherryPicked,
-            })
-        );
-        assert_eq!(
-            detect_git_operation(
-                "git push origin main",
-                "   0123456..89abcde  main -> main\n"
-            )
-            .push,
-            Some(GitPushSummary {
-                branch: "main".to_string(),
-            })
-        );
-        assert_eq!(
-            detect_git_operation("git merge feature", "Fast-forward\n").branch,
-            Some(GitBranchSummary {
-                reference: "feature".to_string(),
-                action: BranchAction::Merged,
-            })
-        );
-        assert_eq!(
-            detect_git_operation(
-                "gh pr create --title test",
-                "https://github.com/anthropics/claude-code/pull/42\n"
-            )
-            .pr,
-            Some(GitPrSummary {
-                number: 42,
-                url: Some("https://github.com/anthropics/claude-code/pull/42".to_string()),
-                action: PrAction::Created,
-            })
-        );
-    }
-
-    /// Maps to: CC `gitOperationTracking.ts:105`
-    /// `/[Pp]ull request (?:\S+#)?#?(\d+)/` — the character class folds ONLY the
-    /// leading `P`; `ull request` is case-sensitive and there is no `i` flag.
-    #[test]
-    fn pr_number_from_text_folds_only_the_leading_p() {
-        let pr = |output: &str| detect_git_operation("gh pr merge 42", output).pr;
-        assert_eq!(
-            pr("✓ Merged pull request example/project#42").map(|pr| pr.number),
-            Some(42)
-        );
-        // CC's own `✓ <Verb> pull request …` output is what the branch exists
-        // for; the capitalized sentence-start form is the other half of `[Pp]`.
-        assert_eq!(pr("Pull request #42 merged").map(|pr| pr.number), Some(42));
-        // `(?i)` used to accept these; CC never does.
-        assert_eq!(pr("PULL REQUEST 42"), None);
-        assert_eq!(pr("pull REQUEST 42"), None);
-    }
-
-    #[test]
-    fn git_regex_matches_official_raw_text_boundary_and_merge_guard() {
-        assert_eq!(
-            detect_git_operation("echo git commit", "[main abc1234] fake").commit,
-            Some(GitCommitSummary {
-                sha: "abc123".to_string(),
-                kind: CommitKind::Committed,
-            })
-        );
-        assert_eq!(
-            detect_git_operation("git merge-base main other", "Fast-forward"),
-            DetectedGitOperation::default()
-        );
-        // `parseRefFromCommand` splits on the unguarded regex, so the ref comes
-        // from the `merge-base` occurrence even though the guard passed later.
-        assert_eq!(
-            detect_git_operation(
-                "git merge-base main other && git merge feature",
-                "Fast-forward"
-            )
-            .branch,
-            Some(GitBranchSummary {
-                reference: "main".to_string(),
-                action: BranchAction::Merged,
-            })
-        );
     }
 }

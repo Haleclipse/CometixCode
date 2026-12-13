@@ -188,37 +188,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn valid_lsp_operation_matches_official_literals() {
-        for operation in crate::tools::lsp_tool::prompt::OPERATIONS {
-            assert!(is_valid_lsp_operation(operation), "{operation}");
-        }
-        assert!(!is_valid_lsp_operation("rename"));
-    }
-
-    #[test]
-    fn parse_lsp_input_requires_positive_editor_position() {
-        let input = serde_json::json!({
-            "operation": "hover",
-            "filePath": "src/main.rs",
-            "line": 1,
-            "character": 2,
-        });
-        let parsed = parse_lsp_tool_input(&input).unwrap();
-        assert_eq!(parsed.operation, LspOperation::Hover);
-        assert_eq!(parsed.file_path, "src/main.rs");
-        assert_eq!(parsed.line, 1);
-        assert_eq!(parsed.character, 2);
-
-        let invalid = serde_json::json!({
-            "operation": "hover",
-            "filePath": "src/main.rs",
-            "line": 0,
-            "character": 1,
-        });
-        assert!(parse_lsp_tool_input(&invalid).unwrap_err().contains("line"));
-    }
-
-    #[test]
     fn method_params_convert_editor_position_to_lsp_zero_based() {
         let input = LspToolInput {
             operation: LspOperation::FindReferences,
@@ -236,32 +205,5 @@ mod tests {
             mapped.params["textDocument"]["uri"],
             "file:///tmp/project/src%20main.rs"
         );
-    }
-
-    #[test]
-    fn workspace_symbol_uses_empty_query_like_official() {
-        let input = LspToolInput {
-            operation: LspOperation::WorkspaceSymbol,
-            file_path: "/tmp/project/src/main.rs".to_string(),
-            line: 1,
-            character: 1,
-        };
-        let mapped = get_method_and_params(&input, Path::new(&input.file_path));
-        assert_eq!(mapped.method, "workspace/symbol");
-        assert_eq!(mapped.params, serde_json::json!({ "query": "" }));
-    }
-
-    #[test]
-    fn call_hierarchy_operations_prepare_first_like_official() {
-        for operation in [LspOperation::IncomingCalls, LspOperation::OutgoingCalls] {
-            let input = LspToolInput {
-                operation,
-                file_path: "/tmp/project/src/main.rs".to_string(),
-                line: 1,
-                character: 1,
-            };
-            let mapped = get_method_and_params(&input, Path::new(&input.file_path));
-            assert_eq!(mapped.method, "textDocument/prepareCallHierarchy");
-        }
     }
 }

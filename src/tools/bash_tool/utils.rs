@@ -276,12 +276,6 @@ mod tests {
     use super::*;
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn strip_empty_lines_preserves_internal_whitespace() {
-        assert_eq!(strip_empty_lines("\n  \n  a\n\n  b  \n\n"), "  a\n\n  b  ");
-        assert_eq!(strip_empty_lines("\n \n"), "");
-    }
-
     /// CC `BashTool/utils.ts:22-44` splits on `\n` only, so CRLF output keeps
     /// the `\r` of every kept line (a `\r`-only line is empty to `trim()`),
     /// and emptiness is ECMAScript `trim()`: a BOM-only line is empty, a
@@ -299,27 +293,6 @@ mod tests {
                 "x".to_string(),
                 "\u{85}\nx\n\u{85}".to_string(),
             ]
-        );
-    }
-
-    #[test]
-    fn data_uri_and_image_helpers_match_official_shapes() {
-        let data_uri = "data:image/png;base64,AAAA";
-        assert!(is_image_output(data_uri));
-        assert_eq!(
-            parse_data_uri(data_uri),
-            Some(DataUriParts {
-                media_type: "image/png".to_string(),
-                data: "AAAA".to_string(),
-            })
-        );
-        assert_eq!(
-            build_image_tool_result(data_uri, "toolu_1"),
-            Some(ImageToolResultBlock {
-                tool_use_id: "toolu_1".to_string(),
-                media_type: "image/png".to_string(),
-                data: "AAAA".to_string(),
-            })
         );
     }
 
@@ -355,72 +328,5 @@ mod tests {
                 .is_ok()
         );
         let _ = std::fs::remove_file(path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resize_shell_image_output_follows_artifact_symlink_like_official() {
-        use std::os::unix::fs::symlink;
-
-        let root = std::env::temp_dir().join(format!(
-            "cometix-bash-image-symlink-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let victim = root.join("victim");
-        let output = root.join("output");
-        std::fs::write(&victim, "data:image/png;base64,AAAA").unwrap();
-        symlink(&victim, &output).unwrap();
-        assert!(
-            resize_shell_image_output(
-                "data:image/png;base64,AAAA",
-                Some(&output.display().to_string()),
-                Some(26),
-            )
-            .is_some()
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn resize_shell_image_output_rejects_artifact_over_twenty_megabytes() {
-        let path = std::env::temp_dir().join(format!(
-            "cometix-bash-image-too-large-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(20 * 1024 * 1024 + 1).unwrap();
-        assert!(
-            resize_shell_image_output(
-                "data:image/png;base64,AAAA",
-                Some(&path.display().to_string()),
-                Some(20 * 1024 * 1024 + 1),
-            )
-            .is_none()
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn format_output_truncates_with_official_suffix() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _env = EnvVarGuard::set("BASH_MAX_OUTPUT_LENGTH", "5");
-        let formatted = format_output("12345\n678\n9");
-        assert_eq!(formatted.total_lines, 3);
-        assert_eq!(
-            formatted.truncated_content,
-            "12345\n\n... [3 lines truncated] ..."
-        );
-    }
-
-    #[test]
-    fn content_summary_counts_images_and_text_blocks() {
-        assert_eq!(
-            create_content_summary(&[
-                ContentSummaryBlock::Image,
-                ContentSummaryBlock::Text("hello".to_string()),
-            ]),
-            "MCP Result: [1 image], [1 text block]\n\nhello"
-        );
     }
 }

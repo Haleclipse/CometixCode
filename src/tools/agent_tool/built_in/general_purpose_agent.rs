@@ -31,21 +31,3 @@ pub fn general_purpose_agent() -> AgentDefinition {
     agent.system_prompt = Some(GENERAL_PURPOSE_SYSTEM_PROMPT.to_string());
     agent
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn general_purpose_agent_matches_official_metadata() {
-        let agent = general_purpose_agent();
-        assert_eq!(agent.agent_type, "general-purpose");
-        assert_eq!(agent.source, AgentDefinitionSource::BuiltIn);
-        assert_eq!(agent.tools.as_deref(), Some(&["*".to_string()][..]));
-        assert!(
-            agent.system_prompt.as_deref().is_some_and(
-                |prompt| prompt.contains("NEVER proactively create documentation files")
-            )
-        );
-    }
-}

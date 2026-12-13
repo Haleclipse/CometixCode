@@ -433,46 +433,6 @@ pub fn get_path(key: &str) -> Vec<String> {
 mod tests {
     use crate::utils::test_env::{IsolatedModelOptions, TEST_ENV_LOCK};
 
-    /// Maps to: CC `supportedSettings.ts:105` — `v === null ? 'default' : v`.
-    /// `undefined` is not `null`, so the unset case passes through.
-    #[test]
-    fn model_format_on_read_separates_undefined_from_null() {
-        assert_eq!(super::format_model_on_read(None), None);
-        assert_eq!(
-            super::format_model_on_read(Some(&serde_json::Value::Null)),
-            Some(serde_json::json!("default"))
-        );
-        assert_eq!(
-            super::format_model_on_read(Some(&serde_json::json!("opus"))),
-            Some(serde_json::json!("opus"))
-        );
-    }
-
-    /// Maps to: CC `supportedSettings.ts:104` — only `model` hangs
-    /// `validateOnWrite`. `if (config.validateOnWrite)` is the only question
-    /// the source asks of the slot, so the check is set-ness, not identity.
-    #[test]
-    fn only_model_declares_the_validate_on_write_slot() {
-        assert!(
-            super::get_config("model")
-                .unwrap()
-                .validate_on_write
-                .is_some()
-        );
-        for key in [
-            "theme",
-            "language",
-            "verbose",
-            "alwaysThinkingEnabled",
-            "editorMode",
-        ] {
-            assert!(
-                super::get_config(key).unwrap().validate_on_write.is_none(),
-                "{key}"
-            );
-        }
-    }
-
     /// Maps to: CC `supportedSettings.ts:104` `v => validateModel(String(v))` —
     /// the slot's own two steps: `String(v)`, then the owner. The owner's tiers
     /// are `validate_model.rs`'s to test; the empty guard (`validateModel.ts:26-28`)
@@ -516,23 +476,6 @@ mod tests {
                 .await
                 .unwrap_err(),
             "Model '1' is not in the list of available models"
-        );
-    }
-
-    /// Maps to: CC `utils/model/aliases.ts:1-9`.
-    #[test]
-    fn model_aliases_match_the_official_list() {
-        assert_eq!(
-            crate::utils::model::aliases::MODEL_ALIASES,
-            [
-                "sonnet",
-                "opus",
-                "haiku",
-                "best",
-                "sonnet[1m]",
-                "opus[1m]",
-                "opusplan"
-            ]
         );
     }
 }

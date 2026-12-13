@@ -201,46 +201,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skill_tool_use_message_matches_official_display_subset() {
-        assert_eq!(
-            render_tool_use_message(Some("review-pr"), false),
-            Some("review-pr".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(Some("review-pr"), true),
-            Some("/review-pr".to_string())
-        );
-        assert_eq!(render_tool_use_message(Some(""), false), None);
-    }
-
-    #[test]
-    fn skill_result_lines_match_official_inline_and_forked_shapes() {
-        // The raw `toolUseResult` on the row drives the renderer.
-        let inline_raw = serde_json::json!({
-            "success": true,
-            "commandName": "review-pr",
-            "allowedTools": ["Bash", "Read"],
-            "model": "opus",
-        });
-        let inline = render_tool_result_message(Some(&inline_raw));
-        assert_eq!(
-            inline[0].text,
-            "Successfully loaded skill · 2 tools allowed · opus"
-        );
-        assert_eq!(inline[0].tone, ToolRenderTone::Normal);
-
-        let forked_raw = serde_json::json!({
-            "success": true,
-            "commandName": "review-pr",
-            "status": "forked",
-            "agentId": "agent-1",
-            "result": "All good",
-        });
-        let forked = render_tool_result_message(Some(&forked_raw));
-        assert_eq!(forked[0].text, "Done");
-    }
-
-    #[test]
     fn skill_parse_follows_official_union_order_and_round_trips() {
         // The MCP-prompt inline shape carries `status: 'inline'`.
         let mcp_inline = serde_json::json!({

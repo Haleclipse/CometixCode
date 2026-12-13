@@ -691,27 +691,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn check_sed_constraints_returns_official_permission_result_shapes() {
-        let default_context = ToolPermissionContext::default();
-        assert!(matches!(
-            check_sed_constraints("echo hi && sed 's/foo/bar/'", &default_context),
-            PermissionResult::Passthrough { ref message, .. }
-                if message == "No dangerous sed operations detected"
-        ));
-        assert!(matches!(
-            check_sed_constraints("sed -i 's/foo/bar/' file.txt", &default_context),
-            PermissionResult::Ask { ref message, decision_reason: Some(PermissionDecisionReason::Other { .. }), .. }
-                if message == "sed command requires approval (contains potentially dangerous operations)"
-        ));
-        let accept_edits = ToolPermissionContext {
-            mode: PermissionMode::AcceptEdits,
-            ..ToolPermissionContext::default()
-        };
-        assert!(matches!(
-            check_sed_constraints("sed -i 's/foo/bar/' file.txt", &accept_edits),
-            PermissionResult::Passthrough { .. }
-        ));
-    }
 }

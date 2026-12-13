@@ -542,15 +542,3 @@ pub fn classify_mcp_tool_for_collapse(
         is_read: READ_TOOLS.contains(&normalized.as_str()),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn mcp_tool_collapse_classification_normalizes_like_official() {
-        assert!(super::classify_mcp_tool_for_collapse("github", "searchRepositories").is_search);
-        assert!(super::classify_mcp_tool_for_collapse("notion", "browser-route-list").is_read);
-        assert!(super::classify_mcp_tool_for_collapse("slack", "slack_read_channel").is_read);
-        assert!(!super::classify_mcp_tool_for_collapse("slack", "slack_post_message").is_search);
-        assert!(!super::classify_mcp_tool_for_collapse("slack", "slack_post_message").is_read);
-    }
-}

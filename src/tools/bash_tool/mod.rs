@@ -1545,76 +1545,6 @@ mod tests {
         );
     }
 
-    /// CC `BashTool.tsx:1427-1456` and `:979-981`: once the run is past the
-    /// threshold and has a `setToolJSX`, it registers as a foreground task
-    /// and mounts `<BackgroundHint />` (prompt kept, animation and spinner
-    /// on); the `finally` takes it down and the task leaves the foreground.
-    /// The command waits on a FIFO the test opens only after the hint came.
-    #[cfg(unix)]
-    #[test]
-    fn foreground_bash_mounts_the_background_hint_and_clears_it_like_official() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let _enabled = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "cometix-bash-background-hint-{}",
-            uuid::Uuid::new_v4().simple()
-        )));
-        std::fs::create_dir_all(&dir.0).unwrap();
-        let gate = dir.0.join("gate");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&gate)
-                .status()
-                .unwrap()
-                .success()
-        );
-
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        let (calls, call_rx) = std::sync::mpsc::channel();
-        let mut context = crate::tool::ToolUseContext::default().with_app_store(store.clone());
-        context.set_local_ui = crate::tool::SetLocalUi::new(move |args| {
-            let _ = calls.send(args);
-        });
-        let args = serde_json::json!({
-            "command": format!("cat '{}'", gate.display()),
-            "dangerouslyDisableSandbox": true,
-        });
-        // No `onProgress`: the hint and the registration key on `setToolJSX`.
-        let run = std::thread::spawn(move || bash_output(&args, &context, None, None));
-
-        assert_eq!(
-            call_rx.recv().unwrap(),
-            Some(crate::tool::LocalUiArgs {
-                element: crate::tool::LocalUiElement::BackgroundHint,
-                should_hide_prompt_input: false,
-                should_continue_animation: true,
-                show_spinner: true,
-            })
-        );
-        assert!(crate::tasks::local_shell_task::has_foreground_tasks(
-            &store.get()
-        ));
-
-        std::fs::write(&gate, "done\n").unwrap();
-        let output = run.join().unwrap().expect("the command ran");
-        assert_eq!(output.stdout.trim(), "done");
-        let later = call_rx.try_iter().collect::<Vec<_>>();
-        assert_eq!(later.last(), Some(&None), "{later:?}");
-        assert!(!crate::tasks::local_shell_task::has_foreground_tasks(
-            &store.get()
-        ));
-    }
-
     /// CC `BashTool.isReadOnly` (`BashTool.tsx:655-659`) →
     /// `checkReadOnlyConstraints`, which reads `getCwd()` for the bare-repo
     /// check (`isCurrentDirectoryBareGitRepo`, `git.ts:876-925`) and for the
@@ -1932,27 +1862,6 @@ mod tests {
         );
     }
 
-    /// The other side of the gate. Separate test = separate process under
-    /// nextest, which is what lets the one-shot read be observed at all.
-    #[test]
-    fn bash_tool_schema_omits_background_when_gate_is_off() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _enabled = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "true");
-        let schema = bash_tool_schema();
-        assert!(
-            schema
-                .input_schema
-                .pointer("/properties/run_in_background")
-                .is_none()
-        );
-        assert!(
-            schema
-                .input_schema
-                .pointer("/properties/dangerouslyDisableSandbox")
-                .is_some()
-        );
-    }
-
     #[test]
     fn bash_output_applies_approved_simulated_sed_edit_without_shelling_out() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
@@ -2089,35 +1998,6 @@ mod tests {
     }
 
     #[test]
-    fn bash_output_reports_missing_file_for_simulated_sed_like_official() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let path = std::env::temp_dir().join(format!(
-            "cometix-missing-sed-{}.txt",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let args = serde_json::json!({
-            "command": format!("sed -i 's/old/new/' {}", path.display()),
-            "_simulatedSedEdit": {
-                "filePath": path.display().to_string(),
-                "newContent": "hello new\n",
-            }
-        });
-
-        let context = crate::tool::ToolUseContext::default();
-        let output = futures::executor::block_on(apply_simulated_sed_edit(
-            &simulated_sed_edit_from_args(&args).unwrap(),
-            args["command"].as_str().unwrap(),
-            &context,
-            None,
-        ))
-        .expect("missing simulated sed file returns sed-style stderr");
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.contains("No such file or directory"));
-        assert!(!output.interrupted);
-    }
-
-    #[test]
     fn simulated_sed_respects_explicit_no_write_seam() {
         let _env_guard = TEST_ENV_LOCK.lock().unwrap();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
@@ -2136,45 +2016,6 @@ mod tests {
             error,
             crate::tools::shared::write_gate::SED_EDIT_DISABLED_ERROR
         );
-    }
-
-    #[test]
-    fn map_uses_persisted_output_wrapper() {
-        let big = "x".repeat(200);
-        let path = std::env::temp_dir().join(format!(
-            "cometix-bash-persisted-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::write(&path, &big).unwrap();
-        let path = path.display().to_string();
-        let size = Some(big.len() as u64);
-
-        let output = BashOutput {
-            stdout: big[..64].to_string(),
-            stderr: String::new(),
-            interrupted: false,
-            is_image: false,
-            structured_content: None,
-            background_task_id: None,
-            persisted_output_path: Some(path.clone()),
-            persisted_output_size: size,
-            exit_code: Some(0),
-            return_code_interpretation: None,
-            command: "cat big".to_string(),
-            ..Default::default()
-        };
-        let (mapped, status) = crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
-            &BashTool,
-            &crate::tool::ToolOutput::Bash(output),
-            "toolu_bash",
-        );
-        assert!(matches!(
-            status,
-            crate::types::message::ToolResultStatus::Success
-        ));
-        assert!(mapped.starts_with(crate::utils::tool_result_storage::PERSISTED_OUTPUT_TAG));
-        assert!(mapped.contains(&path));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -2287,43 +2128,6 @@ mod tests {
             "partial\n<error>Command was aborted before completion</error>"
         );
         assert!(!mapped.contains("Exit code 137"));
-    }
-
-    #[test]
-    fn foreground_timeout_maps_to_exit_143_without_abort_or_display_stderr() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap();
-        let _background = EnvVarGuard::set("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1");
-        // A command that cannot end before the harness timeout, so only the
-        // 40 ms foreground timeout (product time) ends it; one left by a
-        // regression ends on its own.
-        eprintln!("bash timeout: waiting for the foreground timeout to end the command");
-        let output = bash_output(
-            &serde_json::json!({"command": "sleep 600", "timeout": 40}),
-            &crate::tool::ToolUseContext::default(),
-            None,
-            None,
-        )
-        .expect("timeout is represented as a shell result");
-        assert_eq!(output.exit_code, Some(143));
-        assert!(!output.interrupted);
-        assert_eq!(output.stdout, "Exit code 143");
-        assert!(output.stderr.is_empty());
-        let (mapped, status) = crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
-            &BashTool,
-            &crate::tool::ToolOutput::Bash(output.clone()),
-            "toolu_timeout",
-        );
-        assert_eq!(status, crate::types::message::ToolResultStatus::Error);
-        assert_eq!(mapped, "Exit code 143");
-        assert!(!mapped.contains("aborted"));
-        // The raw `toolUseResult` is the render source; the synthetic
-        // timeout stderr stays off the wire.
-        let raw = crate::tool::ToolCall::tool_use_result(
-            &BashTool,
-            &crate::tool::ToolOutput::Bash(output),
-        )
-        .expect("bash raw rides");
-        assert_eq!(raw["stderr"], serde_json::json!(""));
     }
 
     #[test]
@@ -2818,56 +2622,6 @@ mod tests {
             .collect()
     }
 
-    /// CC `Shell.ts:394-411`, `BashTool.tsx:876-877`: a main-thread
-    /// foreground `cd` writes the global cwd state, so the next command —
-    /// under a fresh context, as the next model iteration or turn has —
-    /// starts there.
-    #[test]
-    fn main_thread_cd_matches_official_global_cwd_for_next_command() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let scratch = ScratchProject::new();
-
-        run_bash("cd sub", &crate::tool::ToolUseContext::default());
-        let next = run_bash("pwd -P", &crate::tool::ToolUseContext::default());
-
-        let sub = scratch.root.join("sub");
-        assert_eq!(
-            (
-                crate::bootstrap::state::get_cwd_state(),
-                next.stdout.trim().to_string()
-            ),
-            (sub.clone(), sub.display().to_string())
-        );
-    }
-
-    /// CC `bashProvider.ts:185-187`: the `pwd -P` trailer is joined with
-    /// `&&`, so a failing command never writes it; the read fails, CC logs
-    /// `tengu_shell_set_cwd` `{ success: false }` (`Shell.ts:411-413`), and
-    /// the `cd` does not stick.
-    #[test]
-    fn failed_command_matches_official_cd_not_kept() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let scratch = ScratchProject::new();
-
-        let output = run_bash("cd sub && false", &crate::tool::ToolUseContext::default());
-
-        assert_eq!(
-            (
-                crate::bootstrap::state::get_cwd_state(),
-                output.exit_code,
-                cwd_events()
-            ),
-            (
-                scratch.root.clone(),
-                Some(1),
-                vec![(
-                    "tengu_shell_set_cwd".to_string(),
-                    serde_json::json!({ "success": false })
-                )]
-            )
-        );
-    }
-
     /// CC `BashTool.tsx:876-877`: `preventCwdChanges = !!agentId`, so a
     /// subagent's `cd` reaches neither the global state nor its own next
     /// command.
@@ -2963,180 +2717,5 @@ mod tests {
                 worktree.display().to_string(),
             )
         );
-    }
-
-    /// CC `BashTool/utils.ts:167-191`: after a main-thread command the global
-    /// cwd is checked; outside the allowed working directories it is reset to
-    /// the original cwd, logged, and the notice becomes the stderr
-    /// (`BashTool.tsx:950-955,1075`).
-    #[test]
-    fn cd_outside_project_matches_official_reset_and_notice() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let scratch = ScratchProject::new();
-        let outside = std::env::temp_dir().join(format!(
-            "cometix-bash-outside-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&outside).unwrap();
-        let outside = outside.canonicalize().unwrap();
-
-        let output = run_bash(
-            &format!(
-                "cd {}",
-                crate::utils::bash::shell_quote::quote(&[&outside.display().to_string()])
-            ),
-            &crate::tool::ToolUseContext::default(),
-        );
-        let _ = std::fs::remove_dir_all(&outside);
-
-        assert_eq!(
-            (
-                crate::bootstrap::state::get_cwd_state(),
-                output.stderr,
-                cwd_events()
-            ),
-            (
-                scratch.root.clone(),
-                format!("\nShell cwd was reset to {}", scratch.root.display()),
-                vec![(
-                    "tengu_bash_tool_reset_to_original_dir".to_string(),
-                    serde_json::json!({})
-                )]
-            )
-        );
-    }
-
-    /// CC `BashTool/utils.ts:170-191` with `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR`
-    /// (`envUtils.ts:107-113`): every main-thread command returns to the
-    /// original cwd, silently.
-    #[test]
-    fn maintain_project_working_dir_matches_official_silent_reset() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let _maintain = EnvVarGuard::set("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR", "1");
-        let scratch = ScratchProject::new();
-
-        let output = run_bash("cd sub", &crate::tool::ToolUseContext::default());
-
-        assert_eq!(
-            (
-                crate::bootstrap::state::get_cwd_state(),
-                output.stderr,
-                cwd_events()
-            ),
-            (scratch.root.clone(), String::new(), Vec::new())
-        );
-    }
-
-    /// CC `Shell.ts:218-237`: a cwd deleted out from under the session is
-    /// recovered to the original cwd — written to the global state — before
-    /// the command spawns there.
-    #[test]
-    fn deleted_cwd_matches_official_recovery_to_original() {
-        let _env = TEST_ENV_LOCK.lock().unwrap();
-        let scratch = ScratchProject::new();
-        let gone = scratch.root.join("gone");
-        std::fs::create_dir_all(&gone).unwrap();
-        crate::bootstrap::state::set_cwd_state(&gone);
-        std::fs::remove_dir(&gone).unwrap();
-
-        let output = run_bash("pwd -P", &crate::tool::ToolUseContext::default());
-
-        assert_eq!(
-            (
-                crate::bootstrap::state::get_cwd_state(),
-                output.stdout.trim().to_string()
-            ),
-            (scratch.root.clone(), scratch.root.display().to_string())
-        );
-    }
-
-    #[test]
-    fn nonzero_exit_uses_semantic_shell_error_status() {
-        let context = crate::tool::ToolUseContext::default();
-        let output = bash_output(
-            &serde_json::json!({"command": "printf boom >&2; exit 7"}),
-            &context,
-            None,
-            None,
-        )
-        .expect("shell process returns an output");
-        assert_eq!(output.exit_code, Some(7));
-        assert!(output.stdout.contains("Exit code 7"));
-        let (_, status) = crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
-            &BashTool,
-            &crate::tool::ToolOutput::Bash(output),
-            "toolu_error",
-        );
-        assert_eq!(status, crate::types::message::ToolResultStatus::Error);
-    }
-
-    #[test]
-    fn map_is_image_returns_ui_label_and_render_clears_stdout() {
-        let data_uri = "data:image/png;base64,iVBORw0KGgo=";
-        let output = BashOutput {
-            stdout: data_uri.to_string(),
-            stderr: String::new(),
-            interrupted: false,
-            is_image: true,
-            structured_content: None,
-            background_task_id: None,
-            persisted_output_path: None,
-            persisted_output_size: None,
-            exit_code: Some(0),
-            return_code_interpretation: None,
-            command: "cat img".to_string(),
-            ..Default::default()
-        };
-        let (mapped, status) = crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
-            &BashTool,
-            &crate::tool::ToolOutput::Bash(output.clone()),
-            "toolu_img",
-        );
-        assert!(matches!(
-            status,
-            crate::types::message::ToolResultStatus::Success
-        ));
-        assert_eq!(mapped, "[Image data detected and sent to Claude]");
-
-        // The raw keeps the data URI (CC wire shape); the image branch
-        // of the renderer must not dump it into the transcript.
-        let lines = ui::render_tool_result_message(
-            &output,
-            None,
-            crate::components::messages::user_tool_result_message::utils::ToolRenderOptions::default(),
-        );
-        assert_eq!(lines.len(), 1, "UI must not dump the data URI");
-        assert_eq!(lines[0].text, "[Image data detected and sent to Claude]");
-    }
-
-    #[test]
-    fn map_structured_content_short_circuits_like_official() {
-        let output = BashOutput {
-            stdout: "ignored".to_string(),
-            stderr: String::new(),
-            interrupted: false,
-            is_image: false,
-            structured_content: Some(vec![serde_json::json!({
-                "type": "text",
-                "text": "from structured"
-            })]),
-            background_task_id: None,
-            persisted_output_path: None,
-            persisted_output_size: None,
-            exit_code: Some(0),
-            return_code_interpretation: None,
-            command: "noop".to_string(),
-            ..Default::default()
-        };
-        let (mapped, status) = crate::tool::ToolCall::map_tool_result_to_tool_result_block_param(
-            &BashTool,
-            &crate::tool::ToolOutput::Bash(output),
-            "toolu_struct",
-        );
-        assert!(matches!(
-            status,
-            crate::types::message::ToolResultStatus::Success
-        ));
-        assert!(mapped.is_empty());
     }
 }

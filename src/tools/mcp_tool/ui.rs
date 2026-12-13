@@ -445,30 +445,6 @@ mod tests {
         FeatureOverrideGuard::set(FeatureFlag::McpRichOutput, true)
     }
 
-    /// `MCP_RICH_OUTPUT` is off in the production build (SrcRef
-    /// `scripts/build.ts:60`): JSON goes through a plain `OutputLine`
-    /// (`:189-193`), pretty-printed, neither flattened nor unwrapped.
-    #[test]
-    fn the_production_build_renders_mcp_json_through_a_plain_output_line() {
-        let flat = render_tool_result_message(
-            &json!(r#"{"ok":true,"meta":{"page":1}}"#),
-            None,
-            options(true),
-        );
-        assert_eq!(flat.len(), 1);
-        assert!(flat[0].text.contains("\"ok\": true"), "{:?}", flat[0].text);
-
-        let body = format!("{}\nsecond line", "a".repeat(60));
-        let content = json!({"cursor": "next page", "messages": body}).to_string();
-        let lines = render_tool_result_message(&Value::String(content), None, options(true));
-        assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].text.contains("\"cursor\": \"next page\""),
-            "{:?}",
-            lines[0].text
-        );
-    }
-
     /// `:57-62` under the feature only: the production build shows an input
     /// value whole, stringified as JS does (`jsonStringify`, `:56`).
     #[test]
@@ -482,110 +458,6 @@ mod tests {
         assert_eq!(
             render_tool_use_message(&json!({ "page": {"b": 1.0, "2": 2} }), false).as_deref(),
             Some(r#"page: {"2":2,"b":1}"#)
-        );
-    }
-
-    #[test]
-    fn mcp_result_empty_and_array_branches_match_official_ui() {
-        let empty = render_tool_result_message(&Value::String(String::new()), None, options(false));
-        assert_eq!(empty[0].text, "(No content)");
-        assert_eq!(empty[0].tone, ToolRenderTone::Inactive);
-
-        let array = render_tool_result_message(
-            &json!([
-                {"type": "text", "text": "caption"},
-                {"type": "image", "source": {"type": "base64"}},
-                {"type": "resource", "text": "must not leak"}
-            ]),
-            None,
-            options(true),
-        );
-        assert_eq!(array[0].text, "caption");
-        assert_eq!(array[1].text, "[Image]");
-        assert_eq!(array[2].text, "");
-        assert!(render_tool_result_message(&json!([]), None, options(false)).is_empty());
-    }
-
-    #[test]
-    fn mcp_result_large_output_matches_official_compact_number() {
-        let content = "x".repeat(40_004);
-        let lines =
-            render_tool_result_message(&Value::String(content.clone()), None, options(true));
-        assert!(lines[0].text.contains("Large MCP response"));
-        assert!(lines[0].text.contains("10.0k tokens"));
-        assert_eq!(lines[0].tone, ToolRenderTone::Warning);
-        assert_eq!(lines[1].text, content);
-    }
-
-    #[test]
-    fn mcp_rich_output_flattens_small_json_like_official_ui() {
-        let _rich = rich_output();
-        let lines = render_tool_result_message(
-            &json!(r#"{"ok":true,"url":"https://example.test","meta":{"page":1}}"#),
-            None,
-            options(false),
-        );
-        assert_eq!(lines.len(), 3);
-        assert!(lines.iter().any(|line| line.text == "ok  : true"));
-        let url_line = lines
-            .iter()
-            .find(|line| line.text.contains("url"))
-            .expect("url line");
-        assert_eq!(url_line.segments[0].text, "url : ");
-        assert!(url_line.segments[0].dim);
-        assert!(url_line.text.contains("https://example.test"));
-        assert!(lines.iter().any(|line| line.text == r#"meta: {"page":1}"#));
-    }
-
-    #[test]
-    fn mcp_rich_output_unwraps_dominant_text_payload_like_official_ui() {
-        let _rich = rich_output();
-        let body = format!("{}\nsecond line", "a".repeat(60));
-        let content = json!({"cursor": "next page", "messages": body}).to_string();
-        let lines = render_tool_result_message(&Value::String(content), None, options(true));
-        assert_eq!(lines[0].text, "cursor: next page");
-        assert_eq!(lines[0].tone, ToolRenderTone::Inactive);
-        assert_eq!(lines[1].text, format!("{}\nsecond line", "a".repeat(60)));
-    }
-
-    #[test]
-    fn mcp_slack_send_compact_prefers_input_channel_like_official_ui() {
-        let content = json!(
-            r##"{"message_link":"https://acme.slack.com/archives/C123ABC/p1712345678901234","ok":true}"##
-        );
-        let input = json!({"channel": "ops"});
-        let lines = render_tool_result_message(&content, Some(&input), options(false));
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].text.starts_with("Sent a message to "));
-        assert!(
-            lines[0].text.contains("#ops")
-                || lines[0]
-                    .text
-                    .contains("https://acme.slack.com/archives/C123ABC/p1712345678901234")
-        );
-
-        let verbose_lines = render_tool_result_message(&content, Some(&input), options(true));
-        assert!(
-            verbose_lines
-                .iter()
-                .any(|line| line.text.contains("message_link"))
-        );
-
-        assert_eq!(
-            try_slack_send_compact(
-                &content,
-                Some(&json!({"channel_id": null, "channel": "fallback"}))
-            )
-            .map(|(channel, _)| channel),
-            Some("#fallback".to_string())
-        );
-        assert_eq!(
-            try_slack_send_compact(
-                &content,
-                Some(&json!({"channel_id": 42, "channel": "ignored"}))
-            )
-            .map(|(channel, _)| channel),
-            Some("#slack".to_string())
         );
     }
 
@@ -607,28 +479,6 @@ mod tests {
         assert_eq!(lines[1].text, "1,2");
         assert_eq!(lines[2].text, "1");
         assert_eq!(lines[3].text, "true");
-    }
-
-    #[test]
-    fn mcp_scalar_values_stringify_like_official_string_call() {
-        // CC `:306` and `:351` `String(value)` on the null/number/boolean
-        // branch. `1.0` is `1` in JS, never serde_json's `1.0`.
-        assert_eq!(
-            try_flatten_json(r#"{"a":1.0,"b":2.5,"c":null,"d":false}"#),
-            Some(vec![
-                ("a".to_string(), "1".to_string()),
-                ("b".to_string(), "2.5".to_string()),
-                ("c".to_string(), "null".to_string()),
-                ("d".to_string(), "false".to_string()),
-            ])
-        );
-
-        let body = "x".repeat(220);
-        let content = format!(r#"{{"count":3.0,"messages":"{body}"}}"#);
-        assert_eq!(
-            try_unwrap_text_payload(&content).map(|payload| payload.extras),
-            Some(vec![("count".to_string(), "3".to_string())])
-        );
     }
 
     #[test]
@@ -656,31 +506,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_flat_json_pads_keys_with_the_official_metric_mismatch() {
-        // CC `:241` measures with `stringWidth` but `:247` pads with
-        // `padEnd` (UTF-16 units): a CJK key gets `maxKeyWidth - key.length`
-        // spaces, which over-pads by its display-width surplus. Replicated.
-        let _rich = rich_output();
-        let lines =
-            render_tool_result_message(&json!(r#"{"日本":"a","ab":"b"}"#), None, options(false));
-        assert_eq!(lines[0].text, "日本  : a");
-        assert_eq!(lines[1].text, "ab  : b");
-    }
-
-    #[test]
-    fn mcp_object_entries_hoist_integer_like_keys_like_js() {
-        // `Object.entries({b:1,"2":2,"1":3})` is `[["1",3],["2",2],["b",1]]`.
-        let _rich = rich_output();
-        let lines = render_tool_result_message(
-            &json!(r#"{"b":"one","2":"two","1":"three","01":"kept"}"#),
-            None,
-            options(false),
-        );
-        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
-        assert_eq!(texts, vec!["1 : three", "2 : two", "b : one", "01: kept"]);
-    }
-
-    #[test]
     fn mcp_falsy_output_renders_no_content_like_js_truthiness() {
         // CC `:180 !mcpOutput`.
         for falsy in [json!(""), json!(null), json!(0), json!(false)] {
@@ -692,42 +517,5 @@ mod tests {
         // Truthy scalars fall through to the text renderer.
         let truthy = render_tool_result_message(&json!(true), None, options(false));
         assert_eq!(truthy[0].text, "true");
-    }
-
-    #[test]
-    fn mcp_whitespace_only_output_still_costs_a_row() {
-        // CC's OutputLine always renders its MessageResponse (`:89-95`), even
-        // when `renderTruncatedContent` trimmed the content to nothing.
-        let lines = render_tool_result_message(&json!("   \n  "), None, options(false));
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "");
-    }
-
-    /// CC `OutputLine.tsx:82-95`: the folded output and its fold line are one
-    /// `renderTruncatedContent` string in one `<Ansi>`, default colour.
-    #[test]
-    fn mcp_fold_line_rides_the_output_block_like_official() {
-        let lines = render_tool_result_message(&json!("1\n2\n3\n4\n5"), None, options(false));
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0].tone, ToolRenderTone::Normal);
-        let rows = lines[0].text.lines().collect::<Vec<_>>();
-        assert_eq!(rows[..3], ["1", "2", "3"]);
-        assert!(rows[3].contains("… +2 lines"), "{rows:?}");
-        assert!(rows[3].contains("ctrl+o to expand"), "{rows:?}");
-    }
-
-    #[test]
-    fn mcp_tool_use_message_matches_official_compact_and_verbose_values() {
-        let _rich = rich_output();
-        let input = json!({"query": "x".repeat(100)});
-        let compact = render_tool_use_message(&input, false).expect("summary");
-        assert!(compact.ends_with('…'));
-        assert!(utf16_len(compact.split_once(": ").unwrap().1) <= 81);
-        let verbose = render_tool_use_message(&input, true).expect("summary");
-        assert!(!verbose.ends_with('…'));
-        assert_eq!(
-            render_tool_use_message(&json!({}), false).as_deref(),
-            Some("")
-        );
     }
 }

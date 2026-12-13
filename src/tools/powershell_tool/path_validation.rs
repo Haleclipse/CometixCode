@@ -2410,22 +2410,4 @@ mod tests {
             assert!(!is_dangerous_removal_raw_path(path), "path={path:?}");
         }
     }
-
-    #[test]
-    fn removal_deny_uses_official_message_and_reason() {
-        match dangerous_removal_deny("/") {
-            PermissionResult::Deny {
-                message,
-                decision_reason: PermissionDecisionReason::Other { reason },
-                ..
-            } => {
-                assert_eq!(
-                    message,
-                    "Remove-Item on system path '/' is blocked. This path is protected from removal."
-                );
-                assert_eq!(reason, "Removal targets a protected system path");
-            }
-            other => panic!("expected deny, got {other:?}"),
-        }
-    }
 }

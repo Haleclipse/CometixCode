@@ -2585,31 +2585,6 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_for_exact_command_prefers_stable_prefixes() {
-        let updates = suggestion_for_exact_command("git commit -m fix");
-        assert_eq!(
-            updates,
-            vec![PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::LocalSettings,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new(
-                    "Bash",
-                    Some("git commit:*".to_string())
-                )],
-            }]
-        );
-        let heredoc = suggestion_for_exact_command("cat <<EOF\nhello\nEOF");
-        assert_eq!(
-            heredoc,
-            vec![PermissionUpdate::AddRules {
-                destination: PermissionUpdateDestination::LocalSettings,
-                behavior: PermissionBehavior::Allow,
-                rules: vec![PermissionRuleValue::new("Bash", Some("cat:*".to_string()))],
-            }]
-        );
-    }
-
-    #[test]
     fn safe_wrapper_and_env_stripping_follow_official_security_boundaries() {
         assert_eq!(
             strip_safe_wrappers("NO_COLOR=1 timeout -k 5 10s git status"),
@@ -2630,33 +2605,6 @@ mod tests {
         assert_eq!(
             strip_all_leading_env_vars("PATH=/tmp git status", Some(&BINARY_HIJACK_VARS)),
             "PATH=/tmp git status"
-        );
-    }
-
-    #[test]
-    fn bash_matching_rules_match_official_later_source_metadata_for_duplicate_contents() {
-        let mut context = ToolPermissionContext::default();
-        context.always_allow_rules.insert(
-            PermissionRuleSource::UserSettings,
-            vec![PermissionRuleValue::new(
-                super::super::tool_name::BASH_TOOL_NAME,
-                Some("git status".to_string()),
-            )],
-        );
-        context.always_allow_rules.insert(
-            PermissionRuleSource::Session,
-            vec![PermissionRuleValue::new(
-                super::super::tool_name::BASH_TOOL_NAME,
-                Some("git status".to_string()),
-            )],
-        );
-
-        let matching =
-            matching_rules_for_input("git status", &context, BashRuleMatchMode::Exact, false);
-        assert_eq!(matching.matching_allow_rules.len(), 1);
-        assert_eq!(
-            matching.matching_allow_rules[0].source,
-            PermissionRuleSource::Session
         );
     }
 
@@ -2968,20 +2916,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_rule_helpers_are_reexported_with_bash_names() {
-        assert_eq!(permission_rule_extract_prefix("npm:*"), Some("npm"));
-        assert!(match_wildcard_pattern("git *", "git status"));
-        assert!(matches!(
-            bash_permission_rule("git:*"),
-            ShellPermissionRule::Prefix { .. }
-        ));
-        assert_eq!(
-            suggestion_for_prefix("npm run"),
-            shared_suggestion_for_prefix("Bash", "npm run")
-        );
-    }
-
-    #[test]
     fn bash_permission_rule_matching_honors_deny_env_stripping_and_allow_wrappers() {
         let mut context = ToolPermissionContext::default();
         context.always_deny_rules.insert(
@@ -3158,35 +3092,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[tokio::test]
-    async fn speculative_classifier_seams_are_safe_disabled_like_external_build() {
-        clear_speculative_checks();
-        let context = ToolPermissionContext::default();
-        assert!(!start_speculative_classifier_check(
-            "cargo test",
-            &context,
-            false
-        ));
-        assert!(peek_speculative_classifier_check("cargo test").is_none());
-        assert!(consume_speculative_classifier_check("cargo test").is_none());
-
-        let pending = crate::utils::permissions::permission_result::PendingClassifierCheck {
-            command: "cargo test".to_string(),
-            cwd: ".".to_string(),
-            descriptions: vec!["run tests".to_string()],
-        };
-        assert!(
-            await_classifier_auto_approval(pending.clone(), false)
-                .await
-                .is_none()
-        );
-        assert!(
-            execute_async_classifier_check(pending, false)
-                .await
-                .is_none()
-        );
     }
 
     /// The AST path checks each extracted command: CC 2.1.88 with

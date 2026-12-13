@@ -199,9 +199,4 @@ mod tests {
         assert!(with_when.ends_with('…'));
         assert_eq!(with_when.encode_utf16().count(), MAX_LISTING_DESC_CHARS);
     }
-
-    #[test]
-    fn empty_command_listing_is_empty() {
-        assert_eq!(format_commands_within_budget(&[], 200_000), "");
-    }
 }

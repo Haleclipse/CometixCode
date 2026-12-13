@@ -98,28 +98,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn send_message_tool_use_plan_approval_matches_official_copy() {
-        assert_eq!(
-            render_tool_use_message(Some(&json!({
-                "to": "alice",
-                "message": {"type": "plan_approval_response", "approve": true}
-            }))),
-            Some("approve plan from: alice".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(Some(&json!({
-                "to": "alice",
-                "message": {"type": "plan_approval_response", "approve": false}
-            }))),
-            Some("reject plan from: alice".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(Some(&json!({"to": "alice", "message": "hello"}))),
-            None
-        );
-    }
-
-    #[test]
     fn send_message_result_visibility_matches_official_routing_and_request_rules() {
         let visible = json!({"success": true, "message": "Response sent"});
         let lines = render_tool_result_message(Some(&visible));

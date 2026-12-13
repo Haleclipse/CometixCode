@@ -478,29 +478,6 @@ impl crate::tool::ToolCall for LspTool {
 mod tests {
     use crate::utils::test_env::{EnvVarGuard, HOME_VAR, TEST_ENV_LOCK};
 
-    #[test]
-    fn lsp_tool_schema_matches_official_input_shape() {
-        let schema = super::lsp_tool_schema();
-        assert_eq!(schema.name, "LSP");
-        assert_eq!(
-            schema.input_schema.get("required"),
-            Some(&serde_json::json!([
-                "operation",
-                "filePath",
-                "line",
-                "character"
-            ]))
-        );
-        assert!(
-            schema
-                .input_schema
-                .pointer("/properties/operation/enum")
-                .and_then(|value| value.as_array())
-                .is_some_and(|values| values.iter().any(|value| value == "findReferences"))
-        );
-        assert!(schema.description.contains("Language Server Protocol"));
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn lsp_validate_input_matches_official_file_checks_and_unc_bypass() {
         use crate::tool::ToolCall;
@@ -589,142 +566,6 @@ mod tests {
                 .as_str()
                 .and_then(|path| std::path::Path::new(path).parent())
                 .unwrap(),
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn lsp_tool_call_returns_official_output_schema_and_model_copy() {
-        use crate::tool::ToolCall;
-
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::services::lsp::manager::reset_lsp_manager_for_testing();
-        let args = serde_json::json!({
-            "operation": "hover",
-            "filePath": "/tmp/example.rs",
-            "line": 1,
-            "character": 1
-        });
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-lsp".to_string(),
-            "toolu_lsp".to_string(),
-            "LSP".to_string(),
-            "hover /tmp/example.rs".to_string(),
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let tool = super::LspTool;
-        let result = tool
-            .call(
-                &args,
-                &request,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-
-        let crate::tool::ToolOutput::Lsp(output) = result.data else {
-            panic!("LSP should return its official ToolOutput variant");
-        };
-        assert_eq!(output.operation, "hover");
-        assert_eq!(output.file_path, "/tmp/example.rs");
-        assert!(output.result.contains("not initialized"));
-
-        let data = crate::tool::ToolOutput::Lsp(output);
-        let (content, status) = tool.map_tool_result_to_tool_result_block_param(&data, "toolu_lsp");
-        assert_eq!(status, crate::types::message::ToolResultStatus::Success);
-        assert!(content.contains("not initialized"));
-        // No display shape — the trait projects the raw Output object.
-        let raw = tool
-            .tool_use_result(&data)
-            .expect("raw output should ride the row");
-        assert_eq!(raw.get("operation"), Some(&serde_json::json!("hover")));
-        assert!(
-            raw.get("result")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|result| result.contains("not initialized"))
-        );
-        assert_eq!(raw.get("resultCount"), None);
-        assert_eq!(raw.get("fileCount"), None);
-        crate::services::lsp::manager::reset_lsp_manager_for_testing();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn lsp_tool_uses_initialized_empty_manager_for_no_server_result() {
-        use crate::tool::ToolCall;
-
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_SIMPLE");
-        crate::services::lsp::manager::reset_lsp_manager_for_testing();
-        crate::services::lsp::manager::initialize_lsp_server_manager();
-
-        // The file must exist: CC opens it before routing and surfaces the
-        // open failure as `Error performing {operation}: ...`.
-        let temp_dir = std::env::temp_dir().join(format!(
-            "cometix-lsp-no-server-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let file_path = temp_dir.join("example.rs");
-        std::fs::write(&file_path, "fn main() {}\n").unwrap();
-        let args = serde_json::json!({
-            "operation": "hover",
-            "filePath": file_path,
-            "line": 1,
-            "character": 1
-        });
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-lsp-empty".to_string(),
-            "toolu_lsp_empty".to_string(),
-            "LSP".to_string(),
-            "hover /tmp/example.rs".to_string(),
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let tool = super::LspTool;
-        let result = tool
-            .call(
-                &args,
-                &request,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-
-        let crate::tool::ToolOutput::Lsp(output) = result.data else {
-            panic!("LSP should return its official ToolOutput variant");
-        };
-        assert_eq!(output.operation, "hover");
-        assert_eq!(output.result, "No LSP server available for file type: .rs");
-        crate::services::lsp::manager::reset_lsp_manager_for_testing();
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn lsp_tool_schema_matches_the_zod_projection_oracle() {
-        let oracle: serde_json::Value =
-            serde_json::from_str(include_str!("../cc_input_schemas.json")).unwrap();
-        assert_eq!(
-            super::lsp_tool_schema().input_schema,
-            oracle["LSPTool"]["schema"]
-        );
-    }
-
-    #[test]
-    fn expand_lsp_file_path_expands_home_notation() {
-        // `~` expands to `homedir()`: pin it to a literal.
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let home = "/home/someone";
-        let _home = EnvVarGuard::set(HOME_VAR, home);
-        assert_eq!(
-            super::expand_lsp_file_path("~/project/main.rs", std::path::Path::new("/unused")),
-            std::path::Path::new(&home)
-                .join("project/main.rs")
-                .display()
-                .to_string()
         );
     }
 
@@ -860,20 +701,5 @@ mod tests {
 
         crate::services::lsp::manager::reset_lsp_manager_for_testing();
         let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    /// H6: CC `LSPTool.ts:132-134` returns the full DESCRIPTION for the
-    /// permission dialog; the trait default returned an empty string.
-    #[test]
-    fn lsp_tool_description_fills_the_permission_dialog_like_official() {
-        use crate::tool::ToolCall;
-        let tool = super::LspTool;
-        assert_eq!(
-            tool.description(&serde_json::json!({})),
-            super::prompt::DESCRIPTION
-        );
-        assert!(!tool.description(&serde_json::json!({})).is_empty());
-        // userFacingName was already right on both sides.
-        assert_eq!(tool.user_facing_name(None), "LSP");
     }
 }

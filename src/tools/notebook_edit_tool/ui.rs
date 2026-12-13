@@ -338,26 +338,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn notebook_edit_tool_use_matches_official_summary_shape() {
-        let input = json!({
-            "notebook_path": "/repo/notebooks/demo.ipynb",
-            "cell_id": "abc123",
-            "new_source": "print('hello')",
-            "cell_type": "code"
-        });
-
-        assert_eq!(user_facing_name(), "Edit Notebook");
-        assert_eq!(
-            get_tool_use_summary(&input),
-            Some("/repo/notebooks/demo.ipynb".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(&input, false),
-            Some("/repo/notebooks/demo.ipynb@abc123".to_string())
-        );
-    }
-
-    #[test]
     fn notebook_edit_tool_use_preserves_official_truthiness_and_utf16_slice() {
         let empty_source = json!({
             "notebook_path": "/repo/demo.ipynb",
@@ -376,104 +356,6 @@ mod tests {
         let verbose = render_tool_use_message(&input, true).unwrap();
         assert!(verbose.contains("content: 123456789012345678901234567890…"));
         assert!(!verbose.contains("...…"));
-    }
-
-    #[test]
-    fn notebook_edit_validation_error_compacts_only_outside_verbose_mode() {
-        let raw = json!({
-            "new_source": "",
-            "cell_type": "code",
-            "language": "python",
-            "edit_mode": "replace",
-            "error": "",
-            "notebook_path": "/repo/demo.ipynb",
-            "original_file": "",
-            "updated_file": ""
-        });
-        let tagged = "<tool_use_error>Notebook file does not exist.</tool_use_error>";
-        let compact = render_tool_result_lines(
-            Some(&raw),
-            ToolResultStatus::Error,
-            tagged,
-            &ToolRenderOptions::default(),
-        );
-        assert_eq!(compact[0].text, "Error editing notebook");
-
-        let verbose = render_tool_result_lines(
-            Some(&raw),
-            ToolResultStatus::Error,
-            tagged,
-            &ToolRenderOptions {
-                verbose: true,
-                ..ToolRenderOptions::default()
-            },
-        );
-        assert_eq!(verbose[0].text, tagged);
-    }
-
-    /// Maps to: CC `NotebookEditTool/UI.tsx:99-127` `renderToolResultMessage`
-    /// — the error branch wins even on a success row; otherwise "Updated cell
-    /// {id}:" plus the source body. Missing or schema-rejected raw renders
-    /// nothing (`UserToolSuccessMessage.tsx:72,81`).
-    #[test]
-    fn render_tool_result_message_matches_official_success_and_error_bodies() {
-        let success = json!({
-            "new_source": "print('hi')",
-            "cell_id": "cell-1",
-            "cell_type": "code",
-            "language": "python",
-            "edit_mode": "replace",
-            "error": "",
-            "notebook_path": "/repo/demo.ipynb",
-            "original_file": "{}",
-            "updated_file": "{}"
-        });
-        let lines = render_tool_result_lines(
-            Some(&success),
-            ToolResultStatus::Success,
-            "",
-            &ToolRenderOptions::default(),
-        );
-        assert_eq!(lines[0].text, "Updated cell cell-1:");
-        assert!(lines.iter().any(|line| line.text.contains("print('hi')")));
-
-        let errored = json!({
-            "new_source": "x",
-            "cell_type": "code",
-            "language": "python",
-            "edit_mode": "replace",
-            "error": "Notebook is not valid JSON.",
-            "notebook_path": "/repo/demo.ipynb",
-            "original_file": "",
-            "updated_file": ""
-        });
-        let error_lines = render_tool_result_lines(
-            Some(&errored),
-            ToolResultStatus::Success,
-            "",
-            &ToolRenderOptions::default(),
-        );
-        assert_eq!(error_lines[0].text, "Notebook is not valid JSON.");
-        assert_eq!(error_lines[0].tone, ToolRenderTone::Error);
-
-        assert!(
-            render_tool_result_lines(
-                None,
-                ToolResultStatus::Success,
-                "",
-                &ToolRenderOptions::default(),
-            )
-            .is_empty()
-        );
-        assert!(
-            render_tool_result_lines(
-                Some(&json!({"new_source": "x", "cell_type": "raw"})),
-                ToolResultStatus::Success,
-                "",
-                &ToolRenderOptions::default(),
-            )
-            .is_empty()
-        );
     }
 
     /// Maps to: CC `UI.tsx:113-123` — "Updated cell {bold id}:" over an

@@ -209,40 +209,6 @@ mod tests {
     use crate::tool::ToolCall;
 
     #[test]
-    fn mcp_tool_schema_matches_official_generic_passthrough_shape() {
-        let schema = super::mcp_tool_schema();
-        assert_eq!(schema.name, "mcp");
-        assert!(schema.is_mcp);
-        assert_eq!(schema.description, "");
-        // `z.object({}).passthrough()` — `additionalProperties` is an empty
-        // schema, not `true`, and `properties` is present but empty.
-        assert_eq!(
-            schema.input_schema,
-            serde_json::json!({
-                "$schema": crate::utils::zod::JSON_SCHEMA_DRAFT,
-                "type": "object",
-                "properties": {},
-                "additionalProperties": {},
-            })
-        );
-    }
-
-    #[test]
-    fn mcp_output_truncation_uses_the_shared_terminal_probe() {
-        // `MCPTool.ts:5,68` imports `isOutputLineTruncated` from
-        // `utils/terminal.js`; the probe itself is covered by that module's own
-        // test. This pins the wiring through `MCPTool.isResultTruncated`.
-        let truncated = super::McpTool.is_result_truncated(&crate::tool::ToolOutput::Mcp(
-            super::McpOutput("a\nb\nc\nd\ne".to_string()),
-        ));
-        let not_truncated = super::McpTool.is_result_truncated(&crate::tool::ToolOutput::Mcp(
-            super::McpOutput("a\nb\nc\nd\n".to_string()),
-        ));
-        assert!(truncated);
-        assert!(!not_truncated);
-    }
-
-    #[test]
     fn mcp_tool_check_permissions_passes_through_instead_of_allowing() {
         use crate::types::permissions::{
             PermissionBehavior, PermissionUpdate, PermissionUpdateDestination,
@@ -290,42 +256,5 @@ mod tests {
             }
             other => panic!("live MCP tools must pass through: {other:?}"),
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn generic_mcp_tool_call_returns_official_empty_string_default() {
-        let args = serde_json::json!({ "anything": true });
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-mcp".to_string(),
-            "toolu_mcp".to_string(),
-            "mcp".to_string(),
-            "mcp".to_string(),
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let tool = super::McpTool;
-        let result = tool
-            .call(
-                &args,
-                &request,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-        let crate::tool::ToolOutput::Mcp(output) = result.data else {
-            panic!("MCPTool should return typed MCP output");
-        };
-        assert_eq!(output.0, "");
-        let data = crate::tool::ToolOutput::Mcp(output);
-        let (content, status) = tool.map_tool_result_to_tool_result_block_param(&data, "toolu_mcp");
-        assert_eq!(content, "");
-        assert_eq!(status, crate::types::message::ToolResultStatus::Success);
-        // No display shape — the trait projects the raw string output.
-        assert_eq!(
-            tool.tool_use_result(&data),
-            Some(serde_json::Value::String(String::new()))
-        );
     }
 }

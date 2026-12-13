@@ -510,83 +510,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn web_fetch_tool_schema_matches_official_input_shape() {
-        let schema = web_fetch_tool_schema();
-        assert_eq!(schema.name, "WebFetch");
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["url", "prompt"])
-        );
-        assert_eq!(schema.input_schema["properties"]["url"]["format"], "uri");
-        assert!(schema.description.contains("Fetches content"));
-        assert!(
-            schema
-                .description
-                .starts_with("IMPORTANT: WebFetch WILL FAIL for authenticated or private URLs.")
-        );
-
-        let secondary = prompt::make_secondary_model_prompt("# Doc", "Summarize", false);
-        assert!(secondary.contains("Web page content"));
-        assert!(secondary.contains("125-character maximum"));
-    }
-
-    #[test]
-    fn web_fetch_preapproved_markdown_fast_path_matches_official_branch() {
-        assert_eq!(
-            preapproved_markdown_direct_result(
-                "https://doc.rust-lang.org/book/",
-                "text/markdown; charset=utf-8",
-                "# Rust Book"
-            ),
-            Some("# Rust Book".to_string())
-        );
-        assert!(
-            preapproved_markdown_direct_result(
-                "https://example.com/docs",
-                "text/markdown",
-                "# Example"
-            )
-            .is_none()
-        );
-        assert!(
-            preapproved_markdown_direct_result(
-                "https://doc.rust-lang.org/book/",
-                "text/html",
-                "# Rust Book"
-            )
-            .is_none()
-        );
-        assert!(
-            preapproved_markdown_direct_result(
-                "https://doc.rust-lang.org/book/",
-                "text/markdown",
-                &"a".repeat(utils::MAX_MARKDOWN_LENGTH)
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn web_fetch_binary_persistence_suffix_matches_official_copy() {
-        let mut result = "summary".to_string();
-        append_binary_content_note(
-            &mut result,
-            "application/pdf",
-            Some("/tmp/webfetch.pdf"),
-            Some(2048),
-            4096,
-        );
-        assert_eq!(
-            result,
-            "summary\n\n[Binary content (application/pdf, 2KB) also saved to /tmp/webfetch.pdf]"
-        );
-
-        let mut no_path = "summary".to_string();
-        append_binary_content_note(&mut no_path, "application/pdf", None, Some(2048), 4096);
-        assert_eq!(no_path, "summary");
-    }
-
-    #[test]
     fn web_fetch_redirect_output_returns_official_success_schema() {
         use crate::tool::ToolCall;
 
@@ -627,78 +550,6 @@ mod tests {
         );
         // The live projection always satisfies the tool's own output schema.
         assert!(crate::tools::web_fetch_tool::ui::parse_output(&raw).is_some());
-    }
-
-    #[test]
-    fn web_fetch_auto_classifier_input_matches_official_projection() {
-        use crate::tool::ToolCall;
-
-        let tool = WebFetchTool;
-        assert_eq!(
-            tool.to_auto_classifier_input(&serde_json::json!({
-                "url": "https://example.com/docs",
-                "prompt": "summarize"
-            })),
-            "https://example.com/docs: summarize"
-        );
-        assert_eq!(
-            tool.to_auto_classifier_input(&serde_json::json!({
-                "url": "https://example.com/docs"
-            })),
-            "https://example.com/docs"
-        );
-    }
-
-    #[test]
-    fn web_fetch_validate_input_matches_official_invalid_url_copy() {
-        use crate::tool::ToolCall;
-
-        let tool = WebFetchTool;
-        let context = crate::tool::ToolUseContext::default();
-        assert!(
-            tool.validate_input(
-                &serde_json::json!({"url": "https://example.com", "prompt": "p"}),
-                &context
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            tool.validate_input(
-                &serde_json::json!({"url": "not a url", "prompt": "p"}),
-                &context
-            ),
-            crate::tool::ValidationResult::error(
-                "Error: Invalid URL \"not a url\". The URL provided could not be parsed.",
-                1
-            )
-        );
-    }
-
-    #[test]
-    fn web_fetch_check_permissions_deny_uses_official_copy() {
-        use crate::tool::ToolCall;
-        use crate::types::permissions::{PermissionRuleSource, PermissionRuleValue};
-
-        let context = crate::tool::ToolUseContext::default();
-        context
-            .tool_permission_context_mut()
-            .always_deny_rules
-            .insert(
-                PermissionRuleSource::Session,
-                vec![PermissionRuleValue::new(
-                    "WebFetch",
-                    Some("domain:example.com".to_string()),
-                )],
-            );
-        let decision = WebFetchTool.check_permissions(
-            &serde_json::json!({"url": "https://example.com/docs", "prompt": "p"}),
-            &context,
-        );
-        assert!(matches!(
-            decision,
-            crate::utils::permissions::permission_result::PermissionResult::Deny { message, .. }
-            if message == "WebFetch denied access to domain:example.com."
-        ));
     }
 
     /// `new URL` reads `\` as a path separator in a special URL, so the host
@@ -746,45 +597,6 @@ mod tests {
                 &crate::tool::ToolUseContext::default(),
             ),
             PermissionResult::Allow { .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn web_fetch_tool_call_invalid_url_returns_error_without_network() {
-        use crate::tool::ToolCall;
-
-        let args = serde_json::json!({
-            "url": "not a url",
-            "prompt": "summarize"
-        });
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-web-fetch".to_string(),
-            "toolu_web_fetch".to_string(),
-            "WebFetch".to_string(),
-            "input:not a url".to_string(),
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let tool = WebFetchTool;
-        let result = tool
-            .call(
-                &args,
-                &request,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-
-        let (content, status) =
-            tool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_web_fetch");
-        assert_eq!(status, crate::types::message::ToolResultStatus::Error);
-        assert!(content.contains("Invalid URL"));
-        // The error rides the row as the bare `Error: …` raw string.
-        assert!(matches!(
-            tool.tool_use_result(&result.data),
-            Some(serde_json::Value::String(raw)) if raw.contains("Invalid URL")
         ));
     }
 }

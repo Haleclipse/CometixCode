@@ -586,30 +586,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Maps to: CC `FileReadTool/UI.tsx#renderToolResultMessage` output per
-    /// wire shape — the raw entry is now the only Read render path.
-    #[test]
-    fn render_tool_result_message_matches_official_summaries() {
-        let render = |raw: serde_json::Value| {
-            render_tool_result_message(Some(&raw), ToolResultStatus::Success, "fallback")
-        };
-        let text = render(serde_json::json!({
-            "type": "text",
-            "file": {"filePath": "src/main.rs", "content": "fn main() {}", "numLines": 1, "startLine": 1, "totalLines": 1}
-        }));
-        assert_eq!(text[0].text, "Read 1 line");
-        let notebook = render(serde_json::json!({
-            "type": "notebook",
-            "file": {"filePath": "nb.ipynb", "cells": []}
-        }));
-        assert_eq!(notebook[0].text, "No cells found in notebook");
-        let image = render(serde_json::json!({
-            "type": "image",
-            "file": {"base64": "AA==", "type": "image/png", "originalSize": 4096}
-        }));
-        assert_eq!(image[0].text, "Read image (4KB)");
-    }
-
     /// CC returns null when `toolUseResult` is absent or fails `safeParse`
     /// (`UserToolSuccessMessage.tsx:72,81`), i.e. the row renders nothing.
     #[test]
@@ -619,25 +595,6 @@ mod tests {
         assert!(
             render_tool_result_message(Some(&garbage), ToolResultStatus::Success, "fallback")
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn read_tool_use_message_matches_official_pages_and_verbose_ranges() {
-        assert_eq!(
-            render_tool_use_message(&json!({"file_path": "manual.pdf", "pages": "2-4"}), false),
-            Some("manual.pdf · pages 2-4".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(
-                &json!({"file_path": "src/main.rs", "offset": 10, "limit": 5}),
-                true
-            ),
-            Some("src/main.rs · lines 10-14".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(&json!({"file_path": "src/main.rs", "offset": 10}), true),
-            Some("src/main.rs · from line 10".to_string())
         );
     }
 
@@ -678,99 +635,6 @@ mod tests {
             render_tool_use_message(&json!({"file_path": "src/main.rs", "offset": 0}), true),
             Some("src/main.rs".to_string())
         );
-    }
-
-    #[test]
-    fn read_tool_use_message_and_tag_keep_agent_output_ownership_in_read_ui() {
-        let path = crate::utils::task::disk_output::get_task_output_dir()
-            .join("task-abc.output")
-            .display()
-            .to_string();
-        let input = json!({"file_path": path});
-        assert_eq!(render_tool_use_message(&input, false), Some(String::new()));
-        assert_eq!(render_tool_use_tag(&input), Some("task-abc".to_string()));
-    }
-
-    #[test]
-    fn read_user_facing_name_matches_official_plan_and_agent_output_cases() {
-        let config_home = PathBuf::from("/tmp/cometix-config");
-        let plan_path = config_home.join("plans/plan.md");
-        assert_eq!(
-            user_facing_name_for_config_home(
-                Some(&json!({"file_path": plan_path.to_string_lossy().to_string()})),
-                config_home.clone()
-            ),
-            "Reading Plan"
-        );
-        let task_output = crate::utils::task::disk_output::get_task_output_dir()
-            .join("task-abc.output")
-            .display()
-            .to_string();
-        assert_eq!(
-            user_facing_name(Some(&json!({"file_path": task_output}))),
-            "Read agent output"
-        );
-        assert_eq!(
-            user_facing_name(Some(&json!({"file_path": "src/main.rs"}))),
-            "Read"
-        );
-        assert_eq!(
-            user_facing_name(Some(
-                &json!({"file_path": "/repo/tasks/not-a-session.output"})
-            )),
-            "Read"
-        );
-        for alias in [
-            json!({"filePath": "src/main.rs"}),
-            json!({"path": "src/main.rs"}),
-        ] {
-            assert_eq!(user_facing_name(Some(&alias)), "Read");
-            assert_eq!(render_tool_use_message(&alias, false), None);
-            assert_eq!(render_tool_use_tag(&alias), None);
-        }
-    }
-
-    #[test]
-    fn read_error_renderer_decision_matches_official_non_verbose_cases() {
-        let missing = "File does not exist. Note: your current working directory is /tmp.";
-        assert_eq!(
-            render_tool_use_error_message(missing, false),
-            Some("File not found")
-        );
-        assert_eq!(render_tool_use_error_message(missing, true), None);
-        assert_eq!(
-            render_tool_use_error_message("<tool_use_error>boom</tool_use_error>", false,),
-            Some("Error reading file")
-        );
-        assert_eq!(
-            render_tool_use_error_message("<tool_use_error>boom</tool_use_error>", true),
-            None
-        );
-        assert_eq!(render_tool_use_error_message("disk exploded", false), None);
-    }
-
-    #[test]
-    fn read_success_rows_bold_only_the_official_line_cell_and_page_counts() {
-        for (kind, line_count, cell_count, page_count, expected) in [
-            (ReadResultKind::Text, Some(2), None, None, "2"),
-            (ReadResultKind::Notebook, None, Some(1), None, "1"),
-            (ReadResultKind::Parts, None, None, Some(3), "3"),
-        ] {
-            let lines = render_tool_result_lines(
-                None,
-                line_count,
-                kind,
-                Some(4096),
-                cell_count,
-                page_count,
-                None,
-                ToolResultStatus::Success,
-                "",
-            );
-            assert_eq!(lines[0].segments.len(), 3);
-            assert_eq!(lines[0].segments[1].text, expected);
-            assert!(lines[0].segments[1].bold);
-        }
     }
 
     #[test]

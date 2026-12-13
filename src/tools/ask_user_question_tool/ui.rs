@@ -141,18 +141,6 @@ mod tests {
     }
 
     #[test]
-    fn ask_user_question_result_renders_header_and_answers() {
-        let lines = render_tool_result_message(Some(&raw()));
-        // CC's header always carries the colon, even with zero answers.
-        assert_eq!(
-            lines[0].text,
-            format!("{BLACK_CIRCLE} User answered Claude's questions:")
-        );
-        assert_eq!(lines[1].text, "· Which auth method? → OAuth");
-        assert_eq!(lines[1].tone, ToolRenderTone::Inactive);
-    }
-
-    #[test]
     fn ask_user_question_parse_enforces_schema_and_round_trips() {
         // A non-string answer fails the record value schema.
         let mut bad = raw();

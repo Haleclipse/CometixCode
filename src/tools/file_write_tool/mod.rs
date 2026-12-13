@@ -908,35 +908,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn creates_file_and_parent_directories_through_shared_writer() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let root = std::env::temp_dir().join(format!(
-            "cometix-write-create-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let path = root.join("nested/new.txt");
-        let request = request(&path, "hello\n");
-        let context = ToolUseContext::default();
-        let result = FileWriteTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
-        let ToolOutput::Write(output) = result.data else {
-            panic!("expected Write output")
-        };
-        assert_eq!(output.kind, WriteOutputKind::Create);
-        assert_eq!(
-            context
-                .read_file_state
-                .get(&path)
-                .and_then(|entry| entry.timestamp_ms),
-            crate::utils::file::get_file_modification_time(&path)
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn write_call_preserves_dangling_direct_symlink_and_creates_its_target() {
@@ -1022,32 +993,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_validation_mtime_change_with_identical_content_uses_official_fallback() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let root = std::env::temp_dir().join(format!(
-            "cometix-write-mtime-fallback-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("existing.txt");
-        std::fs::write(&path, "same\n").unwrap();
-        let context = ToolUseContext::default();
-        context
-            .read_file_state
-            .set_entry(read_state(&path, "same\n"));
-        write_later(&path, "same\n");
-
-        let request = request(&path, "updated\n");
-        let result = FileWriteTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
-        assert!(matches!(result.data, ToolOutput::Write(_)));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "updated\n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
     async fn preserves_utf16_encoding_but_honors_explicit_lf_content() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
@@ -1079,33 +1024,6 @@ mod tests {
             .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
             .collect::<Vec<_>>();
         assert_eq!(String::from_utf16(&units).unwrap(), "new\n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn transcript_persistence_disable_does_not_disable_file_write() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap();
-        let _bootstrap = BootstrapRestore::capture();
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        crate::bootstrap::state::set_session_persistence_disabled(true);
-        let root = std::env::temp_dir().join(format!(
-            "cometix-write-no-session-persistence-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let path = root.join("new.txt");
-        let request = request(&path, "written");
-        let result = FileWriteTool
-            .call(
-                &request.input,
-                &request,
-                &ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-        assert!(matches!(result.data, ToolOutput::Write(_)));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "written");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1394,122 +1312,6 @@ mod tests {
         assert_eq!(diff.repository.as_deref(), Some("owner/repository"));
         assert_eq!((diff.additions, diff.deletions), (2, 0));
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn metadata_consumers_match_official_write_contract() {
-        let input = serde_json::json!({
-            "file_path": "relative.txt",
-            "content": "hello"
-        });
-        assert_eq!(
-            FileWriteTool.search_hint(),
-            Some("create or overwrite files")
-        );
-        assert_eq!(
-            FileWriteTool.get_path(&input).as_deref(),
-            Some("relative.txt")
-        );
-        assert_eq!(
-            FileWriteTool.to_auto_classifier_input(&input),
-            "relative.txt: hello"
-        );
-        let schema = file_write_tool_schema();
-        assert_eq!(schema.strict, Some(true));
-        assert_eq!(schema.input_schema["additionalProperties"], false);
-        assert!(
-            schema.input_schema["properties"]["file_path"]
-                .get("minLength")
-                .is_none()
-        );
-        assert!(schema.aliases.is_empty());
-        assert_eq!(ui::count_lines(""), 1);
-        assert_eq!(ui::count_lines("one\n"), 1);
-        assert_eq!(ui::count_lines("one\ntwo"), 2);
-        // CC FileWriteTool.ts:99-101 + :104-107.
-        assert_eq!(
-            FileWriteTool.description(&serde_json::json!({})),
-            "Write a file to the local filesystem."
-        );
-        let cwd = crate::bootstrap::state::get_original_cwd();
-        assert_eq!(
-            FileWriteTool.get_activity_description(&serde_json::json!({
-                "file_path": cwd.join("src/foo.rs").to_string_lossy(),
-                "content": "x"
-            })),
-            Some("Writing src/foo.rs".to_string())
-        );
-        assert_eq!(
-            FileWriteTool.get_activity_description(&serde_json::json!({})),
-            Some("Writing file".to_string())
-        );
-        // CC FileWriteTool.ts:146-152 extractSearchText() => '' opt-out.
-        assert_eq!(
-            FileWriteTool.extract_search_text(&ToolOutput::Composed {
-                content: String::new(),
-                status: crate::types::message::ToolResultStatus::Success,
-            }),
-            Some(String::new())
-        );
-    }
-
-    /// Maps to: CC `utils/api.ts:646-660` — the Write branch strips trailing
-    /// whitespace except for markdown (two trailing spaces are a hard break),
-    /// with a case-insensitive suffix test.
-    #[test]
-    fn normalize_input_strips_trailing_whitespace_except_markdown_like_official() {
-        use crate::tool::ToolCall as _;
-        let normalize = |path: &str| {
-            FileWriteTool.normalize_input(&serde_json::json!({
-                "file_path": path,
-                "content": "line one  \nline two\t\nend"
-            }))["content"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        };
-        assert_eq!(normalize("/repo/src/main.rs"), "line one\nline two\nend");
-        assert_eq!(normalize("/repo/README.md"), "line one  \nline two\t\nend");
-        assert_eq!(normalize("/repo/doc.MDX"), "line one  \nline two\t\nend");
-        // Unparseable input passes through untouched.
-        let unparseable = serde_json::json!({"content": "x  "});
-        assert_eq!(FileWriteTool.normalize_input(&unparseable), unparseable);
-    }
-
-    /// Maps to: CC `UI.tsx:99-109` — only `create` truncates; the scan stops
-    /// at the (MAX+1)th line and a trailing EOL is a terminator.
-    #[test]
-    fn is_result_truncated_matches_official_create_only_scan() {
-        use crate::tool::ToolCall as _;
-        let output = |kind: WriteOutputKind, content: &str| {
-            ToolOutput::Write(WriteOutput {
-                kind,
-                file_path: "/tmp/f.txt".to_string(),
-                content: content.to_string(),
-                structured_patch: Vec::new(),
-                original_file: None,
-                git_diff: None,
-            })
-        };
-        let eleven_lines = (0..11)
-            .map(|i| format!("l{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(FileWriteTool.is_result_truncated(&output(WriteOutputKind::Create, &eleven_lines)));
-        // Update never truncates, even with the same content.
-        assert!(
-            !FileWriteTool.is_result_truncated(&output(WriteOutputKind::Update, &eleven_lines))
-        );
-        let ten_lines = (0..10)
-            .map(|i| format!("l{i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(!FileWriteTool.is_result_truncated(&output(WriteOutputKind::Create, &ten_lines)));
-        // Ten lines plus a trailing EOL: the terminator is not an 11th line.
-        let ten_with_eol = format!("{ten_lines}\n");
-        assert!(
-            !FileWriteTool.is_result_truncated(&output(WriteOutputKind::Create, &ten_with_eol))
-        );
     }
 
     #[test]

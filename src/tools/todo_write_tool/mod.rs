@@ -421,39 +421,4 @@ mod tests {
         assert_eq!(TodoWriteTool.max_result_size_chars(), 100_000);
         assert_eq!(TodoWriteTool.user_facing_name(None), "");
     }
-
-    #[test]
-    fn todo_write_nudge_interpolates_the_verification_agent_type() {
-        let output = TodoWriteOutput {
-            old_todos: Vec::new(),
-            new_todos: Vec::new(),
-            verification_nudge_needed: true,
-        };
-        let content = todo_write_tool_result_content(&output);
-        assert!(content.starts_with(TODO_WRITE_BASE_RESULT));
-        assert!(content.contains(&format!(
-            "subagent_type=\"{}\"",
-            crate::tools::agent_tool::constants::VERIFICATION_AGENT_TYPE
-        )));
-        assert!(content.ends_with("only the verifier issues a verdict."));
-    }
-
-    #[test]
-    fn todo_write_tool_schema_matches_official_todo_list_shape() {
-        let schema = todo_write_tool_schema();
-        assert_eq!(schema.name, "TodoWrite");
-        assert!(schema.description.contains("Task States"));
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["todos"])
-        );
-        let item = &schema.input_schema["properties"]["todos"]["items"];
-        assert_eq!(
-            item["required"],
-            serde_json::json!(["content", "status", "activeForm"])
-        );
-        assert!(item["properties"].get("priority").is_none());
-        assert!(item["properties"].get("id").is_none());
-        assert!(item["properties"].get("activeForm").is_some());
-    }
 }

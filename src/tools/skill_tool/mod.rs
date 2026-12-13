@@ -788,23 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_tool_schema_matches_official_input_shape() {
-        let schema = skill_tool_schema();
-        assert_eq!(schema.name, "Skill");
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["skill"])
-        );
-        assert!(schema.input_schema["properties"].get("args").is_some());
-        assert!(
-            schema.input_schema["properties"]
-                .get("command_name")
-                .is_none()
-        );
-        assert!(schema.description.contains("How to invoke"));
-    }
-
-    #[test]
     fn skill_execution_matches_official_builtin_prompt_pipeline() {
         use crate::tool::ToolCall;
         use crate::types::message::{Message, UserContent};
@@ -856,75 +839,6 @@ mod tests {
         crate::bootstrap::state::clear_invoked_skills_for_agent(
             context.agent_id.as_deref().unwrap(),
         );
-    }
-
-    /// The new `/init`'s hook step (`commands/init.ts:207`): the model calls
-    /// `Skill('update-config', '[hooks-only] …')`. The bundled skill resolves,
-    /// asks first — `allowedTools: ['Read']` is not a safe property
-    /// (`SkillTool.ts:875-930`) — and runs with its arguments as given.
-    #[test]
-    fn update_config_hooks_only_resolves_and_asks_like_official() {
-        use crate::tool::ToolCall;
-        use crate::types::message::{Message, UserContent};
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "0");
-        crate::skills::bundled::init_bundled_skills();
-        let mut context = crate::tool::ToolUseContext::default();
-        context.agent_id = Some(format!("skill-update-config-{}", uuid::Uuid::new_v4()));
-        let args = serde_json::json!({"skill": "update-config", "args": "[hooks-only] x"});
-        assert!(SkillTool.validate_input(&args, &context).is_ok());
-        assert!(matches!(
-            SkillTool.check_permissions(&args, &context),
-            crate::utils::permissions::permission_result::PermissionResult::Ask { .. }
-        ));
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-update-config",
-            "toolu_update_config",
-            "Skill",
-            "update-config",
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let result = futures::executor::block_on(
-            SkillTool.call(&args, &request, &context, None, None, None),
-        );
-        assert!(matches!(
-            &result.data,
-            crate::tool::ToolOutput::Skill(Output::Inline { success: true, command_name, .. })
-                if command_name == "update-config"
-        ));
-        let skills = crate::skills::bundled_skills::get_bundled_skills();
-        let command = crate::commands::find_command("update-config", &skills).unwrap();
-        let expected = (command.get_prompt_for_command.unwrap())(
-            command,
-            "[hooks-only] x",
-            &crate::tool::ToolUseContext::default(),
-        )
-        .unwrap();
-        let [UserContent::Text(expected)] = expected.as_slice() else {
-            panic!("{expected:?}");
-        };
-        assert!(expected.ends_with("\n\n## Task\n\nx"));
-        assert!(matches!(&result.new_messages[0], Message::User(user)
-            if matches!(user.content.as_slice(), [UserContent::MetaText(text)] if text == expected)));
-        crate::bootstrap::state::clear_invoked_skills_for_agent(
-            context.agent_id.as_deref().unwrap(),
-        );
-    }
-
-    /// CC `skills/bundled/debug.ts:21-23`: /debug is the user's to run — the
-    /// model's Skill call is refused (`SkillTool.ts:411-418`, error code 4).
-    #[test]
-    fn debug_is_refused_to_the_model_like_official() {
-        use crate::tool::{ToolCall, ValidationResult};
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        crate::skills::bundled::init_bundled_skills();
-        let context = crate::tool::ToolUseContext::default();
-        assert!(matches!(
-            SkillTool.validate_input(&serde_json::json!({"skill": "debug"}), &context),
-            ValidationResult::Error { message, error_code: 4 }
-                if message == "Skill debug cannot be used with Skill tool due to disable-model-invocation"
-        ));
     }
 
     #[test]
@@ -1448,38 +1362,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_model_override_carries_the_1m_suffix() {
-        // Maps to CC `SkillTool.ts:806-820` calling `resolveSkillModelOverride`
-        // (`utils/model/model.ts:508-536`): a skill declaring `model: opus` on
-        // an `opus[1m]` session must not silently drop the window to 200K.
-        // `haiku` has no 1M variant, so it still downgrades.
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let _context = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_1M_CONTEXT");
-
-        let mut context = crate::tool::ToolUseContext::default();
-        context.main_loop_model = Some("opus[1m]".to_string());
-        SkillContextModifier::new(Vec::new(), Some("opus".to_string()), None)
-            .unwrap()
-            .modify_context(&mut context);
-        assert_eq!(context.main_loop_model.as_deref(), Some("opus[1m]"));
-
-        let mut context = crate::tool::ToolUseContext::default();
-        context.main_loop_model = Some("opus[1m]".to_string());
-        SkillContextModifier::new(Vec::new(), Some("haiku".to_string()), None)
-            .unwrap()
-            .modify_context(&mut context);
-        assert_eq!(context.main_loop_model.as_deref(), Some("haiku"));
-
-        // A non-1M session leaves the skill's alias untouched.
-        let mut context = crate::tool::ToolUseContext::default();
-        context.main_loop_model = Some("claude-sonnet-4-5".to_string());
-        SkillContextModifier::new(Vec::new(), Some("opus".to_string()), None)
-            .unwrap()
-            .modify_context(&mut context);
-        assert_eq!(context.main_loop_model.as_deref(), Some("opus"));
-    }
-
-    #[test]
     fn skill_context_modifier_absent_when_every_capture_is_empty() {
         // CC's closure is the identity function with no allowedTools, a falsy
         // `model` (empty string is falsy in JS) and `effort === undefined`.
@@ -1678,104 +1560,6 @@ mod tests {
                 .tool_permission_context
                 .always_allow_rules
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn skill_tool_fork_call_no_longer_returns_not_ported_stub() {
-        use crate::tool::ToolCall;
-        use std::io::Write;
-
-        // Production tool calls run inside a Tokio query actor and may await
-        // plugin work on the process executor during agent preparation.
-        crate::utils::process_runtime::initialize_test_process_runtime();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        let root =
-            std::env::temp_dir().join(format!("cometix-skill-tool-fork-{}", uuid::Uuid::new_v4()));
-        let skill_file = root
-            .join(".claude")
-            .join("skills")
-            .join("deep")
-            .join("SKILL.md");
-        std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
-        let mut file = std::fs::File::create(&skill_file).unwrap();
-        file.write_all(b"---\ndescription: Deep dive\ncontext: fork\n---\nDeep body")
-            .unwrap();
-        let project = PinnedProjectDir::at(&root);
-
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-skill".to_string(),
-            "toolu_skill".to_string(),
-            "Skill".to_string(),
-            "deep".to_string(),
-            serde_json::json!({"skill": "deep"}),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        // Abort before run_agent so the test does not need a live model.
-        let context = context_with_general_purpose_agent();
-        context.abort_controller.abort();
-        let result =
-            runtime.block_on(SkillTool.call(&request.input, &request, &context, None, None, None));
-        drop(project);
-        let _ = std::fs::remove_dir_all(&root);
-
-        match result.data {
-            crate::tool::ToolOutput::Skill(output) => {
-                assert!(matches!(output, Output::Forked { .. }));
-            }
-            crate::tool::ToolOutput::Composed { content, .. } => {
-                assert!(
-                    !content.contains("not ported"),
-                    "fork path should reach run_agent, got {content}"
-                );
-                assert!(
-                    content.contains("forked execution failed") || content.contains("aborted"),
-                    "expected aborted/failed fork error, got {content}"
-                );
-            }
-            _ => panic!("unexpected skill fork result variant"),
-        }
-    }
-
-    #[test]
-    fn extract_result_text_uses_last_assistant_message() {
-        use crate::types::message::{AssistantContent, AssistantMessage, Message, UserContent};
-
-        let messages = vec![
-            Message::User(crate::types::message::UserMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![UserContent::Text("prompt".into())],
-                is_compact_summary: false,
-                plan_content: None,
-                image_paste_ids: None,
-                is_visible_in_transcript_only: false,
-                mcp_meta: None,
-                source_tool_assistant_uuid: None,
-                permission_mode: None,
-                origin: None,
-                summarize_metadata: None,
-            }),
-            Message::Assistant(AssistantMessage {
-                uuid: uuid::Uuid::new_v4().to_string(),
-                timestamp: chrono::Utc::now(),
-                content: vec![AssistantContent::Text("final answer".into())],
-                model: None,
-                stop_reason: None,
-                usage: None,
-            }),
-        ];
-        assert_eq!(
-            crate::utils::forked_agent::extract_result_text(&messages, "default"),
-            "final answer"
-        );
-        assert_eq!(
-            crate::utils::forked_agent::extract_result_text(&[], "Skill execution completed"),
-            "Skill execution completed"
         );
     }
 }

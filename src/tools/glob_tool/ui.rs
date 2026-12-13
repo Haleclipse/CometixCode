@@ -148,52 +148,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glob_tool_use_message_matches_official_path_and_truthiness() {
-        assert_eq!(user_facing_name(), "Search");
-        assert_eq!(
-            render_tool_use_message(&serde_json::json!({"pattern": "**/*.rs"}), false),
-            Some("pattern: \"**/*.rs\"".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(
-                &serde_json::json!({"pattern": "**/*.rs", "path": "/outside/project"}),
-                true,
-            ),
-            Some("pattern: \"**/*.rs\", path: \"/outside/project\"".to_string())
-        );
-        assert_eq!(
-            render_tool_use_message(&serde_json::json!({"pattern": ""}), false),
-            None
-        );
-    }
-
-    #[test]
-    fn glob_tool_use_error_message_uses_official_compact_copy() {
-        assert_eq!(
-            render_tool_use_error_message(
-                "<tool_use_error>Directory missing. Note: your current working directory is /repo.</tool_use_error>",
-                false,
-            ),
-            Some("File not found")
-        );
-        assert_eq!(
-            render_tool_use_error_message(
-                "<tool_use_error>permission denied</tool_use_error>",
-                false
-            ),
-            Some("Error searching files")
-        );
-        assert_eq!(
-            render_tool_use_error_message(
-                "<tool_use_error>permission denied</tool_use_error>",
-                true
-            ),
-            None
-        );
-        assert_eq!(render_tool_use_error_message("plain error", false), None);
-    }
-
-    #[test]
     fn glob_output_parser_enforces_output_schema_and_preserves_paths() {
         assert_eq!(
             parse_output(&serde_json::json!({

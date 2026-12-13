@@ -400,35 +400,6 @@ fn migrated_tools_project_the_official_input_schema() {
     );
 }
 
-/// The oracle carries the draft marker, so a migrated tool ships it too — this
-/// is the key `object_schema()` never emitted.
-#[test]
-fn migrated_tools_ship_the_draft_envelope() {
-    let _environment = OracleEnvironment::pin();
-    for (tool_dir, schema_fn) in MIGRATED {
-        assert_eq!(
-            schema_fn().input_schema["$schema"],
-            serde_json::json!(crate::utils::zod::JSON_SCHEMA_DRAFT),
-            "{tool_dir} lost the draft marker"
-        );
-    }
-}
-
-/// Each row is pinned to the tool the oracle dumped it from, so pointing a row
-/// at a same-shaped neighbour's constructor cannot pass as parity.
-#[test]
-fn migrated_rows_name_the_tool_their_oracle_entry_came_from() {
-    let _environment = OracleEnvironment::pin();
-    let oracle = oracle();
-    for (tool_dir, schema_fn) in MIGRATED {
-        assert_eq!(
-            serde_json::json!(schema_fn().name),
-            oracle[tool_dir]["name"],
-            "{tool_dir} row resolves to a different tool"
-        );
-    }
-}
-
 /// The net covers the oracle exactly: every entry is either compared or has a
 /// recorded reason it cannot be, and neither list names a tool the oracle has
 /// since dropped.

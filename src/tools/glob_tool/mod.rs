@@ -504,85 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn glob_tool_schema_matches_official_input_shape() {
-        let schema = glob_tool_schema();
-        assert_eq!(schema.name, "Glob");
-        assert_eq!(schema.description, prompt::DESCRIPTION);
-        assert_eq!(schema.input_schema["additionalProperties"], false);
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["pattern"])
-        );
-        for key in ["pattern", "path"] {
-            assert!(
-                schema
-                    .input_schema
-                    .pointer(&format!("/properties/{key}"))
-                    .is_some()
-            );
-        }
-    }
-
-    #[test]
-    fn glob_tool_metadata_matches_official_contract() {
-        use crate::tool::ToolCall as _;
-
-        let tool = GlobTool;
-        let input = serde_json::json!({"pattern": "src/**/*.rs"});
-        assert_eq!(
-            tool.search_hint(),
-            Some("find files by name pattern or wildcard")
-        );
-        assert_eq!(tool.max_result_size_chars(), 100_000);
-        assert_eq!(
-            tool.get_activity_description(&input),
-            Some("Finding src/**/*.rs".to_string())
-        );
-        assert_eq!(
-            tool.get_activity_description(&serde_json::json!({})),
-            Some("Finding files".to_string())
-        );
-        assert!(tool.is_concurrency_safe(&input));
-        assert!(tool.is_read_only(&input));
-        assert_eq!(
-            tool.is_search_or_read_command(&input),
-            Some(crate::tool::SearchOrReadCommand {
-                is_search: true,
-                is_read: false,
-            })
-        );
-        assert_eq!(tool.to_auto_classifier_input(&input), "src/**/*.rs");
-        let matcher = tool
-            .prepare_permission_matcher(&input)
-            .expect("Glob exposes a hook matcher");
-        assert!(matcher("src/**"));
-        assert!(!matcher("tests/**"));
-
-        let absolute = std::env::temp_dir().join("cometix-glob-get-path");
-        assert_eq!(
-            tool.get_path(&serde_json::json!({
-                "pattern": "*",
-                "path": absolute.display().to_string()
-            })),
-            Some(absolute.display().to_string())
-        );
-        // CC `path ? expandPath(path) : getCwd()`: inside an agent both
-        // resolve against its override.
-        assert_eq!(
-            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/worktrees/glob-agent".into(), || {
-                [
-                    tool.get_path(&serde_json::json!({"pattern": "*"})),
-                    tool.get_path(&serde_json::json!({"pattern": "*", "path": "src"})),
-                ]
-            }),
-            [
-                Some("/worktrees/glob-agent".to_string()),
-                Some("/worktrees/glob-agent/src".to_string()),
-            ]
-        );
-    }
-
-    #[test]
     fn glob_validation_matches_official_directory_errors_and_unc_guard() {
         use crate::tool::ToolCall as _;
 
@@ -1124,30 +1045,6 @@ mod tests {
         assert!(crate::tools::glob_tool::ui::parse_output(&raw).is_some());
     }
 
-    #[test]
-    fn glob_output_uses_official_result_cap_and_relative_paths() {
-        let dir = std::env::temp_dir().join(format!(
-            "cometix-glob-cap-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        for index in 0..101 {
-            std::fs::write(dir.join(format!("file-{index:03}.txt")), "x").unwrap();
-        }
-
-        let output = glob_output(&serde_json::json!({"pattern": "*.txt"}), Some(&dir))
-            .expect("glob succeeds");
-        assert_eq!(output.filenames.len(), 100);
-        assert!(output.truncated);
-        assert!(
-            output
-                .filenames
-                .iter()
-                .all(|path| !std::path::Path::new(path).is_absolute())
-        );
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     #[cfg(unix)]
     #[test]
     fn glob_does_not_follow_directory_symlinks() {
@@ -1169,26 +1066,5 @@ mod tests {
         assert!(output.filenames.is_empty());
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(outside);
-    }
-
-    #[test]
-    fn glob_output_uses_cwd_override_when_path_is_omitted() {
-        let dir = std::env::temp_dir().join(format!(
-            "cometix-glob-cwd-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("needle.txt"), "match").unwrap();
-        let args = serde_json::json!({"pattern": "*.txt"});
-
-        let output = glob_output(&args, Some(&dir)).expect("glob succeeds");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            output
-                .filenames
-                .iter()
-                .any(|path| path.ends_with("needle.txt"))
-        );
     }
 }

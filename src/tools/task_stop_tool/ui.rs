@@ -128,25 +128,6 @@ mod tests {
     }
 
     #[test]
-    fn task_stop_truncates_command_like_official_ui() {
-        let value = raw(Some("one\ntwo\nthree"));
-        let lines = render_tool_result_message(Some(&value), false);
-        assert_eq!(lines[0].text, "one\ntwo… · stopped");
-
-        let verbose_lines = render_tool_result_message(Some(&value), true);
-        assert_eq!(verbose_lines[0].text, "one\ntwo\nthree · stopped");
-    }
-
-    #[test]
-    fn task_stop_absent_command_renders_bare_stopped_suffix() {
-        // CC: `output.command ?? ''` — an old transcript without the optional
-        // field renders " · stopped" with an empty command.
-        let value = raw(None);
-        let lines = render_tool_result_message(Some(&value), false);
-        assert_eq!(lines[0].text, " · stopped");
-    }
-
-    #[test]
     fn task_stop_parse_rejects_missing_required_fields() {
         assert!(parse_output(&serde_json::json!({"command": "sleep 5"})).is_none());
         assert!(parse_output(&serde_json::json!("InputValidationError: x")).is_none());

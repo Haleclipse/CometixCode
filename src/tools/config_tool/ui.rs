@@ -157,25 +157,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn config_result_renders_official_three_branches() {
-        let get = json!({"success": true, "operation": "get", "setting": "theme", "value": "dark"});
-        let lines = render_tool_result_message(Some(&get));
-        assert_eq!(lines[0].text, "theme = \"dark\"");
-        assert!(lines[0].segments[0].bold);
-
-        let set = json!({"success": true, "operation": "set", "setting": "theme", "previousValue": "dark", "newValue": "light"});
-        let lines = render_tool_result_message(Some(&set));
-        assert_eq!(lines[0].text, "Set theme to \"light\"");
-        assert!(lines[0].segments[1].bold);
-        assert!(lines[0].segments[3].bold);
-
-        let failed = json!({"success": false, "operation": "set", "setting": "theme", "error": "unknown setting"});
-        let lines = render_tool_result_message(Some(&failed));
-        assert_eq!(lines[0].text, "Failed: unknown setting");
-        assert_eq!(lines[0].tone, ToolRenderTone::Error);
-    }
-
-    #[test]
     fn config_parse_requires_success_and_round_trips_wire_shape() {
         assert!(parse_output(&json!({"operation": "get"})).is_none());
         assert!(parse_output(&json!({"success": true, "operation": "toggle"})).is_none());

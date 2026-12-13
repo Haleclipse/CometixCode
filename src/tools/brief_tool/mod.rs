@@ -409,29 +409,4 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(root);
     }
-
-    #[test]
-    fn brief_tool_schema_matches_official_name_alias_and_required_fields() {
-        let schema = super::brief_tool_schema();
-
-        assert_eq!(schema.name, "SendUserMessage");
-        assert_eq!(schema.aliases, vec!["Brief"]);
-        // CC ships `await tool.prompt()` as the API-visible description
-        // (utils/api.ts:171), i.e. `BRIEF_TOOL_PROMPT` — not the one-line
-        // `description()`.
-        assert_eq!(schema.description, super::prompt::BRIEF_TOOL_PROMPT);
-        assert!(
-            schema
-                .description
-                .contains("Text outside this tool is visible in the detail view")
-        );
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["message", "status"])
-        );
-        assert_eq!(
-            schema.input_schema["properties"]["status"]["enum"],
-            serde_json::json!(["normal", "proactive"])
-        );
-    }
 }

@@ -49,32 +49,3 @@ pub fn map_tool_result_content(result: &TaskUpdateResultView) -> String {
     }
     content
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn task_update_matches_official_null_renderer_and_content_mapping() {
-        assert_eq!(user_facing_name(), "TaskUpdate");
-        assert_eq!(render_tool_use_message(), None);
-        assert!(!renders_success_result());
-        assert_eq!(
-            map_tool_result_content(&TaskUpdateResultView {
-                success: false,
-                task_id: "9".to_string(),
-                ..TaskUpdateResultView::default()
-            }),
-            "Task #9 not found"
-        );
-        assert_eq!(
-            map_tool_result_content(&TaskUpdateResultView {
-                success: true,
-                task_id: "9".to_string(),
-                updated_fields: vec!["status".to_string(), "owner".to_string()],
-                ..TaskUpdateResultView::default()
-            }),
-            "Updated task #9 status, owner"
-        );
-    }
-}

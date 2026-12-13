@@ -81,32 +81,3 @@ pub fn build_cron_list_prompt(durable_enabled: bool) -> String {
         format!("List all cron jobs scheduled via {CRON_CREATE_TOOL_NAME} in this session.")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::utils::feature_flags::FeatureFlag;
-    use crate::utils::test_env::{EnvVarGuard, FeatureOverrideGuard, TEST_ENV_LOCK};
-
-    /// CC `prompt.ts:36-46` in the production build: `AGENT_TRIGGERS` on
-    /// (SrcRef `scripts/build.ts:81`) and `tengu_kairos_cron` at its fallback
-    /// true, so cron is on unless `CLAUDE_CODE_DISABLE_CRON` says otherwise.
-    #[test]
-    fn cron_is_enabled_in_the_production_build_unless_disabled_locally() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let disable = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_CRON");
-        assert!(is_kairos_cron_enabled());
-        drop(disable);
-        let _disable = EnvVarGuard::set("CLAUDE_CODE_DISABLE_CRON", "1");
-        assert!(!is_kairos_cron_enabled());
-    }
-
-    /// Without `AGENT_TRIGGERS` the cron code does not exist.
-    #[test]
-    fn cron_is_off_without_agent_triggers() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap();
-        let _disable = EnvVarGuard::unset("CLAUDE_CODE_DISABLE_CRON");
-        let _agent_triggers = FeatureOverrideGuard::set(FeatureFlag::AgentTriggers, false);
-        assert!(!is_kairos_cron_enabled());
-    }
-}

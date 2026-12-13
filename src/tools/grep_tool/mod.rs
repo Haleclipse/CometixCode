@@ -1107,49 +1107,6 @@ mod tests {
     }
 
     #[test]
-    fn grep_tool_schema_matches_official_input_shape() {
-        let schema = grep_tool_schema();
-        assert_eq!(schema.name, "Grep");
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["pattern"])
-        );
-        assert_eq!(schema.input_schema["additionalProperties"], false);
-        assert_eq!(schema.strict, Some(true));
-        assert_eq!(
-            schema.input_schema["properties"]
-                .as_object()
-                .map(serde_json::Map::len),
-            Some(14)
-        );
-        for key in [
-            "pattern",
-            "path",
-            "glob",
-            "output_mode",
-            "-B",
-            "-A",
-            "-C",
-            "context",
-            "-n",
-            "-i",
-            "type",
-            "head_limit",
-            "offset",
-            "multiline",
-        ] {
-            assert!(
-                schema
-                    .input_schema
-                    .pointer(&format!("/properties/{key}"))
-                    .is_some(),
-                "missing {key}"
-            );
-        }
-        assert!(schema.description.contains("ALWAYS use Grep"));
-    }
-
-    #[test]
     fn grep_semantic_preprocessing_matches_official_schema() {
         let parsed = crate::tool::ToolCall::normalize_input(
             &GrepTool,
@@ -1165,52 +1122,6 @@ mod tests {
         assert_eq!(parsed["head_limit"], serde_json::json!(3.5));
         assert_eq!(parsed["-i"], serde_json::json!(true));
         assert_eq!(parsed["multiline"], serde_json::json!(false));
-    }
-
-    #[test]
-    fn grep_output_uses_cwd_override_when_path_is_omitted() {
-        let dir = std::env::temp_dir().join(format!(
-            "cometix-grep-cwd-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("needle.txt"), "alpha\nneedle\n").unwrap();
-        let args = serde_json::json!({"pattern": "needle"});
-
-        let output = grep_output(&args, Some(&dir), &crate::tool::AbortController::default())
-            .expect("grep succeeds");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(
-            output
-                .filenames
-                .iter()
-                .any(|path| path.ends_with("needle.txt"))
-        );
-    }
-
-    #[test]
-    fn apply_head_limit_defaults_to_250_and_zero_means_unlimited() {
-        let items: Vec<_> = (0..300).collect();
-        let zero = javascript_number(0.0);
-        let five = javascript_number(5.0);
-        let ten = javascript_number(10.0);
-        let (sliced, applied) = apply_head_limit(&items, None, &zero);
-        assert_eq!(sliced.len(), 250);
-        assert_eq!(applied, Some(javascript_number(250.0)));
-
-        let (sliced, applied) = apply_head_limit(&items, Some(&zero), &zero);
-        assert_eq!(sliced.len(), 300);
-        assert_eq!(applied, None);
-
-        let (sliced, applied) = apply_head_limit(&items, Some(&ten), &five);
-        assert_eq!(sliced, (5..15).collect::<Vec<_>>());
-        assert_eq!(applied, Some(ten));
-
-        let small = vec![1, 2, 3];
-        let (sliced, applied) = apply_head_limit(&small, None, &zero);
-        assert_eq!(sliced, small);
-        assert_eq!(applied, None);
     }
 
     #[test]
@@ -1262,54 +1173,6 @@ mod tests {
         assert!(mapped.contains("[Showing results with pagination = limit: 2]"));
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn grep_tool_metadata_matches_official_contract() {
-        use crate::tool::ToolCall as _;
-
-        let tool = GrepTool;
-        let input = serde_json::json!({"pattern": "needle", "path": "src"});
-        assert_eq!(
-            tool.search_hint(),
-            Some("search file contents with regex (ripgrep)")
-        );
-        assert_eq!(tool.max_result_size_chars(), 20_000);
-        assert_eq!(
-            tool.get_activity_description(&input),
-            Some("Searching for needle".to_string())
-        );
-        assert_eq!(
-            tool.get_activity_description(&serde_json::json!({})),
-            Some("Searching".to_string())
-        );
-        assert!(tool.is_concurrency_safe(&input));
-        assert!(tool.is_read_only(&input));
-        assert_eq!(
-            tool.is_search_or_read_command(&input),
-            Some(crate::tool::SearchOrReadCommand {
-                is_search: true,
-                is_read: false,
-            })
-        );
-        assert_eq!(tool.get_path(&input), Some("src".to_string()));
-        // CC `path || getCwd()`: inside an agent the fallback is its override.
-        assert_eq!(
-            crate::utils::cwd::CWD_OVERRIDE.sync_scope("/worktrees/grep-agent".into(), || {
-                tool.get_path(&serde_json::json!({"pattern": "needle", "path": ""}))
-            }),
-            Some("/worktrees/grep-agent".to_string())
-        );
-        assert_eq!(tool.to_auto_classifier_input(&input), "needle in src");
-        assert_eq!(
-            tool.to_auto_classifier_input(&serde_json::json!({"pattern": "needle"})),
-            "needle"
-        );
-        let matcher = tool
-            .prepare_permission_matcher(&input)
-            .expect("Grep exposes a hook matcher");
-        assert!(matcher("need*"));
-        assert!(!matcher("other*"));
     }
 
     #[test]

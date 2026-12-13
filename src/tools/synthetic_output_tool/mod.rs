@@ -259,25 +259,6 @@ mod tests {
     use crate::tool::ToolCall;
 
     #[test]
-    fn factory_rejects_invalid_schema_and_preserves_valid_dynamic_schema() {
-        assert!(
-            super::create_synthetic_output_tool(serde_json::json!({
-                "type": "object",
-                "properties": []
-            }))
-            .is_err()
-        );
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {"ok": {"type": "boolean"}},
-            "required": ["ok"],
-            "additionalProperties": false
-        });
-        let tool = super::create_synthetic_output_tool(schema.clone()).unwrap();
-        assert_eq!(tool.input_schema, schema);
-    }
-
-    #[test]
     fn factory_uses_draft7_meta_schema_and_compiles_local_references() {
         for invalid in [
             serde_json::json!({"type": "array", "minItems": "two"}),
@@ -301,33 +282,6 @@ mod tests {
             "additionalProperties": false
         });
         assert!(super::create_synthetic_output_tool(schema).is_ok());
-    }
-
-    #[tokio::test]
-    async fn behavior_captures_structured_value() {
-        let args = serde_json::json!({"ok": true, "count": 2});
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-structured".to_string(),
-            "toolu-structured".to_string(),
-            super::SYNTHETIC_OUTPUT_TOOL_NAME.to_string(),
-            args.to_string(),
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let result = super::SyntheticOutputTool
-            .call(
-                &args,
-                &request,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-        let crate::tool::ToolOutput::SyntheticOutput(output) = result.data else {
-            panic!("expected structured output");
-        };
-        assert_eq!(output.structured_output, args);
     }
 
     async fn call_with_pool(

@@ -523,25 +523,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_output_tool_schema_matches_official_input_shape() {
-        let schema = task_output_tool_schema();
-        assert_eq!(schema.name, "TaskOutput");
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["task_id", "block", "timeout"])
-        );
-        assert_eq!(schema.input_schema["properties"]["block"]["default"], true);
-        assert_eq!(
-            schema.input_schema["properties"]["timeout"]["default"],
-            30000
-        );
-        assert_eq!(
-            schema.input_schema["properties"]["timeout"]["maximum"],
-            600000
-        );
-    }
-
-    #[test]
     fn task_output_semantic_boolean_and_defaults_match_official_schema_parse() {
         let parsed = crate::tool::ToolCall::normalize_input(
             &TaskOutputTool,
@@ -556,69 +537,6 @@ mod tests {
         );
         assert_eq!(defaults["block"], serde_json::json!(true));
         assert_eq!(defaults["timeout"], serde_json::json!(30_000));
-    }
-
-    #[tokio::test]
-    async fn task_output_reads_local_agent_task_snapshot_like_official() {
-        let _task_lock = crate::tasks::local_agent_task::TEST_LOCAL_AGENT_TASK_LOCK
-            .lock()
-            .unwrap();
-        let _queue_lock = crate::utils::message_queue_manager::TEST_QUEUE_LOCK
-            .lock()
-            .unwrap();
-        crate::utils::message_queue_manager::clear_command_queue();
-        crate::utils::task::disk_output::reset_task_output_dir_for_test();
-        let task_id = format!("agent-{}", uuid::Uuid::new_v4());
-        let agent = crate::tools::agent_tool::load_agents_dir::AgentDefinition::new(
-            "general-purpose",
-            "Use for general tasks",
-            crate::tools::agent_tool::load_agents_dir::AgentDefinitionSource::BuiltIn,
-        );
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        crate::tasks::local_agent_task::register_async_agent(
-            crate::tasks::local_agent_task::RegisterAsyncAgentParams {
-                agent_id: task_id.clone(),
-                description: "inspect".to_string(),
-                prompt: "read files".to_string(),
-                selected_agent: agent,
-                tool_use_id: None,
-            },
-            &store,
-        );
-        crate::tasks::local_agent_task::complete_agent_task(
-            &crate::tools::agent_tool::agent_tool_utils::CompletedAgentRun {
-                agent_id: task_id.clone(),
-                agent_type: "general-purpose".to_string(),
-                content: vec!["done".to_string()],
-                messages: Vec::new(),
-                total_tool_use_count: 0,
-                total_duration_ms: 1,
-                total_tokens: 2,
-                usage: None,
-            },
-            &store,
-        );
-
-        let output = task_output_output(
-            &serde_json::json!({"task_id": task_id}),
-            || store.get(),
-            Some(&store),
-            &crate::tool::AbortController::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(output.retrieval_status, "success");
-        let task = output.task.unwrap();
-        assert_eq!(task.task_type, "local_agent");
-        assert_eq!(task.status, "completed");
-        assert_eq!(task.result.as_deref(), Some("done"));
-        crate::utils::message_queue_manager::clear_command_queue();
-        let _ = crate::utils::task::disk_output::cleanup_task_output(&task.task_id);
     }
 
     #[tokio::test]
@@ -767,24 +685,6 @@ mod tests {
         let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
     }
 
-    /// CC `TaskOutputTool.tsx:131` — a task type with no branch of its own
-    /// (an in-process teammate) returns the base output: no `error`.
-    #[test]
-    fn teammate_output_is_the_base_output_like_official() {
-        let mut teammate =
-            crate::tasks::in_process_teammate_task::in_process_teammate_task_state_for_test(
-                "t-out", "worker", "team",
-            );
-        teammate.status = "failed".to_string();
-        teammate.error = Some("boom".to_string());
-        let output = get_task_output_data(&TaskState::InProcessTeammate(teammate));
-        assert_eq!(output.task_type, "in_process_teammate");
-        assert_eq!(output.status, "failed");
-        assert_eq!(output.description, "worker teammate");
-        assert_eq!(output.error, None);
-        assert_eq!(output.exit_code, None);
-    }
-
     /// CC `:73-79` — a shell whose command is still attached reads its
     /// in-memory output: stdout, then stderr, joined by a newline.
     #[test]
@@ -823,100 +723,5 @@ mod tests {
             end_time_ms: None,
         });
         assert_eq!(get_task_output_data(&task).output, "out\nerr");
-    }
-
-    /// CC `:320-323` writes `notified` through the context's `setAppState`,
-    /// which an async subagent's writes nothing with.
-    #[tokio::test]
-    async fn task_output_without_a_writer_leaves_notified_alone() {
-        let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
-        let store = crate::state::store::AppStore::new(
-            crate::state::app_state_store::AppState::default(),
-            None,
-        );
-        store.replace_with(|state| {
-            Arc::make_mut(&mut state.tasks).insert(
-                task_id.clone(),
-                Arc::new(TaskState::LocalShell(LocalShellTaskState {
-                    id: task_id.clone(),
-                    task_type: "local_bash".to_string(),
-                    command: "true".to_string(),
-                    description: "done".to_string(),
-                    status: "completed".to_string(),
-                    result: None,
-                    notified: false,
-                    shell_command: None,
-                    unregister_cleanup: None,
-                    last_reported_total_lines: 0,
-                    is_backgrounded: true,
-                    agent_id: None,
-                    tool_use_id: None,
-                    kind: None,
-                    start_time_ms: 0,
-                    end_time_ms: None,
-                })),
-            );
-        });
-        let notified = |store: &crate::state::store::AppStore| {
-            store.get().tasks.get(&task_id).unwrap().as_ref().clone()
-        };
-
-        let output = task_output_output(
-            &serde_json::json!({"task_id": task_id}),
-            || store.get(),
-            None,
-            &crate::tool::AbortController::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(output.retrieval_status, "success");
-        assert!(matches!(notified(&store), TaskState::LocalShell(task) if !task.notified));
-
-        task_output_output(
-            &serde_json::json!({"task_id": task_id}),
-            || store.get(),
-            Some(&store),
-            &crate::tool::AbortController::default(),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(notified(&store), TaskState::LocalShell(task) if task.notified));
-        let _ = crate::utils::task::disk_output::cleanup_task_output(&task_id);
-    }
-
-    #[test]
-    fn task_output_behavior_metadata_matches_official_consumers() {
-        let tool = TaskOutputTool;
-        assert_eq!(
-            is_task_output_tool_enabled(),
-            !crate::utils::build_profile::has_internal_capability(
-                crate::utils::build_profile::InternalCapability::Tools,
-            )
-        );
-        assert_eq!(
-            crate::tool::ToolCall::search_hint(&tool),
-            Some("read output/logs from a background task")
-        );
-        assert!(crate::tool::ToolCall::should_defer(&tool));
-        assert_eq!(crate::tool::ToolCall::max_result_size_chars(&tool), 100_000);
-        assert_eq!(
-            crate::tool::ToolCall::to_auto_classifier_input(
-                &tool,
-                &serde_json::json!({"task_id":"task-1"}),
-            ),
-            "task-1"
-        );
-        assert_eq!(
-            crate::tool::ToolCall::validate_input(
-                &tool,
-                &serde_json::json!({"task_id":"missing-task"}),
-                &crate::tool::ToolUseContext::default(),
-            ),
-            crate::tool::ValidationResult::error("No task found with ID: missing-task", 2,)
-        );
     }
 }

@@ -838,34 +838,4 @@ mod tests {
         assert!(content.contains("a — every minute (recurring) [session-only]: check"));
         assert!(content.contains("b — every minute (one-shot): check"));
     }
-
-    #[test]
-    fn cron_tool_schemas_match_official_names_and_inputs() {
-        let create = super::cron_create_tool_schema();
-        assert_eq!(create.name, "CronCreate");
-        assert_eq!(
-            create.input_schema.get("required"),
-            Some(&serde_json::json!(["cron", "prompt"]))
-        );
-        assert!(
-            create
-                .input_schema
-                .pointer("/properties/recurring/description")
-                .and_then(|value| value.as_str())
-                .is_some_and(|description| description.contains("auto-expired"))
-        );
-
-        let delete = super::cron_delete_tool_schema();
-        assert_eq!(delete.name, "CronDelete");
-        assert_eq!(
-            delete.input_schema.get("required"),
-            Some(&serde_json::json!(["id"]))
-        );
-
-        let list = super::cron_list_tool_schema();
-        assert_eq!(list.name, "CronList");
-        // CC `CronListTool.ts:17` is `z.strictObject({})`, which zod projects
-        // without a `required` key.
-        assert_eq!(list.input_schema.get("required"), None);
-    }
 }

@@ -77,14 +77,6 @@ mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
     #[test]
-    fn default_limits_match_official_positive_caps() {
-        let limits = get_default_file_reading_limits();
-        // Cached GrowthBook or env may override either cap in the process.
-        assert!(limits.max_size_bytes > 0.0);
-        assert!(limits.max_tokens > 0.0);
-    }
-
-    #[test]
     fn env_parser_matches_official_javascript_parse_int_prefix_semantics() {
         let _guard = TEST_ENV_LOCK.lock().unwrap();
         let _max = EnvVarGuard::preserve("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS");

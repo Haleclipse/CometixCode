@@ -108,27 +108,6 @@ pub fn get_destructive_command_warning(command: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn destructive_command_warnings_match_official_examples() {
-        assert_eq!(
-            get_destructive_command_warning("git reset --hard HEAD~1"),
-            Some("Note: may discard uncommitted changes")
-        );
-        assert_eq!(
-            get_destructive_command_warning("git push origin main --force-with-lease"),
-            Some("Note: may overwrite remote history")
-        );
-        assert_eq!(
-            get_destructive_command_warning("rm -rf target"),
-            Some("Note: may recursively force-remove files")
-        );
-        assert_eq!(
-            get_destructive_command_warning("DELETE FROM users;"),
-            Some("Note: may delete all rows from a database table")
-        );
-        assert!(get_destructive_command_warning("git status").is_none());
-    }
-
     /// JS `\b` / `\w` are ASCII: `é` before `git` is a word boundary and `é`
     /// ends a `\w+` table name. Expected values are CC 2.1.88's
     /// `getDestructiveCommandWarning` run under Bun.

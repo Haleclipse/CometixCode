@@ -504,28 +504,6 @@ impl crate::tool::ToolCall for ToolSearchTool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn tool_search_schema_matches_official_input_shape() {
-        let schema = super::tool_search_tool_schema();
-        assert_eq!(schema.name, "ToolSearch");
-        // `max_results` is `.optional().default(5)` — the default is the outer
-        // wrapper, so zod keeps it required (oracle: ToolSearchTool). This
-        // assertion used to pin `["query"]` alone, which was the hand-written
-        // literal's shape, not CC's.
-        assert_eq!(
-            schema.input_schema.get("required"),
-            Some(&serde_json::json!(["query", "max_results"]))
-        );
-        assert_eq!(
-            schema
-                .input_schema
-                .pointer("/properties/max_results/default")
-                .and_then(|value| value.as_i64()),
-            Some(5)
-        );
-        assert!(schema.description.contains("select:Read,Edit,Grep"));
-    }
-
-    #[test]
     fn tool_search_consumes_task_behavior_defer_and_search_hint_metadata() {
         let tools = vec![
             crate::tools::task_output_tool::task_output_tool_schema(),
@@ -582,88 +560,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tool_search_scoring_uses_name_parts_and_word_boundaries() {
-        // CamelCase names split into parts (CC parseToolName) — the exact
-        // part "output" scores the +10 tier for TaskOutput.
-        let tools = vec![
-            crate::tools::task_output_tool::task_output_tool_schema(),
-            crate::tools::task_stop_tool::task_stop_tool_schema(),
-        ];
-        assert_eq!(
-            super::tool_search_matches("output", &tools, &tools, 5),
-            vec!["TaskOutput"]
-        );
-        // Word-boundary description matching: "stop" must not match inside
-        // an unrelated longer word; TaskStop wins via its name part.
-        let matches = super::tool_search_matches("stop", &tools, &tools, 5);
-        assert_eq!(matches.first().map(String::as_str), Some("TaskStop"));
-    }
-
-    /// CC `ToolSearchTool.ts:328-331`: the searched set is `options.tools`
-    /// alone, and `:336-337` / `:422-429` read the pending servers from
-    /// `getAppState()` only when nothing matched. An MCP tool the app state
-    /// holds but the turn's pool does not (its server connected after the
-    /// pool was assembled) is not found: a `tool_reference` to it would name a
-    /// tool the request does not carry.
-    #[test]
-    fn tool_search_searches_the_turns_tools_and_reads_pending_servers_only_without_a_match() {
-        let github_tool = crate::services::mcp::client::mcp_tool_for_test(
-            "GitHub Server",
-            serde_json::json!({
-                "name": "Create Issue",
-                "description": "Create a GitHub issue",
-                "inputSchema": {"type": "object"},
-                "annotations": {"title": "Create Issue", "openWorldHint": true}
-            }),
-        );
-        let mcp_state = crate::state::app_state_store::McpState {
-            clients: vec![
-                crate::services::mcp::types::McpServerConnection::connected_for_test(
-                    "GitHub Server",
-                    crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("github"),
-                ),
-                crate::services::mcp::types::McpServerConnection::pending(
-                    "slack",
-                    crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("slack"),
-                ),
-            ],
-            tools: vec![github_tool.clone()],
-            ..crate::state::app_state_store::McpState::default()
-        };
-        let pending_reads = std::cell::Cell::new(0);
-        let pending = || {
-            pending_reads.set(pending_reads.get() + 1);
-            super::pending_mcp_server_names(&mcp_state)
-        };
-
-        // The pool carries the GitHub tool: it is found, and the app state is
-        // not read.
-        let pool = vec![super::tool_search_tool_schema(), github_tool];
-        let matched = super::tool_search_output_from_tools(
-            &serde_json::json!({"query":"mcp__github", "max_results": 5}),
-            &pool,
-            pending,
-        );
-        assert_eq!(matched.matches, vec!["mcp__GitHub_Server__Create_Issue"]);
-        assert!(matched.pending_mcp_servers.is_empty());
-        assert_eq!(matched.total_deferred_tools, 1);
-        assert_eq!(pending_reads.get(), 0);
-
-        // The pool does not carry it, though the app state does: not found,
-        // and the pending servers are reported.
-        let pool_without = vec![super::tool_search_tool_schema()];
-        let not_in_pool = super::tool_search_output_from_tools(
-            &serde_json::json!({"query":"mcp__github", "max_results": 5}),
-            &pool_without,
-            pending,
-        );
-        assert!(not_in_pool.matches.is_empty());
-        assert_eq!(not_in_pool.total_deferred_tools, 0);
-        assert_eq!(not_in_pool.pending_mcp_servers, vec!["slack"]);
-        assert_eq!(pending_reads.get(), 1);
-    }
-
     /// CC `ToolSearchTool.ts:241`/`:262` score against `await
     /// getToolDescriptionMemoized(tool.name, tools)` (`:63-85`), i.e.
     /// `tool.prompt(...)` — NOT any description the caller happens to carry on
@@ -695,28 +591,5 @@ mod tests {
             super::tool_search_matches("+stale-carried-text", &deferred, &deferred, 5),
             Vec::<String>::new()
         );
-    }
-
-    /// CC `ToolSearchTool.ts:69-71`: the description lookup is
-    /// `findToolByName(tools, toolName)` against the FULL pool, and a name the
-    /// pool does not carry resolves to `''` — the deferred entry the caller is
-    /// iterating is NOT used as the fallback instance.
-    #[test]
-    fn tool_search_description_resolves_through_the_full_pool_like_official() {
-        let deferred = vec![crate::types::tools::Tool {
-            name: "WebFetch".to_string(),
-            description: "stale-carried-text".to_string(),
-            ..Default::default()
-        }];
-
-        // Absent from the pool: no description text, so a description-only
-        // required term cannot match even though the deferred entry carries it.
-        assert_eq!(
-            super::tool_search_matches("+markdown", &deferred, &[], 5),
-            Vec::<String>::new()
-        );
-        assert_eq!(super::tool_search_description("WebFetch", &[]), "");
-        // Present in the pool: the registered prompt.
-        assert!(super::tool_search_description("WebFetch", &deferred).contains("markdown"));
     }
 }

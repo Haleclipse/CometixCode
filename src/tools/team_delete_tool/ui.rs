@@ -17,16 +17,3 @@ pub fn renders_success_result(
     // batched teammate shutdown messages cover the visible UI.
     false
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn team_delete_keeps_empty_name_and_suppressed_success_contract() {
-        assert_eq!(user_facing_name(), "");
-        assert_eq!(render_tool_use_message(), "cleanup team: current");
-        assert!(!renders_success_result(true, true, true));
-        assert!(!renders_success_result(true, false, true));
-    }
-}

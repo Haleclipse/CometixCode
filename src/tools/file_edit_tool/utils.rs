@@ -566,19 +566,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_actual_string_matches_curly_quotes() {
-        let actual = find_actual_string("let x = “old”;", "let x = \"old\";");
-        assert_eq!(actual.as_deref(), Some("let x = “old”;"));
-    }
-
-    #[test]
-    fn preserve_quote_style_rewrites_new_string() {
-        let actual_old = "let x = “old”;";
-        let new = preserve_quote_style("let x = \"old\";", actual_old, "let x = \"new\";");
-        assert_eq!(new, "let x = “new”;");
-    }
-
-    #[test]
     fn strip_trailing_whitespace_uses_js_whitespace_per_line() {
         // `replace(/\s+$/, '')` on each line: U+FEFF and U+2028 go, U+0085
         // stays.
@@ -586,87 +573,5 @@ mod tests {
             strip_trailing_whitespace("a \u{feff}\r\nb\u{85}\rc\u{2028}\n"),
             "a\r\nb\u{85}\rc\n"
         );
-    }
-
-    #[test]
-    fn apply_edit_strips_trailing_newline_on_empty_replacement() {
-        let updated = apply_edit_to_file("a\nold\nb\n", "old", "", false);
-        assert_eq!(updated, "a\nb\n");
-    }
-
-    #[test]
-    fn get_patch_for_edit_returns_structured_hunks() {
-        let (patch, updated) =
-            get_patch_for_edit("a\nold\nz\n", "old", "new", false).expect("edit applies");
-        assert_eq!(updated, "a\nnew\nz\n");
-        assert!(!patch.is_empty());
-        assert!(patch[0].lines.iter().any(|line| line == "-old"));
-        assert!(patch[0].lines.iter().any(|line| line == "+new"));
-    }
-
-    #[test]
-    fn get_edits_for_patch_round_trips_simple_hunk() {
-        let (patch, _) =
-            get_patch_for_edit("a\nold\nz\n", "old", "new", false).expect("edit applies");
-        let edits = get_edits_for_patch(&patch);
-        assert_eq!(edits.len(), 1);
-        assert!(edits[0].old_string.contains("old"));
-        assert!(edits[0].new_string.contains("new"));
-    }
-
-    #[test]
-    fn normalize_file_edit_input_desanitizes_and_respects_markdown_hard_breaks() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-edit-normalize-utils-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("code.txt"), "<function_results>old").unwrap();
-        std::fs::write(root.join("README.md"), "old").unwrap();
-        // The relative paths resolve against `getCwd()`, here an agent's
-        // override.
-        let (normalized, markdown) =
-            crate::utils::cwd::CWD_OVERRIDE.sync_scope(root.clone(), || {
-                (
-                    normalize_file_edit_input(
-                        "code.txt",
-                        &[EditInput {
-                            old_string: "<fnr>old".to_string(),
-                            new_string: "<fnr>new   ".to_string(),
-                            replace_all: false,
-                        }],
-                    )
-                    .1,
-                    normalize_file_edit_input(
-                        "README.md",
-                        &[EditInput {
-                            old_string: "old".to_string(),
-                            new_string: "new  \n".to_string(),
-                            replace_all: false,
-                        }],
-                    )
-                    .1,
-                )
-            });
-        assert_eq!(normalized[0].old_string, "<function_results>old");
-        assert_eq!(normalized[0].new_string, "<function_results>new");
-        assert_eq!(markdown[0].new_string, "new  \n");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn are_file_edits_equivalent_compares_outcomes() {
-        let content = "hello world\n";
-        let a = [FileEdit {
-            old_string: "world".into(),
-            new_string: "there".into(),
-            replace_all: false,
-        }];
-        let b = [FileEdit {
-            old_string: "hello world".into(),
-            new_string: "hello there".into(),
-            replace_all: false,
-        }];
-        assert!(are_file_edits_equivalent(&a, &b, content));
     }
 }

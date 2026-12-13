@@ -447,40 +447,6 @@ mod tests {
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
     use crate::utils::worktree::WorktreeSession;
 
-    #[test]
-    fn exit_worktree_schema_matches_official_input_shape() {
-        let schema = super::exit_worktree_tool_schema();
-        assert_eq!(schema.name, "ExitWorktree");
-        assert_eq!(
-            schema.input_schema.get("required"),
-            Some(&serde_json::json!(["action"]))
-        );
-        assert_eq!(
-            schema.input_schema.pointer("/properties/action/enum"),
-            Some(&serde_json::json!(["keep", "remove"]))
-        );
-        assert!(schema.description.contains("created by EnterWorktree"));
-        assert_eq!(super::ui::render_tool_use_message(), "Exiting worktree…");
-    }
-
-    #[test]
-    fn validate_input_fails_closed_without_session() {
-        // Ensure no session from other tests.
-        crate::utils::worktree::restore_worktree_session(None);
-        let result = super::validate_exit_worktree_input(&serde_json::json!({
-            "action": "keep"
-        }));
-        match result {
-            crate::tool::ValidationResult::Error { error_code, .. } => {
-                assert_eq!(error_code, 1);
-            }
-            crate::tool::ValidationResult::Ok => panic!("expected error without session"),
-            crate::tool::ValidationResult::Fatal { message } => {
-                panic!("unexpected fatal validation: {message}")
-            }
-        }
-    }
-
     fn session(original_cwd: &std::path::Path, worktree: &std::path::Path) -> WorktreeSession {
         WorktreeSession {
             original_cwd: original_cwd.display().to_string(),

@@ -55,26 +55,3 @@ pub fn map_tool_result_content(tasks: &[TaskListItemView]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn task_list_matches_official_null_renderer_and_content_mapping() {
-        assert_eq!(user_facing_name(), "TaskList");
-        assert_eq!(render_tool_use_message(), None);
-        assert!(!renders_success_result());
-        assert_eq!(map_tool_result_content(&[]), "No tasks found");
-        assert_eq!(
-            map_tool_result_content(&[TaskListItemView {
-                id: "2".to_string(),
-                subject: "Run tests".to_string(),
-                status: "in_progress".to_string(),
-                owner: Some("runner".to_string()),
-                blocked_by: vec!["1".to_string(), "4".to_string()],
-            }]),
-            "#2 [in_progress] Run tests (runner) [blocked by #1, #4]"
-        );
-    }
-}

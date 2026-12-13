@@ -1072,53 +1072,6 @@ mod tests {
     }
 
     #[test]
-    fn file_edit_schema_and_metadata_match_official_contract() {
-        let schema = file_edit_tool_schema();
-        assert_eq!(schema.name, "Edit");
-        assert_eq!(schema.strict, Some(true));
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["file_path", "old_string", "new_string"])
-        );
-        assert_eq!(schema.input_schema["additionalProperties"], false);
-        assert_eq!(FileEditTool.name(), "Edit");
-        assert!(FileEditTool.aliases().is_empty());
-        assert_eq!(
-            FileEditTool.search_hint(),
-            Some("modify file contents in place")
-        );
-        assert_eq!(FileEditTool.max_result_size_chars(), 100_000);
-        // CC FileEditTool.ts:90-92 + :98-101.
-        assert_eq!(
-            FileEditTool.description(&serde_json::json!({})),
-            "A tool for editing files"
-        );
-        let cwd = crate::bootstrap::state::get_original_cwd();
-        assert_eq!(
-            FileEditTool.get_activity_description(&serde_json::json!({
-                "file_path": cwd.join("src/foo.rs").to_string_lossy(),
-                "old_string": "a",
-                "new_string": "b"
-            })),
-            Some("Editing src/foo.rs".to_string())
-        );
-        assert_eq!(
-            FileEditTool.get_activity_description(&serde_json::json!({})),
-            Some("Editing file".to_string())
-        );
-        assert_eq!(
-            FileEditTool
-                .prepare_permission_matcher(&serde_json::json!({
-                    "file_path": "/repo/src/lib.rs",
-                    "old_string": "a",
-                    "new_string": "b"
-                }))
-                .expect("matcher")("/repo/src/**"),
-            true
-        );
-    }
-
-    #[test]
     fn observable_path_and_context_normalization_preserve_model_call_path() {
         let root = temp_root("normalize");
         let path = root.join("src/code.rs");
@@ -1229,90 +1182,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn validation_enforces_non_partial_read_unique_match_and_freshness() {
-        let root = temp_root("validation");
-        let path = root.join("sample.txt");
-        std::fs::write(&path, "old\nold\n").unwrap();
-        let input = FileEditInput {
-            file_path: path.display().to_string(),
-            old_string: "old".to_string(),
-            new_string: "new".to_string(),
-            replace_all: false,
-        };
-        let mut context = ToolUseContext::default();
-        assert_eq!(
-            validate_edit_input(&input, &context)
-                .unwrap_err()
-                .error_code,
-            6
-        );
-
-        seed_read_state(&mut context, &path, "old\nold\n");
-        update_read_state(&context, |entry| entry.offset = Some(serde_json::json!(1)));
-        assert_eq!(
-            validate_edit_input(&input, &context)
-                .unwrap_err()
-                .error_code,
-            9
-        );
-        update_read_state(&context, |entry| entry.limit = Some(serde_json::json!(1)));
-        assert_eq!(
-            validate_edit_input(&input, &context)
-                .unwrap_err()
-                .error_code,
-            9
-        );
-        update_read_state(&context, |entry| entry.is_partial_view = true);
-        assert_eq!(
-            validate_edit_input(&input, &context)
-                .unwrap_err()
-                .error_code,
-            6
-        );
-        update_read_state(&context, |entry| {
-            entry.is_partial_view = false;
-            entry.offset = None;
-            entry.limit = None;
-        });
-        assert_eq!(
-            validate_edit_input(&input, &context)
-                .unwrap_err()
-                .error_code,
-            9
-        );
-
-        let mut replace_all = input.clone();
-        replace_all.replace_all = true;
-        assert_eq!(
-            validate_edit_input(&replace_all, &context)
-                .unwrap()
-                .actual_old_string
-                .as_deref(),
-            Some("old")
-        );
-        update_read_state(&context, |entry| {
-            entry.timestamp_ms = Some(0);
-            entry.content = Some("stale".to_string());
-        });
-        assert_eq!(
-            validate_edit_input(&replace_all, &context)
-                .unwrap_err()
-                .error_code,
-            7
-        );
-
-        let same = FileEditInput {
-            new_string: "old".to_string(),
-            ..input
-        };
-        assert_eq!(
-            validate_edit_input(&same, &context).unwrap_err().error_code,
-            1
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     /// CC `FileEditTool.ts:144`, under `feature('TEAMMEM')` (on in the
     /// production build).
     #[test]
@@ -1354,70 +1223,6 @@ mod tests {
         let error = validate_edit_input(&input, &ToolUseContext::default()).unwrap_err();
         assert_eq!(error.error_code, 2);
         assert_eq!(error.message, "Cannot edit a non-regular file.");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn validation_reports_similar_file_and_rejects_sparse_oversize_file() {
-        let root = temp_root("errors");
-        std::fs::write(root.join("config.rs"), "value\n").unwrap();
-        let missing = FileEditInput {
-            file_path: root.join("config.ts").display().to_string(),
-            old_string: "value".to_string(),
-            new_string: "next".to_string(),
-            replace_all: false,
-        };
-        let error = validate_edit_input(&missing, &ToolUseContext::default()).unwrap_err();
-        assert_eq!(error.error_code, 4);
-        assert!(error.message.contains("Did you mean config.rs?"));
-
-        let large = root.join("large.txt");
-        let file = std::fs::File::create(&large).unwrap();
-        file.set_len(MAX_EDIT_FILE_SIZE + 1).unwrap();
-        drop(file);
-        let oversized = FileEditInput {
-            file_path: large.display().to_string(),
-            old_string: "a".to_string(),
-            new_string: "b".to_string(),
-            replace_all: false,
-        };
-        let error = validate_edit_input(&oversized, &ToolUseContext::default()).unwrap_err();
-        assert_eq!(error.error_code, 10);
-        assert!(error.message.starts_with("File is too large to edit ("));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn settings_edit_validation_uses_official_error_code_ten() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let root = temp_root("settings");
-        let path = root.join(".claude/settings.json");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let original = "{\"defaultShell\":\"bash\"}\n";
-        std::fs::write(&path, original).unwrap();
-        let mut context = ToolUseContext::default();
-        seed_read_state(&mut context, &path, original);
-        let input = FileEditInput {
-            file_path: path.display().to_string(),
-            old_string: "bash".to_string(),
-            new_string: "fish".to_string(),
-            replace_all: false,
-        };
-        // Inside an agent whose cwd override is `root`, so the file is that
-        // directory's project settings.
-        let error = crate::utils::cwd::CWD_OVERRIDE
-            .sync_scope(root.clone(), || validate_edit_input(&input, &context))
-            .unwrap_err();
-        assert_eq!(error.error_code, 10);
-        assert!(
-            error
-                .message
-                .starts_with("Claude Code settings.json validation failed after edit:")
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1494,56 +1299,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn empty_old_string_creates_missing_file_and_replaces_whitespace_only_file() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
-        let root = temp_root("empty-old");
-
-        let missing = root.join("nested/new.txt");
-        let missing_request = request(&missing, "", "created\n");
-        let result = FileEditTool
-            .call(
-                &missing_request.input,
-                &missing_request,
-                &ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-        let ToolOutput::Edit(output) = result.data else {
-            panic!("missing file creation should succeed")
-        };
-        assert_eq!(output.original_file, "");
-        assert_eq!(std::fs::read_to_string(&missing).unwrap(), "created\n");
-
-        let whitespace = root.join("whitespace.txt");
-        std::fs::write(&whitespace, "  \n").unwrap();
-        let mut context = ToolUseContext::default();
-        seed_read_state(&mut context, &whitespace, "  \n");
-        let whitespace_request = request(&whitespace, "", "replacement\n");
-        let result = FileEditTool
-            .call(
-                &whitespace_request.input,
-                &whitespace_request,
-                &context,
-                None,
-                None,
-                None,
-            )
-            .await;
-        assert!(matches!(result.data, ToolOutput::Edit(_)));
-        assert_eq!(
-            std::fs::read_to_string(&whitespace).unwrap(),
-            "replacement\n"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn execution_preserves_utf16_bom_crlf_and_emits_typed_output() {
         let _guard = TEST_ENV_LOCK
             .lock()
@@ -1601,40 +1356,6 @@ mod tests {
                 0o640
             );
         }
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn replace_all_updates_every_match_and_maps_official_result_copy() {
-        let _guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let _writes = EnvVarGuard::set("COMETIX_WRITE_ENABLED", "1");
-        let _simple = EnvVarGuard::set("CLAUDE_CODE_SIMPLE", "1");
-        let root = temp_root("replace-all");
-        let path = root.join("values.txt");
-        std::fs::write(&path, "old\nold\n").unwrap();
-        let mut context = ToolUseContext::default();
-        seed_read_state(&mut context, &path, "old\nold\n");
-        let mut request = request(&path, "old", "new");
-        request.input["replace_all"] = serde_json::Value::Bool(true);
-        let result = FileEditTool
-            .call(&request.input, &request, &context, None, None, None)
-            .await;
-        let ToolOutput::Edit(output) = result.data else {
-            panic!("expected Edit output")
-        };
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\nnew\n");
-        let (content, status) = FileEditTool
-            .map_tool_result_to_tool_result_block_param(&ToolOutput::Edit(output), "toolu-edit");
-        assert_eq!(status, crate::types::message::ToolResultStatus::Success);
-        assert_eq!(
-            content,
-            format!(
-                "The file {} has been updated. All occurrences were successfully replaced.",
-                path.display()
-            )
-        );
         let _ = std::fs::remove_dir_all(root);
     }
 

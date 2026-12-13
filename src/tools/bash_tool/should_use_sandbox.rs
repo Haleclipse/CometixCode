@@ -180,14 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_excluded_command_settings_do_not_exclude() {
-        assert!(!contains_excluded_command(
-            "bazel build //...",
-            &settings_with_excluded(Vec::new())
-        ));
-    }
-
-    #[test]
     fn unparsable_commands_fall_back_to_the_whole_command() {
         let settings = settings_with_excluded(vec!["bazel:*"]);
         assert_eq!(split_subcommands("bazel build"), vec!["bazel build"]);

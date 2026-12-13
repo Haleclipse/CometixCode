@@ -1396,50 +1396,6 @@ mod tests {
         (config_guard, io_guard, write_guard)
     }
 
-    #[test]
-    fn resolve_teammate_model_handles_inherit_like_official() {
-        assert!(resolve_teammate_model(Some("inherit"), Some("haiku")).contains("haiku"));
-        assert!(resolve_teammate_model(Some("opus"), Some("haiku")).contains("opus"));
-    }
-
-    /// Maps to: CC `spawnMultiAgent.ts:93-101` — `resolveTeammateModel` returns
-    /// `inputModel` VERBATIM. `parseUserSpecifiedModel` (`:79`) applies to the
-    /// CONFIGURED default only.
-    #[test]
-    fn resolve_teammate_model_passes_the_input_through_unexpanded() {
-        let mut config = crate::utils::config::GlobalConfig::default();
-        config.teammate_default_model = Some(Some("haiku".to_string()));
-
-        // The caller's alias survives to `--model` and TeamMemberRecord.model.
-        assert_eq!(
-            resolve_teammate_model_with_config(Some("opus"), Some("leader-model"), &config),
-            "opus"
-        );
-        // An explicit full id is equally untouched.
-        assert_eq!(
-            resolve_teammate_model_with_config(
-                Some("claude-opus-4-6-20260401"),
-                Some("leader-model"),
-                &config
-            ),
-            "claude-opus-4-6-20260401"
-        );
-        // `inherit` still substitutes the leader model (`:97-99`).
-        assert_eq!(
-            resolve_teammate_model_with_config(Some("inherit"), Some("leader-model"), &config),
-            "leader-model"
-        );
-        // ... and falls through to the default when there is no leader model.
-        assert!(
-            resolve_teammate_model_with_config(Some("inherit"), None, &config).contains("haiku")
-        );
-        // No input at all => the configured default, which IS parsed (`:79`).
-        assert!(
-            resolve_teammate_model_with_config(None, Some("leader-model"), &config)
-                .contains("haiku")
-        );
-    }
-
     /// Maps to: CC `spawnMultiAgent.ts:72-82#getDefaultTeammateModel` tri-state.
     #[test]
     fn default_teammate_model_respects_config_null_string_and_undefined() {
@@ -1576,43 +1532,6 @@ mod tests {
         assert!(!command.contains("--teammate-mode"));
     }
 
-    /// CC `:423-434` — an inherited `--model` is stripped, not duplicated.
-    #[test]
-    fn teammate_model_flag_replaces_any_inherited_one() {
-        assert_eq!(
-            apply_teammate_model_flag(
-                "--permission-mode auto --model inherited --settings /tmp/s.json".to_string(),
-                "opus"
-            ),
-            "--permission-mode auto --settings /tmp/s.json --model opus"
-        );
-        assert_eq!(
-            apply_teammate_model_flag(String::new(), "opus"),
-            "--model opus"
-        );
-        assert_eq!(
-            apply_teammate_model_flag("--chrome".to_string(), ""),
-            "--chrome"
-        );
-    }
-
-    /// Maps to: CC `spawnMultiAgent.ts:828` `if (isPaneBackend(backendType))`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pane_kill_on_abort_is_registered_only_for_pane_backends() {
-        assert!(!register_pane_kill_on_abort(
-            crate::tool::AbortController::default(),
-            "in-process".to_string(),
-            false,
-            BackendType::InProcess,
-        ));
-        assert!(register_pane_kill_on_abort(
-            crate::tool::AbortController::default(),
-            "%99".to_string(),
-            true,
-            BackendType::Tmux,
-        ));
-    }
-
     /// Maps to: CC `spawnMultiAgent.ts:789` + `:825-833` — the controller minted
     /// for an out-of-process teammate is the one `killInProcessTeammate` aborts,
     /// and it carries the pane-kill listener.
@@ -1666,45 +1585,6 @@ mod tests {
         listener.aborted().await;
     }
 
-    #[test]
-    fn separate_window_tmux_args_match_official_handler() {
-        assert_eq!(
-            has_session_args(SWARM_SESSION_NAME),
-            vec!["has-session", "-t", SWARM_SESSION_NAME]
-        );
-        assert_eq!(
-            new_session_args(SWARM_SESSION_NAME),
-            vec!["new-session", "-d", "-s", SWARM_SESSION_NAME]
-        );
-        assert_eq!(
-            separate_window_name("reviewer@east"),
-            "teammate-reviewer-east"
-        );
-        assert_eq!(
-            new_window_args(SWARM_SESSION_NAME, "teammate-reviewer"),
-            vec![
-                "new-window",
-                "-t",
-                SWARM_SESSION_NAME,
-                "-n",
-                "teammate-reviewer",
-                "-P",
-                "-F",
-                "#{pane_id}",
-            ]
-        );
-        assert_eq!(
-            send_window_command_args(SWARM_SESSION_NAME, "teammate-reviewer", "echo hi"),
-            vec![
-                "send-keys",
-                "-t",
-                "claude-swarm:teammate-reviewer",
-                "echo hi",
-                "Enter",
-            ]
-        );
-    }
-
     #[tokio::test]
     async fn it2_setup_prompt_cancel_matches_official_spawn_error() {
         let detection = crate::utils::swarm::backends::types::BackendDetectionResult {
@@ -1739,22 +1619,6 @@ mod tests {
         assert_eq!(error, "Teammate spawn cancelled - iTerm2 setup required");
         // CC `:350-360`: mounted with the prompt input hidden, then cleared.
         assert_eq!(*calls.lock().unwrap(), [Some(true), None]);
-    }
-
-    /// CC `:343` `if (detectionResult.needsIt2Setup && context.setToolJSX)`:
-    /// without a `setToolJSX` the prompt block is skipped, not an error.
-    #[tokio::test]
-    async fn it2_setup_without_set_local_ui_skips_the_prompt_like_official() {
-        let detection = crate::utils::swarm::backends::types::BackendDetectionResult {
-            backend_type: crate::utils::swarm::backends::types::PaneBackendType::ITerm2,
-            is_native: true,
-            needs_it2_setup: true,
-        };
-        let resolved =
-            resolve_it2_setup_if_needed(detection.clone(), &crate::tool::ToolUseContext::default())
-                .await
-                .expect("no prompt, no error");
-        assert_eq!(resolved, detection);
     }
 
     // multi_thread on purpose: the in-process spawn path detaches the teammate

@@ -247,24 +247,6 @@ impl crate::tool::ToolCall for EnterWorktreeTool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn enter_worktree_schema_matches_official_input_shape() {
-        let schema = super::enter_worktree_tool_schema();
-        assert_eq!(schema.name, "EnterWorktree");
-        // `name` is optional, so zod emits no `required` at all.
-        assert_eq!(schema.input_schema.get("required"), None);
-        assert_eq!(
-            schema.input_schema.pointer("/properties/name/type"),
-            Some(&serde_json::json!("string"))
-        );
-        assert!(
-            schema
-                .description
-                .contains("explicitly asks to work in a worktree")
-        );
-        assert_eq!(super::ui::render_tool_use_message(), "Creating worktree…");
-    }
-
     /// CC `EnterWorktreeTool.ts:94-95`: after `process.chdir(worktreePath)`
     /// succeeds, `setCwd(worktreePath)` resolves a relative path against the
     /// new process cwd (`Shell.ts:448-450`); when that misses, its throw

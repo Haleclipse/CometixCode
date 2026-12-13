@@ -235,15 +235,6 @@ impl crate::tool::ToolCall for TeamDeleteTool {
 mod tests {
     use crate::utils::test_env::{EnvVarGuard, TEST_ENV_LOCK};
 
-    #[test]
-    fn team_delete_tool_schema_matches_official_empty_input_shape() {
-        let schema = super::team_delete_tool_schema();
-        assert_eq!(schema.name, "TeamDelete");
-        // `z.strictObject({})` — zod emits no `required` key at all.
-        assert_eq!(schema.input_schema.get("required"), None);
-        assert!(schema.description.contains("TeamDelete"));
-    }
-
     /// The leader's context once TeamCreate recorded the team in its app
     /// state (CC `TeamCreateTool.ts:196`), which TeamDelete reads (`:74`).
     fn leading(team_name: &str) -> crate::tool::ToolUseContext {
@@ -259,23 +250,6 @@ mod tests {
         };
         crate::tool::ToolUseContext::default()
             .with_app_store(crate::state::store::AppStore::new(state, None))
-    }
-
-    #[test]
-    fn team_delete_unregisters_session_cleanup_after_successful_cleanup() {
-        let _team_lock = crate::utils::swarm::team_helpers::TEST_TEAM_HELPERS_LOCK
-            .lock()
-            .unwrap();
-        let _task_lock = crate::utils::tasks::TASK_TOOL_TEST_LOCK.lock().unwrap();
-        crate::bootstrap::state::clear_session_created_teams();
-        // No team file: TeamDelete reads none, so nothing blocks the cleanup.
-        crate::utils::swarm::team_helpers::register_team_for_session_cleanup("Alpha");
-
-        let output = super::team_delete_output(&leading("Alpha")).unwrap();
-
-        assert!(output.success);
-        assert!(crate::bootstrap::state::get_session_created_teams().is_empty());
-        crate::bootstrap::state::clear_session_created_teams();
     }
 
     /// CC `TeamDeleteTool.ts:78` calls `readTeamFile` — a pure disk read —

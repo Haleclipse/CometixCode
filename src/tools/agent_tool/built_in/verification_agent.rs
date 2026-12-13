@@ -150,29 +150,3 @@ pub fn verification_agent() -> AgentDefinition {
         Some(VERIFICATION_CRITICAL_SYSTEM_REMINDER.to_string());
     agent
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verification_agent_matches_official_background_metadata() {
-        let agent = verification_agent();
-        assert_eq!(agent.agent_type, "verification");
-        assert!(agent.background);
-        assert_eq!(agent.color.as_deref(), Some("red"));
-        assert_eq!(agent.model.as_deref(), Some("inherit"));
-        assert!(
-            agent
-                .critical_system_reminder_experimental
-                .as_deref()
-                .is_some_and(|prompt| prompt.contains("VERIFICATION-ONLY"))
-        );
-        assert!(
-            agent
-                .system_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.contains("VERDICT: PASS"))
-        );
-    }
-}

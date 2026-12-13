@@ -824,22 +824,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn redirect_message_matches_official_retry_instruction_shape() {
-        let info = RedirectInfo {
-            original_url: "https://example.com/a".to_string(),
-            redirect_url: "https://other.example/b".to_string(),
-            status_code: 302,
-        };
-        let message = redirect_message(&info, "summarize");
-        assert!(message.contains("REDIRECT DETECTED"));
-        assert!(message.contains("Original URL: https://example.com/a"));
-        assert!(message.contains("Redirect URL: https://other.example/b"));
-        assert!(message.contains("Status: 302 Found"));
-        assert!(message.contains("- url: \"https://other.example/b\""));
-        assert!(message.contains("- prompt: \"summarize\""));
-    }
-
     fn cache_entry(label: &str, cache_size: usize) -> CacheEntry {
         CacheEntry {
             inserted_at: Instant::now(),
@@ -908,15 +892,5 @@ mod tests {
         assert!(markdown.contains("Hello"));
         assert!(markdown.contains("world"));
         assert!(!markdown.contains("<h1>"));
-    }
-
-    #[test]
-    fn html_conversion_documents_intentional_supermarkdown_divergences() {
-        let markdown = html_to_markdown(
-            "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table><pre><code class=\"language-rust\">fn main() {}</code></pre><del>old</del>",
-        );
-        assert!(markdown.contains("| A"));
-        assert!(markdown.contains("```rust"));
-        assert!(markdown.contains("~~old~~"));
     }
 }

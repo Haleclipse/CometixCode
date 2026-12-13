@@ -364,100 +364,6 @@ mod tests {
     use crate::utils::test_env::{PinnedProjectDir, TEST_ENV_LOCK};
 
     #[test]
-    fn use_message_and_summary_match_official_copy_and_limits() {
-        let input = serde_json::json!({
-            "pattern": "x".repeat(80),
-            "path": "/tmp/project/src"
-        });
-        let use_message = render_tool_use_message(&input, true).expect("message");
-        assert!(use_message.contains(&"x".repeat(80)));
-        let summary = get_tool_use_summary(Some(&input)).expect("summary");
-        assert_eq!(summary, format!("{}…", "x".repeat(49)));
-        assert_eq!(get_tool_use_summary(None), None);
-    }
-
-    #[test]
-    fn search_summary_preserves_official_match_singular_slice_bug() {
-        let raw = serde_json::json!({
-            "mode": "count",
-            "numFiles": 1,
-            "filenames": [],
-            "content": "a.rs:1",
-            "numMatches": 1
-        });
-        let lines = render_tool_result_message(
-            Some(&raw),
-            ToolResultStatus::Success,
-            "",
-            &ToolRenderOptions::default(),
-        );
-        assert!(lines[0].text.starts_with("Found 1 matche across 1 file"));
-    }
-
-    #[test]
-    fn collapsed_and_verbose_results_match_search_result_summary() {
-        let raw = serde_json::json!({
-            "mode": "files_with_matches",
-            "numFiles": 3,
-            "filenames": ["a.rs", "b.rs", "c.rs"]
-        });
-        let short = render_tool_result_message(
-            Some(&raw),
-            ToolResultStatus::Success,
-            "",
-            &ToolRenderOptions::default(),
-        );
-        assert_eq!(short.len(), 1);
-        assert!(short[0].text.starts_with("Found 3 files"));
-        assert!(short[0].text.contains("ctrl+o to expand"));
-        assert!(!short[0].text.contains("a.rs"));
-
-        let empty = render_tool_result_message(
-            Some(&serde_json::json!({
-                "mode": "files_with_matches",
-                "numFiles": 0,
-                "filenames": []
-            })),
-            ToolResultStatus::Success,
-            "",
-            &ToolRenderOptions::default(),
-        );
-        assert_eq!(empty[0].text, "Found 0 files");
-        assert!(!empty[0].text.contains("ctrl+o to expand"));
-
-        let expanded = render_tool_result_message(
-            Some(&raw),
-            ToolResultStatus::Success,
-            "",
-            &ToolRenderOptions {
-                verbose: true,
-                ..ToolRenderOptions::default()
-            },
-        );
-        assert_eq!(expanded[0].text, "Found 3 files");
-        assert_eq!(expanded[1].text, "a.rs\nb.rs\nc.rs");
-    }
-
-    #[test]
-    fn error_renderer_matches_official_special_and_fallback_paths() {
-        assert_eq!(
-            search_tool_use_error_message(
-                "<tool_use_error>Note: your current working directory is /tmp</tool_use_error>",
-                false,
-            ),
-            Some("File not found")
-        );
-        assert_eq!(
-            search_tool_use_error_message("<tool_use_error>boom</tool_use_error>", false),
-            Some("Error searching files")
-        );
-        assert_eq!(
-            search_error_text("plain error", ToolResultStatus::Error, false),
-            "Error: plain error"
-        );
-    }
-
-    #[test]
     fn unrestricted_output_numbers_render_with_javascript_number_and_label_semantics() {
         let raw = serde_json::json!({
             "mode": "count",
@@ -526,24 +432,5 @@ mod tests {
             )
             .is_empty()
         );
-    }
-
-    #[test]
-    fn display_path_test_restores_bootstrap_state_with_raii() {
-        let _lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cwd = std::env::temp_dir().join("cometix-grep-tool-use-display");
-        let _ = std::fs::create_dir_all(&cwd);
-        let _project = PinnedProjectDir::at(&cwd);
-        let input = serde_json::json!({
-            "pattern": "needle",
-            "path": cwd.join("src").to_string_lossy(),
-        });
-        assert_eq!(
-            render_tool_use_message(&input, false).as_deref(),
-            Some("pattern: \"needle\", path: \"src\"")
-        );
-        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

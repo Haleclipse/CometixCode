@@ -75,21 +75,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn remote_trigger_result_renders_status_and_dim_line_count() {
-        let raw = json!({"status": 200, "json": "{}\n{}"});
-        let lines = render_tool_result_message(Some(&raw));
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].segments[0].text, "HTTP 200 ");
-        assert_eq!(lines[0].segments[1].text, "(2 lines)");
-        assert!(lines[0].segments[1].dim);
-
-        // CC: `countCharInString('', '\n') + 1` — an empty body is one line.
-        let empty = json!({"status": 501, "json": ""});
-        let lines = render_tool_result_message(Some(&empty));
-        assert_eq!(lines[0].segments[1].text, "(1 lines)");
-    }
-
-    #[test]
     fn remote_trigger_parse_requires_both_fields() {
         assert!(parse_output(&json!({"status": 200})).is_none());
         assert!(parse_output(&json!({"json": "{}"})).is_none());

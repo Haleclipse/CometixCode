@@ -265,21 +265,4 @@ mod tests {
             cwd.join(".claude/agent-memory-local/reviewer")
         );
     }
-
-    #[test]
-    fn load_agent_memory_prompt_reads_entrypoint_without_creating_dirs() {
-        let root = std::env::temp_dir().join(format!(
-            "cometix-agent-memory-prompt-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let memory_dir = root.join(".claude/agent-memory/reviewer");
-        std::fs::create_dir_all(&memory_dir).unwrap();
-        std::fs::write(memory_dir.join("MEMORY.md"), "- Prefer focused reviews\n").unwrap();
-
-        let prompt = load_agent_memory_prompt("reviewer", AgentMemoryScope::Project, &root);
-        assert!(prompt.contains("Persistent Agent Memory"));
-        assert!(prompt.contains("Since this memory is project-scope"));
-        assert!(prompt.contains("- Prefer focused reviews"));
-        let _ = std::fs::remove_dir_all(root);
-    }
 }

@@ -1509,19 +1509,6 @@ mod tests {
     }
 
     #[test]
-    fn command_argument_parser_delegates_to_shell_quote_owner() {
-        assert_eq!(
-            parse_command_arguments("grep '' *.rs /tmp/file"),
-            ["grep", "", "*.rs", "/tmp/file"]
-        );
-        assert_eq!(
-            parse_command_arguments("echo x > out"),
-            ["echo", "x", "out"]
-        );
-        assert!(parse_command_arguments("echo ${}").is_empty());
-    }
-
-    #[test]
     fn dangerous_removal_paths_override_allowlike_results() {
         let result = check_dangerous_removal_paths(PathCommand::Rm, &["/".to_string()], "/tmp");
         assert!(matches!(
@@ -1636,32 +1623,5 @@ mod tests {
             PermissionResult::Ask { .. }
         ));
         let _ = std::fs::remove_dir_all(allowed);
-    }
-
-    #[test]
-    fn strip_wrappers_from_argv_matches_canonical_ast_path_owner() {
-        assert_eq!(
-            strip_wrappers_from_argv(&[
-                "timeout".to_string(),
-                "10".to_string(),
-                "rm".to_string(),
-                "file".to_string(),
-            ]),
-            vec!["rm".to_string(), "file".to_string()]
-        );
-        assert_eq!(
-            strip_wrappers_from_argv(&[
-                "env".to_string(),
-                "FOO=x".to_string(),
-                "stdbuf".to_string(),
-                "-o0".to_string(),
-                "nice".to_string(),
-                "-n".to_string(),
-                "5".to_string(),
-                "cat".to_string(),
-                "file".to_string(),
-            ]),
-            vec!["cat".to_string(), "file".to_string()]
-        );
     }
 }

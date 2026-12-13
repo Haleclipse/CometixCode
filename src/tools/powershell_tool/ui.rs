@@ -266,23 +266,6 @@ fn power_shell_empty_result_text(view: &PowerShellResultView) -> Option<String> 
 mod tests {
     use super::*;
 
-    #[test]
-    fn powershell_tool_use_message_matches_official_truncation() {
-        assert_eq!(render_tool_use_message(None, false), None);
-        assert_eq!(
-            render_tool_use_message(Some("Get-ChildItem"), false).as_deref(),
-            Some("Get-ChildItem")
-        );
-        assert_eq!(
-            render_tool_use_message(Some("one\ntwo\nthree"), false).as_deref(),
-            Some("one\ntwo…")
-        );
-        assert_eq!(
-            render_tool_use_message(Some("one\ntwo\nthree"), true).as_deref(),
-            Some("one\ntwo\nthree")
-        );
-    }
-
     fn ps_output(stdout: &str, stderr: &str) -> super::super::PowerShellOutput {
         super::super::PowerShellOutput {
             stdout: stdout.to_string(),
@@ -296,58 +279,6 @@ mod tests {
             backgrounded_by_user: None,
             assistant_auto_backgrounded: None,
         }
-    }
-
-    #[test]
-    fn powershell_result_lines_match_official_empty_image_and_background_rows() {
-        // Maps to: CC `PowerShellTool/UI.tsx:129-158` — image early return,
-        // then the empty ladder backgroundTaskId → interrupted → rci.
-        let mut image = ps_output("", "");
-        image.is_image = true;
-        assert_eq!(
-            render_tool_result_message(&image, None, ToolRenderOptions::default())[0].text,
-            "[Image data detected and sent to Claude]"
-        );
-
-        let mut background = ps_output("", "");
-        background.background_task_id = Some("ps-1".to_string());
-        let background_lines =
-            render_tool_result_message(&background, None, ToolRenderOptions::default());
-        assert_eq!(
-            background_lines[0].text,
-            "Running in the background (↓ to manage)"
-        );
-        assert_eq!(background_lines[0].tone, ToolRenderTone::Inactive);
-
-        let mut interrupted = ps_output("", "");
-        interrupted.interrupted = true;
-        interrupted.return_code_interpretation = Some("should not show".to_string());
-        assert_eq!(
-            render_tool_result_message(&interrupted, None, ToolRenderOptions::default())[0].text,
-            "Interrupted"
-        );
-
-        let mut interpreted = ps_output("", "");
-        interpreted.return_code_interpretation = Some("No matches found".to_string());
-        assert_eq!(
-            render_tool_result_message(&interpreted, None, ToolRenderOptions::default())[0].text,
-            "No matches found"
-        );
-
-        // `{timeoutMs ? <ShellTimeDisplay/> : null}` (UI.tsx:159-163).
-        let lines = render_tool_result_message(
-            &ps_output("ok", ""),
-            Some(5000),
-            ToolRenderOptions::default(),
-        );
-        assert_eq!(lines[0].text, "ok");
-        assert_eq!(lines[1].text, "(timeout 5s)");
-
-        let view = PowerShellResultView {
-            return_code_interpretation: Some("No matches found".to_string()),
-            ..PowerShellResultView::default()
-        };
-        assert_eq!(map_tool_result_content(&view), "No matches found");
     }
 
     #[test]

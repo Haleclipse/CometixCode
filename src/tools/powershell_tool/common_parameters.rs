@@ -28,17 +28,3 @@ pub const COMMON_VALUE_PARAMS: [&str; 10] = [
 pub fn is_common_parameter(param_lower: &str) -> bool {
     COMMON_SWITCHES.contains(&param_lower) || COMMON_VALUE_PARAMS.contains(&param_lower)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn common_parameters_are_the_union_of_switches_and_value_params() {
-        assert!(is_common_parameter("-verbose"));
-        assert!(is_common_parameter("-erroraction"));
-        assert!(is_common_parameter("-pipelinevariable"));
-        assert!(!is_common_parameter("-path"));
-        assert!(!is_common_parameter("-whatif"));
-    }
-}

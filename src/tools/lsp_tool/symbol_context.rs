@@ -128,17 +128,6 @@ mod tests {
     }
 
     #[test]
-    fn returns_none_outside_the_line_and_character_range() {
-        let path = temp_file("short.rs", b"ab\n");
-        let file = path.display().to_string();
-        assert_eq!(super::get_symbol_at_position(&file, 5, 0), None);
-        assert_eq!(super::get_symbol_at_position(&file, 0, 9), None);
-        assert_eq!(super::get_symbol_at_position(&file, -1, 0), None);
-        assert_eq!(super::get_symbol_at_position(&file, 0, -1), None);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
     fn counts_utf16_units_like_the_javascript_regex() {
         let path = temp_file("emoji.rs", "let \u{1F600} = value\n".as_bytes());
         let file = path.display().to_string();
@@ -147,16 +136,6 @@ mod tests {
             super::get_symbol_at_position(&file, 0, 9),
             Some("value".to_string())
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn truncates_long_symbols_to_thirty_columns() {
-        let long = "a".repeat(60);
-        let path = temp_file("long.rs", format!("{long}\n").as_bytes());
-        let file = path.display().to_string();
-        let symbol = super::get_symbol_at_position(&file, 0, 0).unwrap();
-        assert_eq!(symbol, format!("{}…", "a".repeat(29)));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

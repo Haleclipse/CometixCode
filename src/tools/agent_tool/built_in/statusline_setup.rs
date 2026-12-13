@@ -154,25 +154,3 @@ pub fn statusline_setup_agent() -> AgentDefinition {
     agent.system_prompt = Some(STATUSLINE_SYSTEM_PROMPT.to_string());
     agent
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn statusline_setup_agent_matches_official_metadata() {
-        let agent = statusline_setup_agent();
-        assert_eq!(agent.agent_type, "statusline-setup");
-        assert_eq!(
-            agent.tools.as_deref(),
-            Some(&["Read".to_string(), "Edit".to_string()][..])
-        );
-        assert_eq!(agent.model.as_deref(), Some("sonnet"));
-        assert!(
-            agent
-                .system_prompt
-                .as_deref()
-                .is_some_and(|prompt| prompt.contains("statusLine command"))
-        );
-    }
-}

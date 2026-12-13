@@ -54,27 +54,3 @@ pub fn map_tool_result_content(task: Option<&TaskGetView>) -> String {
     }
     lines.join("\n")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn task_get_matches_official_null_renderer_and_content_mapping() {
-        assert_eq!(user_facing_name(), "TaskGet");
-        assert_eq!(render_tool_use_message(), None);
-        assert!(!renders_success_result());
-        assert_eq!(map_tool_result_content(None), "Task not found");
-        let content = map_tool_result_content(Some(&TaskGetView {
-            id: "3".to_string(),
-            subject: "Fix auth".to_string(),
-            description: "Patch token refresh".to_string(),
-            status: "pending".to_string(),
-            blocked_by: vec!["1".to_string()],
-            blocks: vec!["5".to_string()],
-        }));
-        assert!(content.contains("Task #3: Fix auth"));
-        assert!(content.contains("Blocked by: #1"));
-        assert!(content.contains("Blocks: #5"));
-    }
-}

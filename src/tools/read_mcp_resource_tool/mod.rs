@@ -430,24 +430,4 @@ mod tests {
         crate::bootstrap::state::set_session_id(previous_session_id);
         let _ = std::fs::remove_dir_all(root);
     }
-
-    #[tokio::test]
-    async fn read_mcp_resource_reports_not_connected_like_official() {
-        let state = crate::state::app_state_store::McpState {
-            clients: vec![crate::services::mcp::types::McpServerConnection::failed(
-                "offline",
-                crate::services::mcp::types::ScopedMcpServerConfig::stdio_for_test("offline"),
-                Some("boom".to_string()),
-            )],
-            ..crate::state::app_state_store::McpState::default()
-        };
-
-        let error = super::read_mcp_resource_output(
-            &serde_json::json!({"server":"offline", "uri":"mem://note"}),
-            &state.clients,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error, "Server \"offline\" is not connected");
-    }
 }

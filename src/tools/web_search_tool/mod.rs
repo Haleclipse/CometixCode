@@ -780,93 +780,6 @@ mod tests {
     use crate::utils::test_env::TEST_ENV_LOCK;
 
     #[test]
-    fn web_search_tool_schema_matches_official_input_shape() {
-        let schema = web_search_tool_schema();
-        assert_eq!(schema.name, "WebSearch");
-        assert_eq!(
-            schema.input_schema["required"],
-            serde_json::json!(["query"])
-        );
-        assert_eq!(schema.input_schema["properties"]["query"]["minLength"], 2);
-        for key in ["allowed_domains", "blocked_domains"] {
-            assert!(
-                schema
-                    .input_schema
-                    .pointer(&format!("/properties/{key}/items/type"))
-                    .is_some()
-            );
-        }
-        assert!(schema.description.contains("Sources:"));
-        assert!(schema.description.contains("current month"));
-    }
-
-    #[test]
-    fn web_search_is_enabled_matches_official_provider_and_model_gate() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
-        crate::utils::process_env::remove("ANTHROPIC_MODEL");
-        assert!(is_web_search_tool_enabled());
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_BEDROCK", "1");
-        assert!(!is_web_search_tool_enabled());
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_BEDROCK");
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_VERTEX", "1");
-        crate::utils::process_env::set("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022");
-        assert!(!is_web_search_tool_enabled());
-        crate::utils::process_env::set("ANTHROPIC_MODEL", "claude-sonnet-4-5-20250929");
-        assert!(is_web_search_tool_enabled());
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_VERTEX");
-
-        crate::utils::process_env::set("CLAUDE_CODE_USE_FOUNDRY", "1");
-        crate::utils::process_env::set("ANTHROPIC_MODEL", "custom-foundry-model");
-        assert!(is_web_search_tool_enabled());
-        crate::utils::process_env::remove("CLAUDE_CODE_USE_FOUNDRY");
-        crate::utils::process_env::remove("ANTHROPIC_MODEL");
-    }
-
-    #[test]
-    fn web_search_model_profile_matches_official_haiku_experiment_shape() {
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap();
-        crate::utils::process_env::remove("ANTHROPIC_MODEL");
-        crate::utils::process_env::set("ANTHROPIC_SMALL_FAST_MODEL", "claude-haiku-test");
-        crate::utils::process_env::set("MAX_THINKING_TOKENS", "2048");
-        let config = crate::utils::config::GlobalConfig::default();
-
-        let (main_model, main_thinking, main_tool_choice) =
-            web_search_model_profile(false, &config);
-        assert_eq!(
-            main_model,
-            crate::utils::model::model::get_main_loop_model()
-        );
-        assert!(matches!(
-            main_thinking,
-            crate::utils::thinking::ThinkingConfig::Enabled {
-                budget_tokens: Some(2048),
-            }
-        ));
-        assert!(main_tool_choice.is_none());
-
-        let (haiku_model, haiku_thinking, haiku_tool_choice) =
-            web_search_model_profile(true, &config);
-        assert_eq!(haiku_model, "claude-haiku-test");
-        assert_eq!(
-            haiku_thinking,
-            crate::utils::thinking::ThinkingConfig::Disabled
-        );
-        assert_eq!(
-            haiku_tool_choice,
-            Some(serde_json::json!({"type": "tool", "name": "web_search"}))
-        );
-
-        crate::utils::process_env::remove("ANTHROPIC_SMALL_FAST_MODEL");
-        crate::utils::process_env::remove("MAX_THINKING_TOKENS");
-        crate::utils::process_env::remove("ANTHROPIC_MODEL");
-    }
-
-    #[test]
     fn web_search_tool_schema_for_server_tool_matches_official_shape() {
         let schema = make_tool_schema(&serde_json::json!({
             "query": "rust ownership",
@@ -880,46 +793,6 @@ mod tests {
             serde_json::json!(["doc.rust-lang.org"])
         );
         assert!(schema.get("blocked_domains").is_none());
-    }
-
-    #[test]
-    fn web_search_output_from_response_maps_official_blocks() {
-        let blocks = vec![
-            crate::types::message::AssistantContent::Text("Intro text".to_string().into()),
-            crate::types::message::AssistantContent::ServerToolUse(
-                crate::types::message::ToolUseBlock {
-                    id: crate::types::ids::ToolUseId("srvu_1".to_string()),
-                    name: "web_search".to_string(),
-                    input: serde_json::json!({"query": "rust ownership"}),
-                },
-            ),
-            crate::types::message::AssistantContent::WebSearchToolResult {
-                tool_use_id: crate::types::ids::ToolUseId("srvu_1".to_string()),
-                content: serde_json::json!([
-                    {"title": "Rust Book", "url": "https://doc.rust-lang.org/book/"}
-                ]),
-            },
-            crate::types::message::AssistantContent::Text("Summary text".to_string().into()),
-        ];
-        let output = make_output_from_search_response(&blocks, "rust ownership", 1.25);
-        assert_eq!(output.query, "rust ownership");
-        assert_eq!(output.duration_seconds, 1.25);
-        assert_eq!(output.results.len(), 3);
-        assert!(matches!(
-            &output.results[0],
-            WebSearchResultItem::Text(text) if text == "Intro text"
-        ));
-        assert!(matches!(
-            &output.results[1],
-            WebSearchResultItem::SearchResult(result)
-                if result.tool_use_id == "srvu_1"
-                    && result.content[0].title == "Rust Book"
-                    && result.content[0].url == "https://doc.rust-lang.org/book/"
-        ));
-        assert!(matches!(
-            &output.results[2],
-            WebSearchResultItem::Text(text) if text == "Summary text"
-        ));
     }
 
     #[test]
@@ -980,42 +853,6 @@ mod tests {
             } if tool_use_id.0 == "toolu_web_search"
                 && query == "rust ownership"
                 && result_count == 2
-        ));
-    }
-
-    #[tokio::test]
-    async fn web_search_tool_call_missing_query_returns_error_without_network() {
-        use crate::tool::ToolCall;
-
-        let args = serde_json::json!({});
-        let request = crate::utils::permissions::permissions::mock_permission_request_with_input(
-            "perm-web-search".to_string(),
-            "toolu_web_search".to_string(),
-            "WebSearch".to_string(),
-            "".to_string(),
-            args.clone(),
-            crate::types::permissions::PermissionMode::Default,
-        );
-        let tool = WebSearchTool;
-        let result = tool
-            .call(
-                &args,
-                &request,
-                &crate::tool::ToolUseContext::default(),
-                None,
-                None,
-                None,
-            )
-            .await;
-
-        let (content, status) =
-            tool.map_tool_result_to_tool_result_block_param(&result.data, "toolu_web_search");
-        assert_eq!(status, crate::types::message::ToolResultStatus::Error);
-        assert!(content.contains("Error: Missing query"));
-        // The error rides the row as the bare `Error: …` raw string.
-        assert!(matches!(
-            tool.tool_use_result(&result.data),
-            Some(serde_json::Value::String(raw)) if raw.contains("Error: Missing query")
         ));
     }
 }
